@@ -31,12 +31,13 @@ extend Names {
     /// An empty table with room for `bytes` bytes of spellings and `ids` names before it grows.
     pub(package) fn with_capacity(bytes: usize, ids: usize) Names {
         let mut slots: usize = 16;
-        while slots < ids {
+        let need = (ids + 1) * 2;
+        while slots < need {
             slots *= 2;
         }
         let mut tab = Vector::<u32>::new();
         tab.resize_default(slots);
-        let mut offs = Vector::<u32>::with_capacity(ids * 2 + 1);
+        let mut offs = Vector::<u32>::with_capacity(ids + 1);
         offs.push(0);
         return Names { strs: String::with_capacity(bytes), offsets: offs, table: tab };
     }

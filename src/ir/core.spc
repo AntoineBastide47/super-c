@@ -1471,7 +1471,6 @@ pub(package) const FREL_L_SHIFT: u64 = 38;
 pub(package) const FREL_R_FIELD: u64 = 1u64 << 37;
 pub(package) const FREL_R_SHIFT: u64 = 13;
 pub(package) const FREL_ID_MASK: u64 = 0xFFFFFF;
-/// Tag bits in the low 32 bits of a prover fact (`kept_idx << 32 | payload`).
 
 /// Mark in `bits` (one per block of `b`) the blocks of contract site `s` using `stack` as scratch:
 /// those its chain reaches before its continuation. The drop elaboration appends the blocks of a

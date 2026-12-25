@@ -651,14 +651,7 @@ extend<'a, T> SoASliceMut<'a, T> {
 
     /// Borrows this writable view as a read-only `SoASlice<T>`.
     pub const fn as_slice(self: &SoASliceMut<'a, T>) SoASlice<T> {
-        let src = ((&self.cols) as *const SoAPtrs<T>) as *const *const u8;
-        let mut cols = Uninit::<SoAConstPtrs<T>> { none: 0 };
-        let dst = ((&mut cols.value) as *mut SoAConstPtrs<T>) as *mut *const u8;
-        let dummy = Uninit::<T> { none: 0 };
-        inline for v in Reflect::fields(&unsafe dummy.value) {
-            unsafe dst[v.index] = unsafe src[v.index];
-        }
-        return SoASlice::<T> { cols: cols.value, len: self.len };
+        return SoASlice::<T> { cols: unsafe copy_ptrs_to_const(&self.cols), len: self.len };
     }
 
     /// Replaces element at `index` with `value`, freeing the old element. Panics when `index >= len`.
@@ -703,14 +696,7 @@ extend<'a, T> SoASliceMut<'a, T> {
         if r.start > r.end || r.end > self.len {
             panic("SoASliceMut: range out of bounds");
         }
-        let src = ((&self.cols) as *const SoAPtrs<T>) as *const *mut u8;
-        let mut cols = Uninit::<SoAPtrs<T>> { none: 0 };
-        let dst = ((&mut cols.value) as *mut SoAPtrs<T>) as *mut *mut u8;
-        let dummy = Uninit::<T> { none: 0 };
-        inline for v in Reflect::fields(&unsafe dummy.value) {
-            unsafe dst[v.index] = unsafe col_offset_mut_raw(&v.value, src[v.index], r.start);
-        }
-        return SoASliceMut::<T> { cols: cols.value, len: r.end - r.start };
+        return SoASliceMut::<T> { cols: unsafe offset_ptrs_mut(&self.cols, r.start), len: r.end - r.start };
     }
 }
 

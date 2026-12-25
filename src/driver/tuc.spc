@@ -1601,6 +1601,9 @@ pub(package) fn tuc_setup(
             };
             same = same && node != NODE_NONE && dep_hash(p, &t.sh, DefId { module: dm as ModuleId, node: node }) == dh;
         }
+        if ln != 0 && end - r.at < 4 {
+            return t;
+        }
         let nn = if ln == 0 {
             0usize
         } else {
@@ -2737,27 +2740,7 @@ extend<'a> CanonHasher<'a> {
             }
         }
         // Parameters: hash mutability + type tokens + canonical local ordinal (NOT parameter spelling).
-        self.mix(fd.params.len);
-        for i in 0..fd.params.len {
-            let pid = a.list(fd.params)[i as usize];
-            if self.node_ok(pid) {
-                let p = a.at_const(pid).as_parameter();
-                self.mix(p.is_mutable as u64);
-                if self.node_ok(p.ty) {
-                    self.mix_tokens_of(a.at_const(p.ty).span);
-                } else {
-                    self.mix(0);
-                }
-                self.bind_local(pid);
-            }
-        }
-        self.mix(fd.returns.len);
-        for i in 0..fd.returns.len {
-            let rid = a.list(fd.returns)[i as usize];
-            if self.node_ok(rid) {
-                self.mix_tokens_of(a.at_const(rid).span);
-            }
-        }
+        self.hash_params_and_returns(fd.params, fd.returns);
         self.mix(fd.named_returns.len);
         for i in 0..fd.named_returns.len {
             let nid = a.list(fd.named_returns)[i as usize];
@@ -3037,27 +3020,7 @@ extend<'a> CanonHasher<'a> {
             NODE_CLOSURE => {
                 let cl = a.ext_closure(id);
                 self.mix(cl.expr_body as u64);
-                self.mix(cl.params.len);
-                for i in 0..cl.params.len {
-                    let pid = a.list(cl.params)[i as usize];
-                    if self.node_ok(pid) {
-                        let p = a.at_const(pid).as_parameter();
-                        self.mix(p.is_mutable as u64);
-                        if self.node_ok(p.ty) {
-                            self.mix_tokens_of(a.at_const(p.ty).span);
-                        } else {
-                            self.mix(0);
-                        }
-                        self.bind_local(pid);
-                    }
-                }
-                self.mix(cl.returns.len);
-                for i in 0..cl.returns.len {
-                    let rid = a.list(cl.returns)[i as usize];
-                    if self.node_ok(rid) {
-                        self.mix_tokens_of(a.at_const(rid).span);
-                    }
-                }
+                self.hash_params_and_returns(cl.params, cl.returns);
                 self.hash_node(cl.body, depth + 1);
             },
             NODE_FUNCTION => {
@@ -3122,23 +3085,7 @@ extend<'a> CanonHasher<'a> {
                 self.hash_fn(iid, true);
             } else if k == NodeKind::NODE_EXTEND {
                 let ex = a.ext_extend(iid);
-                self.mix(0x455854454E445F30u64);
-                self.mix(ex.is_unsafe as u64);
-                self.mix_attrs(iid);
-                self.mix_lifetimes(iid);
-                self.mix(ex.generics.len);
-                for g in 0..ex.generics.len {
-                    let gid = a.list(ex.generics)[g as usize];
-                    if self.node_ok(gid) {
-                        self.mix_tokens_of(a.at_const(gid).span);
-                    }
-                }
-                if self.node_ok(ex.target_type) {
-                    self.mix_tokens_of(a.at_const(ex.target_type).span);
-                }
-                if self.node_ok(ex.interface_type) {
-                    self.mix_tokens_of(a.at_const(ex.interface_type).span);
-                }
+                self.hash_extend_header(iid, ex);
                 self.mix(ex.items.len);
                 for j in 0..ex.items.len {
                     let mid = a.list(ex.items)[j as usize];
@@ -3158,6 +3105,52 @@ extend<'a> CanonHasher<'a> {
             }
         }
     }
+    fn hash_params_and_returns(self: &mut Self, params: NodeList, returns: NodeList) {
+        let a = unsafe &*self.a;
+        self.mix(params.len);
+        for i in 0..params.len {
+            let pid = a.list(params)[i as usize];
+            if self.node_ok(pid) {
+                let p = a.at_const(pid).as_parameter();
+                self.mix(p.is_mutable as u64);
+                if self.node_ok(p.ty) {
+                    self.mix_tokens_of(a.at_const(p.ty).span);
+                } else {
+                    self.mix(0);
+                }
+                self.bind_local(pid);
+            }
+        }
+        self.mix(returns.len);
+        for i in 0..returns.len {
+            let rid = a.list(returns)[i as usize];
+            if self.node_ok(rid) {
+                self.mix_tokens_of(a.at_const(rid).span);
+            }
+        }
+    }
+
+    fn hash_extend_header(self: &mut Self, iid: NodeId, ex: ExtendData) {
+        let a = unsafe &*self.a;
+        self.mix(0x455854454E445F30u64);
+        self.mix(ex.is_unsafe as u64);
+        self.mix_attrs(iid);
+        self.mix_lifetimes(iid);
+        self.mix(ex.generics.len);
+        for g in 0..ex.generics.len {
+            let gid = a.list(ex.generics)[g as usize];
+            if self.node_ok(gid) {
+                self.mix_tokens_of(a.at_const(gid).span);
+            }
+        }
+        if self.node_ok(ex.target_type) {
+            self.mix_tokens_of(a.at_const(ex.target_type).span);
+        }
+        if self.node_ok(ex.interface_type) {
+            self.mix_tokens_of(a.at_const(ex.interface_type).span);
+        }
+    }
+
     fn hash_nonfn_module_ast(self: &mut Self) {
         let a = unsafe &*self.a;
         if a.nodes.len() == 0 {
@@ -3188,23 +3181,7 @@ extend<'a> CanonHasher<'a> {
                 }
             } else if k == NodeKind::NODE_EXTEND {
                 let ex = unsafe a.ext(iid).extend_def;
-                self.mix(0x455854454E445F30u64);
-                self.mix(ex.is_unsafe as u64);
-                self.mix_attrs(iid);
-                self.mix_lifetimes(iid);
-                self.mix(ex.generics.len);
-                for g in 0..ex.generics.len {
-                    let gid = a.list(ex.generics)[g as usize];
-                    if self.node_ok(gid) {
-                        self.mix_tokens_of(a.at_const(gid).span);
-                    }
-                }
-                if self.node_ok(ex.target_type) {
-                    self.mix_tokens_of(a.at_const(ex.target_type).span);
-                }
-                if self.node_ok(ex.interface_type) {
-                    self.mix_tokens_of(a.at_const(ex.interface_type).span);
-                }
+                self.hash_extend_header(iid, ex);
                 for j in 0..ex.items.len {
                     let mid = a.list(ex.items)[j as usize];
                     if !self.node_ok(mid) {

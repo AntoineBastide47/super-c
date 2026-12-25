@@ -286,9 +286,10 @@ extend<'a> Parser<'a> {
     }
 
     // The end of the line: an optional location, then nothing but a comment.
-    const fn line_end_loc(self: &mut Self, loc: &mut Loc) bool {
+    const fn line_end_loc(self: &mut Self) bool {
+        let mut loc = Loc { file: 0, line: 0, col: 0 };
         let mut site = Loc { file: 0, line: 0, col: 0 };
-        return self.line_end_site(loc, &mut site, false);
+        return self.line_end_site(&mut loc, &mut site, false);
     }
 
     // `line_end_loc`, where an instruction's location may name the call it was inlined from after an '@'
@@ -393,8 +394,7 @@ extend<'a> Parser<'a> {
             }
             self.pkg.vec_regs = vb;
         }
-        let mut loc = Loc { file: 0, line: 0, col: 0 };
-        if !self.line_end_loc(&mut loc) {
+        if !self.line_end_loc() {
             return false;
         }
         while self.next_line() {
@@ -418,7 +418,6 @@ extend<'a> Parser<'a> {
 
     fn top_line(self: &mut Self) bool {
         let w = self.word();
-        let mut loc = Loc { file: 0, line: 0, col: 0 };
         if w == "file" {
             let mut k: u32 = 0;
             let mut path = String::new();
@@ -428,7 +427,7 @@ extend<'a> Parser<'a> {
             if k as usize != self.pkg.files.len() || self.pkg.add_file(&path) != k {
                 return self.fail("files are numbered in order, each path once");
             }
-            return self.line_end_loc(&mut loc);
+            return self.line_end_loc();
         }
         if w == "sym" {
             let mut nm = String::new();
@@ -466,7 +465,7 @@ extend<'a> Parser<'a> {
                 }
                 self.pkg.set_section(s, &sp);
             }
-            return self.line_end_loc(&mut loc);
+            return self.line_end_loc();
         }
         if w == "summary" {
             return self.end_body() && self.summary_line();
@@ -493,7 +492,7 @@ extend<'a> Parser<'a> {
             self.sfixes.truncate(0);
             self.smap.truncate(0);
             self.lays.truncate(0);
-            return self.line_end_loc(&mut loc);
+            return self.line_end_loc();
         }
         return self.fail("expected 'file', 'sym', 'summary', 'data' or 'fn'");
     }
@@ -548,8 +547,7 @@ extend<'a> Parser<'a> {
                 rel1: rel1,
             },
         );
-        let mut loc = Loc { file: 0, line: 0, col: 0 };
-        return self.line_end_loc(&mut loc);
+        return self.line_end_loc();
     }
 
     fn data_line(self: &mut Self) bool {
@@ -587,8 +585,7 @@ extend<'a> Parser<'a> {
             }
             rs.push(Reloc { offset: off, sym: t, addend: add });
         }
-        let mut loc = Loc { file: 0, line: 0, col: 0 };
-        if !self.line_end_loc(&mut loc) {
+        if !self.line_end_loc() {
             return false;
         }
         if al > 31 || !self.pkg.add_data(s, size, al as u8, ro, bytes[0..bytes.len()], rs[0..rs.len()]) {
@@ -604,7 +601,6 @@ extend<'a> Parser<'a> {
         }
         let save = self.at;
         let w = self.word();
-        let mut loc = Loc { file: 0, line: 0, col: 0 };
         if self.body.blocks.len() == 0 {
             if w == "file" {
                 let mut f: u32 = 0;
@@ -612,14 +608,14 @@ extend<'a> Parser<'a> {
                     return self.fail("no such file");
                 }
                 self.file = f;
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             if w == "layout" {
                 return self.layout_line();
             }
             if w == "naked" {
                 self.body.naked = true;
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             if w == "sig" {
                 let mut sg: u32 = 0;
@@ -627,7 +623,7 @@ extend<'a> Parser<'a> {
                     return false;
                 }
                 self.body.sig = sg;
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             if w == "ref" {
                 // `ref p<k> <bytes> [inner] [noalias] [readonly]`: what signature parameter k points to.
@@ -652,7 +648,7 @@ extend<'a> Parser<'a> {
                     self.body.refs.resize_default(k as usize + 1);
                 }
                 self.body.refs.set(k as usize, n);
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             if w == "owned" {
                 // `owned p<k> <offset>`: an `@owned` pointer field of parameter k's referent.
@@ -662,7 +658,7 @@ extend<'a> Parser<'a> {
                     return self.fail("expected 'owned p<parameter> <offset>'");
                 }
                 self.body.owned.push(k as u64 << 32 | off as u64);
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             if w == "bool" {
                 // `bool p<k>`: signature parameter k holds 0 or 1.
@@ -671,7 +667,7 @@ extend<'a> Parser<'a> {
                     return self.fail("expected 'bool p<parameter>', a parameter below 64");
                 }
                 self.body.bools |= 1u64 << k as u64;
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             if w == "range" {
                 // `range p<k>|ret s|u <lo> <hi>`: signature parameter k (or return value) holds a value from
@@ -692,7 +688,7 @@ extend<'a> Parser<'a> {
                 self.body.ranges.push(k as u64 << 1 | sg as u64);
                 self.body.ranges.push(lo as u64);
                 self.body.ranges.push(hi as u64);
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             if w == "rel" {
                 let mut k1: u32 = 0;
@@ -713,7 +709,7 @@ extend<'a> Parser<'a> {
                     return false;
                 }
                 self.body.rels.push(k1 as u64 << 36 | k2 as u64 << 12 | sg as u64 << 8 | op as u64);
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             if w == "frange" {
                 let mut k: u32 = 0;
@@ -731,7 +727,7 @@ extend<'a> Parser<'a> {
                 self.body.field_ranges.push(k as u64 << 40 | off as u64 << 8 | mty as u64 << 1 | sg as u64);
                 self.body.field_ranges.push(lo as u64);
                 self.body.field_ranges.push(hi as u64);
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             if w == "frel" {
                 let mut f1 = false;
@@ -779,7 +775,7 @@ extend<'a> Parser<'a> {
                 let w1 = ast::pick(f2, FREL_IS_FIELD, 0u64) | k2 as u64 << FREL_K_SHIFT | off2 as u64 << FREL_OFF_SHIFT;
                 self.body.field_rels.push(w0);
                 self.body.field_rels.push(w1);
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             if w == "fmath" {
                 // `fmath <bits>`: the float rewrites (`FM_*`) the body allows.
@@ -788,21 +784,21 @@ extend<'a> Parser<'a> {
                     return self.fail("expected 'fmath <bits>', at most 255");
                 }
                 self.body.fmath = k as u8;
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             if w == "ct" {
                 // `ct`: a `@constant_time` function's body (`Body.ct`).
                 self.body.ct = true;
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             if w == "tail_call" {
                 // `tail_call`: a `@tail_call` function's body (`Body.tail_call`).
                 self.body.tail_call = true;
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             if w == "total" {
                 self.body.pflags |= PF_TOTAL;
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             if w == "retseed" {
                 let mut fl: u32 = 0;
@@ -818,7 +814,7 @@ extend<'a> Parser<'a> {
                 self.body.seed_ret_rel = rel;
                 self.body.seed_ret_lo = lo;
                 self.body.seed_ret_hi = hi;
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             if w == "cpu" {
                 // `cpu <register bytes> <vec_bits> <vec_perm3> <vec_mulw> <vec_dot> <flags> <half>`: the
@@ -835,7 +831,7 @@ extend<'a> Parser<'a> {
                 }
                 self.body.cpu = Cpu::of_words(k[0], k[1], k[2], k[3], k[4], k[5], k[6]);
                 self.pkg.vec_max = self.pkg.vec_max.max(k[0]);
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             if w == "scope" {
                 // `scope @<site> g<group> v<root>`: an inlined call's exclusive parameter.
@@ -854,7 +850,7 @@ extend<'a> Parser<'a> {
                 }
                 let sl = self.site_line(l, self.ord);
                 self.body.scopes.push(Scope { site: sl, group: g, root: v });
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             if w == "slot" {
                 let mut k: u32 = 0;
@@ -877,7 +873,7 @@ extend<'a> Parser<'a> {
                     }
                     self.body.slots.index_mut(sid as usize).owned_mask = om as u16;
                 }
-                return self.line_end_loc(&mut loc);
+                return self.line_end_loc();
             }
             return self.fail("expected 'file', 'layout', 'naked', 'ref', 'sig', 'slot' or a block");
         }
@@ -921,8 +917,7 @@ extend<'a> Parser<'a> {
             }
         }
         self.lays.push(at);
-        let mut loc = Loc { file: 0, line: 0, col: 0 };
-        return self.line_end_loc(&mut loc);
+        return self.line_end_loc();
     }
 
     // A parameter or result type: a machine type, `l<k>` or `void` (results only).
@@ -1048,8 +1043,7 @@ extend<'a> Parser<'a> {
         let epi = self.keyword("epi");
         let tiled = self.keyword("tiled");
         let prefetched = self.keyword("prefetched");
-        let mut loc = Loc { file: 0, line: 0, col: 0 };
-        if !self.line_end_loc(&mut loc) {
+        if !self.line_end_loc() {
             return false;
         }
         if self.body.blocks.len() != 0 && !self.closed() {
@@ -1195,7 +1189,6 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // An order name.
     const fn order(self: &mut Self, out: &mut u16) bool {
         let w = self.word();
         for k in 0..5u16 {
@@ -1862,7 +1855,6 @@ extend<'a> Parser<'a> {
         if self.eat(b')') {
             return true;
         }
-        // Each step reads one value.
         loop {
             if !self.pool_value() {
                 return false;

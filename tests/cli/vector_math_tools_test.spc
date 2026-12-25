@@ -5,13 +5,6 @@
 import tests::cli_harness as cli;
 import std::platform::fs;
 
-// The repository root: the test's working directory.
-fn repo_root() String {
-    let real = fs::realpath(".");
-    assert(real.is_ok(), "the working directory resolves");
-    return real.unwrap();
-}
-
 // Build both `tools/simd_math` binaries once in one scratch project (sharing release objects and cache,
 // without `bench.spc`), then verify exact coefficient reproduction and the reduced accuracy check.
 @test(timeout = 300)
@@ -19,7 +12,7 @@ fn vector_math_tools_reproduce_coefficients_and_pass_accuracy() {
     if cli::on_wasm() {
         return;
     }
-    let root = repo_root();
+    let root = fs::realpath(".").unwrap();
     let p = cli::proj_new();
     p.mkfile(
         "build.toml",

@@ -14,9 +14,6 @@ struct Buf151 {
     pub b: [char; 151],
 }
 
-const fn contains(hay: &String, needle: str) bool {
-    return hay.contains(needle);
-}
 const fn offset_of(src: str, needle: str) u32 {
     let p = unsafe cstring::strstr(src.ptr() as *const char, needle.ptr() as *const char);
     if p == null {
@@ -38,12 +35,12 @@ fn line_col_and_carets() {
     let src = "ab\ncd\n  foo bar\n"; // "bar" on line 3
     let mut e = diag::Errors::new();
     let b = render_into(&mut e, src, "boom", offset_of(src, "bar"), 3, "");
-    assert(contains(&b, "error: boom"), "message");
-    assert(contains(&b, "--> 3:7"), "1-based line:col");
-    assert(contains(&b, "3 | "), "gutter");
-    assert(contains(&b, "  foo bar"), "offending source line");
-    assert(contains(&b, "^^^"), "span == 3 carets");
-    assert(!contains(&b, "^^^^"), "...and no more than 3");
+    assert(b.contains("error: boom"), "message");
+    assert(b.contains("--> 3:7"), "1-based line:col");
+    assert(b.contains("3 | "), "gutter");
+    assert(b.contains("  foo bar"), "offending source line");
+    assert(b.contains("^^^"), "span == 3 carets");
+    assert(!b.contains("^^^^"), "...and no more than 3");
 }
 
 @test
@@ -51,7 +48,7 @@ fn file_in_location() {
     let src = "ab\ncd\n  foo bar\n";
     let mut e = diag::Errors::new();
     let b = render_into(&mut e, src, "boom", offset_of(src, "bar"), 3, "src/foo.spc");
-    assert(contains(&b, "--> src/foo.spc:3:7"), "file:line:col");
+    assert(b.contains("--> src/foo.spc:3:7"), "file:line:col");
 }
 
 @test
@@ -63,8 +60,8 @@ fn notes() {
     e.finalize(src, "");
     assert(e.errors.at(0).msg.eq_str("unknown name"), "record not rewritten by finalize");
     let b = e.rendered_errors.at(0).clone();
-    assert(contains(&b, "error: unknown name"), "error line");
-    assert(contains(&b, "= note: did you mean 'x'?"), "note line");
+    assert(b.contains("error: unknown name"), "error line");
+    assert(b.contains("= note: did you mean 'x'?"), "note line");
 }
 
 @test
@@ -73,12 +70,12 @@ fn caret_clamping() {
     let off = offset_of(src, "bar");
     let mut e0 = diag::Errors::new();
     let zero = render_into(&mut e0, src, "m", off, 0, ""); // span < 1 -> a single caret
-    assert(contains(&zero, "^") && !contains(&zero, "^^"), "zero span -> one caret");
+    assert(zero.contains("^") && !zero.contains("^^"), "zero span -> one caret");
 
     // A span overrunning the line end is clamped to what remains ("bc" of "abc" -> 2 carets).
     let mut e1 = diag::Errors::new();
     let over = render_into(&mut e1, "abc\n", "m", 1, 100, "");
-    assert(contains(&over, "^^") && !contains(&over, "^^^"), "overrun clamped");
+    assert(over.contains("^^") && !over.contains("^^^"), "overrun clamped");
 }
 
 @test
@@ -87,7 +84,7 @@ fn line_starts_crlf() {
     let src = "a\rb\nc\r\nd";
     let mut e = diag::Errors::new();
     let b = render_into(&mut e, src, "m", offset_of(src, "d"), 1, "");
-    assert(contains(&b, "--> 4:1"), "mixed terminators");
+    assert(b.contains("--> 4:1"), "mixed terminators");
 }
 
 @test
@@ -101,15 +98,15 @@ fn long_line_windowing() {
     e.emit(dc::NONE, 180, 3, format("{}", "m"));
     e.finalize(unsafe str::from_raw(((&buf.b[0]) as *const char) as *const u8, 201), "");
     let b = e.rendered_errors.at(0).clone();
-    assert(contains(&b, "--> 1:181"), "column past the window");
-    assert(contains(&b, "^"), "a caret");
+    assert(b.contains("--> 1:181"), "column past the window");
+    assert(b.contains("^"), "a caret");
     // 150 x's in a row would mean no windowing; the 200-char line must be trimmed below that.
     let mut needle = Buf151 {};
     for k in 0..150 {
         unsafe needle.b[k] = 'x' as char;
     }
     assert(
-        !contains(&b, unsafe str::from_raw(((&needle.b[0]) as *const char) as *const u8, 150)),
+        !b.contains(unsafe str::from_raw(((&needle.b[0]) as *const char) as *const u8, 150)),
         "long line windowed below 150 chars",
     );
 }
@@ -119,9 +116,9 @@ fn offset_past_eof() {
     let src = "abc\n";
     let mut e = diag::Errors::new();
     let b = render_into(&mut e, src, "eof", src.len() as u32 + 50, 1, ""); // clamped to src_len, no OOB
-    assert(contains(&b, "error: eof"), "renders without overrun");
-    assert(contains(&b, "--> 2:1"), "clamped to end of source");
-    assert(contains(&b, "^") && !contains(&b, "^^"), "single caret at EOF");
+    assert(b.contains("error: eof"), "renders without overrun");
+    assert(b.contains("--> 2:1"), "clamped to end of source");
+    assert(b.contains("^") && !b.contains("^^"), "single caret at EOF");
 }
 
 // Every diagnostic code but a removed one (5) has a stable name, and the name gives the code back.

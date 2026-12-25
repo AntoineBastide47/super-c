@@ -500,38 +500,16 @@ extend<T, A: Allocator> Hive<T, A> {
     {
         let b: *mut Block<T, A>;
         let bc: u16;
+        let new_ac: usize;
+        let new_len: usize;
         if self.reserved == null {
             bc = self.len.max(Block::<T, A>::min_cap()).min(Block::<T, A>::max_cap()) as u16;
             if bc as usize > usize::MAX - self.active_cap {
                 panic("Hive: capacity overflow");
             }
-            let new_ac = self.active_cap + bc as usize;
-            let new_len = self.len + 1;
+            new_ac = self.active_cap + bc as usize;
+            new_len = self.len + 1;
             b = new_block::<T, A>(&mut self.alloc, bc, null, 0);
-            let t = self.tail;
-            if t == null {
-                self.head = b;
-                self.head_cap = bc;
-            }
-            self.len = new_len;
-            self.active_cap = new_ac;
-            self.tail = b;
-            self.tail_used = 1;
-            unsafe {
-                (*b).len = 1;
-                (*b).free_head = NONE as u16;
-                (*b).next = null;
-                (*b).next_cap = 0;
-                (*b).prev = t;
-                (*b).erased_next = null;
-                (*b).erased_prev = null;
-            }
-            if t != null {
-                unsafe {
-                    (*t).next = b;
-                    (*t).next_cap = bc;
-                }
-            }
         } else {
             b = self.reserved;
             bc = self.reserved_cap;
@@ -541,34 +519,34 @@ extend<T, A: Allocator> Hive<T, A> {
                 panic("Hive: corrupt reserved block");
             }
             let new_rs = self.reserved_slots - bc as usize;
-            let new_ac = self.active_cap + bc as usize;
-            let new_len = self.len + 1;
+            new_ac = self.active_cap + bc as usize;
+            new_len = self.len + 1;
             self.reserved = n;
             self.reserved_cap = nc;
             self.reserved_slots = new_rs;
-            let t = self.tail;
-            if t == null {
-                self.head = b;
-                self.head_cap = bc;
-            }
-            self.len = new_len;
-            self.active_cap = new_ac;
-            self.tail = b;
-            self.tail_used = 1;
+        }
+        let t = self.tail;
+        if t == null {
+            self.head = b;
+            self.head_cap = bc;
+        }
+        self.len = new_len;
+        self.active_cap = new_ac;
+        self.tail = b;
+        self.tail_used = 1;
+        unsafe {
+            (*b).len = 1;
+            (*b).free_head = NONE as u16;
+            (*b).next = null;
+            (*b).next_cap = 0;
+            (*b).prev = t;
+            (*b).erased_next = null;
+            (*b).erased_prev = null;
+        }
+        if t != null {
             unsafe {
-                (*b).len = 1;
-                (*b).free_head = NONE as u16;
-                (*b).next = null;
-                (*b).next_cap = 0;
-                (*b).prev = t;
-                (*b).erased_next = null;
-                (*b).erased_prev = null;
-            }
-            if t != null {
-                unsafe {
-                    (*t).next = b;
-                    (*t).next_cap = bc;
-                }
+                (*t).next = b;
+                (*t).next_cap = bc;
             }
         }
         unsafe memset(b.skips(), 0, (bc as usize + 1) * Block::<T, A>::skip_bytes());

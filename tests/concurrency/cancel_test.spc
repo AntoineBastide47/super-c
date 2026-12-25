@@ -1262,9 +1262,7 @@ fn cancel_point_stops_a_compute_task(fx: &mut Base) {
         // completion report is a defer: it runs on either exit.
         defer finish(&d2);
         let _ = ktx.send(rt::current_key());
-        let mut spins: i64 = 0;
         while !rt::cancel_point() {
-            spins = spins + 1;
             rt::yield_now();
         }
         assert(rt::cancelling(), "cancel_point accepted the request");
@@ -1838,12 +1836,9 @@ const fn mask_sleeper() i64 {
     return 7;
 }
 
-fn mask_make(wait: bool) MaskNoisy {
+fn mask_make() MaskNoisy {
     let n = MaskNoisy { s: String::from_str("a heap string long enough not to be inline, really") };
     let _ = unsafe atomic::add_i64(&mut G_MASK_MADE, 1, 0);
-    if wait {
-        time::sleep(short());
-    }
     return n;
 }
 
@@ -1861,7 +1856,7 @@ fn a_destructor_runs_masked(fx: &mut Base) {
         // The deferred signal fires before the scope's locals drop: the results drop in this block first.
         {
             let _ = mask_sleeper();
-            let _ = mask_make(false);
+            let _ = mask_make();
         }
     };
     // The cancel lands while the destructor sleeps: masked, it finishes, and the next call still runs.

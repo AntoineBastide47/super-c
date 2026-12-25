@@ -1765,7 +1765,7 @@ fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: &mut R
         let tn = now();
         for k in 0..kids.len() {
             let c = &mut kids[k];
-            if c.pid < 0 || c.limit == 0 || c.diag < 0.0 {
+            if c.limit == 0 || c.diag < 0.0 {
                 continue;
             }
             if c.diag == 0.0 && tn - c.start >= c.limit as f64 {

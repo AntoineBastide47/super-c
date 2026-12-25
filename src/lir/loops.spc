@@ -1148,19 +1148,24 @@ extend LoopOpt {
                     // before its full unrolling: a later round may peel the vector loop.
                     let vok = bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && (b.blocks[h as usize].flags & (BLOCK_EPI | BLOCK_NOVEC)) == 0;
                     if vok && self.vplan(b, ptr, fmath, h, p, u, cl, false) && !self.vone && n >= 2 * self.vlanes {
-                        if self.vord.contains(&true) && part_bu != 0 && lparent[h as usize] != NONE {
-                            let jk = self.jam_factor(b, inner, lparent, preh, h, u, cl, 2 * part_bu);
-                            if jk != 0 {
-                                self.keep_refusal(b, h);
-                                self.jam(b, jk);
-                                self.exposed = true;
-                                nt += 1;
-                                continue;
-                            }
-                            let _ = self.shape(b, lb_at, lbs, h);
-                            if !self.vplan(b, ptr, fmath, h, p, u, cl, false) {
-                                continue;
-                            }
+                        let jam_res = self.try_jam_vord(
+                            b,
+                            ptr,
+                            fmath,
+                            inner,
+                            lparent,
+                            preh,
+                            lb_at,
+                            lbs,
+                            h,
+                            p,
+                            u,
+                            cl,
+                            part_bu,
+                        );
+                        if jam_res != 0 {
+                            nt += (jam_res == 1) as u32;
+                            continue;
                         }
                         self.vectorize(
                             b,
@@ -1268,19 +1273,10 @@ extend LoopOpt {
             if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && self.vplan(b, ptr, fmath, h, p, u, cl, false) {
                 // Strict-order FP reductions (`vord`) serialize every lane through `vextract` + scalar `fadd`;
                 // when an outer loop can jam (`jam_factor`), outer-loop vectorization is bit-exact and parallel.
-                if self.vord.contains(&true) && part_bu != 0 && lparent[h as usize] != NONE {
-                    let jk = self.jam_factor(b, inner, lparent, preh, h, u, cl, 2 * part_bu);
-                    if jk != 0 {
-                        self.keep_refusal(b, h);
-                        self.jam(b, jk);
-                        self.exposed = true;
-                        nt += 1;
-                        continue;
-                    }
-                    let _ = self.shape(b, lb_at, lbs, h);
-                    if !self.vplan(b, ptr, fmath, h, p, u, cl, false) {
-                        continue;
-                    }
+                let jam_res = self.try_jam_vord(b, ptr, fmath, inner, lparent, preh, lb_at, lbs, h, p, u, cl, part_bu);
+                if jam_res != 0 {
+                    nt += (jam_res == 1) as u32;
+                    continue;
                 }
                 let mut vcap = bu.vector;
                 // Tiny single-reduction dot-product loops (`udot`/`sdot`/`vpdpbusd`) saturate multiple SIMD
@@ -1489,21 +1485,8 @@ extend LoopOpt {
         peel_bu: u32,
     ) bool {
         let nb = b.blocks.len();
-        let mut any_nested = false;
-        for k in 0..nb {
-            if lparent[k] != NONE {
-                any_nested = true;
-                break;
-            }
-        }
-        if !any_nested {
+        if !self.init_ot_has_inner(nb, lparent) {
             return false;
-        }
-        fill(&mut self.ot_has_inner, nb, false);
-        for k in 0..nb {
-            if lparent[k] != NONE {
-                self.ot_has_inner[lparent[k] as usize] = true;
-            }
         }
         self.candidates(b, inner, lparent, preh, iblk, pblk, dpre, dpost, true);
         let pgo_have = b.counts.len() == nb && nb != 0 && b.counts[0] != 0;
@@ -2010,21 +1993,8 @@ extend LoopOpt {
         lbs: []u32,
     ) bool {
         let nb = b.blocks.len();
-        let mut any_nested = false;
-        for k in 0..nb {
-            if lparent[k] != NONE {
-                any_nested = true;
-                break;
-            }
-        }
-        if !any_nested {
+        if !self.init_ot_has_inner(nb, lparent) {
             return false;
-        }
-        fill(&mut self.ot_has_inner, nb, false);
-        for k in 0..nb {
-            if lparent[k] != NONE {
-                self.ot_has_inner[lparent[k] as usize] = true;
-            }
         }
         for h in 0..nb {
             if inner[h] == h as u32 && self.ot_has_inner[h] && preh[h] != NONE {
@@ -3534,6 +3504,9 @@ extend LoopOpt {
         if did_mb {
             self.proxy.push(p);
         }
+        while self.owner.len() < b.insts.len() {
+            self.owner.push(xb);
+        }
         // The preheader enters the block, or a guard that enters it when the bound lets the counter step
         // without wrapping and the loop otherwise.
         let mut to = xb;
@@ -3566,7 +3539,7 @@ extend LoopOpt {
         let pe = b.edge(to, []);
         b.insts[(pb.start + pb.len - 1) as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: pe, b: 0, c: 0 };
         while self.owner.len() < b.insts.len() {
-            self.owner.push(xb);
+            self.owner.push(to);
         }
         return true;
     }
@@ -7276,16 +7249,7 @@ extend LoopOpt {
                 let ro = self.kind(b, self.latch, o.a) == VK_RADDR;
                 if oa.a == sa.a {
                     if rs && ro && oa.b == sa.b {
-                        let step_adj = if self.vrev && self.vstep != VNONE {
-                            ast::pick(oa.b == self.vstep, -(scale_of(oa) as i64), 0i64) - ast::pick(
-                                sa.b == self.vstep,
-                                -(scale_of(sa) as i64),
-                                0i64,
-                            )
-                        } else {
-                            0i64
-                        };
-                        let d = (oa.c as i32) as i64 + (o.c as i32) as i64 - (sa.c as i32) as i64 - (s.c as i32) as i64 + step_adj;
+                        let d = (oa.c as i32) as i64 + (o.c as i32) as i64 - (sa.c as i32) as i64 - (s.c as i32) as i64;
                         if oa.aux != sa.aux || d != 0 {
                             return self.no("a store and another access through its base touch different elements", 0);
                         }
@@ -7319,11 +7283,7 @@ extend LoopOpt {
                         oa,
                     ) && sa.c == 0 && oa.c == 0 && s.c == 0 && o.c == 0 && self.ctr_start(b) == Option::<u32>::Some(0) {
                         let ra = ast::pick(rs, sa, oa);
-                        let st_ty = if s.op == O_STORE {
-                            b.type_of(s.b)
-                        } else {
-                            s.ty
-                        };
+                        let st_ty = b.type_of(s.b);
                         let ot_ty = if o.op == O_STORE {
                             b.type_of(o.b)
                         } else {
@@ -7436,16 +7396,11 @@ extend LoopOpt {
         if base != sa.a || lo < 0 {
             return false;
         }
-        let pt = term(b, self.vpre);
-        if pt.op != O_JMP {
+        let opt_i0 = self.ctr_start(b);
+        if opt_i0.is_none() {
             return false;
         }
-        let hb = b.blocks[self.powner[(self.viv & ~VPARAM) as usize] as usize];
-        let init = b.edge_arg(pt.a, (self.viv & ~VPARAM) - hb.param_start);
-        if !is_const(b, init) || raw_const(b, init) > 0xFFFFFFFF {
-            return false;
-        }
-        let first = raw_const(b, init) as i64 * scale_of(sa) as i64 + (sa.c as i32) as i64 + (s.c as i32) as i64;
+        let first = opt_i0.unwrap() as i64 * scale_of(sa) as i64 + (sa.c as i32) as i64 + (s.c as i32) as i64;
         return first >= lo + type_bytes(l.ty, self.vptr) as i64;
     }
 
@@ -8125,9 +8080,11 @@ extend LoopOpt {
             ok = VNONE;
         }
         let sk = b.insts.len() as u32;
-        let oi = self.vi(b, Inst { op: O_PTRTOINT, ty: it, aux: 0, a: ad.a, b: VNONE, c: VNONE }, l);
+        let os = self.vi(b, Inst { op: O_PTRADD, ty: T_PTR, aux: e as u16, a: ad.a, b: k0, c: 0 }, l);
+        let oi = self.vi(b, Inst { op: O_PTRTOINT, ty: it, aux: 0, a: os, b: VNONE, c: VNONE }, l);
         for q in 0..bases.len() {
-            let bi = self.vi(b, Inst { op: O_PTRTOINT, ty: it, aux: 0, a: bases[q], b: VNONE, c: VNONE }, l);
+            let bs = self.vi(b, Inst { op: O_PTRADD, ty: T_PTR, aux: e as u16, a: bases[q], b: i0, c: 0 }, l);
+            let bi = self.vi(b, Inst { op: O_PTRTOINT, ty: it, aux: 0, a: bs, b: VNONE, c: VNONE }, l);
             let before = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_ULE, a: oi, b: bi, c: 0 }, l);
             let be = self.vi(b, Inst { op: O_PTRADD, ty: T_PTR, aux: e as u16, a: bases[q], b: n, c: 0 }, l);
             let bei = self.vi(b, Inst { op: O_PTRTOINT, ty: it, aux: 0, a: be, b: VNONE, c: VNONE }, l);
@@ -11170,25 +11127,13 @@ extend LoopOpt {
                         let e_next = b.edge(bk_id + 1, none);
                         let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_next, b: 0, c: 0 }, orig_loc);
                     } else {
-                        let next_is_b = b.edge_target(orig_t.b) == next_orig;
-                        let trap_e = ast::pick(next_is_b, orig_t.c, orig_t.b);
-                        let trap_tgt = b.edge_target(trap_e);
-                        self.args.truncate(0);
-                        for q in 0..b.edge_nargs(trap_e) {
-                            self.args.push(self.um(b, h, b.edge_arg(trap_e, q)));
-                        }
-                        let new_trap = b.edge(trap_tgt, &self.args);
-                        let new_next = b.edge(bk_id + 1, none);
-                        let cond = self.um(b, h, orig_t.a);
-                        let (eb, ec) = if next_is_b {
-                            (new_next, new_trap)
-                        } else {
-                            (new_trap, new_next)
-                        };
-                        let _ = self.vi(
+                        self.emit_unroll_trap_br(
                             b,
-                            Inst { op: O_BR, ty: T_NONE, aux: orig_t.aux, a: cond, b: eb, c: ec },
+                            h,
+                            orig_t,
                             orig_loc,
+                            bk_id + 1,
+                            b.edge_target(orig_t.b) == next_orig,
                         );
                     }
                 } else {
@@ -11200,26 +11145,7 @@ extend LoopOpt {
                         self.ucur[q as usize] = self.args[q as usize];
                     }
                     if latch_trap {
-                        let back_is_b = b.edge_target(orig_t.b) == h;
-                        let trap_e = ast::pick(back_is_b, orig_t.c, orig_t.b);
-                        let trap_tgt = b.edge_target(trap_e);
-                        self.args.truncate(0);
-                        for q in 0..b.edge_nargs(trap_e) {
-                            self.args.push(self.um(b, h, b.edge_arg(trap_e, q)));
-                        }
-                        let new_trap = b.edge(trap_tgt, &self.args);
-                        let new_next = b.edge(bk_id + 1, none);
-                        let cond = self.um(b, h, orig_t.a);
-                        let (eb, ec) = if back_is_b {
-                            (new_next, new_trap)
-                        } else {
-                            (new_trap, new_next)
-                        };
-                        let _ = self.vi(
-                            b,
-                            Inst { op: O_BR, ty: T_NONE, aux: orig_t.aux, a: cond, b: eb, c: ec },
-                            orig_loc,
-                        );
+                        self.emit_unroll_trap_br(b, h, orig_t, orig_loc, bk_id + 1, b.edge_target(orig_t.b) == h);
                     } else if j + 1 < k {
                         let e_next = b.edge(bk_id + 1, none);
                         let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_next, b: 0, c: 0 }, orig_loc);
@@ -16239,7 +16165,7 @@ extend LoopOpt {
             }
         }
         // `pv` in the two comparisons and the two selects.
-        if self.reads(b, u, pv) != 4 || self.reads(b, u, a) != 1 || !self.in_body(b, u, s3.a) {
+        if self.reads(b, u, pv) != 4 || self.reads(b, u, a) != 1 {
             return 0;
         }
         let ub = b.blocks[u as usize];
@@ -17024,7 +16950,6 @@ extend LoopOpt {
         return ast::pick(op == O_SUB, O_ADD, op);
     }
 
-    // The reduction of header parameter `pv`.
     // Whether header parameter `pv`, whose next value is select `a`, is one of a pair (`vam`, `vak`,
     // `vapr`, recorded here): a value that takes `x` where `x REL value` (strict; of floats an ordered
     // comparison, which a NaN fails) and an index that takes the counter (of its type) on the same
@@ -17649,25 +17574,7 @@ extend LoopOpt {
     // Back-edge count of single-entry natural loop `h` when it qualifies for rotation, else 0; sets `inl`
     // and `lblocks` to its blocks (`lbs[lb_at[h] >> 32..lb_at[h] as u32]`) and `latch` to its last latch.
     fn rotate_shape(self: &mut Self, b: &Body, lb_at: []u64, lbs: []u32, dpre: []u32, dpost: []u32, h: u32) u32 {
-        let nb = b.blocks.len();
-        for q in 0..self.inl_at.len() {
-            let k = self.inl_at[q] as usize;
-            if k < self.inl.len() {
-                self.inl[k] = false;
-            }
-        }
-        for q in 0..self.lblocks.len() {
-            let k = self.lblocks[q] as usize;
-            if k < self.inl.len() {
-                self.inl[k] = false;
-            }
-        }
-        self.inl.truncate(nb);
-        while self.inl.len() < nb {
-            self.inl.push(false);
-        }
-        self.inl_at.truncate(0);
-        self.lblocks.truncate(0);
+        self.reset_inl(b.blocks.len());
         if h as usize >= dpre.len() {
             return 0;
         }
@@ -17699,13 +17606,7 @@ extend LoopOpt {
         return backs;
     }
 
-    // The instruction count of innermost loop `h` when it qualifies, else 0; sets `inl` and `lblocks` to
-    // its blocks (`lbs[lb_at[h] >> 32..lb_at[h] as u32]`) and `latch` to the block of its one back edge.
-    // `lbs` covers the blocks before the first transform; the blocks after them are in no loop.
-    fn shape(self: &mut Self, b: &Body, lb_at: []u64, lbs: []u32, h: u32) u32 {
-        // `inl` false again where it can hold true: the blocks the last call marked and `lblocks` as the
-        // transforms since left it (they mark only those), as long as the body.
-        let nb = b.blocks.len();
+    fn reset_inl(self: &mut Self, nb: usize) {
         for q in 0..self.inl_at.len() {
             let k = self.inl_at[q] as usize;
             if k < self.inl.len() {
@@ -17724,6 +17625,90 @@ extend LoopOpt {
         }
         self.inl_at.truncate(0);
         self.lblocks.truncate(0);
+    }
+
+    fn try_jam_vord(
+        self: &mut Self,
+        b: &mut Body,
+        ptr: u32,
+        fmath: u8,
+        inner: []u32,
+        lparent: []u32,
+        preh: []u32,
+        lb_at: []u64,
+        lbs: []u32,
+        h: u32,
+        p: u32,
+        u: u32,
+        cl: Classes,
+        part_bu: u32,
+    ) u8 {
+        if !(self.vord.contains(&true) && part_bu != 0 && lparent[h as usize] != NONE) {
+            return 0;
+        }
+        let jk = self.jam_factor(b, inner, lparent, preh, h, u, cl, 2 * part_bu);
+        if jk != 0 {
+            self.keep_refusal(b, h);
+            self.jam(b, jk);
+            self.exposed = true;
+            return 1;
+        }
+        let _ = self.shape(b, lb_at, lbs, h);
+        return ast::pick(self.vplan(b, ptr, fmath, h, p, u, cl, false), 0u8, 2u8);
+    }
+
+    fn init_ot_has_inner(self: &mut Self, nb: usize, lparent: []u32) bool {
+        let mut any_nested = false;
+        for k in 0..nb {
+            if lparent[k] != NONE {
+                any_nested = true;
+                break;
+            }
+        }
+        if !any_nested {
+            return false;
+        }
+        fill(&mut self.ot_has_inner, nb, false);
+        for k in 0..nb {
+            if lparent[k] != NONE {
+                self.ot_has_inner[lparent[k] as usize] = true;
+            }
+        }
+        return true;
+    }
+
+    fn emit_unroll_trap_br(
+        self: &mut Self,
+        b: &mut Body,
+        h: u32,
+        orig_t: Inst,
+        orig_loc: u32,
+        next_bk: u32,
+        cont_is_b: bool,
+    ) {
+        let none: []Value = [];
+        let trap_e = ast::pick(cont_is_b, orig_t.c, orig_t.b);
+        let trap_tgt = b.edge_target(trap_e);
+        self.args.truncate(0);
+        for q in 0..b.edge_nargs(trap_e) {
+            self.args.push(self.um(b, h, b.edge_arg(trap_e, q)));
+        }
+        let new_trap = b.edge(trap_tgt, &self.args);
+        let new_next = b.edge(next_bk, none);
+        let cond = self.um(b, h, orig_t.a);
+        let (eb, ec) = if cont_is_b {
+            (new_next, new_trap)
+        } else {
+            (new_trap, new_next)
+        };
+        let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: orig_t.aux, a: cond, b: eb, c: ec }, orig_loc);
+    }
+
+    // The instruction count of innermost loop `h` when it qualifies, else 0; sets `inl` and `lblocks` to
+    // its blocks (`lbs[lb_at[h] >> 32..lb_at[h] as u32]`) and `latch` to the block of its one back edge.
+    // `lbs` covers the blocks before the first transform; the blocks after them are in no loop.
+    fn shape(self: &mut Self, b: &Body, lb_at: []u64, lbs: []u32, h: u32) u32 {
+        self.reset_inl(b.blocks.len());
         let mut size: u32 = 0;
         let r = lb_at[h as usize];
         for q in (r >> 32) as u32..r as u32 {
@@ -18556,7 +18541,8 @@ extend LoopOpt {
                 continue;
             }
             let (sh, off, base) = self.affine(b, ptr, v, q);
-            if sh == 0xFF || base != VNONE || off + w - 1 >= 0x80000000 {
+            let max_i = mask_of(type_bits(b.type_of(v), ptr));
+            if sh == 0xFF || base != VNONE || off >= 0x80000000 || off + w - 1 >= 0x80000000 || off + w - 1 > max_i {
                 continue;
             }
             return (sh, off + w - 1, len);
@@ -18642,7 +18628,8 @@ extend LoopOpt {
             return (0xFFu8, 0u64, VNONE, VNONE);
         }
         let (sh, off, base) = self.affine(b, ptr, s.b, q);
-        if sh == 0xFF || base != VNONE || off + w - 1 >= 0x80000000 {
+        let max_i = mask_of(type_bits(b.type_of(s.b), ptr));
+        if sh == 0xFF || base != VNONE || off >= 0x80000000 || off + w - 1 >= 0x80000000 || off + w - 1 > max_i {
             return (0xFFu8, 0u64, VNONE, VNONE);
         }
         return (sh, off + w - 1, s.a, s.b);
@@ -19681,6 +19668,7 @@ extend LoopOpt {
         let mut x = b.insts[ai];
         if flip {
             x.op = O_ADD;
+            x.aux &= ~(ARITH_NUW | ARITH_NSW);
         }
         if slot == 0 {
             x.a = sel;
@@ -21893,6 +21881,18 @@ extend LoopOpt {
             }
             return v;
         };
+        self.remap_body_insts(b, end_blk, skip_k, skip_i, true, remap_v);
+    }
+
+    fn remap_body_insts<F: fn(Value) Value>(
+        self: &mut Self,
+        b: &mut Body,
+        end_blk: u32,
+        skip_k: u32,
+        skip_i: u32,
+        do_scopes: bool,
+        remap_v: F,
+    ) {
         for k in 0..end_blk {
             let bk = b.blocks[k as usize];
             for i in bk.start..bk.start + bk.len {
@@ -22014,11 +22014,13 @@ extend LoopOpt {
                 b.insts[i as usize] = t;
             }
         }
-        for s in 0..b.scopes.len() {
-            let r = b.scopes[s].root;
-            let nr = remap_v(r);
-            if nr != r {
-                b.scopes.index_mut(s).root = nr;
+        if do_scopes {
+            for s in 0..b.scopes.len() {
+                let r = b.scopes[s].root;
+                let nr = remap_v(r);
+                if nr != r {
+                    b.scopes.index_mut(s).root = nr;
+                }
             }
         }
     }
@@ -22160,12 +22162,14 @@ extend LoopOpt {
             let cc = if t_in {
                 ct.aux
             } else {
-                not_cc(ct.aux)
+                opposite(ct.aux)
             };
             let lhs = ast::pick(pass == 0, idx_v, iv_next);
-            let ok_lt = ct.a == lhs && cc == C_ULT && !ob_blks.contains(&self.owner[ct.b as usize]) && (ct.b & VPARAM) == 0 || ct.b == lhs && cc == C_UGT && !ob_blks.contains(
+            let ok_lt = ct.a == lhs && cc == C_ULT && ct.b != VNONE && (ct.b & (VPARAM | VFLAG)) == 0 && !ob_blks.contains(
+                &self.owner[ct.b as usize],
+            ) || ct.b == lhs && cc == C_UGT && ct.a != VNONE && (ct.a & (VPARAM | VFLAG)) == 0 && !ob_blks.contains(
                 &self.owner[ct.a as usize],
-            ) && (ct.a & VPARAM) == 0;
+            );
             let ok_ne = cc == C_NE && (ct.a == lhs && is_const(b, ct.b) && raw_const(b, ct.b) > i0 || ct.b == lhs && is_const(
                 b,
                 ct.a,
@@ -23396,14 +23400,17 @@ extend LoopOpt {
                 if cmp.op == O_ICMP {
                     let take_t = b.edge_target(tp.b) == cur;
                     let cc = ast::pick(take_t, cmp.aux, opposite(cmp.aux));
+                    let dbits = type_bits(b.type_of(d), 8);
                     if cmp.a == d && is_const(b, cmp.b) {
                         let cv = raw_const(b, cmp.b);
-                        if cc == C_NE && cv == 0 || cc == C_UGT && cv == 0 || cc == C_UGE && cv >= 1 || cc == C_SGT && cv as i64 >= 0 || cc == C_SGE && cv as i64 >= 1 {
+                        let sv = sign_extend(cv, dbits);
+                        if cc == C_NE && cv == 0 || cc == C_UGT && cv == 0 || cc == C_UGE && cv >= 1 || cc == C_SGT && sv >= 0 || cc == C_SGE && sv >= 1 {
                             return true;
                         }
                     } else if cmp.b == d && is_const(b, cmp.a) {
                         let cv = raw_const(b, cmp.a);
-                        if cc == C_NE && cv == 0 || cc == C_ULT && cv == 0 || cc == C_ULE && cv >= 1 || cc == C_SLT && cv as i64 >= 0 || cc == C_SLE && cv as i64 >= 1 {
+                        let sv = sign_extend(cv, dbits);
+                        if cc == C_NE && cv == 0 || cc == C_ULT && cv == 0 || cc == C_ULE && cv >= 1 || cc == C_SLT && sv >= 0 || cc == C_SLE && sv >= 1 {
                             return true;
                         }
                     }
@@ -24627,98 +24634,7 @@ extend LoopOpt {
             }
             return v;
         };
-        for k in 0..b.blocks.len() {
-            let bk = b.blocks[k];
-            for idx in bk.start..bk.start + bk.len {
-                let mut t = b.insts[idx as usize];
-                let f = op_form(t.op);
-                if lv::operand_a(f) {
-                    t.a = map_v(t.a);
-                }
-                if lv::operand_b(f) {
-                    t.b = map_v(t.b);
-                }
-                if lv::operand_c(f) {
-                    t.c = map_v(t.c);
-                }
-                if f == F_CALL || f == F_CALLIND {
-                    let mut ch = false;
-                    for q in 0..t.aux as u32 {
-                        let a = b.pool[(t.c + q) as usize];
-                        if map_v(a) != a {
-                            ch = true;
-                            break;
-                        }
-                    }
-                    if ch {
-                        let at = b.pool.len() as u32;
-                        for q in 0..t.aux as u32 {
-                            let a = map_v(b.pool[(t.c + q) as usize]);
-                            b.pool.push(a);
-                        }
-                        t.c = at;
-                    }
-                } else if f == F_VOP || f == F_ASM {
-                    let mut ch = false;
-                    for q in 0..t.b {
-                        let a = b.pool[(t.a + q) as usize];
-                        if map_v(a) != a {
-                            ch = true;
-                            break;
-                        }
-                    }
-                    if ch {
-                        let at = b.pool.len() as u32;
-                        for q in 0..t.b {
-                            let a = map_v(b.pool[(t.a + q) as usize]);
-                            b.pool.push(a);
-                        }
-                        t.a = at;
-                    }
-                }
-                if f == F_JMP {
-                    let e0 = t.a;
-                    let mut ch = false;
-                    for q in 0..b.edge_nargs(e0) {
-                        if map_v(b.edge_arg(e0, q)) != b.edge_arg(e0, q) {
-                            ch = true;
-                            break;
-                        }
-                    }
-                    if ch {
-                        self.args.truncate(0);
-                        for q in 0..b.edge_nargs(e0) {
-                            self.args.push(map_v(b.edge_arg(e0, q)));
-                        }
-                        t.a = b.edge(b.edge_target(e0), &self.args);
-                    }
-                } else if f == F_BR {
-                    for side in 0..2u32 {
-                        let e0 = ast::pick(side == 0, t.b, t.c);
-                        let mut ch = false;
-                        for q in 0..b.edge_nargs(e0) {
-                            if map_v(b.edge_arg(e0, q)) != b.edge_arg(e0, q) {
-                                ch = true;
-                                break;
-                            }
-                        }
-                        if ch {
-                            self.args.truncate(0);
-                            for q in 0..b.edge_nargs(e0) {
-                                self.args.push(map_v(b.edge_arg(e0, q)));
-                            }
-                            let ne = b.edge(b.edge_target(e0), &self.args);
-                            if side == 0 {
-                                t.b = ne;
-                            } else {
-                                t.c = ne;
-                            }
-                        }
-                    }
-                }
-                b.insts[idx as usize] = t;
-            }
-        }
+        self.remap_body_insts(b, b.blocks.len() as u32, NONE, NONE, false, map_v);
         return true;
     }
 
@@ -24742,7 +24658,6 @@ extend LoopOpt {
         let cmp = b.insts[tcmp.a as usize];
         // Find a `+1` unsigned IV with constant start `j0` and constant upper bound `n_bound > j0`.
         let mut iv = VNONE;
-        let mut iv_ty: u8 = T_NONE;
         let mut j0: u64 = 0;
         let mut trips: u64 = 0;
         for q in 0..old_np {
@@ -24770,7 +24685,7 @@ extend LoopOpt {
             let cc = if back_is_b {
                 cmp.aux
             } else {
-                not_cc(cmp.aux)
+                opposite(cmp.aux)
             };
             let mut bound_v = VNONE;
             let mut is_ne = false;
@@ -24786,7 +24701,7 @@ extend LoopOpt {
             }
             let nb_val = if is_const(b, bound_v) {
                 raw_const(b, bound_v) & max_v
-            } else if !is_ne || start == 0 {
+            } else if !is_ne || is_top && start == 0 {
                 let ub = Self::value_ubound(b, p, bound_v, 4);
                 if ub >= max_v {
                     continue;
@@ -24797,7 +24712,6 @@ extend LoopOpt {
             };
             if nb_val > start {
                 iv = pv;
-                iv_ty = ty;
                 j0 = start;
                 trips = nb_val - start;
                 break;
@@ -24920,7 +24834,6 @@ extend LoopOpt {
                     }
                 }
             }
-            let _ = iv_ty;
             if !bound_ok || max_sum > max_u128 - acc0 {
                 continue;
             }
@@ -24995,11 +24908,6 @@ extend LoopOpt {
             changed = true;
         }
         return changed;
-    }
-
-    // Static unsigned upper bound for a non-negative summand `v` (`u64::MAX` when unknown).
-    const fn step_ubound(b: &Body, v: Value, depth: u32) u64 {
-        return Self::value_ubound(b, NONE, v, depth);
     }
 
     // Proved unsigned upper bound for integer value `v` (`u64::MAX` when unknown), combining
@@ -25325,7 +25233,7 @@ extend LoopOpt {
         let cc = if back_is_b {
             cmp.aux
         } else {
-            not_cc(cmp.aux)
+            opposite(cmp.aux)
         };
         for q in 0..hb.param_len as u32 {
             let pv = VPARAM | hb.param_start + q;
@@ -25446,7 +25354,7 @@ extend LoopOpt {
                 continue;
             }
             let step = ast::pick(nt.a == acc, nt.b, nt.a);
-            let m = Self::step_ubound(b, step, 4);
+            let m = Self::value_ubound(b, NONE, step, 4);
             if m == 0 || m > 65535 {
                 continue;
             }
@@ -26373,7 +26281,7 @@ extend LoopOpt {
             let cc = if back_on_true {
                 ct.aux
             } else {
-                not_cc(ct.aux)
+                opposite(ct.aux)
             };
             if ct.a == lhs && (cc == C_ULT || cc == C_NE) && !self.defined_in(ct.b) {
                 iv = pv;
@@ -28277,8 +28185,7 @@ const fn slot_touched_range(b: &Body, sl: u32, lo: u32, hi: u32) bool {
                 return true;
             }
         } else if t.op == O_CALL {
-            let np = b.pool[t.b as usize];
-            for q in 0..np {
+            for q in 0..t.aux as u32 {
                 if slot_of_addr(b, b.pool[(t.c + q) as usize]) == sl {
                     return true;
                 }
@@ -28287,8 +28194,7 @@ const fn slot_touched_range(b: &Body, sl: u32, lo: u32, hi: u32) bool {
             if slot_of_addr(b, t.a) == sl {
                 return true;
             }
-            let np = b.pool[t.b as usize];
-            for q in 0..np {
+            for q in 0..t.aux as u32 {
                 if slot_of_addr(b, b.pool[(t.c + q) as usize]) == sl {
                     return true;
                 }
@@ -28402,40 +28308,6 @@ const fn memset_matches_count(b: &Body, n_bytes: Value, n_val: Value, eb: u32) b
     return false;
 }
 
-const fn not_cc(c: u16) u16 {
-    if c == C_EQ {
-        return C_NE;
-    }
-    if c == C_NE {
-        return C_EQ;
-    }
-    if c == C_ULT {
-        return C_UGE;
-    }
-    if c == C_UGE {
-        return C_ULT;
-    }
-    if c == C_ULE {
-        return C_UGT;
-    }
-    if c == C_UGT {
-        return C_ULE;
-    }
-    if c == C_SLT {
-        return C_SGE;
-    }
-    if c == C_SGE {
-        return C_SLT;
-    }
-    if c == C_SLE {
-        return C_SGT;
-    }
-    if c == C_SGT {
-        return C_SLE;
-    }
-    return c;
-}
-
 // Whether branch condition `cond` (taking the loop when `enter_true` matches) skips the loop ONLY when
 // `n_val == 0`.
 const fn branch_skips_only_zero(b: &Body, cond: Value, enter_true: bool, n_val: Value) bool {
@@ -28449,7 +28321,7 @@ const fn branch_skips_only_zero(b: &Body, cond: Value, enter_true: bool, n_val: 
     let cc = if enter_true {
         t.aux
     } else {
-        not_cc(t.aux)
+        opposite(t.aux)
     };
     // Loop entered iff `n_val != 0` or `n_val > 0` (unsigned) or `0 < n_val` (unsigned).
     if t.a == n_val && is_const(b, t.b) && raw_const(b, t.b) == 0 {
@@ -28624,15 +28496,10 @@ const fn cond_ge_zero(b: &Body, c: Value, v: Value, depth: u32) bool {
 
 // Entry parameter index of `v` in block 0, or NONE.
 const fn entry_param_idx(b: &Body, v: Value) u32 {
-    if v == VNONE || (v & VPARAM) == 0 || (v & VFLAG) != 0 || b.blocks.len() == 0 {
+    if v == VNONE || b.blocks.len() == 0 {
         return NONE;
     }
-    let b0 = b.blocks[0];
-    let pid = v & ~VPARAM;
-    if pid >= b0.param_start && pid < b0.param_start + b0.param_len as u32 {
-        return pid - b0.param_start;
-    }
-    return NONE;
+    return param_in_block(b.blocks[0], v);
 }
 
 // Upper bound `[0, isize::MAX / elem_size]` for a `REF_INNER | REF_BYTES` slice/str parameter length load.
@@ -29371,7 +29238,6 @@ const fn lane_extreme(t: Inst) bool {
     return t.op == O_VOP && t.b == 2 && is_vec(t.ty) && (code == core::OP_SIMD + core::SIMD_MIN as u32 || code == core::OP_SIMD + core::SIMD_MAX as u32);
 }
 
-// The terminator of block `k`.
 // Whether `t` is `q - 1` (or `q + -1`).
 const fn down_by_one(b: &Body, t: Inst, q: Value) bool {
     if t.op == O_SUB {
@@ -29387,8 +29253,6 @@ const fn down_by_one(b: &Body, t: Inst, q: Value) bool {
     ) & m) == m;
 }
 
-// The `vop` lane comparison (a `SIMD_CMP_*` code and VOP_SIGNED) of comparison `t` (`icmp`, `fcmp`),
-// NONE16 when none matches it: an equality, an order of integers, an ordered order of floats, `une`.
 // Whether vector `v` of `b` is 0 in each lane a masked load of the masked last iteration leaves 0 (`masked_access`,
 // its fallback 0), `depth` operations deep: such a load; a product or AND with such a value; a sum, difference,
 // OR or XOR of two; an extension, truncation or shift of one.
@@ -29650,8 +29514,6 @@ fn vpush(b: &mut Body, t: Inst, l: u32) Value {
     return v;
 }
 
-// The type of value `v`: an instruction's, a block parameter's, or a checked operation's flag (`i8`).
-
 // Whether `v` is the least or greatest of two values, `select (x < y), x, y` or its mirror (`bound_min`).
 const fn least_of_two(b: &Body, v: Value) bool {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_SELECT {
@@ -29806,7 +29668,6 @@ const fn high_of(b: &Body, ptr: u32, h: Value, n: Value) Option<u64> {
     return Some(raw_const(b, b.insts[h as usize].b) & mask_of(type_bits(b.insts[h as usize].ty, ptr)));
 }
 
-// Whether `v` is an instruction's value that is an integer constant.
 // The access class of instruction `i` (`Classes.acc`); CL_MANY for one made since.
 const fn class_at(cl: Classes, i: u32) u8 {
     return if i as usize < cl.acc.len() {
@@ -29861,9 +29722,6 @@ const fn slot_holds(b: &Body, t: Inst) bool {
     return k != 0 && off >= 0 && size != 0 && (k - 1) * scale_of(a) as i64 + off + size <= b.slots[b.insts[a.a as usize].a as usize].size as i64;
 }
 
-// The bound and offset a loop bound `v` stands for: `select(n >=u c, n - k, 0)` with constants `k <= c`
-// (the bound `opt`'s `offset_test` makes of a test `q + k <u n`) reads as (`n`, `k`), since a counter below
-// it has `q + k <u n` without a wrap; any other value as (`v`, 0).
 // Lookup `v` as a known constant in `b` or `(env_k, env_v)` (`single_trip_outer`).
 const fn lookup_env(b: &Body, ptr: u32, v: Value, env_k: &StaticVector<Value, 96>, env_v: &StaticVector<u64, 96>) (
     bool,
@@ -31071,8 +30929,6 @@ pub(package) fn bump_loop_ptrs(
     }
     return any;
 }
-// and whose block `u` jumps back: whether it changed it. `cnt` holds the reads of the body's `ni`
-// instructions, then its parameters (`piv_count`).
 fn down_loop(b: &mut Body, h: u32, e: u32, g: u32, u: u32, cnt: &Vector<u32>, ni: usize) bool {
     let tu = term(b, u);
     let te = term(b, e);
@@ -31839,9 +31695,6 @@ fn piv_loop(
     return true;
 }
 
-// At the end of the block begun last, with instruction `from`'s location: pointer `p`'s base plus index
-// `x` times its scale plus its bias, the index folded into the offset when a constant the offset holds
-// (the base itself for 0).
 // Whether `piv_at(b, p, x, _)` lies in the slot `p.base` points into, where that gives a constant address
 // of a slot (`x` a constant, `p.base` a slot's address plus constants): its offset from 0 to the slot's
 // size. True for any other.

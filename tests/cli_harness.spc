@@ -1366,3 +1366,47 @@ extend Batch {
         return ok;
     }
 }
+
+/// Attach the repository's compiler under `<proj>/vendor/superc`: symlink `src` on POSIX, copy on Windows/Wasm.
+pub fn vendor_superc(proj: &Proj, repo: str) {
+    assert(proj.copyfile("vendor/superc/build.toml", format("{}/build.toml", repo).as_str()), "the manifest copies");
+    let src = format("{}/src", repo);
+    let dst = format("{}/vendor/superc/src", proj.dir());
+    if !on_windows() && !on_wasm() && fs::symlink(&src, &dst).is_ok() {
+        return;
+    }
+    copy_tree(&src, &dst);
+}
+
+/// Read the raw bytes of `path`, or an empty vector if it cannot be opened.
+pub fn read_bytes(path: str) Vector<u8> {
+    let mut out = Vector::<u8>::new();
+    let f = stdio::fopen(path, "rb");
+    if f == null {
+        return out;
+    }
+    let mut buf: [u8; 4096] = [0; 4096];
+    loop {
+        let n = unsafe stdio::fread((&mut buf[0]) as *mut u8, 1, 4096, f);
+        for i in 0..n {
+            out.push(unsafe buf[i]);
+        }
+        if n < 4096 {
+            break;
+        }
+    }
+    unsafe stdio::fclose(f);
+    return out;
+}
+
+/// The emitted tree of `src` built with `flags`: its manifest and `main.c`.
+pub fn emitted(src: str, flags: str) String {
+    let p = proj_new();
+    p.mkfile("main.spc", src);
+    let r = p.compile_flags(flags, "main.spc");
+    assert(r.ok(), flags);
+    let root = p.dir();
+    let mut t = read_text(format("{}/build/debug/raw/__sc_manifest", root).as_str());
+    t.push_str(read_text(format("{}/build/debug/raw/main.c", root).as_str()).as_str());
+    return t;
+}

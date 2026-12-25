@@ -73,21 +73,6 @@ fn reference_patterns_evaluate_at_compile_time(b: &mut h::ExitBatch) {
     );
 }
 
-fn t_resolve(p: &mut loader::Package, i: usize) bool {
-    let pkg = p as *const loader::Package;
-    let m = &mut p.modules[i];
-    let src = m.source.as_str().ptr() as *const char;
-    let len = m.source.len();
-    let mut r = res::Resolver::new(
-        unsafe &mut *(m.ast.get_mut() as *mut Ast),
-        unsafe str::from_raw(src as *const u8, len),
-        pkg,
-    );
-    r.resolve();
-    let had = r.has_errors();
-    return !had;
-}
-
 // Feed the unguarded arms of switch `nth` in resolved package `p` (user module `u`) to a PatCx,
 // and answer one probe: `probe_arm` < 0 asks whether a wildcard is still useful (NOT exhaustive);
 // otherwise whether that arm is still reachable behind its predecessors.
@@ -131,7 +116,7 @@ fn f4(n: u8) i32 { return switch n { 0..=255 => 1, _ => 0 }; }
     let n = p.modules.len();
     let mut ok = true;
     for i in 0..n {
-        ok = t_resolve(&mut p, i) && ok;
+        ok = h::t_resolve(&mut p, i) && ok;
     }
     assert(ok, "snippet resolves");
     let u = n - 1;

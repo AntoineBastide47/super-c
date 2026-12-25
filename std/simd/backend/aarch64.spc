@@ -22,7 +22,6 @@ fn v_s8(r: int8x16_t) i8x16 {
     return x;
 }
 
-// Vector `x` in a register, and back.
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])
 fn q_u8(x: u8x16) uint8x16_t {
@@ -172,7 +171,6 @@ fn w_s8(r: int8x8_t) Simd<i8, 8> {
     return x;
 }
 
-// 64-bit vector `x` in a register, and back.
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])
 fn d_u8(x: Simd<u8, 8>) uint8x8_t {

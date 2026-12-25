@@ -24,6 +24,15 @@ fn add_vreg(f: &mut gra::RaFunc, is_fp: bool, is_remat: bool) u32 {
     return gra::VREG_BASE + id;
 }
 
+const fn record_vreg_def(f: &mut gra::RaFunc, dst: u32, idx: u32) {
+    if dst >= gra::VREG_BASE && dst != gra::NO_REG {
+        let v = (dst - gra::VREG_BASE) as usize;
+        if f.vreg_def[v] == gra::NO_REG {
+            f.vreg_def[v] = idx;
+        }
+    }
+}
+
 fn push_def(f: &mut gra::RaFunc, dst: u32, fl: u16) u32 {
     let idx = f.insts.len() as u32;
     let mut ins = mk_inst();
@@ -31,12 +40,7 @@ fn push_def(f: &mut gra::RaFunc, dst: u32, fl: u16) u32 {
     ins.nwr = 1;
     ins.fl = fl;
     f.insts.push(ins);
-    if dst >= gra::VREG_BASE && dst != gra::NO_REG {
-        let v = (dst - gra::VREG_BASE) as usize;
-        if f.vreg_def[v] == gra::NO_REG {
-            f.vreg_def[v] = idx;
-        }
-    }
+    record_vreg_def(f, dst, idx);
     return idx;
 }
 
@@ -53,12 +57,7 @@ fn push_copy(f: &mut gra::RaFunc, dst: u32, src: u32, is_fp: bool) u32 {
         0
     };
     f.insts.push(ins);
-    if dst >= gra::VREG_BASE && dst != gra::NO_REG {
-        let v = (dst - gra::VREG_BASE) as usize;
-        if f.vreg_def[v] == gra::NO_REG {
-            f.vreg_def[v] = idx;
-        }
-    }
+    record_vreg_def(f, dst, idx);
     return idx;
 }
 
@@ -77,12 +76,7 @@ fn push_alu_tied(f: &mut gra::RaFunc, dst: u32, src0: u32, src1: u32, fold_idx: 
         0
     };
     f.insts.push(ins);
-    if dst >= gra::VREG_BASE && dst != gra::NO_REG {
-        let v = (dst - gra::VREG_BASE) as usize;
-        if f.vreg_def[v] == gra::NO_REG {
-            f.vreg_def[v] = idx;
-        }
-    }
+    record_vreg_def(f, dst, idx);
     return idx;
 }
 
@@ -203,7 +197,7 @@ fn greedy_ra_two_address_copy_and_tied_coalescing() {
     let v3 = add_vreg(&mut f, false, false);
 
     let i_in = push_copy(&mut f, v0, 7, false); // v0 = rdi(7)
-    let i_def3 = push_def(&mut f, v3, 0);
+    let _ = push_def(&mut f, v3, 0);
     let i_cp = push_copy(&mut f, v1, v0, false); // v1 = v0 (coalescable!)
     let i_add = push_alu_tied(&mut f, v2, v1, v3, 1, false); // v2 = add v1, v3 (coalescable!)
     let i_out = push_copy(&mut f, 0, v2, false); // rax(0) = v2 (hintable!)
@@ -226,7 +220,6 @@ fn greedy_ra_two_address_copy_and_tied_coalescing() {
         },
     );
 
-    let _ = i_def3;
     let cfg = sysv_cfg();
     let mut res = gra::RaResult::new();
     assert(gra::solve(&mut f, &cfg, &mut res));
@@ -1104,15 +1097,13 @@ fn greedy_ra_determinism_and_verifier_catches_corruptions() {
     assert(!gra::verify(&f_bad3, &bad3, &cfg));
 
     // 4. Corrupt edit ordering in `res1` -> `verify()` must reject!
-    if res1.edits.len() >= 2 {
-        let last = res1.edits.len() - 1;
-        if res1.edits[0].inst < res1.edits[last].inst {
-            let tmp = res1.edits[0];
-            res1.edits[0] = res1.edits[last];
-            res1.edits[last] = tmp;
-            assert(!gra::verify(&f_saved, &res1, &cfg));
-        }
-    }
+    assert(res1.edits.len() >= 2, "expected at least two edits to test ordering");
+    let last = res1.edits.len() - 1;
+    assert(res1.edits[0].inst < res1.edits[last].inst, "expected edits at distinct instructions");
+    let tmp = res1.edits[0];
+    res1.edits[0] = res1.edits[last];
+    res1.edits[last] = tmp;
+    assert(!gra::verify(&f_saved, &res1, &cfg));
 }
 
 @test

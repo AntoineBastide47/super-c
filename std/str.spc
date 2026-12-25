@@ -1020,14 +1020,20 @@ extend str {
     /// Decimal parse into usize; None on overflow for the target width.
     pub const fn parse_usize(self: &str) Option<usize> {
         return switch self.parse_u64() {
-            Some(v) => Some(v as usize),
+            Some(v) => switch v <= usize::MAX as u64 {
+                true => Some(v as usize),
+                false => None,
+            },
             None => Option::<usize>::None,
         };
     }
     /// Decimal parse into isize; None on overflow for the target width.
     pub const fn parse_isize(self: &str) Option<isize> {
         return switch self.parse_i64() {
-            Some(v) => Some(v as isize),
+            Some(v) => switch v >= isize::MIN as i64 && v <= isize::MAX as i64 {
+                true => Some(v as isize),
+                false => None,
+            },
             None => Option::<isize>::None,
         };
     }
@@ -1196,7 +1202,6 @@ extend str {
             let b = self.byte_at(i);
             if b == b'.' && !seen_dot {
                 seen_dot = true;
-                dec.dp = dec.nd as i64;
                 i += 1;
                 continue;
             }
@@ -1205,21 +1210,25 @@ extend str {
             }
             any = true;
             if b == b'0' && dec.nd == 0 {
-                // A leading zero only moves the point (it matters after the dot).
-                dec.dp -= 1;
-            } else if dec.nd < DEC_DIGITS {
-                dec.d[dec.nd] = b - b'0';
-                dec.nd += 1;
-            } else if b != b'0' {
-                dec.trunc = true;
+                // A leading zero only moves the point after the dot.
+                if seen_dot {
+                    dec.dp -= 1;
+                }
+            } else {
+                if !seen_dot && dec.dp < 1_000_000 {
+                    dec.dp += 1;
+                }
+                if dec.nd < DEC_DIGITS {
+                    dec.d[dec.nd] = b - b'0';
+                    dec.nd += 1;
+                } else if b != b'0' {
+                    dec.trunc = true;
+                }
             }
             i += 1;
         }
         if !any {
             return false;
-        }
-        if !seen_dot {
-            dec.dp = dec.nd as i64;
         }
         if i < n && (self.byte_at(i) == b'e' || self.byte_at(i) == b'E') {
             i += 1;

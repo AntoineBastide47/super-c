@@ -284,12 +284,9 @@ extend<A: Allocator> PoolState<A> {
 
     @noinline
     unsafe fn dealloc_unpooled(self: &mut Self, ptr: *mut void, size: usize, align: usize)
-        requires size == 0 || class_index(size, align) >= CLASS_COUNT && pool_owns::<A>(ptr, size, align)
+        requires size != 0 && class_index(size, align) >= CLASS_COUNT && pool_owns::<A>(ptr, size, align)
         panics if true
     {
-        if size == 0 {
-            return;
-        }
         self.unpooled -= size;
         self.upstream.dealloc(ptr, size, align);
     }

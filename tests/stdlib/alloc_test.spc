@@ -4,56 +4,7 @@
 // alloc, realloc and free sequence that checks block overlap and contents.
 import std::alloc;
 import std::math::random;
-
-// What a `Counting` upstream saw. Every block it hands out comes from `Global`.
-struct Counts {
-    pub allocs: usize,
-    pub deallocs: usize,
-    pub reallocs: usize,
-    pub live_bytes: usize,
-}
-
-// A stateful upstream allocator: a pointer to the counters of one test.
-@derive(Copy)
-struct Counting {
-    pub c: *mut Counts,
-}
-
-extend Counting as Allocator {
-    spec fn owns(ptr: *mut void, size: usize, align: usize) bool {
-        return Global::owns(ptr, size, align);
-    }
-
-    pub unsafe fn alloc(self: &mut Counting, size: usize, align: usize) *mut void {
-        (*self.c).allocs += 1;
-        (*self.c).live_bytes += size;
-        let mut g = Global {};
-        return g.alloc(size, align);
-    }
-
-    // A `realloc` of null allocates.
-    pub unsafe fn realloc(self: &mut Counting, ptr: *mut void, old_size: usize, new_size: usize, align: usize) *mut void {
-        if ptr == null {
-            (*self.c).allocs += 1;
-        } else {
-            (*self.c).reallocs += 1;
-        }
-        (*self.c).live_bytes = (*self.c).live_bytes - old_size + new_size;
-        let mut g = Global {};
-        return g.realloc(ptr, old_size, new_size, align);
-    }
-
-    pub unsafe fn dealloc(self: &mut Counting, ptr: *mut void, size: usize, align: usize) {
-        (*self.c).deallocs += 1;
-        (*self.c).live_bytes -= size;
-        let mut g = Global {};
-        g.dealloc(ptr, size, align);
-    }
-}
-
-const fn counting(c: &mut Counts) Counting {
-    return Counting { c: c };
-}
+import tests::stdlib::tape as *;
 
 // A block that allocator `H` handed out, with the tag of the byte pattern written into it.
 struct Block<H: Allocator>

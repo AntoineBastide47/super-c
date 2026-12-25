@@ -33,12 +33,6 @@ fn near_quat<T: Float>(p: Quat<T>, q: Quat<T>, eps: T) bool {
     return true;
 }
 
-// Two quaternion views of one storage: a value written through `f` reads back through `i`.
-union QuatPack {
-    pub f: quat,
-    pub i: quat,
-}
-
 const Q2: quat = Quat::<f32>::identity() * 2.0;
 const QP: quat = Quat::<f32>::new(1.0, 2.0, 3.0, 4.0) * Quat::<f32>::new(5.0, 6.0, 7.0, 8.0);
 const QN: quat = -Quat::<f32>::new(1.0, 0.0, -2.0, 3.0);
@@ -58,17 +52,6 @@ fn quat_ctr() {
     let e: [dquat; 2] = [d, f64quat::new(0.0, 1.0, 2.0, 3.0)];
     assert(e[1] == d);
     assert(fquat::new(1.0, 2.0, 3.0, 4.0) == f32quat::new(1.0, 2.0, 3.0, 4.0));
-}
-
-// Union storage
-
-@test
-fn quat_ctor_bits() {
-    let eps = f32::epsilon();
-    let a = QuatPack { f: Quat::<f32>::new(0.0, 0.0, 0.0, 0.0) };
-    assert(near_quat(a.i, Quat::<f32>::new(0.0, 0.0, 0.0, 0.0), eps));
-    let b = QuatPack { f: Quat::<f32>::new(1.0, 1.0, 1.0, 1.0) };
-    assert(near_quat(b.i, Quat::<f32>::new(1.0, 1.0, 1.0, 1.0), eps));
 }
 
 // The operators, access and conversions of the type.

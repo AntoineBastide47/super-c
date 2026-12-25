@@ -116,8 +116,6 @@ pub(package) struct Opts {
 // An input file: its bytes in the blob, its sections and symbols.
 struct IFile {
     pub(package) path: u32, // `L.paths` index
-    pub(package) at: usize,
-    pub(package) len: usize,
     pub(package) sec0: u32,
     pub(package) nsec: u32,
     pub(package) sym0: u32,
@@ -235,9 +233,7 @@ struct Fix {
 // An import: a library's symbol plus an addend.
 struct Imp {
     pub(package) name: u32,
-    pub(package) lib: u32,
     pub(package) addend: i64,
-    pub(package) weak: bool,
 }
 
 // A library the image loads: its install name and versions.
@@ -411,8 +407,6 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
     l.paths.push(String::from_str(path));
     let mut f = IFile {
         path: (l.paths.len() - 1) as u32,
-        at: at,
-        len: n,
         sec0: l.secs.len() as u32,
         nsec: 0,
         sym0: l.syms.len() as u32,
@@ -1719,7 +1713,7 @@ fn code_order(l: &L, b: []u8) Vector<u32> {
                 sc.size,
                 l.files[sc.file as usize].sym0,
                 |k: u32| {
-                    let sec = canon_part(l, code_part(l, k));
+                    let sec = canon_part(l, sym_part(l, k));
                     return (
                         sec,
                         if sec == lu::NONE {
@@ -1747,7 +1741,7 @@ fn code_order(l: &L, b: []u8) Vector<u32> {
             let w1 = rel_r32(l, b, sc, sc.reloff + 8 * r + 4);
             let ty = w1 >> 28;
             if ty == R_BRANCH26 && (w1 >> 27 & 1) != 0 {
-                let to = canon_part(l, code_part(l, f.sym0 + (w1 & 0xFFFFFF)));
+                let to = canon_part(l, sym_part(l, f.sym0 + (w1 & 0xFFFFFF)));
                 if to != lu::NONE {
                     cb.edge(s as u32, sc.size, to, l.secs[to as usize].size, ob::CALL_UNIT);
                 }
@@ -1755,19 +1749,6 @@ fn code_order(l: &L, b: []u8) Vector<u32> {
         }
     }
     return cb.seq(&text);
-}
-
-// The input section (a part, when split) that defines symbol `k` (lu::NONE: none).
-const fn code_part(l: &L, k: u32) u32 {
-    let d = defining(l, k);
-    if d == lu::NONE {
-        return lu::NONE;
-    }
-    let y = l.syms[d as usize];
-    if (y.ty & N_TYPE) != N_SECT {
-        return lu::NONE;
-    }
-    return part(l, l.files[y.file as usize].sec0 + y.sect as u32 - 1, y.value);
 }
 
 // Place arm64 code sections of output section `q` off page boundaries (`lu::keep_pad_step`).
@@ -1847,7 +1828,7 @@ fn import_of(l: &mut L, g: u32, addend: i64) u32 {
             return i as u32;
         }
     }
-    l.imps.push(Imp { name: gy.name, lib: gy.lib, addend: addend, weak: false });
+    l.imps.push(Imp { name: gy.name, addend: addend });
     let i = (l.imps.len() - 1) as u32;
     if addend == 0 {
         l.st.gs.index_mut(g as usize).imp = i;
@@ -2473,11 +2454,11 @@ fn chained_fixups(l: &mut L, img: &mut Vector<u8>) Vector<u8> {
         let ord = l.st.gs[l.st.of(im.name) as usize].lib;
         let off = offs[i];
         if need64 {
-            let w0 = (ord & 0xFFFF) as u64 | ast::pick(im.weak, 1u64, 0u64) << 16 | off as u64 << 32;
+            let w0 = (ord & 0xFFFF) as u64 | off as u64 << 32;
             ob::w64(&mut o, w0);
             ob::w64(&mut o, im.addend as u64);
         } else {
-            lu::w32s(&mut o, [ord & 0xFF | ast::pick(im.weak, 1u32, 0u32) << 8 | off << 9, im.addend as u32]);
+            lu::w32s(&mut o, [ord & 0xFF | off << 9, im.addend as u32]);
         }
     }
     let symbols = o.len();

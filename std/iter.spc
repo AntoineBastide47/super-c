@@ -1047,20 +1047,7 @@ pub fn count<I: Iterator<T>, T>(it: I) usize {
 
 /// Everything the iterator yields, in order, as a Vector. Reserves the lower size hint once.
 pub fn collect<I: Iterator<T>, T>(it: I) Vector<T> {
-    let mut i = it;
-    let (lo, _) = i.size_hint();
-    let mut v = Vector::<T>::with_capacity(lo);
-    loop {
-        switch i.next() {
-            Some(x) => {
-                v.push(x);
-            },
-            _ => {
-                break;
-            },
-        }
-    }
-    return v;
+    return collect_in(it, Global {});
 }
 
 /// Everything the iterator yields, in order, as a Vector that allocates through `alloc`. Reserves the

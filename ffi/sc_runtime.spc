@@ -1646,8 +1646,6 @@ pub fn sc_rt_sleep_ns(ns: i64) {
         let ms = (rem + 999999) / 1000000;
         let dur: u32 = if ms > 0xFFFFFFFEu64 {
             0xFFFFFFFEu32
-        } else if ms == 0 {
-            1u32
         } else {
             ms as u32
         };
@@ -1682,7 +1680,12 @@ pub unsafe fn sc_rt_park(word: *mut i32, expected: i32, timeout_ns: i64) {
         if now >= deadline {
             return;
         }
-        let ms = ((deadline - now + 999999) / 1000000) as u32;
+        let ms64 = (deadline - now + 999999) / 1000000;
+        let ms: u32 = if ms64 > 0xFFFFFFFEu64 {
+            0xFFFFFFFEu32
+        } else {
+            ms64 as u32
+        };
         WaitOnAddress(word, &mut cmp, 4, ms);
     }
 }
@@ -2091,10 +2094,14 @@ pub unsafe fn sc_rt_cond_timedwait_ns(c: *mut void, m: *mut void, rel_ns: i64) i
     let mut ms = INFINITE;
     if rel_ns >= 0 {
         // A sub-millisecond deadline must still be a deadline, not an indefinite wait.
-        ms = (rel_ns / 1000000) as u32;
-        if ms == 0 {
-            ms = 1;
-        }
+        let ms64 = rel_ns / 1000000;
+        ms = if ms64 <= 0 {
+            1
+        } else if ms64 > 0xFFFFFFFEi64 {
+            0xFFFFFFFEu32
+        } else {
+            ms64 as u32
+        };
     }
     if SleepConditionVariableSRW(c as *mut CONDITION_VARIABLE, m as *mut SRWLOCK, ms, 0) != 0 {
         return 0;
@@ -2493,17 +2500,6 @@ extern "C" {
     fn sc_sys_keep(p: *mut void);
 }
 
-@platform(!wasm)
-@arch(x86_64)
-fn save_fpctl(slot: *mut void) {
-    unsafe sc_sys_fp_save(slot);
-}
-@platform(macos | ios | linux | android)
-@arch(aarch64)
-fn save_fpctl(slot: *mut void) {
-    unsafe sc_sys_fp_save(slot);
-}
-
 /// Make an empty context for the current thread's root: its state is captured on the first switch away.
 /// Null when allocation fails.
 @platform(!wasm)
@@ -2550,7 +2546,7 @@ const CTX_FRAME: usize = 22;
 @platform(macos | ios | linux | android)
 @arch(x86_64)
 fn forge(f: *mut *mut void, body: *mut void, arg: *mut void, tramp: *mut void) {
-    save_fpctl(f); // MXCSR + x87 control word
+    unsafe sc_sys_fp_save(f); // MXCSR + x87 control word
     unsafe f[3] = arg; // r13
     unsafe f[4] = body; // r12
     unsafe f[7] = tramp; // the return address of the trailing `ret`
@@ -2558,7 +2554,7 @@ fn forge(f: *mut *mut void, body: *mut void, arg: *mut void, tramp: *mut void) {
 @platform(macos | ios | linux | android)
 @arch(aarch64)
 fn forge(f: *mut *mut void, body: *mut void, arg: *mut void, tramp: *mut void) {
-    save_fpctl(unsafe (f + 20)); // FPCR
+    unsafe sc_sys_fp_save(f + 20); // FPCR
     unsafe f[0] = body; // x19
     unsafe f[1] = arg; // x20
     unsafe f[11] = tramp; // x30, so the trailing `ret` lands on the trampoline
@@ -2599,7 +2595,7 @@ pub unsafe fn sc_rt_ctx_init(ctx: *mut void, stack: *mut void, size: usize, entr
     }
     let body = CodeBits { entry: entry };
     let tramp = CodeBits { tramp: sc_ctx_entry };
-    save_fpctl(unsafe (f + 31)); // MXCSR + x87 control word
+    unsafe sc_sys_fp_save(f + 31); // MXCSR + x87 control word
     unsafe f[24] = body.p; // r12
     unsafe f[25] = arg; // r13
     unsafe f[28] = ptr::from_addr_mut::<void>(top); // StackBase: the high end this coroutine runs on

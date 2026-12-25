@@ -200,10 +200,6 @@ pub(package) const fn parse_cache_entry(text: str) Option<(i64, str)> {
     return Some((ts, tag));
 }
 
-const fn is_zip_asset(asset: str) bool {
-    return asset.ends_with(".zip");
-}
-
 const fn archive_stem(asset: str) str {
     if asset.ends_with(".tar.gz") {
         return asset.slice(0, asset.len() - 7);
@@ -459,42 +455,28 @@ fn find_archive_root(extract_dir: str, stem: str, bin_name: str) Option<String> 
 // Swap staged directory `staged` into `dst`, rolling back if the final rename fails.
 fn swap_staged_dir(staged: str, dst: str, pid: u32) bool {
     let old = format("{}.old.{}", dst, pid);
-    bsys::rm_rf(&old);
+    let _ = fs::remove_all(&old);
     let had_old = is_dir(dst);
     if had_old && fs::rename(dst, &old).is_err() {
-        bsys::rm_rf(staged);
+        let _ = fs::remove_all(staged);
         return false;
     }
     if fs::rename(staged, dst).is_err() {
         if had_old {
             let _ = fs::rename(&old, dst);
         }
-        bsys::rm_rf(staged);
+        let _ = fs::remove_all(staged);
         return false;
     }
     if had_old {
-        bsys::rm_rf(&old);
+        let _ = fs::remove_all(&old);
     }
     return true;
 }
 
-@platform(!windows)
 fn fetch_headers(url: str, dst: str) bool {
     let mut args = Vector::<String>::new();
-    push_arg(&mut args, "curl");
-    push_arg(&mut args, "-sSI");
-    push_arg(&mut args, "--connect-timeout");
-    push_arg(&mut args, "3");
-    push_arg(&mut args, "--max-time");
-    push_arg(&mut args, "5");
-    push_arg(&mut args, url);
-    return exec_args(&args, dst) == 0;
-}
-
-@platform(windows)
-fn fetch_headers(url: str, dst: str) bool {
-    let mut args = Vector::<String>::new();
-    push_arg(&mut args, "curl.exe");
+    push_arg(&mut args, pick(PLATFORM == Platform::Windows, "curl.exe", "curl"));
     push_arg(&mut args, "-sSI");
     push_arg(&mut args, "--connect-timeout");
     push_arg(&mut args, "3");
@@ -540,7 +522,7 @@ pub(package) fn fetch_latest_tag(url: str) String {
             out.push_str(parse_location_tag(&text));
         }
     }
-    bsys::rm_rf(&tmp_dir);
+    let _ = fs::remove_all(&tmp_dir);
     return out;
 }
 
@@ -728,12 +710,12 @@ pub(package) fn update_from(base_url: str, exe: str) i32 {
     println("downloading {} ...", asset);
     if !download_archive(&url, &archive) {
         eprintln("update: failed to download {} (see {})", url.as_str(), RELEASES_PAGE);
-        bsys::rm_rf(&tmp_dir);
+        let _ = fs::remove_all(&tmp_dir);
         return 1;
     }
-    if !extract_archive(&archive, &extract_dir, is_zip_asset(asset)) {
+    if !extract_archive(&archive, &extract_dir, asset.ends_with(".zip")) {
         eprintln("update: failed to extract {}", asset);
-        bsys::rm_rf(&tmp_dir);
+        let _ = fs::remove_all(&tmp_dir);
         return 1;
     }
 
@@ -741,7 +723,7 @@ pub(package) fn update_from(base_url: str, exe: str) i32 {
     let root_opt = find_archive_root(&extract_dir, archive_stem(asset), &bin_name);
     if root_opt.is_none() {
         eprintln("update: downloaded archive does not contain '{}'", bin_name.as_str());
-        bsys::rm_rf(&tmp_dir);
+        let _ = fs::remove_all(&tmp_dir);
         return 1;
     }
     let root = root_opt.unwrap();
@@ -764,7 +746,7 @@ pub(package) fn update_from(base_url: str, exe: str) i32 {
     };
 
     if files_equal(exe, &new_bin) && (dist_root.len() == 0 || is_dir(&dist_std) && is_dir(&dist_ffi)) {
-        bsys::rm_rf(&tmp_dir);
+        let _ = fs::remove_all(&tmp_dir);
         println("already up to date ({})", exe);
         return 0;
     }
@@ -773,7 +755,7 @@ pub(package) fn update_from(base_url: str, exe: str) i32 {
     let tmp_bin = format("{}.tmp.{}", exe, pid);
     if !copy_file(&new_bin, &tmp_bin) {
         let _ = fs::unlink(&tmp_bin);
-        bsys::rm_rf(&tmp_dir);
+        let _ = fs::remove_all(&tmp_dir);
         eprintln("update: cannot write '{}'", tmp_bin.as_str());
         return 1;
     }
@@ -783,65 +765,47 @@ pub(package) fn update_from(base_url: str, exe: str) i32 {
     let mut staged_ffi = String::new();
     let mut staged_prove = String::new();
     if dist_root.len() != 0 {
-        let src_std = loader::join2(&root, "std");
-        if is_dir(&src_std) {
-            staged_std = format("{}.new.{}", dist_std.as_str(), pid);
-            bsys::rm_rf(&staged_std);
-            if !bsys::copy_tree(&src_std, &staged_std, 0) {
-                let _ = fs::unlink(&tmp_bin);
-                bsys::rm_rf(&staged_std);
-                bsys::rm_rf(&tmp_dir);
-                eprintln("update: cannot stage '{}'", dist_std.as_str());
-                return 1;
+        let mut stage_ok = true;
+        let sub_names: [str; 3] = ["std", "ffi", "prove"];
+        let dists: [str; 3] = [dist_std.as_str(), dist_ffi.as_str(), dist_prove.as_str()];
+        let mut staged_paths = [String::new(), String::new(), String::new()];
+        for si in 0..3usize {
+            let src_sub = loader::join2(&root, sub_names[si]);
+            if is_dir(&src_sub) {
+                let st = format("{}.new.{}", dists[si], pid);
+                let _ = fs::remove_all(&st);
+                if !bsys::copy_tree(&src_sub, &st, 0) {
+                    let _ = fs::remove_all(&st);
+                    eprintln("update: cannot stage '{}'", dists[si]);
+                    stage_ok = false;
+                    break;
+                }
+                staged_paths[si] = st;
             }
         }
-        let src_ffi = loader::join2(&root, "ffi");
-        if is_dir(&src_ffi) {
-            staged_ffi = format("{}.new.{}", dist_ffi.as_str(), pid);
-            bsys::rm_rf(&staged_ffi);
-            if !bsys::copy_tree(&src_ffi, &staged_ffi, 0) {
-                let _ = fs::unlink(&tmp_bin);
-                if staged_std.len() != 0 {
-                    bsys::rm_rf(&staged_std);
+        staged_std = replace(&mut staged_paths[0], String::new());
+        staged_ffi = replace(&mut staged_paths[1], String::new());
+        staged_prove = replace(&mut staged_paths[2], String::new());
+        if !stage_ok {
+            let _ = fs::unlink(&tmp_bin);
+            for s in [&staged_std, &staged_ffi, &staged_prove] {
+                if s.len() != 0 {
+                    let _ = fs::remove_all(s.as_str());
                 }
-                bsys::rm_rf(&staged_ffi);
-                bsys::rm_rf(&tmp_dir);
-                eprintln("update: cannot stage '{}'", dist_ffi.as_str());
-                return 1;
             }
-        }
-        let src_prove = loader::join2(&root, "prove");
-        if is_dir(&src_prove) {
-            staged_prove = format("{}.new.{}", dist_prove.as_str(), pid);
-            bsys::rm_rf(&staged_prove);
-            if !bsys::copy_tree(&src_prove, &staged_prove, 0) {
-                let _ = fs::unlink(&tmp_bin);
-                if staged_std.len() != 0 {
-                    bsys::rm_rf(&staged_std);
-                }
-                if staged_ffi.len() != 0 {
-                    bsys::rm_rf(&staged_ffi);
-                }
-                bsys::rm_rf(&staged_prove);
-                bsys::rm_rf(&tmp_dir);
-                eprintln("update: cannot stage '{}'", dist_prove.as_str());
-                return 1;
-            }
+            let _ = fs::remove_all(&tmp_dir);
+            return 1;
         }
     }
 
     if fs::rename(&tmp_bin, exe).is_err() {
         let _ = fs::unlink(&tmp_bin);
-        if staged_std.len() != 0 {
-            bsys::rm_rf(&staged_std);
+        for s in [&staged_std, &staged_ffi, &staged_prove] {
+            if s.len() != 0 {
+                let _ = fs::remove_all(s.as_str());
+            }
         }
-        if staged_ffi.len() != 0 {
-            bsys::rm_rf(&staged_ffi);
-        }
-        if staged_prove.len() != 0 {
-            bsys::rm_rf(&staged_prove);
-        }
-        bsys::rm_rf(&tmp_dir);
+        let _ = fs::remove_all(&tmp_dir);
         eprintln("update: cannot replace '{}'", exe);
         return 1;
     }
@@ -859,7 +823,7 @@ pub(package) fn update_from(base_url: str, exe: str) i32 {
         eprintln("update: cannot replace '{}'", dist_prove.as_str());
         trees_ok = false;
     }
-    bsys::rm_rf(&tmp_dir);
+    let _ = fs::remove_all(&tmp_dir);
     if !trees_ok {
         return 1;
     }

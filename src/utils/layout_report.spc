@@ -5,8 +5,8 @@
 import ast::ast as *;
 import ir::layout as lay;
 import module::loader as loader;
+import utils::errors as diag;
 import utils::opt_report as optr;
-import std::platform::fs as fs;
 
 struct FieldRec {
     name: String,
@@ -37,29 +37,6 @@ struct StructRec {
     crosses_128: u32,
     fields: Vector<FieldRec>,
     holes: Vector<HoleRec>,
-}
-
-fn push_json_str(out: &mut String, s: str) {
-    out.push_byte(b'"');
-    for i in 0..s.len() {
-        let b = s.byte_at(i);
-        if b == b'"' {
-            out.push_str("\\\"");
-        } else if b == b'\\' {
-            out.push_str("\\\\");
-        } else if b == b'\n' {
-            out.push_str("\\n");
-        } else if b == b'\r' {
-            out.push_str("\\r");
-        } else if b == b'\t' {
-            out.push_str("\\t");
-        } else if b < 0x20 {
-            out.format_into("\\u00{:02x}", b);
-        } else {
-            out.push_byte(b);
-        }
-    }
-    out.push_byte(b'"');
 }
 
 fn rec_cmp(a: &StructRec, b: &StructRec) i32 {
@@ -247,11 +224,11 @@ pub(package) fn write(p: &loader::Package, path: str) bool {
     for i in 0..n {
         let r = recs.at(ord[i]);
         out.push_str("{\"name\":");
-        push_json_str(&mut out, &r.name);
+        diag::push_json_str(&mut out, &r.name);
         out.push_str(",\"module\":");
-        push_json_str(&mut out, &r.module);
+        diag::push_json_str(&mut out, &r.module);
         out.push_str(",\"file\":");
-        push_json_str(&mut out, &r.file);
+        diag::push_json_str(&mut out, &r.file);
         out.format_into(
             ",\"line\":{},\"size\":{},\"align\":{},\"pad_bytes\":{},\"packed\":{},\"ordered\":{},\"union\":{},\"cache_lines_64\":{},\"cache_lines_128\":{},\"crosses_64\":{},\"crosses_128\":{},\"holes\":[",
             r.line,
@@ -280,23 +257,10 @@ pub(package) fn write(p: &loader::Package, path: str) bool {
             }
             let fr = r.fields.at(f);
             out.push_str("{\"name\":");
-            push_json_str(&mut out, &fr.name);
+            diag::push_json_str(&mut out, &fr.name);
             out.format_into(",\"offset\":{},\"size\":{},\"align\":{}}}", fr.offset, fr.size, fr.align);
         }
         out.push_str("]}\n");
     }
-    if path == "-" || path.len() == 0 {
-        eprint("{}", out.as_str());
-        return true;
-    }
-    let bytes = unsafe Slice::<u8> { ptr: out.as_str().ptr(), len: out.len() };
-    let ok = switch fs::open(path, fs::OpenOptions { write: true, create: true, truncate: true, mode: 0o644 }) {
-        Ok(mut f) => f.write_all(bytes).is_ok() && f.close().is_ok(),
-        Err(_) => false,
-    };
-    if !ok {
-        eprintln("error: cannot write layout report '{}'", path);
-        return false;
-    }
-    return true;
+    return optr::write_report_file(path, &out, "layout report");
 }

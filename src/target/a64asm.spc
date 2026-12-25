@@ -128,17 +128,13 @@ const PATTERNS: [Named; 17] = [
 
 // ---- Lexing ----
 
-const fn lower(c: u8) u8 {
-    return tgt::asm_lower(c);
-}
-
 // Whether `s` equals `w` with ASCII case ignored.
 const fn eq_nocase(s: str, w: str) bool {
     if s.len() != w.len() {
         return false;
     }
     for i in 0..s.len() {
-        if lower(s.byte_at(i)) != lower(w.byte_at(i)) {
+        if tgt::asm_lower(s.byte_at(i)) != tgt::asm_lower(w.byte_at(i)) {
             return false;
         }
     }
@@ -149,18 +145,10 @@ const fn is_ident(c: u8, first: bool) bool {
     return tgt::asm_is_ident(c, first, false);
 }
 
-const fn ws(s: str, i: &mut usize) {
-    tgt::asm_ws(s, i);
-}
-
-const fn eat(s: str, i: &mut usize, c: u8) bool {
-    return tgt::asm_eat(s, i, c);
-}
-
 // Whether the next byte after spaces is `c`.
 const fn peek(s: str, i: usize, c: u8) bool {
     let mut j = i;
-    ws(s, &mut j);
+    tgt::asm_ws(s, &mut j);
     return j < s.len() && s.byte_at(j) == c;
 }
 
@@ -190,22 +178,22 @@ const fn reg_name(w: str, l: &mut u8, n: &mut i64, sp: &mut bool) {
         return;
     }
     if eq_nocase(w, "xzr") || eq_nocase(w, "wzr") {
-        *l = lower(w.byte_at(0));
+        *l = tgt::asm_lower(w.byte_at(0));
         *n = 31;
         return;
     }
     if eq_nocase(w, "fp") || eq_nocase(w, "lr") {
         *l = b'x';
-        *n = ast::pick(lower(w.byte_at(0)) == b'f', 29i64, 30i64);
+        *n = ast::pick(tgt::asm_lower(w.byte_at(0)) == b'f', 29i64, 30i64);
         return;
     }
     if w.len() < 2 {
         return;
     }
-    let c = lower(w.byte_at(0));
+    let c = tgt::asm_lower(w.byte_at(0));
     let mut st: usize = 1;
     let mut pn = false;
-    if c == b'p' && lower(w.byte_at(1)) == b'n' {
+    if c == b'p' && tgt::asm_lower(w.byte_at(1)) == b'n' {
         st = 2;
         pn = true;
     }
@@ -293,7 +281,7 @@ const fn reg(s: str, i: &mut usize, r: &mut Reg) bool {
         }
     }
     if j < s.len() && s.byte_at(j) == b'/' && j + 1 < s.len() {
-        let c = lower(s.byte_at(j + 1));
+        let c = tgt::asm_lower(s.byte_at(j + 1));
         if c == b'z' || c == b'm' {
             r.pq = ast::pick(c == b'z', 1u8, 2u8);
             j += 2;
@@ -377,7 +365,7 @@ const fn parse_elem(s: str, i: &mut usize, want: u8, n: &mut i64, idx: &mut i64)
         return false;
     }
     *n = r.n;
-    if !eat(s, &mut j, b'[') || !number(s, &mut j, idx) || !eat(s, &mut j, b']') {
+    if !tgt::asm_eat(s, &mut j, b'[') || !number(s, &mut j, idx) || !tgt::asm_eat(s, &mut j, b']') {
         return false;
     }
     *i = j;
@@ -388,15 +376,15 @@ const fn parse_elem(s: str, i: &mut usize, want: u8, n: &mut i64, idx: &mut i64)
 // lane letter's size for a single lane), consecutive modulo 32, at `*i`: its first register.
 const fn parse_list(s: str, i: &mut usize, n: u32, arr: i32, first: &mut i64) bool {
     let mut j = *i;
-    if !eat(s, &mut j, b'{') {
+    if !tgt::asm_eat(s, &mut j, b'{') {
         return false;
     }
     for q in 0..n {
-        if q > 0 && !eat(s, &mut j, b',') {
+        if q > 0 && !tgt::asm_eat(s, &mut j, b',') {
             return false;
         }
         let mut r = Reg { l: 0, n: 0, sp: false, arr: -1, pq: 0 };
-        ws(s, &mut j);
+        tgt::asm_ws(s, &mut j);
         if !reg(s, &mut j, &mut r) || r.l != b'v' || r.arr != arr {
             return false;
         }
@@ -406,7 +394,7 @@ const fn parse_list(s: str, i: &mut usize, n: u32, arr: i32, first: &mut i64) bo
             return false;
         }
     }
-    if !eat(s, &mut j, b'}') {
+    if !tgt::asm_eat(s, &mut j, b'}') {
         return false;
     }
     *i = j;
@@ -418,7 +406,7 @@ const fn parse_list(s: str, i: &mut usize, n: u32, arr: i32, first: &mut i64) bo
 // specifier select (FX_NONE for a plain name), `name` and `addend` the rest.
 fn sym_ref(s: str, i: &mut usize, role: u8, fx: &mut Fix) bool {
     let mut j = *i;
-    ws(s, &mut j);
+    tgt::asm_ws(s, &mut j);
     if j < s.len() && s.byte_at(j) == b'#' {
         j += 1;
     }
@@ -440,7 +428,7 @@ fn sym_ref(s: str, i: &mut usize, role: u8, fx: &mut Fix) bool {
     while j < s.len() && s.byte_at(j) >= b'0' && s.byte_at(j) <= b'9' {
         j += 1;
     }
-    if j > ns && j < s.len() && (lower(s.byte_at(j)) == b'f' || lower(s.byte_at(j)) == b'b') && (j + 1 >= s.len() || !is_ident(
+    if j > ns && j < s.len() && (tgt::asm_lower(s.byte_at(j)) == b'f' || tgt::asm_lower(s.byte_at(j)) == b'b') && (j + 1 >= s.len() || !is_ident(
         s.byte_at(j + 1),
         false,
     )) {
@@ -463,7 +451,7 @@ fn sym_ref(s: str, i: &mut usize, role: u8, fx: &mut Fix) bool {
     }
     let mut add: i64 = 0;
     let mut k = j;
-    ws(s, &mut k);
+    tgt::asm_ws(s, &mut k);
     if k < s.len() && (s.byte_at(k) == b'+' || s.byte_at(k) == b'-') {
         let neg = s.byte_at(k) == b'-';
         k += 1;
@@ -565,7 +553,7 @@ fn label(s: str, i: &mut usize, role: u8, v: &mut i64, fx: &mut Fix) bool {
         return true;
     }
     // `.+n`, `.-n`: n bytes from the instruction.
-    ws(s, &mut j);
+    tgt::asm_ws(s, &mut j);
     if j + 1 < s.len() && s.byte_at(j) == b'.' && (s.byte_at(j + 1) == b'+' || s.byte_at(j + 1) == b'-') {
         j += 1;
         if number(s, &mut j, v) {
@@ -580,7 +568,7 @@ fn label(s: str, i: &mut usize, role: u8, v: &mut i64, fx: &mut Fix) bool {
 // An optional `, <shift> #n` (`ext`: the extend names too) after the operands parsed so far.
 const fn shift_opt(s: str, i: &mut usize, names: []str<'static>, ty: &mut i64, amt: &mut i64, need_amt: bool) bool {
     let mut j = *i;
-    if !eat(s, &mut j, b',') {
+    if !tgt::asm_eat(s, &mut j, b',') {
         return true;
     }
     let w = word(s, &mut j);
@@ -613,7 +601,7 @@ const fn named(t: []Named, w: str) i64 {
 
 // `[base` with base an x register or sp: the base number.
 const fn mem_open(s: str, i: &mut usize, base: &mut i64) bool {
-    if !eat(s, i, b'[') {
+    if !tgt::asm_eat(s, i, b'[') {
         return false;
     }
     let mut r = Reg { l: 0, n: 0, sp: false, arr: -1, pq: 0 };
@@ -649,14 +637,14 @@ pub(package) const fn fp8_value(imm8: u32) f64 {
 // A float literal at `*i` (`#1.5`, `#-0.25`, `#2`): its value.
 const fn float_lit(s: str, i: &mut usize, out: &mut f64) bool {
     let mut j = *i;
-    ws(s, &mut j);
+    tgt::asm_ws(s, &mut j);
     if j < s.len() && s.byte_at(j) == b'#' {
         j += 1;
     }
     let st = j;
     while j < s.len() && (s.byte_at(j) >= b'0' && s.byte_at(j) <= b'9' || s.byte_at(j) == b'.' || s.byte_at(j) == b'-' || s.byte_at(
         j,
-    ) == b'+' || lower(s.byte_at(j)) == b'e') {
+    ) == b'+' || tgt::asm_lower(s.byte_at(j)) == b'e') {
         j += 1;
     }
     switch s.slice(st, j).parse_f64() {
@@ -694,6 +682,9 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
                     return false;
                 }
                 if amt == 12 {
+                    if v[at + 1] != 0 {
+                        return false;
+                    }
                     v[at + 1] = 1;
                 } else if amt != 0 {
                     return false;
@@ -741,7 +732,7 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
             return number(s, i, &mut v[at]);
         },
         t::K::BFX | t::K::BFIZ => {
-            return number(s, i, &mut v[at]) && eat(s, i, b',') && number(s, i, &mut v[at + 1]);
+            return number(s, i, &mut v[at]) && tgt::asm_eat(s, i, b',') && number(s, i, &mut v[at + 1]);
         },
         t::K::LSH | t::K::ASH => {
             let mut ty: i64 = 0;
@@ -842,7 +833,7 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
                 return false;
             }
             v[at + 1] = 0;
-            if eat(s, i, b',') {
+            if tgt::asm_eat(s, i, b',') {
                 let mut j = *i;
                 if !number(s, &mut j, &mut v[at + 1]) {
                     if k != t::K::MU12 {
@@ -855,20 +846,24 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
                     *i = j;
                 }
             }
-            return eat(s, i, b']') && !peek(s, *i, b'!');
+            return tgt::asm_eat(s, i, b']') && !peek(s, *i, b'!');
         },
         t::K::MPRE9 | t::K::MPRE7 => {
-            return mem_open(s, i, &mut v[at]) && eat(s, i, b',') && number(s, i, &mut v[at + 1]) && eat(s, i, b']') && eat(
+            return mem_open(s, i, &mut v[at]) && tgt::asm_eat(s, i, b',') && number(s, i, &mut v[at + 1]) && tgt::asm_eat(
                 s,
                 i,
-                b'!',
-            );
+                b']',
+            ) && tgt::asm_eat(s, i, b'!');
         },
         t::K::MPOST9 | t::K::MPOST7 => {
-            return mem_open(s, i, &mut v[at]) && eat(s, i, b']') && eat(s, i, b',') && number(s, i, &mut v[at + 1]);
+            return mem_open(s, i, &mut v[at]) && tgt::asm_eat(s, i, b']') && tgt::asm_eat(s, i, b',') && number(
+                s,
+                i,
+                &mut v[at + 1],
+            );
         },
         t::K::MREG => {
-            if !mem_open(s, i, &mut v[at]) || !eat(s, i, b',') {
+            if !mem_open(s, i, &mut v[at]) || !tgt::asm_eat(s, i, b',') {
                 return false;
             }
             let mut r0 = Reg { l: 0, n: 0, sp: false, arr: -1, pq: 0 };
@@ -898,19 +893,19 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
             v[at + 2] = opt;
             // The amount, when written, is 0 or the access size; the caller checks it (`shift`).
             v[at + 3] = amt;
-            return eat(s, i, b']');
+            return tgt::asm_eat(s, i, b']');
         },
         t::K::M0 => {
             if !mem_open(s, i, &mut v[at]) {
                 return false;
             }
-            if eat(s, i, b',') {
+            if tgt::asm_eat(s, i, b',') {
                 let mut z: i64 = 1;
                 if !number(s, i, &mut z) || z != 0 {
                     return false;
                 }
             }
-            return eat(s, i, b']');
+            return tgt::asm_eat(s, i, b']');
         },
         t::K::SYSREG => {
             let w = word(s, i);
@@ -936,7 +931,7 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
         },
         t::K::XLR => {
             let mut j = *i;
-            ws(s, &mut j);
+            tgt::asm_ws(s, &mut j);
             if j >= s.len() {
                 v[at] = 30;
                 return true;
@@ -957,7 +952,7 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
                 t::K::ELS => 2usize,
                 _ => 3usize,
             };
-            ws(s, i);
+            tgt::asm_ws(s, i);
             let mut n: i64 = 0;
             let mut ix: i64 = 0;
             if !parse_elem(s, i, el[sz].byte_at(0), &mut n, &mut ix) {
@@ -968,7 +963,7 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
             return true;
         },
         t::K::EDD | t::K::EN4D => {
-            ws(s, i);
+            tgt::asm_ws(s, i);
             let mut n: i64 = 0;
             let mut ix: i64 = 0;
             if !parse_elem(s, i, b'd', &mut n, &mut ix) {
@@ -985,30 +980,30 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
                 t::K::LNS => 2i32,
                 _ => 3i32,
             };
-            ws(s, i);
+            tgt::asm_ws(s, i);
             if !parse_list(s, i, 1, 10 + sz, &mut v[at]) {
                 return false;
             }
-            return eat(s, i, b'[') && number(s, i, &mut v[at + 1]) && eat(s, i, b']');
+            return tgt::asm_eat(s, i, b'[') && number(s, i, &mut v[at + 1]) && tgt::asm_eat(s, i, b']');
         },
         t::K::L2B | t::K::L3B | t::K::L4B => {
-            ws(s, i);
+            tgt::asm_ws(s, i);
             return parse_list(s, i, k - t::K::L2B + 2, 1, &mut v[at]);
         },
         t::K::L2H | t::K::L3H | t::K::L4H => {
-            ws(s, i);
+            tgt::asm_ws(s, i);
             return parse_list(s, i, k - t::K::L2H + 2, 3, &mut v[at]);
         },
         t::K::L2S | t::K::L3S | t::K::L4S => {
-            ws(s, i);
+            tgt::asm_ws(s, i);
             return parse_list(s, i, k - t::K::L2S + 2, 5, &mut v[at]);
         },
         t::K::L2D | t::K::L3D | t::K::L4D => {
-            ws(s, i);
+            tgt::asm_ws(s, i);
             return parse_list(s, i, k - t::K::L2D + 2, 7, &mut v[at]);
         },
         t::K::T1B | t::K::T2B | t::K::T3B | t::K::T4B => {
-            ws(s, i);
+            tgt::asm_ws(s, i);
             return parse_list(s, i, k - t::K::T1B + 1, 1, &mut v[at]);
         },
         t::K::IMM4X | t::K::SHL8 | t::K::SHL16 | t::K::SHL32 | t::K::IMM6X | t::K::BMASK => {
@@ -1016,7 +1011,7 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
         },
         t::K::V1QD => {
             // `v<n>.1q`: no arrangement of the others' list.
-            ws(s, i);
+            tgt::asm_ws(s, i);
             let mut j = *i;
             let w = word(s, &mut j);
             if w.len() < 5 || !eq_nocase(w.slice(w.len() - 3, w.len()), ".1q") {
@@ -1080,7 +1075,7 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
             return true;
         },
         t::K::ZL1 | t::K::ZL2 | t::K::ZL4 => {
-            if !eat(s, i, b'{') {
+            if !tgt::asm_eat(s, i, b'{') {
                 return false;
             }
             let mut r0 = Reg { l: 0, n: 0, sp: false, arr: -1, pq: 0 };
@@ -1095,19 +1090,19 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
             };
             if n > 1 {
                 let mut r1 = Reg { l: 0, n: 0, sp: false, arr: -1, pq: 0 };
-                if eat(s, i, b'-') {
+                if tgt::asm_eat(s, i, b'-') {
                     if !reg(s, i, &mut r1) || r1.l != b'z' || r1.arr != r0.arr || r1.n != r0.n + n - 1 {
                         return false;
                     }
                 } else {
                     for m in 1..n {
-                        if !eat(s, i, b',') || !reg(s, i, &mut r1) || r1.l != b'z' || r1.arr != r0.arr || r1.n != r0.n + m {
+                        if !tgt::asm_eat(s, i, b',') || !reg(s, i, &mut r1) || r1.l != b'z' || r1.arr != r0.arr || r1.n != r0.n + m {
                             return false;
                         }
                     }
                 }
             }
-            return eat(s, i, b'}');
+            return tgt::asm_eat(s, i, b'}');
         },
         t::K::ZAT => {
             let mut j = *i;
@@ -1122,7 +1117,7 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
             return true;
         },
         t::K::ZASL => {
-            if !eat(s, i, b'{') {
+            if !tgt::asm_eat(s, i, b'{') {
                 return false;
             }
             let w = word(s, i);
@@ -1133,7 +1128,7 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
             }
             v[at] = tile & 15;
             v[at + 1] = tile >> 4;
-            if !eat(s, i, b'[') {
+            if !tgt::asm_eat(s, i, b'[') {
                 return false;
             }
             let mut r0 = Reg { l: 0, n: 0, sp: false, arr: -1, pq: 0 };
@@ -1141,11 +1136,15 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
                 return false;
             }
             v[at + 2] = r0.n - 12;
-            return eat(s, i, b',') && number(s, i, &mut v[at + 3]) && eat(s, i, b']') && eat(s, i, b'}');
+            return tgt::asm_eat(s, i, b',') && number(s, i, &mut v[at + 3]) && tgt::asm_eat(s, i, b']') && tgt::asm_eat(
+                s,
+                i,
+                b'}',
+            );
         },
         t::K::ZAARR => {
             let w = word(s, i);
-            if !eq_nocase(w, "za") || !eat(s, i, b'[') {
+            if !eq_nocase(w, "za") || !tgt::asm_eat(s, i, b'[') {
                 return false;
             }
             let mut r0 = Reg { l: 0, n: 0, sp: false, arr: -1, pq: 0 };
@@ -1153,16 +1152,16 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
                 return false;
             }
             v[at] = r0.n - 12;
-            return eat(s, i, b',') && number(s, i, &mut v[at + 1]) && eat(s, i, b']');
+            return tgt::asm_eat(s, i, b',') && number(s, i, &mut v[at + 1]) && tgt::asm_eat(s, i, b']');
         },
         t::K::MZA => {
             if !mem_open(s, i, &mut v[at]) {
                 return false;
             }
-            if eat(s, i, b',') {
+            if tgt::asm_eat(s, i, b',') {
                 // The offset repeats the array's (K::ZAARR, before this operand).
                 let mut n: i64 = 0;
-                if !number(s, i, &mut n) || n != v[at - 1] || !eat(s, i, b',') || !eq_nocase(word(s, i), "mul") || !eq_nocase(
+                if !number(s, i, &mut n) || n != v[at - 1] || !tgt::asm_eat(s, i, b',') || !eq_nocase(word(s, i), "mul") || !eq_nocase(
                     word(s, i),
                     "vl",
                 ) {
@@ -1171,16 +1170,16 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
             } else if v[at - 1] != 0 {
                 return false;
             }
-            return eat(s, i, b']');
+            return tgt::asm_eat(s, i, b']');
         },
         t::K::ZAMASK => {
-            if !eat(s, i, b'{') {
+            if !tgt::asm_eat(s, i, b'{') {
                 return false;
             }
             let mut m: i64 = 0;
             if !peek(s, *i, b'}') {
                 let mut first = true;
-                while first || eat(s, i, b',') {
+                while first || tgt::asm_eat(s, i, b',') {
                     first = false;
                     let w = word(s, i);
                     if eq_nocase(w, "za") {
@@ -1201,12 +1200,12 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
                 }
             }
             v[at] = m;
-            return eat(s, i, b'}');
+            return tgt::asm_eat(s, i, b'}');
         },
         t::K::PAT => {
             v[at] = 31;
             let mut j = *i;
-            if !eat(s, &mut j, b',') {
+            if !tgt::asm_eat(s, &mut j, b',') {
                 return true;
             }
             let mut j2 = j;
@@ -1230,7 +1229,7 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
         t::K::MULVL => {
             v[at] = 1;
             let mut j = *i;
-            if !eat(s, &mut j, b',') || !eq_nocase(word(s, &mut j), "mul") {
+            if !tgt::asm_eat(s, &mut j, b',') || !eq_nocase(word(s, &mut j), "mul") {
                 return true;
             }
             if !number(s, &mut j, &mut v[at]) {
@@ -1244,22 +1243,22 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
                 return false;
             }
             v[at + 1] = 0;
-            if eat(s, i, b',') {
-                if !number(s, i, &mut v[at + 1]) || !eat(s, i, b',') || !eq_nocase(word(s, i), "mul") || !eq_nocase(
+            if tgt::asm_eat(s, i, b',') {
+                if !number(s, i, &mut v[at + 1]) || !tgt::asm_eat(s, i, b',') || !eq_nocase(word(s, i), "mul") || !eq_nocase(
                     word(s, i),
                     "vl",
                 ) {
                     return false;
                 }
             }
-            return eat(s, i, b']');
+            return tgt::asm_eat(s, i, b']');
         },
         t::K::MSVR => {
             if !mem_open(s, i, &mut v[at]) {
                 return false;
             }
             v[at + 1] = 31;
-            if eat(s, i, b',') {
+            if tgt::asm_eat(s, i, b',') {
                 let mut r0 = Reg { l: 0, n: 0, sp: false, arr: -1, pq: 0 };
                 if !reg(s, i, &mut r0) || r0.l != b'x' || r0.sp || r0.n == 31 || r0.arr >= 0 {
                     return false;
@@ -1275,7 +1274,7 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
                     }
                 }
             }
-            return eat(s, i, b']');
+            return tgt::asm_eat(s, i, b']');
         },
         t::K::VLX => {
             let w = word(s, i);
@@ -1330,14 +1329,14 @@ const fn sysreg_of(w: str) i64 {
             return t0[k].enc;
         }
     }
-    if w.len() < 10 || lower(w.byte_at(0)) != b's' {
+    if w.len() < 10 || tgt::asm_lower(w.byte_at(0)) != b's' {
         return -1;
     }
     let mut parts: [i64; 5] = [0, 0, 0, 0, 0];
     let mut p: usize = 0;
     let mut j: usize = 1;
     while j < w.len() && p < 5 {
-        if lower(w.byte_at(j)) == b'c' {
+        if tgt::asm_lower(w.byte_at(j)) == b'c' {
             j += 1;
         }
         let st = j;
@@ -1382,7 +1381,7 @@ const fn za_tile(w: str, tile: &mut i64, el: &mut i32, slice: bool) bool {
     }
     let mut vert: i64 = 0;
     if slice {
-        let c = lower(w.byte_at(j));
+        let c = tgt::asm_lower(w.byte_at(j));
         if c != b'h' && c != b'v' {
             return false;
         }
@@ -1392,7 +1391,7 @@ const fn za_tile(w: str, tile: &mut i64, el: &mut i32, slice: bool) bool {
     if j + 2 != w.len() || w.byte_at(j) != b'.' {
         return false;
     }
-    let e = fs_of(lower(w.byte_at(j + 1)));
+    let e = fs_of(tgt::asm_lower(w.byte_at(j + 1)));
     if e < 0 || e > 3 || n >= 1i64 << e as i64 {
         return false;
     }
@@ -1496,7 +1495,7 @@ pub(package) fn assemble(text: str, out: &mut u32, fx: &mut Fix, err: &mut Strin
             // Kinds that start with their own comma or may be absent.
             let own = k == t::K::LSH || k == t::K::ASH || k == t::K::EXT || k == t::K::PAT || k == t::K::MULVL;
             if nt > 0 && !own {
-                if !eat(text, &mut j, b',') {
+                if !tgt::asm_eat(text, &mut j, b',') {
                     ok = false;
                     break;
                 }
@@ -1508,7 +1507,7 @@ pub(package) fn assemble(text: str, out: &mut u32, fx: &mut Fix, err: &mut Strin
             nt += 1;
             at += t::slots(k) as usize;
         }
-        ws(text, &mut j);
+        tgt::asm_ws(text, &mut j);
         if !ok || j != text.len() {
             continue;
         }
@@ -1676,11 +1675,6 @@ fn imm_text(o: &mut String, v: i64) {
     o.push_hex(v as u64, false);
 }
 
-// A byte offset from the instruction: `#n`.
-fn off_text(o: &mut String, v: i64) {
-    o.format_into("#{}", v);
-}
-
 /// Disassemble word `w` into `out` (mnemonic and operands); false (and `.inst 0x..`) when no row
 /// matches.
 pub(package) fn disassemble(w: u32, out: &mut String) bool {
@@ -1815,7 +1809,7 @@ fn print_kind(r: t::Row, q: u32, x: bool, k: u8, v: &t::Vals, at: usize, has_sp:
             o.push_f64_prec(fp8_value(a as u32), 8);
         },
         t::K::FZERO => o.push_str("#0.0"),
-        t::K::L26 | t::K::L19 | t::K::L14 | t::K::ADR | t::K::ADRP => off_text(o, a),
+        t::K::L26 | t::K::L19 | t::K::L14 | t::K::ADR | t::K::ADRP => o.format_into("#{}", a),
         t::K::RTB => {
             // The tested bit follows.
             gpr_text(o, a, v[at + 1] >= 32, false);

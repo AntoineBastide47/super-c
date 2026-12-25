@@ -85,23 +85,12 @@ fn frame(out: &mut String, body: &String) {
     out.push_string(body);
 }
 
-// The compiler under test, as the harness resolves it: an absolute, `.exe`-suffixed path, because the
-// process runner hands the command line straight to CreateProcess on Windows.
-fn superc_path() str<'static> {
-    return cli::superc_path();
-}
-
 // Run `super-c lsp` over the session written to <root>/session.bin, capturing stdout and stderr into
 // <root>/out.txt and <root>/err.txt. No shell: the runner binds the three files itself.
 fn lsp_run(root: str) i32 {
-    return lsp_run_env(root, "");
-}
-
-// `lsp_run` with `env` ("NAME=VALUE" pairs) applied to the server.
-fn lsp_run_env(root: str, env: str) i32 {
     let mut cmd = String::new();
     cmd.push_str("\"");
-    cmd.push_str(superc_path());
+    cmd.push_str(cli::superc_path());
     cmd.push_str("\" lsp");
     let mut inp = String::from_str(root);
     inp.push_str("/session.bin");
@@ -109,7 +98,7 @@ fn lsp_run_env(root: str, env: str) i32 {
     outp.push_str("/out.txt");
     let mut errp = String::from_str(root);
     errp.push_str("/err.txt");
-    return cli::run_with(cmd.cstr(), inp.cstr(), outp.cstr(), errp.cstr(), env);
+    return cli::run_with(cmd.cstr(), inp.cstr(), outp.cstr(), errp.cstr(), "");
 }
 
 // Count non-overlapping occurrences of `needle` in `hay`.
@@ -593,19 +582,6 @@ fn lsp_completion_survives_pattern_nodes() {
 // binary) refuses; a workspace that contains its own std (this repo) may rename std symbols.
 const MAIN_VEC: str = "fn main() i32 {\n    let mut v = Vector::<i32>::new();\n    v.push(1);\n    return v.len() as i32 - 1;\n}\n";
 
-fn run_lsp_session(root: str, ses: &String) String {
-    let mut sp = String::from_str(root);
-    sp.push_str("/session.bin");
-    let f = stdio::fopen(&sp, "wb");
-    unsafe stdio::fwrite(ses.as_str().ptr(), 1, ses.len(), f);
-    unsafe stdio::fclose(f);
-    let rc = lsp_run(root);
-    assert_eq(rc, 0);
-    let mut op = String::from_str(root);
-    op.push_str("/out.txt");
-    return loader::read_file(&op).unwrap();
-}
-
 @test
 fn lsp_rename_workspace_relative() {
     // One session covers both states without copying `std/` on disk: initially the workspace holds
@@ -664,7 +640,11 @@ fn lsp_rename_workspace_relative() {
     b.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
     frame(&mut ses, &b);
 
-    let out = run_lsp_session(root, &ses);
+    let out = {
+        p.mkfile("session.bin", &ses);
+        assert_eq(lsp_run(root), 0);
+        loader::read_file(format("{}/out.txt", root).as_str()).unwrap()
+    };
     let o = out.as_str();
     let p3 = o.find("\"id\":3,");
     assert(p3 >= 0, "the second rename answered");
@@ -828,7 +808,7 @@ fn lsp_workspace_lifecycle() {
 
     let (in_r, mut in_w) = process::pipe().unwrap();
     let (mut out_r, out_w) = process::pipe().unwrap();
-    let argv: [str; 2] = [superc_path(), "lsp"];
+    let argv: [str; 2] = [cli::superc_path(), "lsp"];
     let mut cmd = process::Command::new(argv);
     cmd.stdin = process::Redirect::Handle(&in_r);
     cmd.stdout = process::Redirect::Handle(&out_w);
@@ -1053,7 +1033,7 @@ fn lsp_close_and_watched_file_incremental() {
 
     let (in_r, mut in_w) = process::pipe().unwrap();
     let (mut out_r, out_w) = process::pipe().unwrap();
-    let argv: [str; 2] = [superc_path(), "lsp"];
+    let argv: [str; 2] = [cli::superc_path(), "lsp"];
     let mut cmd = process::Command::new(argv);
     cmd.stdin = process::Redirect::Handle(&in_r);
     cmd.stdout = process::Redirect::Handle(&out_w);

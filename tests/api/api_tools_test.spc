@@ -88,17 +88,6 @@ fn main() i32 {
 }
 )";
 
-// Attach the repository's compiler under `<proj>/vendor/superc`: symlink `src` on POSIX, copy on Windows/Wasm.
-fn vendor_superc(proj: &cli::Proj, repo: str) {
-    assert(proj.copyfile("vendor/superc/build.toml", format("{}/build.toml", repo).as_str()), "the manifest copies");
-    let src = format("{}/src", repo);
-    let dst = format("{}/vendor/superc/src", proj.dir());
-    if !cli::on_windows() && !cli::on_wasm() && fs::symlink(&src, &dst).is_ok() {
-        return;
-    }
-    cli::copy_tree(&src, &dst);
-}
-
 @test(timeout = 900)
 fn lint_runs_the_projects_analyzers() {
     if cli::on_wasm() {
@@ -109,7 +98,7 @@ fn lint_runs_the_projects_analyzers() {
         let _ = process::set_current_dir(&repo);
     }
     let proj = cli::proj_new();
-    vendor_superc(&proj, &repo);
+    cli::vendor_superc(&proj, &repo);
     proj.mkfile("tools/lints.spc", LINTS);
     proj.mkfile("src/main.spc", APP);
     proj.mkfile("tools/hooks.spc", HOOKS);

@@ -549,10 +549,6 @@ fn a_large_reference_list_comes_as_a_binary_batch() {
 // its cap without reading it.
 @test(timeout = 300)
 fn the_stdio_server_answers_frames() {
-    let cwd = process::current_dir().unwrap();
-    defer {
-        let _ = process::set_current_dir(&cwd);
-    }
     let proj = cli::proj_new();
     let mut input = String::new();
     frame(&mut input, req(1, "hello", obj(["protocol_versions", "[1]", "required", "[\"session\"]"])).as_str());

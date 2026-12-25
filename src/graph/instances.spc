@@ -16,7 +16,6 @@ import ir::inline as inl;
 import std::simd;
 import atomic;
 
-/// Record kinds.
 pub(package) const IG_AGG: u8 = 0; // generic struct/enum instantiation
 /// Instance record kinds (InstRec.kind).
 pub(package) const IG_FN: u8 = 1; // generic function instantiation
@@ -769,6 +768,20 @@ extend InstGraph {
         };
     }
 
+    fn target_def_inst(self: &Self, a: &Ast, ty: TypeId, it: &mut TyInstance) (DefId, bool) {
+        let p = self.p();
+        let y = *a.type_at(ty);
+        let mut d = DefId { module: y.module, node: NODE_NONE };
+        if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
+            d.node = y.as_data.decl;
+        } else if a.targs_of(ty, it) {
+            return (DefId { module: it.module, node: it.decl }, true);
+        } else if y.kind == TypeKind::TYPE_BUILTIN {
+            d = DefId { module: p.core_module, node: p.builtin_decl(y.builtin()) };
+        }
+        return (d, false);
+    }
+
     // The type associated type record `ai` (an interface's `type Name;`, arguments final ids with the
     // projected type concrete) names: the `type Name = ..` of the conformance whose interface
     // arguments are `ai`'s, under the parameters its target solves, a final id (`Mangler::assoc_norm`
@@ -776,14 +789,10 @@ extend InstGraph {
     fn assoc_norm_g(self: &Self, ai: &TyInstance, depth: i32) TypeId {
         let p = self.p();
         let ia = p.module_ast_const(ai.module);
-        let y = *ia.type_at(ai.args[0]);
-        let mut d = DefId { module: y.module, node: NODE_NONE };
         let mut keys = Vector::<ArgKey>::new();
         let mut it = TyInstance {};
-        if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
-            d.node = y.as_data.decl;
-        } else if ia.targs_of(ai.args[0], &mut it) {
-            d = DefId { module: it.module, node: it.decl };
+        let (d, has_it) = self.target_def_inst(ia, ai.args[0], &mut it);
+        if has_it {
             for i in 0..it.n {
                 let at = it.args[i as usize];
                 let ay = *ia.type_at(at);
@@ -797,8 +806,6 @@ extend InstGraph {
                     },
                 );
             }
-        } else if y.kind == TypeKind::TYPE_BUILTIN {
-            d = DefId { module: p.core_module, node: p.builtin_decl(y.builtin()) };
         }
         let iface = iface_of_member(ia, ai.decl);
         if iface == NODE_NONE {
@@ -928,7 +935,11 @@ extend InstGraph {
         if !self.concrete_subst(a, y.as_data.arr.elem, frame, 0) || !self.len_value(a, y.as_data.arr.len, frame, &mut v) {
             return String::new();
         }
-        let e = *self.g().at(self.subst_intern(a, y.as_data.arr.elem, frame, 0) as usize);
+        let et = self.subst_intern(a, y.as_data.arr.elem, frame, 0);
+        if et == TYPE_NONE {
+            return String::new();
+        }
+        let e = *self.g().at(et as usize);
         let bt = if e.kind == TypeKind::TYPE_BUILTIN {
             e.builtin()
         } else {
@@ -1300,6 +1311,9 @@ extend InstGraph {
             }
             let mut key = ArgKey { ty: TYPE_NONE, val: 0, has_val: false, bt: BT_COUNT };
             key.has_val = self.cval_key(a, it.args[ai as usize], frame, &mut key);
+            if !key.has_val && self.concrete_subst(a, it.args[ai as usize], frame, 0) {
+                key.ty = self.subst_intern(a, it.args[ai as usize], frame, 0);
+            }
             inner.push(Subst { pmod: it.module, pdecl: gp, key: key });
             ai += 1;
         }
@@ -1641,7 +1655,7 @@ extend InstGraph {
         if y.kind == TypeKind::TYPE_GENERIC {
             for i in 0..frame.len() {
                 if frame.at(i).pmod == y.module && frame.at(i).pdecl == y.as_data.decl {
-                    return true;
+                    return frame.at(i).key.ty != TYPE_NONE || frame.at(i).key.has_val;
                 }
             }
             return false;
@@ -1851,55 +1865,16 @@ extend InstGraph {
             if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE {
                 continue;
             }
-            // Calls inside generic functions targeting a generative struct's template extend
-            // redirect to the concrete synthesized method for the grounded receiver/type args.
-            if self.p().has_gen_syntax {
-                let cext = self.p().module_ast_const(t.callee.module).container_of(t.callee.node);
-                if cext != NODE_NONE && self.p().is_gen_tmpl_ext(t.callee.module, cext) {
-                    let mut gty = TYPE_NONE;
-                    if t.args_len != 0 {
-                        let mut r0 = b.operand(b.oper_arg(t.args_start as usize)).ty;
-                        for _ in 0..4 {
-                            let ry = *a.type_at(r0);
-                            if ry.kind == TypeKind::TYPE_REFERENCE || ry.kind == TypeKind::TYPE_POINTER {
-                                r0 = ry.as_data.elem;
-                            } else {
-                                break;
-                            }
-                        }
-                        if r0 != TYPE_NONE && self.concrete_subst(a, r0, frame, 0) {
-                            gty = self.subst_intern(a, r0, frame, 0);
-                        }
-                    }
-                    if gty == TYPE_NONE && t.recv != TYPE_NONE && self.concrete_subst(a, t.recv, frame, 0) {
-                        gty = self.subst_intern(a, t.recv, frame, 0);
-                    }
-                    if gty == TYPE_NONE && t.dests_len != 0 {
-                        let dty = b.place(b.dest_arg(t.dests_start as usize)).ty;
-                        if dty != TYPE_NONE && self.concrete_subst(a, dty, frame, 0) {
-                            gty = self.subst_intern(a, dty, frame, 0);
-                        }
-                    }
-                    if gty != TYPE_NONE {
-                        let sfn = self.p().gen_fn_of(t.callee.module, t.callee.node, gty);
-                        if sfn.node != NODE_NONE {
-                            let eg = self.p().module_ast_const(t.callee.module).ext(cext).extend_def.generics.len;
-                            let drop_n = pick(eg < t.targs_len, eg, t.targs_len);
-                            let rem = t.targs_len - drop_n;
-                            if rem != 0 {
-                                self.note_call(a, sfn, b, t.targs_start + drop_n, rem, frame, t.span);
-                            } else {
-                                self.edge_fn(sfn);
-                            }
-                            continue;
-                        }
-                    }
-                }
+            // Calls targeting a generative struct's template extend redirect to the concrete synthesized method.
+            if self.note_gen_call(a, t, b, frame) {
+                continue;
             }
             if !self.note_iface_call(a, t, b, frame) && t.targs_len != 0 && !self.recv_binds(t) {
                 self.note_call(a, t.callee, b, t.targs_start, t.targs_len, frame, t.span);
             }
-            self.note_method(a, t, b, frame);
+            if self.recv_binds(t) {
+                self.note_method_of(a, t, b, frame);
+            }
         }
         for i in 0..b.rvalues_len() {
             let rv = b.rvalue_ref(i as u32);
@@ -2005,19 +1980,12 @@ extend InstGraph {
     }
 
     fn target_def_keys(self: &mut Self, a: &Ast, ty: TypeId, frame: &Vector<Subst>, keys: &mut Vector<ArgKey>) DefId {
-        let p = self.p();
-        let y = *a.type_at(ty);
-        let mut d = DefId { module: y.module, node: NODE_NONE };
         let mut it = TyInstance {};
-        if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
-            d.node = y.as_data.decl;
-        } else if a.targs_of(ty, &mut it) {
-            d = DefId { module: it.module, node: it.decl };
+        let (d, has_it) = self.target_def_inst(a, ty, &mut it);
+        if has_it {
             for i in 0..it.n {
                 keys.push(self.argkey_subst(a, it.args[i as usize], frame));
             }
-        } else if y.kind == TypeKind::TYPE_BUILTIN {
-            d = DefId { module: p.core_module, node: p.builtin_decl(y.builtin()) };
         }
         return d;
     }
@@ -2025,12 +1993,6 @@ extend InstGraph {
     // Demand a generic-extend method from an explicit call site: the receiver operand's (peeled)
     // instance binds the extend's params; the method body walks under that frame. No extend search:
     // the checker already selected the method.
-    fn note_method(self: &mut Self, a: &Ast, t: &ir::Terminator, b: &ir::CoreBody, frame: &Vector<Subst>) {
-        if self.recv_binds(t) {
-            self.note_method_of(a, t, b, frame);
-        }
-    }
-
     // Whether call `t` is of a member of a generic extend whose receiver binds the extend: its type
     // arguments are the member's own (`note_method`), not the extend's ones first, as a keyed extend's
     // call names them (`note_call`).
@@ -2154,6 +2116,10 @@ extend InstGraph {
             if !self.conf_bind(ri, rk, &keys, want, &mut ef) {
                 continue;
             }
+            let dt = ea.type_of(ed.interface_type);
+            if want != TYPE_NONE && (dt == TYPE_NONE || self.subst_intern(ea, dt, &ef, 1) != want) {
+                continue;
+            }
             if fg.len == 0 && !self.shapes.at(ri as usize).keyed {
                 // A method without parameters of its own pairs through its declaration's demand
                 // (`cross_demand`); only a keyed extend, which no target instance binds, records here.
@@ -2162,10 +2128,6 @@ extend InstGraph {
                     self.edge_conf(ri, mname, t.callee.node);
                 }
                 return true;
-            }
-            let dt = ea.type_of(ed.interface_type);
-            if want != TYPE_NONE && (dt == TYPE_NONE || self.subst_intern(ea, dt, &ef, 1) != want) {
-                continue;
             }
             let esrc = p.modules.at(row.emod as usize).source.as_str();
             for j in 0..ed.items.len {
@@ -2720,9 +2682,6 @@ extend InstGraph {
         // binds the extend's params through its leading argument keys.
         if r.kind == IG_METHOD || r.kind == IG_FN && self.enclosing_row(r.def) != IG_NONE {
             self.expand_method(&r);
-            return;
-        }
-        if r.kind != IG_FN {
             return;
         }
         let da = self.p().module_ast_const(r.def.module);
@@ -3482,6 +3441,9 @@ extend InstGraph {
         for i in w.calls..w.dyns {
             let e = self.wpool[i as usize];
             let t = &b.block_ref(e >> 2).term;
+            if self.note_gen_call(a, t, b, frame) {
+                continue;
+            }
             let iface = (e & 2) != 0 && self.note_iface_call(a, t, b, frame);
             if !iface && t.targs_len != 0 && (e & 1) == 0 {
                 self.note_call(a, t.callee, b, t.targs_start, t.targs_len, frame, t.span);
@@ -3501,6 +3463,57 @@ extend InstGraph {
             }
         }
         self.cur_org = org0;
+    }
+
+    // Redirect calls targeting a generative struct's template extend to the concrete synthesized method.
+    fn note_gen_call(self: &mut Self, a: &Ast, t: &ir::Terminator, b: &ir::CoreBody, frame: &Vector<Subst>) bool {
+        if !self.p().has_gen_syntax || t.callee.node == NODE_NONE {
+            return false;
+        }
+        let cext = self.p().module_ast_const(t.callee.module).container_of(t.callee.node);
+        if cext == NODE_NONE || !self.p().is_gen_tmpl_ext(t.callee.module, cext) {
+            return false;
+        }
+        let mut gty = TYPE_NONE;
+        if t.args_len != 0 {
+            let mut r0 = b.operand(b.oper_arg(t.args_start as usize)).ty;
+            for _ in 0..4 {
+                let ry = *a.type_at(r0);
+                if ry.kind == TypeKind::TYPE_REFERENCE || ry.kind == TypeKind::TYPE_POINTER {
+                    r0 = ry.as_data.elem;
+                } else {
+                    break;
+                }
+            }
+            if r0 != TYPE_NONE && self.concrete_subst(a, r0, frame, 0) {
+                gty = self.subst_intern(a, r0, frame, 0);
+            }
+        }
+        if gty == TYPE_NONE && t.recv != TYPE_NONE && self.concrete_subst(a, t.recv, frame, 0) {
+            gty = self.subst_intern(a, t.recv, frame, 0);
+        }
+        if gty == TYPE_NONE && t.dests_len != 0 {
+            let dty = b.place(b.dest_arg(t.dests_start as usize)).ty;
+            if dty != TYPE_NONE && self.concrete_subst(a, dty, frame, 0) {
+                gty = self.subst_intern(a, dty, frame, 0);
+            }
+        }
+        if gty == TYPE_NONE {
+            return false;
+        }
+        let sfn = self.p().gen_fn_of(t.callee.module, t.callee.node, gty);
+        if sfn.node == NODE_NONE {
+            return false;
+        }
+        let eg = self.p().module_ast_const(t.callee.module).ext(cext).extend_def.generics.len;
+        let drop_n = pick(eg < t.targs_len, eg, t.targs_len);
+        let rem = t.targs_len - drop_n;
+        if rem != 0 {
+            self.note_call(a, sfn, b, t.targs_start + drop_n, rem, frame, t.span);
+        } else {
+            self.edge_fn(sfn);
+        }
+        return true;
     }
 
     // Walk the closures kept body `bi` holds under `frame`.
@@ -3562,8 +3575,6 @@ extend InstGraph {
         return true;
     }
 
-    /// Seed every concrete body of every emitted module (functions, methods, constant initializers)
-    /// and run the expansion worklist to its fixed point.
     // Reference every method of the concrete conformance of `exts` row `x` to interface `iface`: its
     // own functions and the default bodies it inherits, the entries of its vtable.
     fn edge_vtable(self: &mut Self, x: u32, iface: DefId) {

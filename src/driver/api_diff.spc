@@ -752,40 +752,26 @@ pub(package) fn snapshot_to_json(snap: &ApiSnapshot) String {
         out.push_str("]}");
     }
     out.push_str("],\"aliases\":[");
-    for i in 0..snap.aliases.len() {
-        if i != 0 {
-            out.push_byte(b',');
-        }
-        out.push_str("{\"key\":");
-        push_jstr(&mut out, &snap.aliases.at(i).key);
-        out.push_str(",\"body\":");
-        push_jstr(&mut out, &snap.aliases.at(i).body);
-        out.push_byte(b'}');
-    }
+    push_simple_vec(&mut out, &snap.aliases);
     out.push_str("],\"consts\":[");
-    for i in 0..snap.consts.len() {
-        if i != 0 {
-            out.push_byte(b',');
-        }
-        out.push_str("{\"key\":");
-        push_jstr(&mut out, &snap.consts.at(i).key);
-        out.push_str(",\"body\":");
-        push_jstr(&mut out, &snap.consts.at(i).body);
-        out.push_byte(b'}');
-    }
+    push_simple_vec(&mut out, &snap.consts);
     out.push_str("],\"conformances\":[");
-    for i in 0..snap.conformances.len() {
-        if i != 0 {
-            out.push_byte(b',');
-        }
-        out.push_str("{\"key\":");
-        push_jstr(&mut out, &snap.conformances.at(i).key);
-        out.push_str(",\"body\":");
-        push_jstr(&mut out, &snap.conformances.at(i).body);
-        out.push_byte(b'}');
-    }
+    push_simple_vec(&mut out, &snap.conformances);
     out.push_str("]}\n");
     return out;
+}
+
+fn push_simple_vec(out: &mut String, items: &Vector<ApiSimple>) {
+    for i in 0..items.len() {
+        if i != 0 {
+            out.push_byte(b',');
+        }
+        out.push_str("{\"key\":");
+        push_jstr(out, &items.at(i).key);
+        out.push_str(",\"body\":");
+        push_jstr(out, &items.at(i).body);
+        out.push_byte(b'}');
+    }
 }
 
 // --- Minimal JSON parser for snapshot files ---

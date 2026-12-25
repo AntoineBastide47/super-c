@@ -283,26 +283,26 @@ fn perf_open_one(tid: i32, config: u64, exclude_kernel: bool) i32 {
 }
 
 @platform(linux | android)
+fn perf_close_fds(fds: *mut i32, nfd: &mut i32) {
+    for i in 0..*nfd {
+        unsafe unistd::close(*(fds + i as usize));
+    }
+    *nfd = 0;
+}
+
+@platform(linux | android)
 fn perf_close_all() {
-    for i in 0..unsafe PERF_NFD {
-        unsafe unistd::close(PERF_FDS[i as usize]);
-    }
-    unsafe PERF_NFD = 0;
+    perf_close_fds(&mut unsafe PERF_FDS[0], &mut unsafe PERF_NFD);
+    perf_close_fds(&mut unsafe PERF_INSN_FDS[0], &mut unsafe PERF_INSN_NFD);
 }
 
+// Open one hardware event per thread of the process into `fds`/`nfd`.
+// When `scope_mode` is true, returns the `CYC_*` scope mask; otherwise 1 on success, 0 when unavailable.
 @platform(linux | android)
-fn perf_close_insn() {
-    for i in 0..unsafe PERF_INSN_NFD {
-        unsafe unistd::close(PERF_INSN_FDS[i as usize]);
-    }
-    unsafe PERF_INSN_NFD = 0;
-}
-
-// Open one retired-instruction event per thread of the process: 1 on success, 0 when unavailable.
-@platform(linux | android)
-fn perf_open_insn() i32 {
+fn perf_open_events(fds: *mut i32, nfd: &mut i32, config: u64, scope_mode: bool) i32 {
     let path = "/proc/self/task".ptr() as *const char;
     let mut kernel = true;
+    let mut all_existing = true;
     let mut d = unsafe filesystem::opendir(path);
     if d == null {
         return 0;
@@ -316,14 +316,15 @@ fn perf_open_insn() i32 {
         if tid < 0 {
             continue;
         }
-        if unsafe PERF_INSN_NFD >= PERF_MAX_EVENTS {
+        if *nfd >= PERF_MAX_EVENTS {
+            all_existing = false;
             break;
         }
-        let fd = perf_open_one(tid as i32, PERF_COUNT_HW_INSTRUCTIONS, !kernel);
+        let fd = perf_open_one(tid as i32, config, !kernel);
         let err = errno::errno();
         if fd < 0 && kernel && (err == EACCES || err == EPERM) {
             kernel = false;
-            perf_close_insn();
+            perf_close_fds(fds, nfd);
             unsafe filesystem::closedir(d);
             d = unsafe filesystem::opendir(path);
             if d == null {
@@ -332,19 +333,33 @@ fn perf_open_insn() i32 {
             continue;
         }
         if fd < 0 {
-            perf_close_insn();
+            perf_close_fds(fds, nfd);
             unsafe filesystem::closedir(d);
             return 0;
         }
-        unsafe PERF_INSN_FDS[PERF_INSN_NFD as usize] = fd;
-        unsafe PERF_INSN_NFD += 1;
+        unsafe *(fds + (*nfd) as usize) = fd;
+        *nfd += 1;
     }
     unsafe filesystem::closedir(d);
-    return if unsafe PERF_INSN_NFD == 0 {
-        0
-    } else {
-        1
-    };
+    if *nfd == 0 {
+        return 0;
+    }
+    if !scope_mode {
+        return 1;
+    }
+    let mut s = CYC_ALL;
+    if kernel {
+        s = s | CYC_KERNEL;
+    }
+    if all_existing {
+        s = s | CYC_EXISTING;
+    }
+    return s;
+}
+
+@platform(linux | android)
+fn perf_open_insn() i32 {
+    return perf_open_events(&mut unsafe PERF_INSN_FDS[0], &mut unsafe PERF_INSN_NFD, PERF_COUNT_HW_INSTRUCTIONS, false);
 }
 
 // The thread id a `/proc/self/task` entry names, -1 for "." and "..".
@@ -366,59 +381,7 @@ fn task_id(name: &[char; 256]) i64 {
 // Open one event per thread of the process: the scope, 0 when unavailable.
 @platform(linux | android)
 fn perf_open() i32 {
-    let path = "/proc/self/task".ptr() as *const char;
-    let mut kernel = true;
-    let mut all_existing = true;
-    let mut d = unsafe filesystem::opendir(path);
-    if d == null {
-        return 0;
-    }
-    loop {
-        let e = (unsafe filesystem::readdir(d)) as *const dirent;
-        if e == null {
-            break;
-        }
-        let tid = task_id(unsafe &(*e).d_name);
-        if tid < 0 {
-            continue;
-        }
-        if unsafe PERF_NFD >= PERF_MAX_EVENTS {
-            all_existing = false;
-            break;
-        }
-        let fd = perf_open_one(tid as i32, PERF_COUNT_HW_CPU_CYCLES, !kernel);
-        let err = errno::errno();
-        if fd < 0 && kernel && (err == EACCES || err == EPERM) {
-            // perf_event_paranoid >= 2: user-space cycles only, for every event.
-            kernel = false;
-            perf_close_all();
-            unsafe filesystem::closedir(d);
-            d = unsafe filesystem::opendir(path);
-            if d == null {
-                return 0;
-            }
-            continue;
-        }
-        if fd < 0 {
-            perf_close_all();
-            unsafe filesystem::closedir(d);
-            return 0;
-        }
-        unsafe PERF_FDS[PERF_NFD as usize] = fd;
-        unsafe PERF_NFD += 1;
-    }
-    unsafe filesystem::closedir(d);
-    if unsafe PERF_NFD == 0 {
-        return 0;
-    }
-    let mut s = CYC_ALL;
-    if kernel {
-        s = s | CYC_KERNEL;
-    }
-    if all_existing {
-        s = s | CYC_EXISTING;
-    }
-    return s;
+    return perf_open_events(&mut unsafe PERF_FDS[0], &mut unsafe PERF_NFD, PERF_COUNT_HW_CPU_CYCLES, true);
 }
 
 // ---- CPU time ------------------------------------------------------------------------------------------
@@ -1276,6 +1239,7 @@ pub unsafe fn sc_bs_fork() i64 {
         if pid == 0 {
             perf_close_all();
             PERF_SCOPE = -1;
+            PERF_INSN_STATE = -1;
         }
     }
     return pid;

@@ -11,7 +11,6 @@
 // side table is the bridge (bc_call_info).
 import lexer::token as tok;
 import ast::ast as *;
-import module::loader as loader;
 import typechecker::typechecker as tc;
 import typechecker::typechecker as *;
 import borrowck::facts as bfx;
@@ -1158,7 +1157,7 @@ extend tc::TypeChecker {
                 "lifetime mismatch: the returned value's lifetime is not declared to outlive the return type's lifetime",
             ),
         );
-        self.tc_region_note(
+        self.errors.note_at(
             di,
             format(
                 "declare the relationship in the signature, e.g. add `'b: 'a` where the argument's lifetime must outlive the return",
@@ -1748,12 +1747,12 @@ extend tc::TypeChecker {
                     asp.end - asp.start,
                     format("borrowed value does not live long enough: this value must satisfy 'static"),
                 );
-                self.tc_region_note(
+                self.errors.note_at(
                     di,
                     format("the parameter's type variable is declared `: 'static`, so it cannot hold a borrow"),
                 );
                 if self.type_at(at).kind == TypeKind::TYPE_FUNCTION {
-                    self.tc_region_note(
+                    self.errors.note_at(
                         di,
                         format(
                             "this closure captures a borrow (or mutates a capture, which captures `&mut`); move the value in instead, or share it through an `Arc`",
@@ -1761,7 +1760,7 @@ extend tc::TypeChecker {
                     );
                 }
                 if !self.tc_carries_borrow(at) {
-                    self.tc_region_note(
+                    self.errors.note_at(
                         di,
                         format(
                             "its type names a type parameter that may hold a borrow: bound that parameter by `'static`",
@@ -1945,11 +1944,6 @@ extend tc::TypeChecker {
     /// Region diagnostics insert in source order after err_wm (the per-function error watermark bc_fn sets).
     pub(package) fn tc_region_diag(self: &mut Self, code: u16, at: u32, len: u32, msg: String) usize {
         return self.errors.emit_ordered(code, self.err_wm, at, len, msg);
-    }
-
-    /// Attach a note to diagnostic `index` (see Errors::note_at).
-    pub(package) fn tc_region_note(self: &mut Self, index: usize, msg: String) {
-        self.errors.note_at(index, msg);
     }
 
     /// The name span of lifetime node `lt` (a NODE_LIFETIME or the generic param wrapping one); the
@@ -3012,7 +3006,7 @@ extend tc::TypeChecker {
                         "borrowed value does not live long enough: it is stored into caller-visible data whose lifetime it is not declared to outlive",
                     ),
                 );
-                self.tc_region_note(
+                self.errors.note_at(
                     di,
                     format(
                         "tie the lifetimes with a shared parameter, e.g. `fn f<'a>(dst: &mut Vector<&'a T>, src: &'a T)`",

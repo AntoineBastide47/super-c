@@ -2265,8 +2265,6 @@ b0(v0: ptr, v1: i32, v2: i64):
     assert(!live2.fold[2], "store must not fold when ptradd escapes");
 }
 
-// Round 7 ARM64 MIR peepholes: `MO_CSEL` zbits, cross-fallthrough `pass3_segment` forwarding/CSE,
-// `cset -> orr/and -> cbz/cbnz` `ccmp` fusion with `PF_NORET`, and `fix_tgt` distance in `tbz_fits`.
 @test
 fn a64_mir_round7_peepholes() {
     let mut buf = a64mir::MirBuf::new();

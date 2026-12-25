@@ -435,13 +435,9 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
 }
 
 extend Held {
-    pub(package) fn write(self: &Self, pk: &Package, w: &mut Writer) {
-        self.save(pk, w);
-    }
-
     // The record as `Rec`'s conformance saves it, field by field, its names spelled from `pk`
     // (`Saver::names`): what `read` loads.
-    fn save(self: &Self, pk: &Package, w: &mut Writer) {
+    pub(package) fn write(self: &Self, pk: &Package, w: &mut Writer) {
         w.u64(self.sv.names.len() as u64);
         for i in 0..self.sv.names.len() {
             let s = pk.spell(self.sv.names[i]);

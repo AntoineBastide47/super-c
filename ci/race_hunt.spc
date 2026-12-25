@@ -612,5 +612,29 @@ fn main() i32 {
     // The blocking pool has its OWN threads; `rt::shutdown` does not join them.
     blocking::shutdown();
     rt::shutdown();
-    return (a - a + b - b + c - c + d - d + e - e + f - f + g - g + h - h + i - i + j - j + k - k + l - l) as i32;
+    if a != 180 {
+        return 1;
+    }
+    if b != 42 {
+        return 2;
+    }
+    if c != 10 {
+        return 3;
+    }
+    if d != 80 {
+        return 4;
+    }
+    if e != 500 {
+        return 5;
+    }
+    if h != 0 {
+        return 6;
+    }
+    if i != 2400 {
+        return 7;
+    }
+    if f < 0 || g < 0 || j < 0 || k < 0 || l < 0 {
+        return 8;
+    }
+    return 0;
 }

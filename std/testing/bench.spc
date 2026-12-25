@@ -506,7 +506,14 @@ extend Bencher {
         js.push_str(",\"units\":");
         js.push_i64(self.units);
         js.push_str(",\"cold_ms\":");
-        js.push_f64_prec(self.cold * 1000.0, 3);
+        js.push_f64_prec(
+            if self.cold >= 0.0 {
+                self.cold * 1000.0
+            } else {
+                UNAVAILABLE
+            },
+            3,
+        );
         json_dist(&mut js, "ms", &sm, 1000.0);
         js.push_str(",\"ns_per_unit\":");
         js.push_f64_prec(

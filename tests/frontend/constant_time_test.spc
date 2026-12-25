@@ -104,14 +104,8 @@ fn secrets_reach_no_c_function() {
 @test
 fn exit_cases_00() {
     let mut b = h::ExitBatch::new();
-    secret_operations(&mut b);
-    b.run();
-}
-
-// Each operation of `Secret` against the integer it models, at each width (the kernels are built
-// and run in both debug and release by `constant_time_holds_in_release`).
-fn secret_operations(b: &mut h::ExitBatch) {
     b.add("operations against their integers", OPERATIONS, 0);
+    b.run();
 }
 
 const OPERATIONS: str = M"(import std::crypto::secret as *;

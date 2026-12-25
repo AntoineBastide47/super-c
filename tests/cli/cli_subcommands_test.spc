@@ -20,7 +20,6 @@ fn new_scaffolds_and_runs() {
     assert(n.ok(), "new succeeds");
     let mut app = String::from_str(root);
     app.push_str("/myapp");
-    // The scaffolded project builds and runs, printing its greeting.
     let r = cli::superc_in(&app, "run");
     assert(r.ok(), "the scaffolded project runs");
     assert(r.out_has("Hello from myapp!"), "the scaffold's main runs");
@@ -31,7 +30,6 @@ fn new_rejects_an_existing_directory() {
     let p = cli::proj_new();
     let root = p.dir();
     assert(cli::superc_in(root, "new dup").ok(), "first new succeeds");
-    // A second `new` with the same name refuses rather than overwrite.
     let r = cli::superc_in(root, "new dup");
     assert_eq(r.exit, 1);
     assert(r.out_has("already exists"), "the collision is reported");
@@ -45,7 +43,6 @@ fn init_scaffolds_in_place() {
     let root = format("{}/initapp", p.dir());
     let r = cli::superc_in(&root, "init");
     assert(r.ok(), "init scaffolds the current directory");
-    // The scaffolded project runs from its own root.
     let run = cli::superc_in(&root, "run");
     assert(run.ok(), "the initialized project runs");
     assert(run.out_has("Hello from initapp!"), "greeting printed");
@@ -57,7 +54,6 @@ fn run_reports_the_program_exit_code() {
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
     p.mkfile("src/main.spc", "fn main() i32 {\n    return 7;\n}\n");
     let root = p.dir();
-    // `run` returns the program's own exit code.
     let r = cli::superc_in(root, "run");
     assert_eq(r.exit, 7);
 }

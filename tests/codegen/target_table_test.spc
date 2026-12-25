@@ -34,11 +34,6 @@ const fn axis_matches(is_isa: bool) bool {
 static_assert(axis_matches(false), "std::target::Platform is the target table's @platform axis");
 static_assert(axis_matches(true), "std::target::Arch is the target table's @arch axis");
 
-const fn target_at(i: usize) tgt::Target {
-    let t: []tgt::Target = tgt::TARGETS;
-    return t[i];
-}
-
 // The value of macro `name` in the `#define` lines `predefs`; empty when undefined.
 const fn macro_value<'a>(predefs: str<'a>, name: str) str<'a> {
     let mut it = predefs.lines();
@@ -73,7 +68,7 @@ fn rows_match_their_c_environments() {
     let ts: []tgt::Target = tgt::TARGETS;
     assert_eq(rows.len(), ts.len());
     for i in 0..rows.len() {
-        let t = target_at(i);
+        let t = ts[i];
         assert_eq(t.cenv as usize, i);
         assert_eq(t.triple, rows[i].triple);
         let p = cli::proj_new();

@@ -403,16 +403,8 @@ fn retain_keeps_the_matching_elements_in_place() {
     let empty = Vector::<i64>::new();
     expect_elems(&h, &empty);
     let _ = h.insert(3);
-    let three = vec_of([3]);
+    let three = Vector::<i64>::from([3]);
     expect_elems(&h, &three);
-}
-
-fn vec_of(xs: []i64) Vector<i64> {
-    let mut v = Vector::<i64>::new();
-    for x in xs {
-        v.push(x);
-    }
-    return v;
 }
 
 @test

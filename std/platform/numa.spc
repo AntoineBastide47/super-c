@@ -10,7 +10,6 @@
 import atomic;
 import sc_runtime;
 import stdlib;
-import string as cstring;
 import std::platform::env as penv;
 import std::platform::fs as pfs;
 

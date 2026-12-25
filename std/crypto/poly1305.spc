@@ -18,11 +18,6 @@ pub(package) spec fn val(h: [Secret<u64>; 5]) int {
     return h[0].value() as int + h[1].value() as int * 0x4000000 + h[2].value() as int * 0x10000000000000 + h[3].value() as int * 0x40000000000000000000 + h[4].value() as int * 0x100000000000000000000000000;
 }
 
-// The value of sums `d`, at the limb weights.
-spec fn dval(d: [Secret<u64>; 5]) int {
-    return d[0].value() as int + d[1].value() as int * 0x4000000 + d[2].value() as int * 0x10000000000000 + d[3].value() as int * 0x40000000000000000000 + d[4].value() as int * 0x100000000000000000000000000;
-}
-
 // The limbs `carry` leaves: each below 2^26 but the second, below 2^26 + 2^13.
 pub(package) spec fn carried(h: [Secret<u64>; 5]) bool {
     return h[0].value() < 0x4000000 && h[1].value() < 0x4002000 && h[2].value() < 0x4000000 && h[3].value() < 0x4000000 && h[4].value() < 0x4000000;
@@ -108,7 +103,7 @@ const fn carry_out(x: Secret<u64>) [Secret<u64>; 2]
 @constant_time
 fn carry(d: [Secret<u64>; 5]) [Secret<u64>; 5]
     requires below(d, 0x1000000000000000)
-    ensures |h| val(h) % p() == dval(d) % p()
+    ensures |h| val(h) % p() == val(d) % p()
     ensures |h| carried(h)
 {
     let a0 = carry_out(d[0]);
@@ -118,7 +113,7 @@ fn carry(d: [Secret<u64>; 5]) [Secret<u64>; 5]
     let a4 = carry_out(add(d[4], a3[1]));
     let b0 = carry_out(add(a0[0], times5(a4[1])));
     let h = [b0[0], add(a1[0], b0[1]), a2[0], a3[0], a4[0]];
-    assert val(h) + p() * a4[1].value() as int == dval(d) by {};
+    assert val(h) + p() * a4[1].value() as int == val(d) by {};
     arith::mod_add_multiple(val(h), a4[1].value() as int, p());
     return h;
 }
@@ -163,8 +158,8 @@ pub(package) fn mul_r(h: [Secret<u64>; 5], r: [Secret<u64>; 5]) [Secret<u64>; 5]
     arith::mul_eq(h4, s3.value() as int, 5 * r3);
     arith::mul_eq(h4, s4.value() as int, 5 * r4);
     ghost let q = h1 * r4 + h2 * r3 + h3 * r2 + h4 * r1 + (h2 * r4 + h3 * r3 + h4 * r2) * 0x4000000 + (h3 * r4 + h4 * r3) * 0x10000000000000 + h4 * r4 * 0x40000000000000000000;
-    assert val(h) * val(r) == dval(d) + p() * q by {};
-    arith::mod_add_multiple(dval(d), q, p());
+    assert val(h) * val(r) == val(d) + p() * q by {};
+    arith::mod_add_multiple(val(d), q, p());
     return carry(d);
 }
 

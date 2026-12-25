@@ -90,15 +90,12 @@ fn main() i32 {
 )",
     );
     let root = p.dir();
-    // Without ban, build succeeds.
     let ok_build = cli::superc_in(root, "build");
     assert(ok_build.ok(), "unbanned build succeeds");
 
-    // Banning clean package still succeeds.
     let ok_clean = cli::superc_in(root, "build --no-trusted-code=clean");
     assert(ok_clean.ok(), "clean vendor passes --no-trusted-code");
 
-    // Banning risky package via CLI fails both build and lint.
     let bad_cli = cli::superc_in(root, "build --no-trusted-code=risky");
     assert_eq(bad_cli.exit, 1);
     assert(bad_cli.out_has("forbids trusted code"), "CLI ban diagnostic");
@@ -108,7 +105,6 @@ fn main() i32 {
     assert_eq(bad_star.exit, 1);
     assert(bad_star.out_has("forbids trusted code"), "wildcard ban fails lint");
 
-    // Banning via build.toml fails build even without CLI flag.
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"main.spc\"\nno-trusted-code = [\"risky\"]\n");
     let bad_man = cli::superc_in(root, "build");
     assert_eq(bad_man.exit, 1);

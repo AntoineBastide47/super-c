@@ -106,7 +106,26 @@ pub(package) const fn sc_ret_differs(b: &Body, sig: u32, ptr: u32) bool {
 
 /// Whether signature `sig` of body `b` passes any 17 to 32 byte non-HFA aggregate argument in GP registers
 /// under Super-C's own convention where standard AAPCS64 passes it by reference.
-pub(package) const fn sc_arg_differs(b: &Body, sig: u32, ptr: u32, apple: bool, vregs: u32) bool {
+pub(package) const fn hom_elem(b: &Body, pt: u32, ptr: u32, size: u32, lanes_c: bool) u8 {
+    let t = pt as u8;
+    if (pt & AGG) != 0 {
+        return homogeneous(b, pt & ~AGG, ptr);
+    }
+    if lanes_c {
+        return if is_float(lane_type(t)) && lanes(t) <= 4 {
+            lane_type(t)
+        } else {
+            T_NONE
+        };
+    }
+    return if is_float(t) || is_vec(t) && (size == 8 || size == 16) {
+        t
+    } else {
+        T_NONE
+    };
+}
+
+const fn sc_arg_differs(b: &Body, sig: u32, ptr: u32, apple: bool, vregs: u32) bool {
     if (b.pool[sig as usize + 1] & SIG_VARIADIC) != 0 {
         return false;
     }
@@ -117,16 +136,7 @@ pub(package) const fn sc_arg_differs(b: &Body, sig: u32, ptr: u32, apple: bool, 
         let (size, al) = size_align(b, pt, ptr);
         let t = pt as u8;
         let lanes_c = (pt & AGG) == 0 && is_vec(t) && vregs == 0;
-        let mut hom = T_NONE;
-        if (pt & AGG) != 0 {
-            hom = homogeneous(b, pt & ~AGG, ptr);
-        } else if lanes_c {
-            if is_float(lane_type(t)) && lanes(t) <= 4 {
-                hom = lane_type(t);
-            }
-        } else if is_float(t) || is_vec(t) && (size == 8 || size == 16) {
-            hom = t;
-        }
+        let hom = hom_elem(b, pt, ptr, size, lanes_c);
         if hom != T_NONE {
             continue;
         }
@@ -200,16 +210,7 @@ fn place(
     let lanes_c = (pt & AGG) == 0 && is_vec(t) && vregs == 0;
     let agg = (pt & AGG) != 0 || lanes_c;
     // A homogeneous aggregate: one float or vector register per element.
-    let mut hom = T_NONE;
-    if (pt & AGG) != 0 {
-        hom = homogeneous(b, pt & ~AGG, ptr);
-    } else if lanes_c {
-        if is_float(lane_type(t)) && lanes(t) <= 4 {
-            hom = lane_type(t);
-        }
-    } else if is_float(t) || is_vec(t) && (size == 8 || size == 16) {
-        hom = t;
-    }
+    let hom = hom_elem(b, pt, ptr, size, lanes_c);
     if hom != T_NONE {
         let es = type_bytes(hom, ptr);
         let n = size / es;

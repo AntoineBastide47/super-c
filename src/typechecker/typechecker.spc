@@ -965,9 +965,6 @@ pub(package) struct LtFrame {
     pub(package) parent: i32,
 }
 
-/// An unannotated local whose initializer is a literal of aggregate `owner` (module `m`), let `decl`:
-/// its lifetime parameters are inference variables (`LT_VAR` tokens) the function's later uses of it
-/// bind (`lt_pool`). A frame whose `parent` is `-2 - index` stands for it.
 /// One open type of a local the body's later uses bind (deferred inference, `tc_dfr_hole`).
 pub(package) struct DfrHole {
     pub(package) ty: TypeId, // the hole: the type parameter `gen` stands for
@@ -1745,9 +1742,6 @@ extend<'a> TypeChecker<'a> {
     }
 
     /// The Ast under check (live in its package slot).
-    pub(package) const fn cur_ast(self: &Self) *mut Ast {
-        return self.ast;
-    }
     /// Borrow the Ast under check immutably.
     @always_inline
     pub(package) const fn ast_ref(self: &Self) &Ast {
@@ -7229,24 +7223,6 @@ extend<'a> TypeChecker<'a> {
         return k;
     }
 
-    // The `g`-th lifetime (`want_lt`) or type argument of alias path frame `f`.
-    fn tc_lt_nth_arg(self: &Self, f: LtAlias, g: u32, want_lt: bool) NodeId {
-        let a = self.mod_ast_ref(f.m);
-        let pa = a.at_const(f.path).as_data.type_path.args;
-        let mut k: u32 = 0;
-        for i in 0..pa.len {
-            let aid = a.list(pa)[i as usize];
-            if a.at_const(aid).kind == NodeKind::NODE_LIFETIME != want_lt {
-                continue;
-            }
-            if k == g {
-                return aid;
-            }
-            k += 1;
-        }
-        return NODE_NONE;
-    }
-
     // Append the class of a position whose lifetime node is `lt` (NODE_NONE: elided); a lifetime
     // parameter of the alias being expanded stands for the path's lifetime argument.
     fn tc_lt_push(self: &mut Self, w: &mut LtWalk, lt: NodeId) {
@@ -7259,7 +7235,7 @@ extend<'a> TypeChecker<'a> {
                 if w.m != f.am || !spans_eq2(self.mod_src(f.am), pn, self.mod_src(f.am), sp) {
                     continue;
                 }
-                let arg = self.tc_lt_nth_arg(f, g, true);
+                let arg = self.tc_path_arg(f.m, f.path, true, g);
                 let fr = w.frames.pop().unwrap();
                 let m0 = w.m;
                 w.m = f.m;
@@ -7537,7 +7513,7 @@ extend<'a> TypeChecker<'a> {
                 continue;
             }
             // The path's g-th type argument, walked where the path is.
-            let arg = self.tc_lt_nth_arg(f, g, false);
+            let arg = self.tc_path_arg(f.m, f.path, false, g);
             let fr = w.frames.pop().unwrap();
             let m0 = w.m;
             w.m = f.m;
@@ -12155,17 +12131,6 @@ extend<'a> TypeChecker<'a> {
         return result;
     }
 
-    const fn dyn_method(self: &Self, imod: ModuleId, mnode: NodeId) bool {
-        let ia = self.mod_ast_ref(imod);
-        let mn = ia.at_const(mnode);
-        if mn.kind != NodeKind::NODE_FUNCTION || ia.ext(mnode).function.params.len == 0 {
-            return false;
-        }
-        let p0 = ia.list(ia.ext(mnode).function.params)[0];
-        let pnm = ia.at_const(ia.at_const(p0).as_data.parameter.name).as_data.name.text;
-        return span_is(self.mod_src(imod), pnm, "self");
-    }
-
     fn tc_mentions_self(self: &Self, imod: ModuleId, tn: NodeId, iface: DefId) bool {
         if tn == NODE_NONE {
             return false;
@@ -12437,7 +12402,7 @@ extend<'a> TypeChecker<'a> {
             let cdn = self.mod_ast_ref(cd.module).ext(cd.node).interface_def;
             for mi in 0..cdn.items.len {
                 let mid0 = self.mod_ast_ref(cd.module).list(cdn.items)[mi as usize];
-                if !self.dyn_method(cd.module, mid0) {
+                if !self.tc_takes_self(DefId { module: cd.module, node: mid0 }) {
                     continue;
                 }
                 let nm0 = self.mod_ast_ref(cd.module).at_const(self.mod_ast_ref(cd.module).ext_name(mid0)).as_data.name.text;
@@ -12447,7 +12412,7 @@ extend<'a> TypeChecker<'a> {
                     let odn = self.mod_ast_ref(od.module).ext(od.node).interface_def;
                     for oi in 0..odn.items.len {
                         let omid = self.mod_ast_ref(od.module).list(odn.items)[oi as usize];
-                        if self.dyn_method(od.module, omid) && spans_eq2(
+                        if self.tc_takes_self(DefId { module: od.module, node: omid }) && spans_eq2(
                             self.mod_src(cd.module),
                             nm0,
                             self.mod_src(od.module),
@@ -12492,7 +12457,7 @@ extend<'a> TypeChecker<'a> {
         let mut i: u32 = 0;
         while why.len() == 0 && i < idn.items.len {
             let mid = self.mod_ast_ref(iface.module).list(idn.items)[i as usize];
-            if self.dyn_method(iface.module, mid) {
+            if self.tc_takes_self(DefId { module: iface.module, node: mid }) {
                 let m = self.mod_ast_ref(iface.module).ext(mid).function;
                 *mnp = self.mod_ast_ref(iface.module).at_const(m.name).as_data.name.text;
                 let p0 = self.mod_ast_ref(iface.module).list(m.params)[0];
@@ -13798,17 +13763,7 @@ extend<'a> TypeChecker<'a> {
         let none = DefId { module: 0, node: NODE_NONE };
         let nm = self.source.slice(mname.start as usize, mname.end as usize);
         let im = self.find_interface_method(iface.module, iface.node, nm, 0);
-        if im.node == NODE_NONE {
-            return none;
-        }
-        let ps = self.mod_ast_ref(im.module).ext(im.node).function.params;
-        if ps.len == 0 || !span_is(
-            self.mod_src(im.module),
-            self.mod_ast_ref(im.module).at_const(
-                self.mod_ast_ref(im.module).at_const(self.mod_ast_ref(im.module).list(ps)[0]).as_data.parameter.name,
-            ).as_data.name.text,
-            "self",
-        ) {
+        if im.node == NODE_NONE || !self.tc_takes_self(im) {
             return none;
         }
         let ca = self.icx.call_args;
@@ -14370,7 +14325,7 @@ extend<'a> TypeChecker<'a> {
                 sc.radj += 1;
                 return;
             }
-            if it_conv_join(self.cur_ast(), at, pt) || self.tc_view_method(at, pt).node != NODE_NONE {
+            if it_conv_join(self.ast, at, pt) || self.tc_view_method(at, pt).node != NODE_NONE {
                 sc.conv += 1;
                 return;
             }
@@ -16301,16 +16256,7 @@ extend<'a> TypeChecker<'a> {
     }
 
     // Evaluate a compile-time guard expression in module `om` against active `gen_binders` and `(gp, ga)`.
-    pub(package) fn tc_gen_eval(
-        self: &mut Self,
-        om: ModuleId,
-        id: NodeId,
-        gp: *const DefId,
-        ga: *const TypeId,
-        gn: i32,
-        at: tok::Span,
-        emit: bool,
-    ) GenVal {
+    pub(package) fn tc_gen_eval(self: &mut Self, om: ModuleId, id: NodeId, gp: *const DefId, ga: *const TypeId, gn: i32) GenVal {
         let err = GenVal { kind: 0, b: false, i: 0, s: String::new() };
         if id == NODE_NONE {
             return err;
@@ -16358,7 +16304,7 @@ extend<'a> TypeChecker<'a> {
             },
             NODE_UNARY => {
                 let u = nd.as_unary();
-                let v = self.tc_gen_eval(om, u.operand, gp, ga, gn, at, emit);
+                let v = self.tc_gen_eval(om, u.operand, gp, ga, gn);
                 if u.op == TokenType::Bang && v.kind == 1 {
                     return GenVal::bv(!v.b);
                 }
@@ -16369,7 +16315,7 @@ extend<'a> TypeChecker<'a> {
             },
             NODE_BINARY => {
                 let b = nd.as_binary();
-                let l = self.tc_gen_eval(om, b.left, gp, ga, gn, at, emit);
+                let l = self.tc_gen_eval(om, b.left, gp, ga, gn);
                 if l.kind == 0 {
                     return err;
                 }
@@ -16377,17 +16323,17 @@ extend<'a> TypeChecker<'a> {
                     return if !l.b {
                         GenVal::bv(false)
                     } else {
-                        self.tc_gen_eval(om, b.right, gp, ga, gn, at, emit)
+                        self.tc_gen_eval(om, b.right, gp, ga, gn)
                     };
                 }
                 if b.op == TokenType::PipePipe && l.kind == 1 {
                     return if l.b {
                         GenVal::bv(true)
                     } else {
-                        self.tc_gen_eval(om, b.right, gp, ga, gn, at, emit)
+                        self.tc_gen_eval(om, b.right, gp, ga, gn)
                     };
                 }
-                let r = self.tc_gen_eval(om, b.right, gp, ga, gn, at, emit);
+                let r = self.tc_gen_eval(om, b.right, gp, ga, gn);
                 if r.kind == 0 || l.kind != r.kind {
                     return err;
                 }
@@ -16555,7 +16501,7 @@ extend<'a> TypeChecker<'a> {
         emit: bool,
         ok: &mut bool,
     ) bool {
-        let v = self.tc_gen_eval(om, cond, gp, ga, gn, at, emit);
+        let v = self.tc_gen_eval(om, cond, gp, ga, gn);
         if v.kind != 1 {
             if emit {
                 self.errors.emit_span(
@@ -18492,7 +18438,7 @@ extend<'a> TypeChecker<'a> {
                 let mut up = ProjOb {};
                 let none = DefId { module: 0, node: NODE_NONE };
                 let nt = TYPE_NONE;
-                if self.tc_ob_bind(d, self.cur_ast(), &none, &nt, 0, fu.node, &mut up) {
+                if self.tc_ob_bind(d, self.ast, &none, &nt, 0, fu.node, &mut up) {
                     let r = self.tc_hand_up(up, fu.node);
                     if r < 0 {
                         return false;
@@ -18857,7 +18803,7 @@ extend<'a> TypeChecker<'a> {
                     for z in 0..rows.len() {
                         if up.demand {
                             let mut up3 = ProjOb {};
-                            let _ = self.tc_ob_bind(up, self.cur_ast(), &rp[0], &rows[z][0], nrp, itype, &mut up3);
+                            let _ = self.tc_ob_bind(up, self.ast, &rp[0], &rows[z][0], nrp, itype, &mut up3);
                             continue;
                         }
                         let owner3 = self.tc_ob_subst(up.owner, &rp[0], &rows[z][0], nrp);
@@ -19333,40 +19279,24 @@ extend<'a> TypeChecker<'a> {
                     return false;
                 }
             } else if mn.kind == NodeKind::NODE_FIELD_IF {
-                let ifs = mn.as_data.if_stmt;
-                if ifs.then_branch != NODE_NONE && !self.tc_gen_list_always_copy(
-                    om,
-                    a.at_const(ifs.then_branch).as_data.block.statements,
-                    depth + 1,
-                ) {
-                    return false;
-                }
-                if ifs.else_branch != NODE_NONE {
-                    if a.at_const(ifs.else_branch).kind == NodeKind::NODE_FIELD_IF {
-                        let sub = NodeList { start: 0, len: 0 };
-                        let _ = sub;
-                        let eif = a.at_const(ifs.else_branch).as_data.if_stmt;
-                        if eif.then_branch != NODE_NONE && !self.tc_gen_list_always_copy(
-                            om,
-                            a.at_const(eif.then_branch).as_data.block.statements,
-                            depth + 1,
-                        ) {
-                            return false;
-                        }
-                        if eif.else_branch != NODE_NONE && a.at_const(eif.else_branch).kind == NodeKind::NODE_BLOCK && !self.tc_gen_list_always_copy(
-                            om,
-                            a.at_const(eif.else_branch).as_data.block.statements,
-                            depth + 1,
-                        ) {
-                            return false;
-                        }
-                    } else if !self.tc_gen_list_always_copy(
+                let mut cur = mid;
+                while cur != NODE_NONE && a.at_const(cur).kind == NodeKind::NODE_FIELD_IF {
+                    let ifs = a.at_const(cur).as_data.if_stmt;
+                    if ifs.then_branch != NODE_NONE && !self.tc_gen_list_always_copy(
                         om,
-                        a.at_const(ifs.else_branch).as_data.block.statements,
+                        a.at_const(ifs.then_branch).as_data.block.statements,
                         depth + 1,
                     ) {
                         return false;
                     }
+                    cur = ifs.else_branch;
+                }
+                if cur != NODE_NONE && a.at_const(cur).kind == NodeKind::NODE_BLOCK && !self.tc_gen_list_always_copy(
+                    om,
+                    a.at_const(cur).as_data.block.statements,
+                    depth + 1,
+                ) {
+                    return false;
                 }
             }
         }
@@ -20829,7 +20759,7 @@ extend<'a> TypeChecker<'a> {
         let items = self.mod_ast_ref(iface.module).ext(iface.node).interface_def.items;
         for i in 0..items.len {
             let mid = self.mod_ast_ref(iface.module).list(items)[i as usize];
-            if self.dyn_method(iface.module, mid) {
+            if self.tc_takes_self(DefId { module: iface.module, node: mid }) {
                 let mn = self.mod_ast_ref(iface.module).at_const(self.mod_ast_ref(iface.module).ext_name(mid)).as_data.name.text;
                 let nm = isrc.slice(mn.start as usize, mn.end as usize);
                 // The vtable calls the matching conformance's own method: mark that one used.
@@ -24813,7 +24743,6 @@ extend<'a> TypeChecker<'a> {
     }
 }
 
-// Compound-assignment token -> the same overload method its binary form uses ("<<=" -> shl).
 // `x / d` into `q` when it divides exactly (`d` is not zero).
 fn lin_div_exact(x: i128, d: i128, q: &mut i128) bool {
     let mut r = i128::zero();
@@ -28763,19 +28692,8 @@ extend TypeChecker {
                     let is_i = span_is(self.source, mnm, "meta_int");
                     let is_s = span_is(self.source, mnm, "meta_str");
                     if is_has || is_b || is_i || is_s {
-                        switch self.proj_cbase.get(&blid) {
-                            Some(cb) => {
-                                if self.icx.closure_depth > *cb {
-                                    let csp3 = self.ast_ref().at_const(id).span;
-                                    self.errors.emit_span(
-                                        dc::CLOSURE_CANNOT_CAPTURE_FIELD_BINDER_TYPE,
-                                        csp3,
-                                        format("a closure cannot capture the field binder (its type differs per field)"),
-                                    );
-                                    return TYPE_NONE;
-                                }
-                            },
-                            None => {},
+                        if !self.tc_check_binder_capture(id, blid) {
+                            return TYPE_NONE;
                         }
                         let margs = self.ast_ref().at_const(id).as_data.call.args;
                         let mut lit_ok = margs.len == 1;
@@ -28827,19 +28745,8 @@ extend TypeChecker {
                     let is_at = span_is(self.source, mnm, "attr");
                     let is_ats = span_is(self.source, mnm, "attrs");
                     if is_ha || is_at || is_ats {
-                        switch self.proj_cbase.get(&blid) {
-                            Some(cb) => {
-                                if self.icx.closure_depth > *cb {
-                                    let csp3 = self.ast_ref().at_const(id).span;
-                                    self.errors.emit_span(
-                                        dc::CLOSURE_CANNOT_CAPTURE_FIELD_BINDER_TYPE,
-                                        csp3,
-                                        format("a closure cannot capture the field binder (its type differs per field)"),
-                                    );
-                                    return TYPE_NONE;
-                                }
-                            },
-                            None => {},
+                        if !self.tc_check_binder_capture(id, blid) {
+                            return TYPE_NONE;
                         }
                         let sp4 = self.ast_ref().at_const(id).span;
                         if self.ast_ref().at_const(id).as_data.call.args.len != 0 {
@@ -28912,11 +28819,11 @@ extend TypeChecker {
             let mut r_targs = NodeList { start: 0, len: 0 };
             if pck == NodeKind::NODE_GENERIC_SPECIALIZATION {
                 let spx = self.ast_ref().at_const(callee_id).as_data.specialization;
-                rkind = self.tc_reflect_callee(self.cur_ast(), spx.expression, &mut rbare);
+                rkind = self.tc_reflect_callee(self.ast, spx.expression, &mut rbare);
                 r_has_targs = true;
                 r_targs = spx.types;
             } else if pck == NodeKind::NODE_MEMBER && self.ast_ref().at_const(callee_id).as_member().path {
-                rkind = self.tc_reflect_callee(self.cur_ast(), callee_id, &mut rbare);
+                rkind = self.tc_reflect_callee(self.ast, callee_id, &mut rbare);
             }
             if rkind != 0 && !rbare {
                 let sp2 = self.ast_ref().at_const(id).span;
@@ -29143,69 +29050,10 @@ extend TypeChecker {
                     return TYPE_NONE;
                 }
                 if rkind == 2 {
-                    if self.tc_needs_unsafe() {
-                        self.errors.emit_span(
-                            dc::ZEROED_REQUIRES_UNSAFE_CONTEXT_ALL_ZERO,
-                            sp2,
-                            format(
-                                "'Reflect::zeroed' requires an unsafe context (all-zero bytes are not a valid value of every type)",
-                            ),
-                        );
-                    }
-                    let tt = self.resolve_type(self.ast_ref().list(r_targs)[0]);
-                    if untyped(tt) {
-                        return TYPE_NONE;
-                    }
-                    if self.tc_holds_box(tt, false, 0) {
-                        self.errors.emit_span(
-                            dc::ZEROED_BOX_HAS_NO_ZERO_VALUE,
-                            sp2,
-                            format("'Reflect::zeroed' cannot build a value that holds a Box: a Box is never null"),
-                        );
-                    }
-                    {
-                        let a1 = [tt];
-                        self.ast_mut().set_type_args(id, a1[0..1]);
-                    }
-                    self.ast_mut().set_type(id, tt);
-                    return tt;
+                    return self.tc_check_zeroed_call(id, self.ast_ref().list(r_targs)[0], sp2, "Reflect::zeroed");
                 }
                 if rkind == 1 {
-                    let tt = self.resolve_type(self.ast_ref().list(r_targs)[0]);
-                    if untyped(tt) {
-                        return TYPE_NONE;
-                    }
-                    if self.type_at(tt).kind == TypeKind::TYPE_OPAQUE {
-                        let y = *self.type_at(tt);
-                        if self.tc_attr(y.module, y.as_data.decl, AttrKind::ATTR_C_VALUE) != null || self.tc_attr(
-                            y.module,
-                            y.as_data.decl,
-                            AttrKind::ATTR_LAYOUT,
-                        ) != null {
-                            self.errors.emit_span(
-                                dc::TYPE_INFO_CANNOT_DESCRIBE_OPAQUE_TYPE_MEMBERS,
-                                sp2,
-                                format("Reflect::type_info cannot describe an opaque type: its members are C's"),
-                            );
-                        }
-                        return TYPE_NONE;
-                    }
-                    let th = self.pkg().prelude_lookup("TypeInfo", true);
-                    if th.node == NODE_NONE {
-                        self.errors.emit_span(
-                            dc::TYPE_INFO_REQUIRES_STD_PRELUDE,
-                            sp2,
-                            format("Reflect::type_info requires the std prelude"),
-                        );
-                        return TYPE_NONE;
-                    }
-                    {
-                        let a1 = [tt];
-                        self.ast_mut().set_type_args(id, a1[0..1]);
-                    }
-                    let rt3 = self.named_type_of(th.mid, th.node);
-                    self.ast_mut().set_type(id, rt3);
-                    return rt3;
+                    return self.tc_check_type_info_call(id, self.ast_ref().list(r_targs)[0], sp2, "Reflect::type_info");
                 }
             }
         }
@@ -29420,33 +29268,7 @@ extend TypeChecker {
                 if !self.tc_check_reflect_bare("zeroed", sp2) {
                     return TYPE_NONE;
                 }
-                if self.tc_needs_unsafe() {
-                    self.errors.emit_span(
-                        dc::ZEROED_REQUIRES_UNSAFE_CONTEXT_ALL_ZERO,
-                        sp2,
-                        format(
-                            "'zeroed' requires an unsafe context (all-zero bytes are not a valid value of every type)",
-                        ),
-                    );
-                }
-                let tt = self.resolve_type(self.ast_ref().list(tp_args)[0]);
-                if untyped(tt) {
-                    return TYPE_NONE;
-                }
-                if self.tc_holds_box(tt, false, 0) {
-                    // A Box is never null. In generic code the instance panics instead.
-                    self.errors.emit_span(
-                        dc::ZEROED_BOX_HAS_NO_ZERO_VALUE,
-                        sp2,
-                        format("'zeroed' cannot build a value that holds a Box: a Box is never null"),
-                    );
-                }
-                {
-                    let a1 = [tt];
-                    self.ast_mut().set_type_args(id, a1[0..1]);
-                }
-                self.ast_mut().set_type(id, tt);
-                return tt;
+                return self.tc_check_zeroed_call(id, self.ast_ref().list(tp_args)[0], sp2, "zeroed");
             }
             // type_info::<T>(): compiler intrinsic; a TypeInfo descriptor of T, folded at compile
             // time (const-eval builds the object graph; codegen emits static data at runtime uses).
@@ -29454,42 +29276,7 @@ extend TypeChecker {
                 if !self.tc_check_reflect_bare("type_info", sp2) {
                     return TYPE_NONE;
                 }
-                let tt = self.resolve_type(self.ast_ref().list(tp_args)[0]);
-                if untyped(tt) {
-                    return TYPE_NONE;
-                }
-                if self.type_at(tt).kind == TypeKind::TYPE_OPAQUE {
-                    // One without a layout is reported at its type argument (`tc_opaque_value`).
-                    let y = *self.type_at(tt);
-                    if self.tc_attr(y.module, y.as_data.decl, AttrKind::ATTR_C_VALUE) != null || self.tc_attr(
-                        y.module,
-                        y.as_data.decl,
-                        AttrKind::ATTR_LAYOUT,
-                    ) != null {
-                        self.errors.emit_span(
-                            dc::TYPE_INFO_CANNOT_DESCRIBE_OPAQUE_TYPE_MEMBERS,
-                            sp2,
-                            format("type_info cannot describe an opaque type: its members are C's"),
-                        );
-                    }
-                    return TYPE_NONE;
-                }
-                let th = self.pkg().prelude_lookup("TypeInfo", true);
-                if th.node == NODE_NONE {
-                    self.errors.emit_span(
-                        dc::TYPE_INFO_REQUIRES_STD_PRELUDE,
-                        sp2,
-                        format("type_info requires the std prelude"),
-                    );
-                    return TYPE_NONE;
-                }
-                {
-                    let a1 = [tt];
-                    self.ast_mut().set_type_args(id, a1[0..1]);
-                }
-                let rt3 = self.named_type_of(th.mid, th.node);
-                self.ast_mut().set_type(id, rt3);
-                return rt3;
+                return self.tc_check_type_info_call(id, self.ast_ref().list(tp_args)[0], sp2, "type_info");
             }
             // dangling::<T>(): compiler intrinsic; a non-null, T-aligned `*mut T` backed by no
             // storage (the backend's per-alignment sentinel). The portable pointer for zero-sized
@@ -29757,12 +29544,6 @@ extend TypeChecker {
         if named && !via_value && self.mod_ast_ref(fmod).ext(fdecl).function.needs_features() {
             self.tc_feature_use(self.ast_ref().at_const(id).span, DefId { module: fmod, node: fdecl });
         }
-        // A method whose RESULT carries a borrow (`Option<&V>`, a view, ...) borrows its receiver
-        // as much as one returning a bare `&T`. check_call_receiver can only inspect the
-        // DECLARED return node, which is not enough: the borrow may sit inside a generic argument
-        // that exists only after substitution (`Map::get` is declared `Option<T>`, and is
-        // `Option<&i64>` only here). Re-check with the resolved type and persist the receiver borrow
-        // so the container cannot be mutated while the returned view is live.
         return ret;
     }
 
@@ -31155,7 +30936,7 @@ extend TypeChecker {
                     continue;
                 }
                 let mut up = ProjOb {};
-                if self.tc_ob_bind(ob, self.cur_ast(), gparams, gargs, gn, id, &mut up) {
+                if self.tc_ob_bind(ob, self.ast, gparams, gargs, gn, id, &mut up) {
                     up.fnd = self.icx.current_fn;
                     self.tc_add_proj_ob(up);
                 }
@@ -32867,7 +32648,7 @@ extend TypeChecker {
                     self.source.slice(name.start as usize, name.end as usize),
                     0,
                 );
-                if m.node != NODE_NONE && (bt2.kind != TypeKind::TYPE_DYN || self.dyn_method(m.module, m.node)) {
+                if m.node != NODE_NONE && (bt2.kind != TypeKind::TYPE_DYN || self.tc_takes_self(m)) {
                     self.ast_mut().set_resolution_def(mname, m);
                     return self.decl_type_in(m.module, m.node);
                 }
@@ -34887,18 +34668,17 @@ extend TypeChecker {
                 }
                 return user_result;
             }
-            if bstart != NODE_NONE {
-                let bt = self.check_expr(bstart);
-                if !untyped(bt) && !self.is_int(bt) && !self.tc_int_lit(bstart) {
-                    let sp = self.ast_ref().at_const(bstart).span;
-                    self.errors.emit_span(dc::RANGE_BOUND_MUST_INTEGER, sp, format("range bound must be an integer"));
-                }
-            }
-            if bend != NODE_NONE {
-                let bt = self.check_expr(bend);
-                if !untyped(bt) && !self.is_int(bt) && !self.tc_int_lit(bend) {
-                    let sp = self.ast_ref().at_const(bend).span;
-                    self.errors.emit_span(dc::RANGE_BOUND_MUST_INTEGER, sp, format("range bound must be an integer"));
+            for b in [bstart, bend] {
+                if b != NODE_NONE {
+                    let bt = self.check_expr(b);
+                    if !untyped(bt) && !self.is_int(bt) && !self.tc_int_lit(b) {
+                        let sp = self.ast_ref().at_const(b).span;
+                        self.errors.emit_span(
+                            dc::RANGE_BOUND_MUST_INTEGER,
+                            sp,
+                            format("range bound must be an integer"),
+                        );
+                    }
                 }
             }
             // Slicing a raw `[T; N]` checks its bounds at run time (`IN_RANGE_BOUNDS`). Bounds that
@@ -38930,12 +38710,6 @@ extend TypeChecker {
         return cn.kind == NodeKind::NODE_INTERFACE || cn.kind == NodeKind::NODE_EXTEND && a.ext(c).extend_def.generics.len != 0;
     }
 
-    // The loop statement kinds live in their own frames so check_stmt, which recurses once per
-    // nested statement, keeps a small frame. @noinline keeps LTO from folding them back.
-    @noinline
-    // The contract clauses of `owner` (a function or a loop): each condition is a `bool`, a
-    // `decreases` measure an integer, and an `ensures` binder has the type `result` (TYPE_NONE: the
-    // function has no result).
     // The type of function `id`'s result, TYPE_NONE for none: an `ensures` binder names it, and the
     // tuple of several results (`r.0`).
     fn tc_result_type(self: &mut Self, id: NodeId) TypeId {
@@ -38955,6 +38729,9 @@ extend TypeChecker {
         };
     }
 
+    // The contract clauses of `owner` (a function or a loop): each condition is a `bool`, a
+    // `decreases` measure an integer, and an `ensures` binder has the type `result` (TYPE_NONE: the
+    // function has no result).
     fn tc_contracts(self: &mut Self, owner: NodeId, result: TypeId) {
         let (cs, ce) = self.ast_ref().contracts_of(owner);
         // A measure bounds the recursion of a body: a method without one has none to bound.
@@ -39020,6 +38797,9 @@ extend TypeChecker {
         self.ghost -= 1;
     }
 
+    // The loop statement kinds live in their own frames so check_stmt, which recurses once per
+    // nested statement, keeps a small frame. @noinline keeps LTO from folding them back.
+    @noinline
     fn tc_check_while(self: &mut Self, id: NodeId) {
         self.loop_depth = self.loop_depth + 1;
         let le = self.tc_loop_push(self.ast_ref().at_const(id).as_data.while_stmt.label, id, false);
@@ -39106,7 +38886,7 @@ extend TypeChecker {
         if self.ast_ref().at_const(id).kind == NodeKind::NODE_INLINE_FOR && self.ast_ref().at_const(iter).kind == NodeKind::NODE_CALL {
             let fcallee = self.ast_ref().at_const(iter).as_data.call.callee;
             let mut rbare = false;
-            let rkind = self.tc_reflect_callee(self.cur_ast(), fcallee, &mut rbare);
+            let rkind = self.tc_reflect_callee(self.ast, fcallee, &mut rbare);
             if rkind == 6 {
                 let fsp = self.ast_ref().at_const(iter).span;
                 self.errors.emit_span(
@@ -41011,64 +40791,94 @@ extend TypeChecker {
                     );
                 }
                 let lt = self.lower_type_in(m, tn);
-                let mut ft = self.subst_type(lt, &gp[0], &ga[0], gn);
-                if ft == TYPE_NONE || ft == TYPE_ERROR {
-                    continue;
-                }
-                let mut y = *self.type_at(ft);
-                while y.kind == TypeKind::TYPE_ARRAY {
-                    ft = y.as_data.elem;
-                    y = *self.type_at(ft);
-                }
-                let mut cm: ModuleId = 0;
-                let mut cd = NODE_NONE;
-                let mut cgp = Defs8 {};
-                let mut cga = Tys8 {};
-                let mut cgn: i32 = 0;
-                if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
-                    cm = y.module;
-                    cd = y.as_data.decl;
-                } else if y.kind == TypeKind::TYPE_INSTANCE {
-                    let it = *self.ast_ref().instance(y.as_data.inst);
-                    cm = it.module;
-                    cd = it.decl;
-                    let gens = self.mod_ast_ref(cm).ext(cd).aggregate.generics;
-                    while cgn as u32 < gens.len && cgn < it.n as i32 && cgn as usize < cgp.len() {
-                        cgp[cgn as usize] = DefId { module: cm, node: self.mod_ast_ref(cm).list(gens)[cgn as usize] };
-                        cga[cgn as usize] = it.args[cgn as usize];
-                        cgn += 1;
-                    }
-                } else {
-                    continue;
-                }
-                if cm == tm && cd == td {
-                    return 1;
-                }
-                for k in 0..stack.len() {
-                    if stack[k] == ft {
-                        return 1;
-                    }
-                }
-                let mut walked = false;
-                for k in 0..seen.len() {
-                    walked = walked || seen[k] == ft;
-                }
-                if walked {
-                    continue;
-                }
-                if depth == BYVAL_MAX_DEPTH {
-                    return -1;
-                }
-                seen.push(ft);
-                stack.push(ft);
-                let r = self.tc_holds_by_value(cm, cd, &cgp, &cga, cgn, tm, td, depth + 1, seen, stack);
-                let _ = stack.pop();
+                let ft = self.subst_type(lt, &gp[0], &ga[0], gn);
+                let r = self.tc_holds_by_value_field(ft, tm, td, depth, seen, stack);
                 if r != 0 {
                     return r;
                 }
             }
         }
         return 0;
+    }
+
+    fn tc_check_binder_capture(self: &mut Self, id: NodeId, blid: NodeId) bool {
+        switch self.proj_cbase.get(&blid) {
+            Some(cb) => {
+                if self.icx.closure_depth > *cb {
+                    let csp3 = self.ast_ref().at_const(id).span;
+                    self.errors.emit_span(
+                        dc::CLOSURE_CANNOT_CAPTURE_FIELD_BINDER_TYPE,
+                        csp3,
+                        format("a closure cannot capture the field binder (its type differs per field)"),
+                    );
+                    return false;
+                }
+            },
+            None => {},
+        }
+        return true;
+    }
+
+    fn tc_check_zeroed_call(self: &mut Self, id: NodeId, targ: NodeId, sp2: tok::Span, label: str) TypeId {
+        if self.tc_needs_unsafe() {
+            self.errors.emit_span(
+                dc::ZEROED_REQUIRES_UNSAFE_CONTEXT_ALL_ZERO,
+                sp2,
+                format("'{}' requires an unsafe context (all-zero bytes are not a valid value of every type)", label),
+            );
+        }
+        let tt = self.resolve_type(targ);
+        if untyped(tt) {
+            return TYPE_NONE;
+        }
+        if self.tc_holds_box(tt, false, 0) {
+            self.errors.emit_span(
+                dc::ZEROED_BOX_HAS_NO_ZERO_VALUE,
+                sp2,
+                format("'{}' cannot build a value that holds a Box: a Box is never null", label),
+            );
+        }
+        {
+            let a1 = [tt];
+            self.ast_mut().set_type_args(id, a1[0..1]);
+        }
+        self.ast_mut().set_type(id, tt);
+        return tt;
+    }
+
+    fn tc_check_type_info_call(self: &mut Self, id: NodeId, targ: NodeId, sp2: tok::Span, label: str) TypeId {
+        let tt = self.resolve_type(targ);
+        if untyped(tt) {
+            return TYPE_NONE;
+        }
+        if self.type_at(tt).kind == TypeKind::TYPE_OPAQUE {
+            // One without a layout is reported at its type argument (`tc_opaque_value`).
+            let y = *self.type_at(tt);
+            if self.tc_attr(y.module, y.as_data.decl, AttrKind::ATTR_C_VALUE) != null || self.tc_attr(
+                y.module,
+                y.as_data.decl,
+                AttrKind::ATTR_LAYOUT,
+            ) != null {
+                self.errors.emit_span(
+                    dc::TYPE_INFO_CANNOT_DESCRIBE_OPAQUE_TYPE_MEMBERS,
+                    sp2,
+                    format("{} cannot describe an opaque type: its members are C's", label),
+                );
+            }
+            return TYPE_NONE;
+        }
+        let th = self.pkg().prelude_lookup("TypeInfo", true);
+        if th.node == NODE_NONE {
+            self.errors.emit_span(dc::TYPE_INFO_REQUIRES_STD_PRELUDE, sp2, format("{} requires the std prelude", label));
+            return TYPE_NONE;
+        }
+        {
+            let a1 = [tt];
+            self.ast_mut().set_type_args(id, a1[0..1]);
+        }
+        let rt3 = self.named_type_of(th.mid, th.node);
+        self.ast_mut().set_type(id, rt3);
+        return rt3;
     }
 
     pub(package) fn check_item(self: &mut Self, id: NodeId) {

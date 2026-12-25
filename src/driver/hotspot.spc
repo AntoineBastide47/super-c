@@ -1452,9 +1452,10 @@ const fn find_const_init_before_loop(
                                 val = v;
                                 found = true;
                                 hit = true;
+                                break;
                             }
                         }
-                        break;
+                        return false;
                     }
                 }
             }
@@ -1924,7 +1925,17 @@ fn classify_loop(b: &ir::CoreBody, src: str, lp: &mut LoopInfo, preds_off: &Vect
                 has_const_bound = true;
                 bound_local = lb;
                 bound_val = cv;
-                bound_op = rv.c;
+                bound_op = if rv.c == tt::TokenType::LessThan as u8 {
+                    tt::TokenType::GreaterThan as u8
+                } else if rv.c == tt::TokenType::LessThanEqual as u8 {
+                    tt::TokenType::GreaterThanEqual as u8
+                } else if rv.c == tt::TokenType::GreaterThan as u8 {
+                    tt::TokenType::LessThan as u8
+                } else if rv.c == tt::TokenType::GreaterThanEqual as u8 {
+                    tt::TokenType::LessThanEqual as u8
+                } else {
+                    rv.c
+                };
             } else if la != ir::IR_NONE && lb != ir::IR_NONE {
                 let mut c_trips: u64 = 0;
                 if local_is_pow2_shift(b, src, lb, header, &lp.members, &written, 0, &mut c_trips) == 2 && written[la as usize] {
@@ -2666,7 +2677,6 @@ fn trace_call_arg_pattern(
     *out_base = cur;
 }
 
-// True when `param_loc` has a constant upper-bound guard (`depth > K` / `depth >= K`, `1 <= K <= 64`)
 // True when `param_loc` has a constant/named-const upper guard (`depth > K`, `depth >= K`,
 // `depth < K`, `depth <= K`, or `depth >= max_depth` for a depth/fuel parameter) anywhere in `b`,
 // capping upward-counting recursion (`depth + 1`) to O(1) levels. Returns `K` (or 8 for named const) or 0.
@@ -3766,22 +3776,7 @@ fn apply_sample_profile(
     profile_text: str,
     bin_syms: &BinSymTable,
 ) (u64, u64, usize, usize, Vector<ExtSample>) {
-    let mut exact_map = Map::<String, usize>::new();
-    let mut bare_map = Map::<String, usize>::new();
-    let mut bare_dup = Set::<String>::new();
-    for i in 0..fns.len() {
-        let f = fns.at(i);
-        if f.symbol.len() != 0 {
-            exact_map.insert(f.symbol.clone(), i);
-        }
-        if f.bare_symbol.len() != 0 {
-            if bare_map.contains_key(&f.bare_symbol) {
-                bare_dup.insert(f.bare_symbol.clone());
-            } else {
-                bare_map.insert(f.bare_symbol.clone(), i);
-            }
-        }
-    }
+    let (exact_map, bare_map, bare_dup) = build_fn_sym_maps(fns);
 
     let mut hz: u64 = 999;
     let mut slide: u64 = 0;
@@ -4045,14 +4040,7 @@ fn apply_sample_profile(
     return (hz, total_samples, matched_fns, total_stacks, ext_samples);
 }
 
-fn apply_runtime_profile(
-    fns: &mut Vector<FnRecord>,
-    edges: &mut Vector<CallEdge>,
-    sccs: &Vector<Vector<usize>>,
-    comp: &Vector<u32>,
-    prof_entries: &Vector<ProfileEntry>,
-) (u64, u64, usize) {
-    // Build symbol lookup maps: exact mangled symbol and bare symbol (past first `__`).
+fn build_fn_sym_maps(fns: &Vector<FnRecord>) (Map<String, usize>, Map<String, usize>, Set<String>) {
     let mut exact_map = Map::<String, usize>::new();
     let mut bare_map = Map::<String, usize>::new();
     let mut bare_dup = Set::<String>::new();
@@ -4069,6 +4057,27 @@ fn apply_runtime_profile(
             }
         }
     }
+    return (exact_map, bare_map, bare_dup);
+}
+
+const fn idom_dominates(idom: &Vector<u32>, undef: u32, hdr: u32, node: u32) bool {
+    let mut cur = node;
+    let mut guard: u32 = 0;
+    while cur != hdr && cur != 0 && cur != undef && guard < 128 {
+        cur = idom[cur as usize];
+        guard += 1;
+    }
+    return cur == hdr;
+}
+
+fn apply_runtime_profile(
+    fns: &mut Vector<FnRecord>,
+    edges: &mut Vector<CallEdge>,
+    sccs: &Vector<Vector<usize>>,
+    comp: &Vector<u32>,
+    prof_entries: &Vector<ProfileEntry>,
+) (u64, u64, usize) {
+    let (exact_map, bare_map, bare_dup) = build_fn_sym_maps(fns);
 
     let mut matched_entries: usize = 0;
     for pi in 0..prof_entries.len() {
@@ -8299,18 +8308,7 @@ fn lir_body_loop_depths(b: &lir_ir::Body, out_depth: &mut Vector<u32>) u32 {
             if h >= nb || !reach[h] {
                 continue;
             }
-            // Check if `h` dominates `u`.
-            let mut cur_d = u as u32;
-            let mut dom = cur_d == h as u32;
-            let mut guard: u32 = 0;
-            while !dom && cur_d != 0 && cur_d != undef && guard < 128 {
-                cur_d = idom[cur_d as usize];
-                guard += 1;
-                if cur_d == h as u32 {
-                    dom = true;
-                }
-            }
-            if !dom || hdr_seen[h] {
+            if !idom_dominates(&idom, undef, h as u32, u as u32) || hdr_seen[h] {
                 continue;
             }
             hdr_seen.set(h, true);
@@ -8330,17 +8328,7 @@ fn lir_body_loop_depths(b: &lir_ir::Body, out_depth: &mut Vector<u32>) u32 {
                 if !reach[hp] || in_lp[hp] {
                     continue;
                 }
-                let mut cd2 = hp as u32;
-                let mut d2 = cd2 == h as u32;
-                let mut g2: u32 = 0;
-                while !d2 && cd2 != 0 && cd2 != undef && g2 < 128 {
-                    cd2 = idom[cd2 as usize];
-                    g2 += 1;
-                    if cd2 == h as u32 {
-                        d2 = true;
-                    }
-                }
-                if d2 {
+                if idom_dominates(&idom, undef, h as u32, hp as u32) {
                     in_lp.set(hp, true);
                     wl.push(hp as u32);
                 }
@@ -10084,9 +10072,4 @@ fn render_json(
     }
     out.push_str("]}\n");
     return out;
-}
-
-/// Read a `SC_BLOCK_PROFILE` file into a String, returning None on I/O failure.
-pub(package) fn read_profile_file(path: str) Option<String> {
-    return loader::read_file(path);
 }

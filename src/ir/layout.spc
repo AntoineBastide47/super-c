@@ -892,7 +892,19 @@ extend Svc {
         }
         let mut none: u64 = 0;
         if !self.a(dm).enum_has_payload(dn) {
-            return variant_none(self.p(), dm, dn, v, bare_int(self.p(), dm, dn) & ~ENUM_INT_SIGNED, &mut none);
+            let b = if !c_enum(self.p(), dm, dn) && self.a(dm).enum_explicit(dn) && self.ev != null && !unsafe (&*self.ev).visible_node(
+                dm,
+                dn,
+            ) {
+                0u8
+            } else {
+                bare_int(self.p(), dm, dn) & ~ENUM_INT_SIGNED
+            };
+            if b == 0 {
+                self.pending += 1;
+                return false;
+            }
+            return variant_none(self.p(), dm, dn, v, b, &mut none);
         }
         let el = self.enum_shape(dm, dn, fp, depth + 1);
         if el.ok && el.niche {

@@ -45,6 +45,7 @@ struct TriviaSeg {
     pub(package) trailing: bool, // began before the gap's first newline: belongs to the previous element
     pub(package) is_attr: bool,
     pub(package) blank_before: bool, // a blank line separated this segment from what precedes it
+    pub(package) embedded_comments: u32,
 }
 
 /// Build and render the whole program. Returns the number of comment segments emitted (the caller
@@ -229,6 +230,7 @@ extend Builder {
                 let mut en = i;
                 let mut is_seg = false;
                 let mut is_attr = false;
+                let mut embedded_comments: u32 = 0;
                 if c == b'/' && i + 1 < to as usize && s.byte_at(i + 1) == b'/' {
                     en = i;
                     while en < to as usize && s.byte_at(en) != b'\n' {
@@ -279,11 +281,12 @@ extend Builder {
                         } else if ch == b'\'' {
                             in_chr = true;
                         } else if ch == b'/' && en + 1 < to as usize && s.byte_at(en + 1) == b'/' {
-                            while en < to as usize && s.byte_at(en) != b'\n' {
-                                en = en + 1;
-                            }
                             if depth <= 0 {
                                 break;
+                            }
+                            embedded_comments += 1;
+                            while en < to as usize && s.byte_at(en) != b'\n' {
+                                en = en + 1;
                             }
                             continue;
                         } else if ch == b'(' || ch == b'[' || ch == b'{' {
@@ -317,6 +320,7 @@ extend Builder {
                             trailing: !seen_nl,
                             is_attr: is_attr,
                             blank_before: nl_run >= 2,
+                            embedded_comments: embedded_comments,
                         },
                     );
                     nl_run = 0;
@@ -386,6 +390,7 @@ extend Builder {
             self.emitted_trivia = self.emitted_trivia + 1;
             return;
         }
+        self.emitted_trivia = self.emitted_trivia + sg.embedded_comments as usize;
         let mut cur = sg.start;
         let mut k = switch self.attr_args.binary_search(&(sg.start as u64 << 32)) {
             Ok(x) => x,
@@ -765,18 +770,21 @@ extend Builder {
         return self.b_wrap_list(open, elems, ic, self.p.hardline(), close);
     }
 
+    fn b_generic_arg(self: &mut Self, a: NodeId) {
+        if self.nd(a).kind == NodeKind::NODE_LITERAL {
+            self.st.push(self.node_text(a));
+        } else if self.ast.is_const_expr_arg(a) {
+            self.st.push(self.b_const_arg(a));
+        } else {
+            self.st.push(self.b_type(a));
+        }
+    }
+
     // `::<types>`, pushed as two entries: a turbofish after a function path or a method name.
     fn b_turbofish(self: &mut Self, types: NodeList) {
         let az = self.st.len();
         for i in 0..types.len {
-            let a = self.list_at(types, i);
-            if self.nd(a).kind == NodeKind::NODE_LITERAL {
-                self.st.push(self.node_text(a));
-            } else if self.fmt_const_arg(a) {
-                self.st.push(self.b_const_arg(a));
-            } else {
-                self.st.push(self.b_type(a));
-            }
+            self.b_generic_arg(self.list_at(types, i));
         }
         let l = self.b_comma_list("<", az, ">", false);
         self.st.push(self.p.txt("::"));
@@ -1018,14 +1026,7 @@ extend Builder {
         }
         if g.default_type != NODE_NONE {
             self.st.push(self.p.txt(" = "));
-            let dt = g.default_type;
-            if self.nd(dt).kind == NodeKind::NODE_LITERAL {
-                self.st.push(self.node_text(dt));
-            } else if self.fmt_const_arg(dt) {
-                self.st.push(self.b_const_arg(dt));
-            } else {
-                self.st.push(self.b_type(dt));
-            }
+            self.b_generic_arg(g.default_type);
         }
         return self.cat(v);
     }
@@ -1573,14 +1574,7 @@ extend Builder {
         }
         let az = self.st.len();
         for i in 0..tp.args.len {
-            let a = self.list_at(tp.args, i);
-            if self.nd(a).kind == NodeKind::NODE_LITERAL {
-                self.st.push(self.node_text(a));
-            } else if self.fmt_const_arg(a) {
-                self.st.push(self.b_const_arg(a));
-            } else {
-                self.st.push(self.b_type(a));
-            }
+            self.b_generic_arg(self.list_at(tp.args, i));
         }
         // Associated type bindings follow the arguments: `Add<i32, Output = T>`.
         for i in 0..binds.len {
@@ -1592,12 +1586,6 @@ extend Builder {
             self.st.push(self.cat(v));
         }
         self.st.push(self.b_comma_list("<", az, ">", false));
-    }
-
-    // A const-generic argument written as an expression. It reaches here as an ordinary expression node
-    // (nothing a TYPE position can otherwise hold), and the braces have to come back or it will not re-parse.
-    const fn fmt_const_arg(self: &Self, id: NodeId) bool {
-        return self.ast.is_const_expr_arg(id);
     }
 
     // A qualified constant of a written instance spelled without braces (`F<W::<u8>::K>`): the

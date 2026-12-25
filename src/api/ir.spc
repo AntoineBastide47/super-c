@@ -9,7 +9,6 @@ import api::syntax as syn;
 import api::semantic as sem;
 import lsp::analysis as an;
 import lsp::features as feat;
-import module::loader as loader;
 import ast::ast as *;
 import ir::core as ir;
 import ir::print as irp;

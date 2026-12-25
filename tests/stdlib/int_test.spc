@@ -1622,31 +1622,9 @@ fn wide_bit_counts_per_limb() {
 // (0, 1, all ones, the top bit alone), at whole-limb and partial-limb widths.
 fn check_division<const W: usize>(seed: u64, n: usize) {
     let mut s = seed;
-    let nl = UInt::<W>::limbs();
     for _ in 0..n {
-        let mut v: [UInt<W>; 2] = [UInt::<W>::zero(), UInt::<W>::zero()];
-        for k in 0..2 {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            let live = 1 + (s >> 33) as usize % nl;
-            for i in 0..live {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                let pick = s >> 60;
-                let l = if pick == 0 {
-                    0u64
-                } else if pick == 1 {
-                    0xFFFFFFFFFFFFFFFF
-                } else if pick == 2 {
-                    0x8000000000000000
-                } else if pick == 3 {
-                    1u64
-                } else {
-                    s ^ s << 17
-                };
-                unsafe v[k].set_limb(i, l);
-            }
-        }
-        let a = v[0];
-        let b = v[1];
+        let a = rand_uint::<W>(&mut s);
+        let b = rand_uint::<W>(&mut s);
         if b.is_zero() {
             continue;
         }

@@ -5,7 +5,6 @@ import stdio;
 import stdlib;
 import std::parallel::runtime as prt;
 import module::loader as loader;
-import ast::ast as *;
 import ir::interp as iri;
 import ir::cpu_features as cf;
 import driver::util as *;

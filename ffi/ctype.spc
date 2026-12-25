@@ -3,7 +3,6 @@
 // `int`, a byte value or EOF (-1): a value outside 0 to 255 is in no class and converts to itself. The
 // `u8` and `bool` forms below them cover the common cases.
 
-/// Whether `c` is a byte value.
 const fn byte(c: i32) bool {
     return c >= 0 && c <= 255;
 }

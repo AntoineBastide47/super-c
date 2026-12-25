@@ -642,7 +642,7 @@ extend Promoter {
                 break;
             }
             let k = self.iblk[i as usize];
-            if !self.walk_from(b, k, i, succ_at, succs) {
+            if !self.walk_from(k, i, succ_at, succs) {
                 continue;
             }
             // The source: no use after the copy; the destination: no use before it.
@@ -676,7 +676,7 @@ extend Promoter {
 
     // Mark the blocks the copy at instruction `i` of block `k` reaches past it (`reach` = `i`); false when
     // it reaches itself (a cycle runs it again).
-    fn walk_from(self: &mut Self, b: &Body, k: u32, i: u32, succ_at: []u32, succs: []u32) bool {
+    fn walk_from(self: &mut Self, k: u32, i: u32, succ_at: []u32, succs: []u32) bool {
         self.work.truncate(0);
         for e in succ_at[k as usize]..succ_at[k as usize + 1] {
             let s = succs[e as usize];
@@ -696,7 +696,6 @@ extend Promoter {
                 }
             }
         }
-        let _ = b;
         return self.reach[k as usize] != i;
     }
 
@@ -2803,44 +2802,11 @@ extend Promoter {
         if !dc && !sc && !pdc {
             return NONE;
         }
-        if pdc && !sc {
-            // Fill or copy from memory into a partial slot: keep the memory op for poisoned bytes, and
-            // mirror the write into every promoted field inside `[cp.doff .. cp.doff + cp.size)`.
-            // When `sc` is true (`sslot` is fully promoted, so its memory was deleted), fall through to
-            // `sc && !dc`, which drops the `memcpy` and stores `sslot`'s SSA fields directly into `t.a`
-            // (by `fields`, no promoted field of `dslot` overlaps `[cp.doff .. cp.doff + cp.size)`).
-            let base = self.fat[cp.dslot as usize];
-            for f2 in base..self.fat[cp.dslot as usize + 1] {
-                let fl = self.flds[f2 as usize];
-                let fw = size_of(fl.ty, self.ptr);
-                if !in_range(fl, cp.doff, cp.size, self.ptr) {
-                    if t.op == O_MEMSET && fl.off < cp.doff + cp.size && cp.doff < fl.off + fw {
-                        self.rename_memset_part(b, i, f2, fl, cp.doff, cp.size, cp.byte);
-                    }
-                    continue;
-                }
-                let rel = fl.off - cp.doff;
-                let mut v = NONE;
-                if t.op == O_MEMCPY {
-                    v = (b.insts.len() + self.xins.len()) as u32;
-                    let (fx, bd) = self.bound_after(b, i, cp.dslot, fl);
-                    self.xins.push((i, Inst { op: O_LOAD, ty: fl.ty, aux: fx, a: t.b, b: bd, c: rel as u32 }));
-                } else {
-                    let k = fill_const(fl.ty, cp.byte, self.ptr);
-                    if k.op != NO_CONST {
-                        v = (b.insts.len() + self.xins.len()) as u32;
-                        self.xins.push((i, k));
-                    } else if (cp.byte & 0xFF) == 0 {
-                        v = self.zero(b, fl.ty);
-                    } else {
-                        return cp.dslot;
-                    }
-                }
-                self.set(f2, v);
-            }
-            return NONE;
+        // Keep the memory op for poisoned bytes when filling/copying from memory into a partial slot;
+        // when `sc` is true, drop the `memcpy` and emit direct stores or SSA copies below.
+        if dc || sc {
+            self.drop[i as usize] = true;
         }
-        self.drop[i as usize] = true;
         if sc && !dc {
             // Out of the promoted source: one store per field into the destination, but a field no store
             // reaches, whose bytes are undefined (the destination's are as good).

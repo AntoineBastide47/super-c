@@ -7,8 +7,6 @@ import ast::ast as *;
 import emit::mangle as mbe;
 import ir::layout as lay;
 import ir::interp as iri;
-import ir::layout as lay;
-import graph::instances as ig;
 import module::loader as loader;
 
 /// One aggregate to define: the declaration plus, for instances, the anchor pool type that binds

@@ -7,6 +7,7 @@
 //    indexing, deref, pointer-offset deref/index, or `simd::{load,store}_unaligned`, with no
 //    conflicting mutation or borrow of `x` while `p` is live: suggest `as_slice()` / `as_mut_slice()`.
 import ast::ast as ast;
+import driver::lint_conc as *;
 import lexer::token_type as tt;
 import lexer::token as tok;
 import module::loader as loader;
@@ -18,40 +19,6 @@ const UC_OTHER: u8 = 0;
 const UC_INDEX_OBJ: u8 = 1; // `p[i]`
 const UC_DEREF: u8 = 2; // `*p`
 const UC_SIMD_PTR: u8 = 3; // arg 0 of `simd::load_unaligned` / `simd::store_unaligned`
-
-fn id_valid(a: &ast::Ast, id: ast::NodeId) bool {
-    if id == ast::NODE_NONE {
-        return false;
-    }
-    let raw = (id & ast::NODE_BODY_MASK) as usize;
-    let lim = if (id & ast::NODE_BODY) != 0 {
-        a.b.nodes.len()
-    } else {
-        a.nodes.len()
-    };
-    return raw < lim;
-}
-
-fn span_text<'a>(src: str<'a>, a: &ast::Ast, id: ast::NodeId) str<'a> {
-    if !id_valid(a, id) {
-        return "";
-    }
-    let sp = a.at_const(id).span;
-    if sp.start as usize <= sp.end as usize && sp.end as usize <= src.len() {
-        return src[sp.start as usize..sp.end as usize];
-    }
-    return "";
-}
-
-fn ident_name<'a>(src: str<'a>, a: &ast::Ast, id: ast::NodeId) str<'a> {
-    if !id_valid(a, id) {
-        return "";
-    }
-    if a.at_const(id).kind == ast::NodeKind::NODE_IDENTIFIER {
-        return span_text(src, a, id);
-    }
-    return "";
-}
 
 // Peel outer `unsafe` unary wrappers to inspect the underlying expression.
 fn peel_unsafe(a: &ast::Ast, id0: ast::NodeId) ast::NodeId {

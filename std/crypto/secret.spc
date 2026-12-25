@@ -1877,3 +1877,38 @@ pub fn ghash_mul_a64(x: [Secret<u8>; 16], y: [Secret<u8>; 16]) [Secret<u8>; 16]
     let p3 = (m11 >> 64) as u64;
     return ghash_reduce(p3, p2, p1, p0);
 }
+
+// `d | (x ^ y)`: `d` where `x` equals `y`; 0 only where `x` equals `y`.
+@constant_time
+pub(package) const fn differ_u8(d: Secret<u8>, x: Secret<u8>, y: Secret<u8>) Secret<u8>
+    ensures |o| o.value() >= d.value()
+    ensures |o| o.value() == 0 ==> x.value() == y.value()
+    ensures |o| x.value() == y.value() ==> o.value() == d.value()
+{
+    return d | x ^ y;
+}
+
+/// Constant-time equality on 16-byte authentication tags.
+@constant_time
+pub(package) fn tags_equal_ct(a: [Secret<u8>; 16], b: [Secret<u8>; 16]) Secret<bool>
+    ensures |e| e.value() == (bytes16(a) == bytes16(b))
+{
+    let d0 = Secret::new(0u8);
+    let d1 = differ_u8(d0, a[0], b[0]);
+    let d2 = differ_u8(d1, a[1], b[1]);
+    let d3 = differ_u8(d2, a[2], b[2]);
+    let d4 = differ_u8(d3, a[3], b[3]);
+    let d5 = differ_u8(d4, a[4], b[4]);
+    let d6 = differ_u8(d5, a[5], b[5]);
+    let d7 = differ_u8(d6, a[6], b[6]);
+    let d8 = differ_u8(d7, a[7], b[7]);
+    let d9 = differ_u8(d8, a[8], b[8]);
+    let d10 = differ_u8(d9, a[9], b[9]);
+    let d11 = differ_u8(d10, a[10], b[10]);
+    let d12 = differ_u8(d11, a[11], b[11]);
+    let d13 = differ_u8(d12, a[12], b[12]);
+    let d14 = differ_u8(d13, a[13], b[13]);
+    let d15 = differ_u8(d14, a[14], b[14]);
+    let d16 = differ_u8(d15, a[15], b[15]);
+    return d16.eq(Secret::new(0u8));
+}

@@ -1707,7 +1707,6 @@ const fn i8_check() u32 {
     n = check(n, 605, (-1i8).midpoint(0) == 0);
     n = check(n, 606, (-1i8).checked_div_euclid(0) == Option::<i8>::None);
     n = check(n, 607, (-1i8).checked_rem_euclid(0) == Option::<i8>::None);
-    if ENDIAN == Endian::Big {} else {}
     return n;
 }
 
@@ -6238,7 +6237,6 @@ const fn u8_check() u32 {
     n = check(n, 494, r494 == 127 && o494 == false);
     n = check(n, 495, u8::MAX.checked_add_signed(i8::MIN) == Option::<u8>::Some(127));
     n = check(n, 496, u8::MAX.saturating_add_signed(i8::MIN) == 127);
-    if ENDIAN == Endian::Big {} else {}
     return n;
 }
 

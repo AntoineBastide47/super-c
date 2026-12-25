@@ -1137,22 +1137,22 @@ fn simd_sort_select_is_sorted_all_integer_types() {
     }
 }
 
-fn verify_f32_bit_exact(orig: &Vector<f32>) {
+fn verify_float_bit_exact<T: Ord + Clone>(orig: &Vector<T>, bits: fn(&T) u64, label: str) {
     let n = orig.len();
     let mut want = orig.clone();
-    want.sort_by(|a: &f32, b: &f32| a.cmp(b));
+    want.sort_by(|a: &T, b: &T| a.cmp(b));
 
     let mut a = orig.clone();
     a.sort();
     for i in 0..n {
-        assert(a.at(i).to_bits() == want.at(i).to_bits(), "f32 sort bit-exact");
+        assert(bits(a.at(i)) == bits(want.at(i)), label);
     }
-    assert(a.is_sorted(), "f32 is_sorted true");
+    assert(a.is_sorted(), label);
     if n >= 2 {
         for p in [0usize, n / 3, n / 2, n - 2] {
             if p + 1 < n && a.at(p).cmp(a.at(p + 1)) < 0 {
                 a.swap(p, p + 1);
-                assert(!a.is_sorted(), "f32 is_sorted false on inversion");
+                assert(!a.is_sorted(), label);
                 a.swap(p, p + 1);
             }
         }
@@ -1161,81 +1161,29 @@ fn verify_f32_bit_exact(orig: &Vector<f32>) {
     let mut b = orig.clone();
     b.sort_stable();
     for i in 0..n {
-        assert(b.at(i).to_bits() == want.at(i).to_bits(), "f32 sort_stable bit-exact");
+        assert(bits(b.at(i)) == bits(want.at(i)), label);
     }
 
     let mut c = orig.clone();
     c.sort_stable_in_place();
     for i in 0..n {
-        assert(c.at(i).to_bits() == want.at(i).to_bits(), "f32 sort_stable_in_place bit-exact");
+        assert(bits(c.at(i)) == bits(want.at(i)), label);
     }
 
     if n > 0 {
         for k in [0usize, n / 2, n - 1] {
             let mut s = orig.clone();
             s.as_mut_slice().select_nth_unstable(k);
-            assert(s.at(k).to_bits() == want.at(k).to_bits(), "f32 select_nth_unstable bit-exact");
+            assert(bits(s.at(k)) == bits(want.at(k)), label);
             for i in 0..k {
-                assert(s.at(i).cmp(s.at(k)) <= 0, "f32 select lo");
+                assert(s.at(i).cmp(s.at(k)) <= 0, label);
             }
             for i in k + 1..n {
-                assert(s.at(i).cmp(s.at(k)) >= 0, "f32 select hi");
+                assert(s.at(i).cmp(s.at(k)) >= 0, label);
             }
-            s.sort_by(|x: &f32, y: &f32| x.cmp(y));
+            s.sort_by(|x: &T, y: &T| x.cmp(y));
             for i in 0..n {
-                assert(s.at(i).to_bits() == want.at(i).to_bits(), "f32 select perm bit-exact");
-            }
-        }
-    }
-}
-
-fn verify_f64_bit_exact(orig: &Vector<f64>) {
-    let n = orig.len();
-    let mut want = orig.clone();
-    want.sort_by(|a: &f64, b: &f64| a.cmp(b));
-
-    let mut a = orig.clone();
-    a.sort();
-    for i in 0..n {
-        assert(a.at(i).to_bits() == want.at(i).to_bits(), "f64 sort bit-exact");
-    }
-    assert(a.is_sorted(), "f64 is_sorted true");
-    if n >= 2 {
-        for p in [0usize, n / 3, n / 2, n - 2] {
-            if p + 1 < n && a.at(p).cmp(a.at(p + 1)) < 0 {
-                a.swap(p, p + 1);
-                assert(!a.is_sorted(), "f64 is_sorted false on inversion");
-                a.swap(p, p + 1);
-            }
-        }
-    }
-
-    let mut b = orig.clone();
-    b.sort_stable();
-    for i in 0..n {
-        assert(b.at(i).to_bits() == want.at(i).to_bits(), "f64 sort_stable bit-exact");
-    }
-
-    let mut c = orig.clone();
-    c.sort_stable_in_place();
-    for i in 0..n {
-        assert(c.at(i).to_bits() == want.at(i).to_bits(), "f64 sort_stable_in_place bit-exact");
-    }
-
-    if n > 0 {
-        for k in [0usize, n / 2, n - 1] {
-            let mut s = orig.clone();
-            s.as_mut_slice().select_nth_unstable(k);
-            assert(s.at(k).to_bits() == want.at(k).to_bits(), "f64 select_nth_unstable bit-exact");
-            for i in 0..k {
-                assert(s.at(i).cmp(s.at(k)) <= 0, "f64 select lo");
-            }
-            for i in k + 1..n {
-                assert(s.at(i).cmp(s.at(k)) >= 0, "f64 select hi");
-            }
-            s.sort_by(|x: &f64, y: &f64| x.cmp(y));
-            for i in 0..n {
-                assert(s.at(i).to_bits() == want.at(i).to_bits(), "f64 select perm bit-exact");
+                assert(bits(s.at(i)) == bits(want.at(i)), label);
             }
         }
     }
@@ -1331,8 +1279,8 @@ fn simd_float_total_order_bit_exact() {
                 v64.push(f64::from_bits(bits64));
             }
         }
-        verify_f32_bit_exact(&v32);
-        verify_f64_bit_exact(&v64);
+        verify_float_bit_exact(&v32, |x: &f32| x.to_bits() as u64, "f32 bit-exact");
+        verify_float_bit_exact(&v64, |x: &f64| x.to_bits(), "f64 bit-exact");
     }
 }
 

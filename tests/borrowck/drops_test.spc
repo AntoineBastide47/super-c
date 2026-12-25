@@ -2,7 +2,6 @@
 // conditional destruction produce the right schedule against the move/init dataflow, the
 // rewritten bodies stay verifiable Core IR with explicit drop terminators, the borrow pass keeps
 // bodies elaborated, and the validation verifier rejects a body whose drops were tampered with.
-import driver_shim as shim;
 import driver::emit as demit;
 import borrowck::flow_ir as bfi;
 import module::loader as loader;
@@ -17,76 +16,7 @@ import ir::drops as ird;
 import borrowck::move_paths as bmp;
 import borrowck::facts as bfx;
 import borrowck::dataflow as bdf;
-
-fn t_resolve(p: &mut loader::Package, i: usize) bool {
-    let pkg = p as *const loader::Package;
-    let m = &mut p.modules[i];
-    let src = m.source.as_str().ptr() as *const char;
-    let len = m.source.len();
-    let mut r = res::Resolver::new(
-        unsafe &mut *(m.ast.get_mut() as *mut Ast),
-        unsafe str::from_raw(src as *const u8, len),
-        pkg,
-    );
-    r.resolve();
-    let had = r.has_errors();
-    if had {
-        r.log_errors();
-    }
-    return !had;
-}
-
-fn t_typecheck(p: &mut loader::Package, i: usize) bool {
-    let pkg = p as *mut loader::Package;
-    let m = &mut p.modules[i];
-    let src = m.source.as_str().ptr() as *const char;
-    let len = m.source.len();
-    let mut t = tc::TypeChecker::new(m.ast.get_mut(), unsafe str::from_raw(src as *const u8, len), pkg);
-    t.check();
-    let had = t.has_errors();
-    if had {
-        t.log_errors();
-    }
-    return !had;
-}
-
-fn typed_package(src: str) loader::Package {
-    let mut p = loader::package_from_source(src, "std", unsafe shim::sc_host_platform());
-    assert(p.ok, "snippet parses");
-    let pkg = (&mut p) as *mut loader::Package;
-    let mut cirv = iri::interp_new(pkg);
-    p.cir = &mut cirv;
-    let n = p.modules.len();
-    let mut ok = true;
-    for i in 0..n {
-        ok = t_resolve(&mut p, i) && ok;
-    }
-    assert(ok, "snippet resolves");
-    for i in 0..n {
-        ok = t_typecheck(&mut p, i) && ok;
-    }
-    assert(ok, "snippet typechecks");
-    p.cir = null;
-    return p;
-}
-
-fn find_fn(p: &loader::Package, name: str) NodeId {
-    let u = p.modules.len() - 1;
-    let a = p.module_ast_const(u as ModuleId);
-    let src = p.modules.at(u).source.as_str();
-    let items = a.at_const(a.root).as_data.program.items;
-    for i in 0..items.len {
-        let nid = a.list(items)[i as usize];
-        if a.at_const(nid).kind != NodeKind::NODE_FUNCTION {
-            continue;
-        }
-        let sp = a.at_const(a.ext(nid).function.name).as_data.name.text;
-        if src.slice(sp.start as usize, sp.end as usize) == name {
-            return nid;
-        }
-    }
-    return NODE_NONE;
-}
+import tests::harness as h;
 
 struct DropCounts {
     pub uncond: u32,
@@ -98,7 +28,7 @@ struct DropCounts {
 
 // Elaborate `name`, assert the rewritten body still verifies, and return schedule counts.
 fn schedule(p: &loader::Package, name: str) DropCounts {
-    let node = find_fn(p, name);
+    let node = h::find_fn(p, name);
     assert(node != NODE_NONE, "function found");
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(p, u, node);
@@ -201,7 +131,7 @@ fn main() i32 { return f_simple() + f_moved() + f_loop(0) + f_part() + f_tpart()
 
 @test
 fn drop_schedules() {
-    let p = typed_package(SCHED_SRC);
+    let p = h::typed_package(SCHED_SRC);
     let c1 = schedule(&p, "f_simple");
     assert(c1.uncond == 1 && c1.cond == 0 && c1.over + c1.overc == 0, "one unconditional drop");
 
@@ -255,7 +185,7 @@ const F_COND: str = "fn take(s: String) { s.free(); }\nfn f(c: bool) { let s = S
 
 // Lower and elaborate `name` of `p`; the rewritten body is returned in `lw`.
 fn elaborated(p: &loader::Package, name: str, lw: &mut irl::Lowerer) {
-    let node = find_fn(p, name);
+    let node = h::find_fn(p, name);
     assert(node != NODE_NONE, "function found");
     assert(lw.lower_fn(node), "body lowers");
     let mut ow = bfx::Owner::new(p);
@@ -273,7 +203,7 @@ fn elaborated(p: &loader::Package, name: str, lw: &mut irl::Lowerer) {
 // value.
 @test
 fn conditional_temporary_flag_starts_clear() {
-    let p = typed_package(
+    let p = h::typed_package(
         "fn mk() String { return String::new(); }\nfn f_or(c: bool) bool { return c || mk().len() > 1; }\nfn f_and(c: bool) bool { return c && mk().len() > 1; }\nfn main() i32 { return (f_or(true) && f_and(false)) as i32; }",
     );
     let u = (p.modules.len() - 1) as ModuleId;
@@ -316,7 +246,7 @@ fn main() i32 { return f_moved() + f_simple(); }
 @test
 fn verifier_rejects_tampered_drops() {
     // Exercises all 8 error codes of `ird::verify_drops` over real elaborated bodies.
-    let p = typed_package(TAMPER_SRC);
+    let p = h::typed_package(TAMPER_SRC);
     let u = (p.modules.len() - 1) as ModuleId;
     let mut ow = bfx::Owner::new(&p);
 
@@ -474,7 +404,7 @@ fn verifier_rejects_tampered_drops() {
 fn borrow_pass_keeps_elaborated_bodies() {
     // The production borrow pass (validation mode) hands the keep an elaborated body: the
     // guarded drop is in place and the inliner's size verdict was taken before the rewrite.
-    let mut p = typed_package(F_COND);
+    let mut p = h::typed_package(F_COND);
     let u = (p.modules.len() - 1) as ModuleId;
     let mut keep = irl::Keep::new();
     demit::publish_checkpoint(&mut p, &mut keep);
@@ -489,7 +419,7 @@ fn borrow_pass_keeps_elaborated_bodies() {
     ctx.validate = true;
     t.borrowck(&mut ow, &mut ctx);
     assert(!t.has_errors(), "the snippet borrow-checks");
-    let node = find_fn(unsafe &*pkg, "f");
+    let node = h::find_fn(unsafe &*pkg, "f");
     let ki = keep.view(u, node);
     assert(ki >= 0, "the body is kept");
     let kb = &keep.kept.at(ki as usize).body;
@@ -584,7 +514,7 @@ fn main() i32 { return 0; }
 
 @test
 fn static_drop_flags_and_dead_flag_writes_are_eliminated() {
-    let p = typed_package(FLAG_OPT_SRC);
+    let p = h::typed_package(FLAG_OPT_SRC);
     let u = (p.modules.len() - 1) as ModuleId;
     let mut ow = bfx::Owner::new(&p);
 

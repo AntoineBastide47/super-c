@@ -38,7 +38,6 @@ import std::spec::seq as *;
 extern "C" {
     fn memcpy(dst: *mut void, src: *const void, n: usize) *mut void;
     fn memmove(dst: *mut void, src: *const void, n: usize) *mut void;
-    fn memset(dst: *mut void, c: i32, n: usize) *mut void;
     fn memcmp(a: *const void, b: *const void, n: usize) i32;
     fn strlen(s: *const char) usize;
     fn putchar(c: i32) i32;
@@ -606,24 +605,7 @@ lemma dec_len_step5(v: u64)
 lemma dec_len_bounds(v: u64)
     ensures 1 <= dec_len(v) && dec_len(v) <= 20
 {
-    if v < 100000u64 {
-        dec_len_le5(v);
-    } else {
-        dec_len_step5(v);
-        let q1 = v / 100000u64;
-        if q1 < 100000u64 {
-            dec_len_le5(q1);
-        } else {
-            dec_len_step5(q1);
-            let q2 = q1 / 100000u64;
-            if q2 < 100000u64 {
-                dec_len_le5(q2);
-            } else {
-                dec_len_step5(q2);
-                dec_len_le5(q2 / 100000u64);
-            }
-        }
-    }
+    dec_len_exact(v);
 }
 
 lemma bin_len_le8(v: u64)
@@ -744,17 +726,6 @@ lemma div_mul_overflow(a: usize, n: usize, lim: usize)
     } else {
         assert a as int * n as int <= q * n as int by {};
     }
-}
-
-lemma utf8_valid_join_split(s: Seq<u8>, k: int)
-    requires 0 <= k && k <= s.len() && utf8_valid_from(s.take(k), 0) && utf8_valid_from(s, k)
-    ensures utf8_valid_from(s, 0)
-{
-    let tail = s.skip(k);
-    assert tail.skip(0) == s.skip(k) by {};
-    utf8_valid_shift(s, tail, k, 0);
-    utf8_valid_concat(s.take(k), tail);
-    assert s.take(k).concat(tail) == s by {};
 }
 
 lemma utf8_valid_pad_join(v0: Seq<u8>, s1: Seq<u8>, from: int, n: int, width: int, lead: int, sign: int, fill: u8)

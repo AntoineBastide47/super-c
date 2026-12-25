@@ -202,12 +202,8 @@ NUM = re.compile(r'(-?0x[0-9a-fA-F]+|-?\d+)')
 def tokens(lines):
     return [NUM.split(l) for l in lines]
 
-def candidates(n_imm):
-    base = [[1, 2, 3], [2, 3, 4], [0, 1, 2], [2, 4, 8], [1, 2], [0, 1], [4, 8, 12], [8, 16, 24], [16, 32, 48], [0, 2, 4]]
-    return base
-
-def is_int(t):
-    return t in INTS
+def candidates():
+    return [[1, 2, 3], [2, 3, 4], [0, 1, 2], [2, 4, 8], [1, 2], [0, 1], [4, 8, 12], [8, 16, 24], [16, 32, 48], [0, 2, 4]]
 
 # Whether fit `fit` of the numbers of token form `t0` holds for every value of immediate `k` to twice the
 # candidates' largest whose code has that form (a value of another form takes other instructions; a value
@@ -239,7 +235,7 @@ OVERRIDE = {'_mm_clmulepi64_si128': ['pclmulqdq ${2}, %xmm1, %xmm0']}
 def derive(b):
     if b['name'] in OVERRIDE:
         return {'name': b['name'], 'asm': OVERRIDE[b['name']], 'data': {}, 'imms': [2]}
-    ints = [k for k, (pn, pt) in enumerate(b['params']) if is_int(pt)]
+    ints = [k for k, (pn, pt) in enumerate(b['params']) if pt in INTS]
     asm, err = compile_(wrapper(b, {}))
     imms = []
     if asm is None:
@@ -280,7 +276,7 @@ def derive(b):
     tmpl = None
     for k in imms:
         got = None
-        for cand in candidates(len(imms)):
+        for cand in candidates():
             outs = []
             ok = True
             for v in cand:

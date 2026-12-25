@@ -206,7 +206,6 @@ pub(package) struct Sat {
     inc_nc: usize,
     inc_root_unsat: bool,
     inc_assump_lv: u32,
-    inc_last_assump: u32,
     inc_proof_over_flag: bool,
 }
 
@@ -233,18 +232,12 @@ extend Sat {
     // Decommit physical tail pages of oversized working buffers between bodies while retaining VA for reuse.
     pub(package) fn shrink(self: &mut Self, tight: bool) {
         let keep: usize = pick(tight, 32768, 65536);
-        let va_pool: usize = pick(tight, 64 * 1024 * 1024, 64 * 1024 * 1024);
-        let va_cl: usize = pick(tight, 64 * 1024 * 1024, 64 * 1024 * 1024);
-        let va_aux: usize = pick(tight, 32 * 1024 * 1024, 32 * 1024 * 1024);
+        let va_pool: usize = 64 * 1024 * 1024;
+        let va_cl: usize = 64 * 1024 * 1024;
+        let va_aux: usize = 32 * 1024 * 1024;
         self.lr = null;
         self.lr_spill = null;
-        self.inc_active = false;
-        self.inc_nc = 0;
-        self.inc_nv = 0;
-        self.inc_root_unsat = false;
-        self.inc_assump_lv = 0;
-        self.inc_last_assump = NONE;
-        self.inc_proof_over_flag = false;
+        self.inc_reset();
         let keep_u32 = keep / sizeof(u32);
         let keep_u64 = keep / sizeof(u64);
         let keep_wl = keep / sizeof(WLink);
@@ -267,7 +260,6 @@ extend Sat {
             self.proof_cap = self.proof.len();
         }
         self.proof_len = 0;
-        self.nclauses = 0;
         vec_decommit_keep(&mut self.learnt_crefs, keep, va_aux);
         vec_decommit_keep(&mut self.orig_bins, keep, va_aux);
         vec_decommit_keep(&mut self.reduce_cands, keep, va_aux);
@@ -353,6 +345,7 @@ extend Sat {
             vec_decommit_trunc(&mut self.cref_of, new_cl, keep, va_cl);
             self.cl_cap = new_cl;
         }
+        self.nclauses = 0;
         self.cl_hi = 0;
         vec_decommit_keep(&mut self.free_clauses, keep, va_aux);
         vec_decommit_keep(&mut self.whead, keep, va_cl);
@@ -411,59 +404,17 @@ extend Sat {
 
     @cold
     fn grow_lims(self: &mut Self, need: usize) {
-        let cap = self.lims.capacity();
-        let mut nc = self.lims_cap * 2;
-        if nc < 256 {
-            nc = 256;
-        }
-        if nc < need {
-            nc = need;
-        }
-        if need > cap {
-            self.lims.reserve_exact(nc - self.lims.len());
-        } else if nc > cap {
-            nc = cap;
-        }
-        vec_grow_zero_u32(&mut self.lims, nc);
-        self.lims_cap = self.lims.len();
+        grow_u32_buf(&mut self.lims, &mut self.lims_cap, need);
     }
 
     @cold
     fn grow_touched(self: &mut Self, need: usize) {
-        let cap = self.touched.capacity();
-        let mut nc = self.touched_cap * 2;
-        if nc < 256 {
-            nc = 256;
-        }
-        if nc < need {
-            nc = need;
-        }
-        if need > cap {
-            self.touched.reserve_exact(nc - self.touched.len());
-        } else if nc > cap {
-            nc = cap;
-        }
-        vec_grow_zero_u32(&mut self.touched, nc);
-        self.touched_cap = self.touched.len();
+        grow_u32_buf(&mut self.touched, &mut self.touched_cap, need);
     }
 
     @cold
     fn grow_learnt(self: &mut Self, need: usize) {
-        let cap = self.learnt.capacity();
-        let mut nc = self.learnt_cap * 2;
-        if nc < 256 {
-            nc = 256;
-        }
-        if nc < need {
-            nc = need;
-        }
-        if need > cap {
-            self.learnt.reserve_exact(nc - self.learnt.len());
-        } else if nc > cap {
-            nc = cap;
-        }
-        vec_grow_zero_u32(&mut self.learnt, nc);
-        self.learnt_cap = self.learnt.len();
+        grow_u32_buf(&mut self.learnt, &mut self.learnt_cap, need);
     }
 
     @cold
@@ -487,30 +438,11 @@ extend Sat {
 
     @cold
     fn grow_mstack(self: &mut Self, need: usize) {
-        let cap = self.mstack.capacity();
-        let mut nc = self.mstack_cap * 2;
-        if nc < 256 {
-            nc = 256;
-        }
-        if nc < need {
-            nc = need;
-        }
-        if need > cap {
-            self.mstack.reserve_exact(nc - self.mstack.len());
-        } else if nc > cap {
-            nc = cap;
-        }
-        vec_grow_zero_u32(&mut self.mstack, nc);
-        self.mstack_cap = self.mstack.len();
+        grow_u32_buf(&mut self.mstack, &mut self.mstack_cap, need);
     }
 
-    // Allocate decision/heap buffers once on entry to the search loop (skipped by root-only calls).
     @cold
-    fn ensure_search_bufs(self: &mut Self, nv: usize) {
-        let need = (nv + 1).max(64);
-        if self.lims_cap == 0 {
-            self.grow_lims(256);
-        }
+    fn ensure_heap_bumped(self: &mut Self, need: usize) {
         if self.heap_cap < need {
             if self.hact.capacity() < need {
                 self.hact.reserve_exact(need - self.hact.len());
@@ -525,6 +457,16 @@ extend Sat {
             vec_grow_zero_u32(&mut self.bumped, need);
             self.bumped_cap = self.bumped.len();
         }
+    }
+
+    // Allocate decision/heap buffers once on entry to the search loop (skipped by root-only calls).
+    @cold
+    fn ensure_search_bufs(self: &mut Self, nv: usize) {
+        let need = (nv + 1).max(64);
+        if self.lims_cap == 0 {
+            self.grow_lims(256);
+        }
+        self.ensure_heap_bumped(need);
     }
 
     // Allocate small initial conflict-analysis buffers on the first conflict; they grow on demand
@@ -547,20 +489,7 @@ extend Sat {
         if self.mstack_cap == 0 {
             self.grow_mstack(256);
         }
-        if self.bumped_cap < need {
-            if self.bumped.capacity() < need {
-                self.bumped.reserve_exact(need - self.bumped.len());
-            }
-            vec_grow_zero_u32(&mut self.bumped, need);
-            self.bumped_cap = self.bumped.len();
-        }
-        if self.heap_cap < need {
-            if self.hact.capacity() < need {
-                self.hact.reserve_exact(need - self.hact.len());
-            }
-            self.hact.resize_default(need);
-            self.heap_cap = self.hact.len();
-        }
+        self.ensure_heap_bumped(need);
         let need_ts = (nv + 63 >> 6) + 2;
         if self.trail_seen_cap < need_ts {
             if self.trail_seen.capacity() < need_ts {
@@ -702,8 +631,6 @@ extend Sat {
         return 0;
     }
 
-    // Decide `cnf` within `budget` steps: SAT_MODEL (a model, `holds`), SAT_REFUTED (`proof` derives the
-    // empty clause) or SAT_ABORT.
     @cold
     fn spill_proof(self: &mut Self) {
         let lr = unsafe &mut *self.lr_spill;
@@ -727,13 +654,7 @@ extend Sat {
     pub(package) fn solve_prior(self: &mut Self, cnf: &Cnf, budget: u32, do_probe: bool, prior: &Vector<u32>) u8 {
         self.lr = null;
         self.lr_spill = null;
-        self.inc_active = false;
-        self.inc_nc = 0;
-        self.inc_nv = 0;
-        self.inc_root_unsat = false;
-        self.inc_assump_lv = 0;
-        self.inc_last_assump = NONE;
-        self.inc_proof_over_flag = false;
+        self.inc_reset();
         return self.solve_core(cnf, budget, do_probe, prior);
     }
 
@@ -761,13 +682,7 @@ extend Sat {
         }
         self.lr = null;
         self.lr_spill = null;
-        self.inc_active = false;
-        self.inc_nc = 0;
-        self.inc_nv = 0;
-        self.inc_root_unsat = false;
-        self.inc_assump_lv = 0;
-        self.inc_last_assump = NONE;
-        self.inc_proof_over_flag = false;
+        self.inc_reset();
         return res;
     }
 
@@ -941,7 +856,7 @@ extend Sat {
         if self.cl_cap == 0 {
             self.cl_cap = (self.wlink.len() >> 1).min(self.cref_of.len());
         }
-        vec_simd_fill_u8(&mut self.val, nl_pow2, V_UNSET);
+        self.val.assign_fill(nl_pow2, V_UNSET);
         let n = nv as usize;
         if self.vdata.len() < n {
             self.vdata.resize_default(n);
@@ -949,33 +864,12 @@ extend Sat {
         if self.trail.len() < n {
             vec_grow_zero_u32(&mut self.trail, n);
         }
-        let hpp = self.hact.as_slice();
-        let dp = self.dec.as_mut_slice();
-        let hlen = self.heap_len;
-        for hj in 0..hlen {
-            dp[(hpp[hj] ^ HVAR_MASK) as usize & HVAR_MASK as usize].hpos = NONE;
-        }
-        self.heap_len = 0;
-        let bmp = self.bumped.as_slice();
-        let blen = self.bumped_len;
-        for bj in 0..blen {
-            dp[bmp[bj] as usize].act = 0;
-        }
-        self.bumped_len = 0;
+        self.clear_heap_and_act();
         if self.dec.len() < n {
             self.dec.resize_default(n);
         }
         if self.phase_dirty {
-            self.phase_epoch = self.phase_epoch.wrapping_add(1);
-            if unlikely(self.phase_epoch == 0) {
-                let dn = self.dec.len();
-                let dp2 = self.dec.as_mut_slice();
-                for j in 0..dn {
-                    dp2[j].phase_epoch = 0;
-                }
-                self.phase_epoch = 1;
-            }
-            self.phase_dirty = false;
+            self.bump_phase_epoch();
         }
         self.proof_cap = self.proof.len();
         self.proof_len = 0;
@@ -994,13 +888,36 @@ extend Sat {
         self.next_reduce = REDUCE_INIT;
         self.reduce_inc = REDUCE_INIT;
         self.next_id = 1;
-        self.inc_active = false;
-        self.inc_nv = 0;
-        self.inc_nc = 0;
-        self.inc_root_unsat = false;
-        self.inc_assump_lv = 0;
-        self.inc_last_assump = NONE;
-        self.inc_proof_over_flag = false;
+        self.inc_reset();
+    }
+
+    const fn clear_heap_and_act(self: &mut Self) {
+        let hpp = self.hact.as_slice();
+        let dp = self.dec.as_mut_slice();
+        let hlen = self.heap_len;
+        for hj in 0..hlen {
+            dp[(hpp[hj] ^ HVAR_MASK) as usize & HVAR_MASK as usize].hpos = NONE;
+        }
+        self.heap_len = 0;
+        let bmp = self.bumped.as_slice();
+        let blen = self.bumped_len;
+        for bj in 0..blen {
+            dp[bmp[bj] as usize].act = 0;
+        }
+        self.bumped_len = 0;
+    }
+
+    const fn bump_phase_epoch(self: &mut Self) {
+        self.phase_epoch = self.phase_epoch.wrapping_add(1);
+        if unlikely(self.phase_epoch == 0) {
+            let dn = self.dec.len();
+            let dp2 = self.dec.as_mut_slice();
+            for j in 0..dn {
+                dp2[j].phase_epoch = 0;
+            }
+            self.phase_epoch = 1;
+        }
+        self.phase_dirty = false;
     }
 
     // Drop any live incremental SAT session.
@@ -1010,7 +927,6 @@ extend Sat {
         self.inc_nc = 0;
         self.inc_root_unsat = false;
         self.inc_assump_lv = 0;
-        self.inc_last_assump = NONE;
         self.inc_proof_over_flag = false;
     }
 
@@ -1374,42 +1290,19 @@ extend Sat {
             self.inc_nc = 0;
             self.inc_root_unsat = false;
             self.inc_assump_lv = 0;
-            self.inc_last_assump = assump;
         } else {
             if self.lims_len > 0 {
                 let keep = self.lims[0] as usize;
                 self.unwind_trail(keep, 0, false);
             }
             if self.phase_dirty {
-                self.phase_epoch = self.phase_epoch.wrapping_add(1);
-                if unlikely(self.phase_epoch == 0) {
-                    let dn = self.dec.len();
-                    let dp2 = self.dec.as_mut_slice();
-                    for j in 0..dn {
-                        dp2[j].phase_epoch = 0;
-                    }
-                    self.phase_epoch = 1;
-                }
-                self.phase_dirty = false;
+                self.bump_phase_epoch();
             }
             if self.heap_len != 0 || self.bumped_len != 0 {
-                let hpp = self.hact.as_slice();
-                let dp = self.dec.as_mut_slice();
-                let hlen = self.heap_len;
-                for hj in 0..hlen {
-                    dp[(hpp[hj] ^ HVAR_MASK) as usize & HVAR_MASK as usize].hpos = NONE;
-                }
-                self.heap_len = 0;
-                let bmp = self.bumped.as_slice();
-                let blen = self.bumped_len;
-                for bj in 0..blen {
-                    dp[bmp[bj] as usize].act = 0;
-                }
-                self.bumped_len = 0;
+                self.clear_heap_and_act();
                 self.inc = 1;
                 self.cursor = 0;
             }
-            self.inc_last_assump = assump;
             if cnf.nv > self.inc_nv {
                 self.grow_vars_inc(cnf.nv);
             }
@@ -1622,29 +1515,12 @@ extend Sat {
                 let lbase = start + HDR_WORDS;
                 let pp = self.pool.as_mut_slice();
                 if likely(lbase + 2 < pp.len()) {
-                    pp[start + HDR_CID] = id;
-                    pp[start + HDR_META] = 0;
-                    pp[start + HDR_LEN] = 3;
                     pp[lbase] = l0;
                     pp[lbase + 1] = l1;
                     pp[lbase + 2] = l2;
                 }
                 self.pool_len = lbase + 3;
-                let c = self.alloc_clause();
-                let wh = self.whead.as_mut_slice();
-                let wl = self.wlink.as_mut_slice();
-                let co = self.cref_of.as_mut_slice();
-                let wn = (c << 1) as u32;
-                let w0 = c << 1;
-                let i0 = l0 as usize;
-                let i1 = l1 as usize;
-                if likely(i0 < wh.len() && i1 < wh.len() && w0 + 1 < wl.len() && w0 < wl.len() && c < co.len()) {
-                    wl[w0] = WLink { next: wh[i0], blk: l1 };
-                    wh[i0] = wn;
-                    wl[w0 + 1] = WLink { next: wh[i1], blk: l0 };
-                    wh[i1] = wn | 1;
-                    co[c] = start as u32;
-                }
+                let _ = self.add_long_clause(start as u32, 3, id, 0);
                 return true;
             }
         }
@@ -2097,9 +1973,7 @@ extend Sat {
                 self.vdata[v].tpos_seen = tlen as u32;
                 self.trail[tlen] = other;
                 tlen = tlen.wrapping_add(1);
-                if ref_id != NONE {
-                    self.unit_step(other, ref_id);
-                }
+                self.unit_step(other, ref_id);
                 prev_node = node;
                 node = next;
             }
@@ -2389,52 +2263,16 @@ extend Sat {
             if unlikely(units_len + clen > self.units_cap) {
                 self.grow_units(units_len + clen);
             }
-            {
-                let pp = self.pool.as_slice();
-                let vd = self.vdata.as_mut_slice();
-                let tch = self.touched.as_mut_slice();
-                let lrn = self.learnt.as_mut_slice();
-                let tsp = self.trail_seen.as_mut_slice();
-                let ec = end.min(pp.len());
-                for j in s..ec {
-                    let q = pp[j];
-                    let v = (q >> 1) as usize;
-                    if unlikely(v >= vd.len()) {
-                        continue;
-                    }
-                    let d = &mut vd[v];
-                    let ts = d.tpos_seen;
-                    if (ts & SEEN_1) != 0 {
-                        continue;
-                    }
-                    d.tpos_seen = ts | SEEN_1;
-                    let lv = d.level;
-                    let aux = d.aux;
-                    if likely(touched_len < tch.len()) {
-                        tch[touched_len] = v as u32;
-                    }
-                    touched_len += 1;
-                    if unlikely(lv == 0) {
-                        if likely(units_len < self.units.len()) {
-                            self.units[units_len] = aux;
-                        }
-                        units_len += 1;
-                    } else if lv == top {
-                        let tpos = (ts & TPOS_MASK) as usize;
-                        let tw = tpos >> 6;
-                        if likely(tw < tsp.len()) {
-                            tsp[tw] |= 1u64 << (tpos & 63) as u64;
-                        }
-                        count += 1;
-                    } else {
-                        if likely(learnt_len < lrn.len()) {
-                            lrn[learnt_len] = q;
-                        }
-                        learnt_len += 1;
-                        abs_lv |= 1u64 << (lv & 63) as u64;
-                    }
-                }
-            }
+            self.analyze_scan_lits(
+                s,
+                end,
+                top,
+                &mut touched_len,
+                &mut learnt_len,
+                &mut units_len,
+                &mut count,
+                &mut abs_lv,
+            );
             self.pool[c0 as usize + HDR_CID]
         };
         for _r in 0..self.trail_len + 1 {
@@ -2517,52 +2355,16 @@ extend Sat {
                 if unlikely(units_len + clen > self.units_cap) {
                     self.grow_units(units_len + clen);
                 }
-                {
-                    let pp = self.pool.as_slice();
-                    let vd = self.vdata.as_mut_slice();
-                    let tch = self.touched.as_mut_slice();
-                    let lrn = self.learnt.as_mut_slice();
-                    let tsp = self.trail_seen.as_mut_slice();
-                    let ec = end.min(pp.len());
-                    for j in s..ec {
-                        let q = pp[j];
-                        let v = (q >> 1) as usize;
-                        if unlikely(v >= vd.len()) {
-                            continue;
-                        }
-                        let d = &mut vd[v];
-                        let ts = d.tpos_seen;
-                        if (ts & SEEN_1) != 0 {
-                            continue;
-                        }
-                        d.tpos_seen = ts | SEEN_1;
-                        let lv = d.level;
-                        let aux = d.aux;
-                        if likely(touched_len < tch.len()) {
-                            tch[touched_len] = v as u32;
-                        }
-                        touched_len += 1;
-                        if unlikely(lv == 0) {
-                            if likely(units_len < self.units.len()) {
-                                self.units[units_len] = aux;
-                            }
-                            units_len += 1;
-                        } else if lv == top {
-                            let tpos = (ts & TPOS_MASK) as usize;
-                            let tw = tpos >> 6;
-                            if likely(tw < tsp.len()) {
-                                tsp[tw] |= 1u64 << (tpos & 63) as u64;
-                            }
-                            count += 1;
-                        } else {
-                            if likely(learnt_len < lrn.len()) {
-                                lrn[learnt_len] = q;
-                            }
-                            learnt_len += 1;
-                            abs_lv |= 1u64 << (lv & 63) as u64;
-                        }
-                    }
-                }
+                self.analyze_scan_lits(
+                    s,
+                    end,
+                    top,
+                    &mut touched_len,
+                    &mut learnt_len,
+                    &mut units_len,
+                    &mut count,
+                    &mut abs_lv,
+                );
             }
         }
         self.learnt[0] = p ^ 1;
@@ -3820,4 +3622,91 @@ extend Sat {
             dp[vi].hpos = p as u32;
         }
     }
+
+    @always_inline
+    const fn analyze_scan_lits(
+        self: &mut Self,
+        s: usize,
+        end: usize,
+        top: u32,
+        touched_len: &mut usize,
+        learnt_len: &mut usize,
+        units_len: &mut usize,
+        count: &mut u32,
+        abs_lv: &mut u64,
+    ) {
+        let pp = self.pool.as_slice();
+        let vd = self.vdata.as_mut_slice();
+        let tch = self.touched.as_mut_slice();
+        let lrn = self.learnt.as_mut_slice();
+        let tsp = self.trail_seen.as_mut_slice();
+        let ec = end.min(pp.len());
+        let mut tl = *touched_len;
+        let mut ll = *learnt_len;
+        let mut ul = *units_len;
+        let mut cnt = *count;
+        let mut alv = *abs_lv;
+        for j in s..ec {
+            let q = pp[j];
+            let v = (q >> 1) as usize;
+            if unlikely(v >= vd.len()) {
+                continue;
+            }
+            let d = &mut vd[v];
+            let ts = d.tpos_seen;
+            if (ts & SEEN_1) != 0 {
+                continue;
+            }
+            d.tpos_seen = ts | SEEN_1;
+            let lv = d.level;
+            let aux = d.aux;
+            if likely(tl < tch.len()) {
+                tch[tl] = v as u32;
+            }
+            tl += 1;
+            if unlikely(lv == 0) {
+                if likely(ul < self.units.len()) {
+                    self.units[ul] = aux;
+                }
+                ul += 1;
+            } else if lv == top {
+                let tpos = (ts & TPOS_MASK) as usize;
+                let tw = tpos >> 6;
+                if likely(tw < tsp.len()) {
+                    tsp[tw] |= 1u64 << (tpos & 63) as u64;
+                }
+                cnt += 1;
+            } else {
+                if likely(ll < lrn.len()) {
+                    lrn[ll] = q;
+                }
+                ll += 1;
+                alv |= 1u64 << (lv & 63) as u64;
+            }
+        }
+        *touched_len = tl;
+        *learnt_len = ll;
+        *units_len = ul;
+        *count = cnt;
+        *abs_lv = alv;
+    }
+}
+
+@cold
+fn grow_u32_buf(buf: &mut Vector<u32>, buf_cap: &mut usize, need: usize) {
+    let cap = buf.capacity();
+    let mut nc = *buf_cap * 2;
+    if nc < 256 {
+        nc = 256;
+    }
+    if nc < need {
+        nc = need;
+    }
+    if need > cap {
+        buf.reserve_exact(nc - buf.len());
+    } else if nc > cap {
+        nc = cap;
+    }
+    vec_grow_zero_u32(buf, nc);
+    *buf_cap = buf.len();
 }

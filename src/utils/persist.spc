@@ -405,7 +405,6 @@ extend<T: Persist + Hash + Eq> Set<T> as Persist {
     }
 }
 
-// A cell saves and loads its value.
 extend<T: Persist> UnsafeCell<T> as Persist {
     fn save(self: &UnsafeCell<T>, w: &mut Writer) {
         self.get_ref().save(w);

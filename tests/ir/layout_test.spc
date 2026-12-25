@@ -1,65 +1,13 @@
 // Layout-service cases: C data-model sizes, alignments, field offsets, and enum
 // shapes computed from the target record: including the 4-byte-pointer target; with results read
 // off probe-function parameter types.
-import driver_shim as shim;
 import module::loader as loader;
 import ast::ast as *;
 import resolver::resolver as res;
 import typechecker::typechecker as tc;
 import ir::interp as iri;
 import ir::layout as lay;
-
-fn t_resolve(p: &mut loader::Package, i: usize) bool {
-    let pkg = p as *const loader::Package;
-    let m = &mut p.modules[i];
-    let src = m.source.as_str().ptr() as *const char;
-    let len = m.source.len();
-    let mut r = res::Resolver::new(
-        unsafe &mut *(m.ast.get_mut() as *mut Ast),
-        unsafe str::from_raw(src as *const u8, len),
-        pkg,
-    );
-    r.resolve();
-    let had = r.has_errors();
-    if had {
-        r.log_errors();
-    }
-    return !had;
-}
-
-fn t_typecheck(p: &mut loader::Package, i: usize) bool {
-    let pkg = p as *mut loader::Package;
-    let m = &mut p.modules[i];
-    let src = m.source.as_str().ptr() as *const char;
-    let len = m.source.len();
-    let mut t = tc::TypeChecker::new(m.ast.get_mut(), unsafe str::from_raw(src as *const u8, len), pkg);
-    t.check();
-    let had = t.has_errors();
-    if had {
-        t.log_errors();
-    }
-    return !had;
-}
-
-fn typed_package(src: str) loader::Package {
-    let mut p = loader::package_from_source(src, "std", unsafe shim::sc_host_platform());
-    assert(p.ok, "snippet parses");
-    let pkg = (&mut p) as *mut loader::Package;
-    let mut cirv = iri::interp_new(pkg);
-    p.cir = &mut cirv;
-    let n = p.modules.len();
-    let mut ok = true;
-    for i in 0..n {
-        ok = t_resolve(&mut p, i) && ok;
-    }
-    assert(ok, "snippet resolves");
-    for i in 0..n {
-        ok = t_typecheck(&mut p, i) && ok;
-    }
-    assert(ok, "snippet typechecks");
-    p.cir = null;
-    return p;
-}
+import tests::harness as h;
 
 // The type of probe function `name`'s single parameter (the snippet is the last module).
 fn probe_ty(p: &loader::Package, name: str, m_out: &mut ModuleId) TypeId {
@@ -153,7 +101,7 @@ fn main() i32 { return 0; }
 
 @test
 fn target_layouts() {
-    let mut p = typed_package(PROBES);
+    let mut p = h::typed_package(PROBES);
     let mut m: ModuleId = 0;
     {
         let mut svc = lay::Svc::new(&p);

@@ -725,7 +725,7 @@ pub(package) const FOLD_SECTION: u64 = 3u64 << 32;
 /// Each part's `hash` of its key and bytes, on `jobs` workers. Only parts of one hash may fold: a caller
 /// lists the relocations of those alone, and takes the others as the targets they are.
 pub(package) fn fold_hashes(ps: &mut Vector<FoldPart>, b: []u8, jobs: u32) {
-    let mut fc = FoldCtx { ps: ps.as_mut_ptr(), n: ps.len(), b: b.ptr, blen: b.len };
+    let mut fc = FoldCtx { ps: ps.as_mut_ptr(), n: ps.len(), b: b.ptr };
     par::chunks((ps.len() + FOLD_CHUNK - 1) / FOLD_CHUNK, jobs, fold_chunk, (&mut fc) as *mut FoldCtx);
 }
 
@@ -737,7 +737,6 @@ struct FoldCtx {
     ps: *mut FoldPart,
     n: usize,
     b: *const u8,
-    blen: usize,
 }
 
 // The hashes of chunk `c` of the parts, each part's into its own `hash`.

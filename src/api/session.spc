@@ -90,7 +90,6 @@ pub struct Session {
     memory_limit: usize,
     root_file: String,
     root_dir: String,
-    alt_dir: String,
     lint_dir: String, // the project directory whose files report lints; "" for a lone file
     bufs: Vector<Buffer>,
     pkg: loader::Package,
@@ -314,7 +313,6 @@ extend Session {
             return false;
         }
         let gone = self.bufs.remove(b as usize).unwrap();
-        self.changed();
         // The analysis updates in place only from buffers: a module whose text goes back to the
         // provider's is analyzed again from scratch.
         let mut t = String::new();
@@ -514,7 +512,7 @@ extend Session {
             self.pkg = an::compile_keeping(
                 &self.root_file,
                 &self.root_dir,
-                &self.alt_dir,
+                "",
                 &self.std_dir,
                 self.target,
                 of,
@@ -550,7 +548,6 @@ extend Session {
             target: self.target,
             root_file: self.root_file.clone(),
             root_dir: self.root_dir.clone(),
-            alt_dir: self.alt_dir.clone(),
             lint_dir: self.lint_dir.clone(),
             pkg: loader::Package::new(),
             state: S_NONE,

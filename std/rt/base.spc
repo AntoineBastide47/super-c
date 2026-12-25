@@ -1990,9 +1990,9 @@ const fn unlikely(c: bool) bool;
 unsafe fn lk_malloc_slow(n: usize, site: *mut void) *mut void {
     let track = lk_on();
     let p = if !lk_held() && n <= SLAB_MAX_BLOCK {
-        slab_alloc_or_c(n)
+        slab_alloc_fast(n)
     } else if !lk_held() && n <= MED_MAX_BLOCK {
-        slab_med_alloc_or_c(n, 16)
+        slab_med_alloc(n, 16)
     } else if !lk_held() {
         large_alloc(n, 16)
     } else {
@@ -2089,9 +2089,9 @@ unsafe fn lk_calloc(count: usize, n: usize) *mut void {
 unsafe fn lk_aligned_alloc_slow(n: usize, align: usize, site: *mut void) *mut void {
     let track = lk_on();
     let p = if !lk_held() && align <= SLAB_MAX_ALIGN && n <= SLAB_ALIGN_MAX_BLOCK {
-        slab_alloc_aligned_or_c(n, align)
+        slab_alloc_aligned_fast(n, align)
     } else if !lk_held() && align <= SLAB_SIZE && n <= MED_MAX_BLOCK {
-        slab_med_alloc_or_c(n, align)
+        slab_med_alloc(n, align)
     } else if !lk_held() {
         large_alloc(n, align)
     } else {
@@ -2146,9 +2146,9 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
     let use_large = !lk_held() && n > MED_MAX_BLOCK;
     if p == null {
         let q = if use_slab {
-            slab_alloc_or_c(n)
+            slab_alloc_fast(n)
         } else if use_med {
-            slab_med_alloc_or_c(n, 16)
+            slab_med_alloc(n, 16)
         } else if use_large {
             large_alloc(n, 16)
         } else {
@@ -2161,11 +2161,11 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
     }
     let mut held: *mut LkShard = null;
     let mut old: *mut LkEnt = null;
-    if p != null && track {
+    if track {
         held = lk_shard_for(p);
         lk_acquire(held);
     }
-    if p != null && track && lk_get() >= 2 {
+    if track && lk_get() >= 2 {
         old = lk_find(held, p);
         let freed = if old == null {
             lk_find_freed(held, p)
@@ -2203,9 +2203,9 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
     let q = if old != null {
         // A tracked block moves, and the old one goes to the freed history, which keeps it allocated.
         let fresh = if use_slab {
-            slab_alloc_or_c(n)
+            slab_alloc_fast(n)
         } else if use_med {
-            slab_med_alloc_or_c(n, 16)
+            slab_med_alloc(n, 16)
         } else if use_large {
             large_alloc(n, 16)
         } else {
@@ -2255,19 +2255,15 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
     if q != null && track && lk_get() >= 2 {
         let e = lk_capture(q, n, site);
         // Memory the tracker never saw (a foreign allocator) stays untracked.
-        if old != null || p == null {
-            if old != null {
-                let consumed = *old;
-                (*held).bytes -= consumed.size;
-                (*held).live -= 1;
-                lk_erase(held, old);
-                lk_remember_free(held, consumed, site);
-            }
+        if old != null {
+            let consumed = *old;
+            (*held).bytes -= consumed.size;
+            (*held).live -= 1;
+            lk_erase(held, old);
+            lk_remember_free(held, consumed, site);
             let next = lk_shard_for(q);
             if next != held {
-                if held != null {
-                    lk_release(held);
-                }
+                lk_release(held);
                 lk_acquire(next);
                 held = next;
             }
@@ -3989,16 +3985,6 @@ fn slab_med_alloc(n: usize, align: usize) *mut void {
 }
 
 @platform(macos | ios | linux | android | windows)
-fn slab_med_alloc_or_c(n: usize, align: usize) *mut void {
-    return slab_med_alloc(n, align);
-}
-
-@platform(wasm)
-fn slab_med_alloc_or_c(n: usize, align: usize) *mut void {
-    return slab_med_alloc(n, align);
-}
-
-@platform(macos | ios | linux | android | windows)
 fn slab_med_free(p: *mut void, heap: *mut ScHeap) {
     let mark = p as usize ^ LK_CACHE_MARK;
     if unlikely(unsafe *(p as *mut usize + 1) == mark) {
@@ -4280,16 +4266,6 @@ fn slab_alloc_fast(n: usize) *mut void {
 }
 
 @platform(macos | ios | linux | android | windows)
-fn slab_alloc_or_c(n: usize) *mut void {
-    return slab_alloc_fast(n);
-}
-
-@platform(wasm)
-fn slab_alloc_or_c(n: usize) *mut void {
-    return unsafe c_malloc(n);
-}
-
-@platform(macos | ios | linux | android | windows)
 @always_inline
 fn slab_alloc_aligned_fast(n: usize, align: usize) *mut void {
     let k = slab_class_aligned(n, align);
@@ -4319,16 +4295,6 @@ fn slab_alloc_aligned_fast(n: usize, align: usize) *mut void {
 @platform(wasm)
 @always_inline
 fn slab_alloc_aligned_fast(n: usize, align: usize) *mut void {
-    return aligned_block(n, align);
-}
-
-@platform(macos | ios | linux | android | windows)
-fn slab_alloc_aligned_or_c(n: usize, align: usize) *mut void {
-    return slab_alloc_aligned_fast(n, align);
-}
-
-@platform(wasm)
-fn slab_alloc_aligned_or_c(n: usize, align: usize) *mut void {
     return aligned_block(n, align);
 }
 

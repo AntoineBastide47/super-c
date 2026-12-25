@@ -4,30 +4,13 @@
 import tests::harness as h;
 import tests::cli_harness as cli;
 
-fn assert_ok(label: str, src: str) {
-    let c = h::compile(src, h::STAGE_TYPECHECK);
-    if !c.ok() {
-        eprintln("{}: stage {}: {}", label, c.stage, str::from_cbuf(c.first));
-    }
-    assert(c.ok(), label);
-}
-
-fn check_err(fails: &mut i32, label: str, src: str, needle: str) {
-    let c = h::compile(src, h::STAGE_TYPECHECK);
-    let first = str::from_cbuf(c.first);
-    if c.ok() || !c.msg_has(needle) {
-        eprintln("FAIL {}: stage {}: {} (want '{}')", label, c.stage, first, needle);
-        *fails += 1;
-    }
-}
-
 // Group 1: Infinite-size / recursive type cycle rejections (8 cases).
 @test
 fn rust_soundness_recursive_types() {
     let mut fails = 0;
 
     // 1. Direct self-referential struct rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "direct recursive struct rejected",
         "struct Loop { pub next: Loop }\nfn main() i32 { return 0; }\n",
@@ -35,7 +18,7 @@ fn rust_soundness_recursive_types() {
     );
 
     // 2. Mutually recursive structs A -> B -> A rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "mutually recursive structs rejected",
         "struct A { pub b: B }\nstruct B { pub a: A }\nfn main() i32 { return 0; }\n",
@@ -43,7 +26,7 @@ fn rust_soundness_recursive_types() {
     );
 
     // 3. Direct recursive enum without indirection rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "direct recursive enum rejected",
         "enum List { Cons(i32, List), Nil }\nfn main() i32 { return 0; }\n",
@@ -51,7 +34,7 @@ fn rust_soundness_recursive_types() {
     );
 
     // 4. Recursive struct through fixed array [S; 1] rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "recursive struct through array rejected",
         "struct ArrLoop { pub a: [ArrLoop; 1] }\nfn main() i32 { return 0; }\n",
@@ -59,7 +42,7 @@ fn rust_soundness_recursive_types() {
     );
 
     // 5. Recursive struct through tuple rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "recursive struct through tuple rejected",
         "struct TupLoop { pub t: (i32, TupLoop) }\nfn main() i32 { return 0; }\n",
@@ -67,7 +50,7 @@ fn rust_soundness_recursive_types() {
     );
 
     // 6. Recursive struct through Option<Self> rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "recursive struct through Option<Self> rejected",
         "struct OptLoop { pub next: Option<OptLoop> }\nfn main() i32 { return 0; }\n",
@@ -75,7 +58,7 @@ fn rust_soundness_recursive_types() {
     );
 
     // 7. Generic recursive struct through Option<Node<T>> rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "generic recursive struct through Option rejected",
         "struct Node<T> { pub v: T, pub next: Option<Node<T>> }\nfn main() i32 { let _ = sizeof(Node<i32>); return 0; }\n",
@@ -83,7 +66,7 @@ fn rust_soundness_recursive_types() {
     );
 
     // 8. Valid indirection through Box<Node> or *const Node is accepted.
-    assert_ok(
+    h::assert_tc_ok(
         "indirected recursive types via Box and raw pointer are valid",
         M"(struct ListNode { pub v: i32, pub next: Option<Box<ListNode>> }
 struct RawNode { pub v: i32, pub next: *const RawNode }
@@ -103,7 +86,7 @@ fn rust_soundness_copy_and_bounds() {
     let mut fails = 0;
 
     // 9. Explicit extend String as Copy rejected (owning type cannot be Copy).
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "String cannot implement Copy",
         "extend String as Copy {}\nfn main() i32 { return 0; }\n",
@@ -111,7 +94,7 @@ fn rust_soundness_copy_and_bounds() {
     );
 
     // 10. Struct containing Free field cannot implement Copy.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "struct holding String cannot implement Copy",
         "struct Wrap { pub s: String }\nextend Wrap as Copy {}\nfn main() i32 { return 0; }\n",
@@ -119,7 +102,7 @@ fn rust_soundness_copy_and_bounds() {
     );
 
     // 11. Struct holding &mut i32 cannot implement Copy (aliasing soundness!).
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "struct holding &mut i32 cannot implement Copy",
         "struct MutWrap<'a> { pub r: &'a mut i32 }\nextend<'a> MutWrap<'a> as Copy {}\nfn main() i32 { return 0; }\n",
@@ -127,7 +110,7 @@ fn rust_soundness_copy_and_bounds() {
     );
 
     // 12. Passing &mut i32 to T: Copy function rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "&mut i32 does not satisfy T: Copy",
         "fn dup<T: Copy>(x: T) (T, T) { return (x, x); }\nfn main() i32 { let mut v = 1; let (a, b) = dup(&mut v); return *a + *b; }\n",
@@ -135,7 +118,7 @@ fn rust_soundness_copy_and_bounds() {
     );
 
     // 13. Passing String to T: Copy function rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "String does not satisfy T: Copy",
         "fn dup<T: Copy>(x: T) (T, T) { return (x, x); }\nfn main() i32 { let s = String::from_str(\"a\"); let (a, b) = dup(s); return (a.len() + b.len()) as i32; }\n",
@@ -143,7 +126,7 @@ fn rust_soundness_copy_and_bounds() {
     );
 
     // 14. Unbounded generic T moves on use (cannot be used twice without Copy bound).
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "unbounded T moves on use",
         "fn dup<T>(x: T) (T, T) { return (x, x); }\nfn main() i32 { let (a, b) = dup(1); return a + b; }\n",
@@ -151,7 +134,7 @@ fn rust_soundness_copy_and_bounds() {
     );
 
     // 15. Unsatisfied interface bound rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "unsatisfied interface bound rejected",
         M"(interface Foo { fn foo(self: &Self) i32; }
@@ -162,7 +145,7 @@ fn main() i32 { let b = Bar { x: 1 }; return call(&b); })",
     );
 
     // 16. Generic interface argument mismatch in bound rejected (T: I<bool> vs I<i32>).
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "generic interface arg mismatch rejected",
         M"(interface I<A> { fn get(self: &Self) A; }
@@ -174,7 +157,7 @@ fn main() i32 { let s = S { n: 1 }; return want_bool(&s) as i32; })",
     );
 
     // 17. Associated type mismatch in bound rejected (T: Prod<Output = bool> vs Output = i32).
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "associated type mismatch rejected",
         M"(interface Prod { type Output; fn make(self: &Self) Self::Output; }
@@ -186,7 +169,7 @@ fn main() i32 { let s = S { n: 1 }; return want(&s) as i32; })",
     );
 
     // 18. Overlapping blanket conformances rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "overlapping blanket conformances rejected",
         M"(interface A {}
@@ -199,7 +182,7 @@ fn main() i32 { return 0; })",
     );
 
     // 19. Duplicate method definition across overlapping plain extends rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "duplicate method across overlapping plain extends",
         M"(struct Box2<T> { pub v: T }
@@ -210,7 +193,7 @@ fn main() i32 { return 0; })",
     );
 
     // 20. Zeroable conformance without unsafe extend rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "Zeroable requires unsafe extend",
         "struct Secret { x: i32 }\nextend Secret as Zeroable {}\nfn main() i32 { return 0; }\n",
@@ -218,7 +201,7 @@ fn main() i32 { return 0; })",
     );
 
     // 22. Valid generic bounds, associated types, Copy on &T and scalars, and superinterface.
-    assert_ok(
+    h::assert_tc_ok(
         "valid generics, bounds, associated types, and Copy derivation",
         M"(interface Base { fn base(self: &Self) i32; }
 interface Derived: Base { fn extra(self: &Self) i32; }
@@ -250,7 +233,7 @@ fn rust_soundness_dyn_compatibility() {
     let mut fails = 0;
 
     // 23. Method taking by-value self is not dyn-compatible.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "by-value self method is not dyn-compatible",
         M"(interface Consume { fn eat(self: Self) i32; }
@@ -260,7 +243,7 @@ fn main() i32 { return 0; })",
     );
 
     // 24. Generic method in interface is not dyn-compatible.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "generic method is not dyn-compatible",
         M"(interface GenM { fn id<T>(self: &Self, x: T) T; }
@@ -270,7 +253,7 @@ fn main() i32 { return 0; })",
     );
 
     // 25. Method returning Self is not dyn-compatible.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "method returning Self is not dyn-compatible",
         M"(interface Mk { fn dup(self: &Self) Self; }
@@ -280,7 +263,7 @@ fn main() i32 { return 0; })",
     );
 
     // 26. Method taking Self as non-receiver argument is not dyn-compatible.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "Self in parameter position is not dyn-compatible",
         M"(interface Cmp { fn same(self: &Self, other: &Self) bool; }
@@ -290,7 +273,7 @@ fn main() i32 { return 0; })",
     );
 
     // 27. Interface method with no receiver (static method) is excluded from dyn vtable and uncallable.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "static interface method cannot be called on &dyn I",
         M"(interface Factory { fn create() i32; }
@@ -300,7 +283,7 @@ fn main() i32 { return 0; })",
     );
 
     // 28. Superinterface with duplicate method name is not dyn-compatible.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "duplicate method across superinterfaces not dyn-compatible",
         M"(interface A { fn f(self: &Self) i32; }
@@ -312,7 +295,7 @@ fn main() i32 { return 0; })",
     );
 
     // 29. Coercing non-conforming type to &dyn I rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "non-conforming type cannot coerce to &dyn I",
         M"(interface Speak { fn hi(self: &Self) i32; }
@@ -322,7 +305,7 @@ fn main() i32 { let s = Silent { n: 1 }; let d: &dyn Speak = &s; return d.hi(); 
     );
 
     // 30. Valid dyn with superinterface upcast, tuple return, and generic interface args.
-    assert_ok(
+    h::assert_tc_ok(
         "valid dyn object with superinterface upcast and tuple return",
         M"(interface Base { fn base(self: &Self) i32; }
 interface Sub: Base { fn pair(self: &Self) (i32, i32); }
@@ -347,7 +330,7 @@ fn rust_soundness_const_generics_and_const_safety() {
     let mut fails = 0;
 
     // 34. Narrowing const generic parameter (usize -> u8) rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "narrowing const generic param usize to u8 rejected",
         M"(struct Small<const K: u8> { pub n: i32 }
@@ -357,7 +340,7 @@ fn main() i32 { let _ = bad::<300>(); return 0; })",
     );
 
     // 35. Const generic mismatch between S<3> and S<4> rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "const generic S<3> vs S<4> type mismatch",
         M"(struct S<const N: usize> { pub a: [i32; N] }
@@ -367,7 +350,7 @@ fn main() i32 { let s = S::<4> { a: [1, 2, 3, 4] }; return take3(s); })",
     );
 
     // 36. Top-level const holding non-Sync UnsafeCell rejected (Rust #57893 interior mutability in const/static).
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "const holding non-Sync UnsafeCell rejected",
         M"(const BAD: UnsafeCell<i32> = UnsafeCell::<i32>::new(1);
@@ -376,7 +359,7 @@ fn main() i32 { return 0; })",
     );
 
     // 37. Top-level const holding struct wrapping UnsafeCell (non-Sync) rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "const holding non-Sync UnsafeCell wrapper rejected",
         M"(struct MyCell<T> { pub v: UnsafeCell<T> }
@@ -386,7 +369,7 @@ fn main() i32 { return 0; })",
     );
 
     // 38. Local constant cannot read a runtime variable.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "local const cannot read runtime variable",
         "fn f(x: i32) i32 { const K: i32 = x + 1; return K; }\nfn main() i32 { return f(1); }\n",
@@ -394,7 +377,7 @@ fn main() i32 { return 0; })",
     );
 
     // 40. Array length exceeding u32::MAX rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "array length exceeding u32::MAX rejected",
         "fn main() i32 { let _ = sizeof([u8; 4294967296]); return 0; }\n",
@@ -402,7 +385,7 @@ fn main() i32 { return 0; })",
     );
 
     // 41. Type exceeding isize::MAX bytes rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "type exceeding isize::MAX rejected",
         "struct Huge { pub a: [u64; 1073741824] }\nstruct TooBig { pub x: [Huge; 1073741824] }\nfn main() i32 { let _ = sizeof(TooBig); return 0; }\n",
@@ -410,7 +393,7 @@ fn main() i32 { return 0; })",
     );
 
     // 42. Generic extend with unused type parameter rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "extend with unused generic parameter rejected",
         "struct S { pub n: i32 }\nextend<T> S { fn f(self: &Self) i32 { return self.n; } }\nfn main() i32 { return 0; }\n",
@@ -418,7 +401,7 @@ fn main() i32 { return 0; })",
     );
 
     // 43. Nested param pattern in generic extend target rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "nested param pattern in extend target rejected",
         "struct W<T> { pub v: T }\nextend<T> W<Vector<T>> { fn f(self: &Self) i32 { return 1; } }\nfn main() i32 { return 0; }\n",
@@ -426,7 +409,7 @@ fn main() i32 { return 0; })",
     );
 
     // 44. const fn calling extern C function rejected at declaration.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "const fn calling extern C rejected",
         M"(extern "C" { fn abs(x: i32) i32; }
@@ -436,7 +419,7 @@ fn main() i32 { return bad(-1); })",
     );
 
     // 45. Valid const generics, symbolic array folding, and generic static_assert.
-    assert_ok(
+    h::assert_tc_ok(
         "valid const generics and generic static_assert",
         M"(struct Fixed<const N: usize> { pub data: [i32; N] }
 fn sum_fixed<const N: usize>(f: &Fixed<N>) i32 {

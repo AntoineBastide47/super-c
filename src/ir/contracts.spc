@@ -19,9 +19,9 @@ pub(package) fn skip_contracts(b: &mut CoreBody, keep_checks: bool, keep_pats: b
             k,
         )) {
             if k == CT_REQUIRES && req != null {
-                note_requires(b, i, unsafe &*req, ptr32);
+                note_contract(b, i, unsafe &*req, ptr32, false);
             } else if k == CT_ENSURES && req != null && b.returns == 1 {
-                note_ensures(b, i, unsafe &*req, ptr32);
+                note_contract(b, i, unsafe &*req, ptr32, true);
             } else if k == CT_INVARIANT && req != null && is_pure_assumed_site(b, i, unsafe &*req) {
                 // Keep pure proved loop invariants as `TM_ASSERT(CP_ASSUME)` so LIR lowers them to
                 // zero-cost `O_ASSUME(AK_COND)` facts for range narrowing and bounds elimination.
@@ -193,8 +193,6 @@ fn note_block_compare(b: &mut CoreBody, blk: BlockId, cl: u32, a: &Ast, ptr32: b
     }
 }
 
-// Walk `&&` conjunct blocks starting at `cur` up to `stop` (`s.check`), extracting each comparison on
-// `cl` that must hold for the contract assertion to pass.
 // Collect every block in the `&&` chain feeding `cl` that must hold for the contract assertion to pass.
 fn collect_and_chain(
     b: &CoreBody,
@@ -235,8 +233,9 @@ fn collect_and_chain(
     }
 }
 
-/// The range and pairwise parameter relations that `requires` site `i` of `b` states (`entry_ranges`, `entry_rels`).
-fn note_requires(b: &mut CoreBody, i: usize, a: &Ast, ptr32: bool)
+/// The range and pairwise parameter relations (`!for_ret`) or return-value range (`for_ret`)
+/// that contract site `i` of `b` states (`entry_ranges`, `entry_rels`).
+fn note_contract(b: &mut CoreBody, i: usize, a: &Ast, ptr32: bool, for_ret: bool)
     panics if true
 {
     let s = b.contracts[i];
@@ -255,31 +254,7 @@ fn note_requires(b: &mut CoreBody, i: usize, a: &Ast, ptr32: bool)
     let mut blks = Vector::<BlockId>::new();
     collect_and_chain(b, &bits, s.chain, s.check, cl, 16, &mut blks);
     for k in 0..blks.len() {
-        note_block_compare(b, blks[k], cl, a, ptr32, false);
-    }
-}
-
-/// The return-value integer range that `ensures` site `i` of `b` states (`entry_ranges` under `RET_RANGE_LOCAL`).
-fn note_ensures(b: &mut CoreBody, i: usize, a: &Ast, ptr32: bool)
-    panics if true
-{
-    let s = b.contracts[i];
-    let t = b.block(s.check).term;
-    if t.kind != TM_ASSERT {
-        return;
-    }
-    let co = b.operand(t.a);
-    if co.kind != OP_COPY && co.kind != OP_MOVE {
-        return;
-    }
-    let cl = b.place(co.data).base;
-    let mut bits = Vector::<u64>::new();
-    bits.resize_default((b.blocks_len() + 63) / 64);
-    site_mark(b, s, &mut bits);
-    let mut blks = Vector::<BlockId>::new();
-    collect_and_chain(b, &bits, s.chain, s.check, cl, 16, &mut blks);
-    for k in 0..blks.len() {
-        note_block_compare(b, blks[k], cl, a, ptr32, true);
+        note_block_compare(b, blks[k], cl, a, ptr32, for_ret);
     }
 }
 

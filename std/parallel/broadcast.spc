@@ -227,9 +227,7 @@ extend<T: Send + Clone> Sender<T> as Free {
         {
             let mut g = self.inner.get().state.lock();
             let st = g.get_mut();
-            if st.senders > 0 {
-                st.senders = st.senders - 1;
-            }
+            st.senders = st.senders - 1;
             if st.senders == 0 {
                 st.closed = true;
                 self.inner.get().not_empty.notify_all();
@@ -252,19 +250,7 @@ extend<T: Send + Clone> Receiver<T> {
         let mut g = self.inner.get().state.lock();
         loop {
             let st = g.get_mut();
-            let seq = st.subs.at(self.sub_id).next_seq;
-            if seq < st.tail_seq {
-                let slot = (seq % st.cap as u64) as usize;
-                let item = switch st.ring.at(slot) {
-                    Some(v) => v.clone(),
-                    None => {
-                        panic("broadcast ring slot empty before head_seq");
-                    },
-                };
-                st.subs.index_mut(self.sub_id).next_seq = seq + 1;
-                if reclaim_locked(st) {
-                    self.inner.get().not_full.notify_all();
-                }
+            if let Some(item) = self.try_recv_locked(st) {
                 return Some(item);
             }
             if st.closed {
@@ -284,15 +270,8 @@ extend<T: Send + Clone> Receiver<T> {
         }
     }
 
-    /// Wait up to `d` for the next message.
-    pub fn recv_timeout(self: &mut Receiver<T>, d: time::Duration) Option<T> {
-        return self.recv_until(time::deadline_in(d));
-    }
-
-    /// Non-blocking receive.
-    pub fn try_recv(self: &mut Receiver<T>) Option<T> {
-        let mut g = self.inner.get().state.lock();
-        let st = g.get_mut();
+    @inline
+    fn try_recv_locked(self: &Receiver<T>, st: &mut BroadcastState<T>) Option<T> {
         let seq = st.subs.at(self.sub_id).next_seq;
         if seq < st.tail_seq {
             let slot = (seq % st.cap as u64) as usize;
@@ -309,6 +288,17 @@ extend<T: Send + Clone> Receiver<T> {
             return Some(item);
         }
         return None;
+    }
+
+    /// Wait up to `d` for the next message.
+    pub fn recv_timeout(self: &mut Receiver<T>, d: time::Duration) Option<T> {
+        return self.recv_until(time::deadline_in(d));
+    }
+
+    /// Non-blocking receive.
+    pub fn try_recv(self: &mut Receiver<T>) Option<T> {
+        let mut g = self.inner.get().state.lock();
+        return self.try_recv_locked(g.get_mut());
     }
 }
 
@@ -331,14 +321,10 @@ extend<T: Send + Clone> Receiver<T> as Free {
             let mut g = self.inner.get().state.lock();
             let st = g.get_mut();
             let slot = st.subs.index_mut(self.sub_id);
-            if slot.alive {
-                slot.alive = false;
-                if st.active_subs > 0 {
-                    st.active_subs = st.active_subs - 1;
-                }
-                if reclaim_locked(st) || st.active_subs == 0 {
-                    self.inner.get().not_full.notify_all();
-                }
+            slot.alive = false;
+            st.active_subs = st.active_subs - 1;
+            if reclaim_locked(st) || st.active_subs == 0 {
+                self.inner.get().not_full.notify_all();
             }
         }
         self.inner.free();

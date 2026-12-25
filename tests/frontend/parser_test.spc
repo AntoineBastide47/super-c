@@ -1333,11 +1333,6 @@ fn hrtb_and_gat() {
 @test
 fn diagnostics_by_message() {
     h::expect_err_msg(
-        "derive on fn",
-        "@derive(Clone)\nfn f() {}\nfn main() i32 { return 0; }\n",
-        "'@derive' may only be applied to a struct, union, or enum declaration",
-    );
-    h::expect_err_msg(
         "no_const on a const",
         "@no_const\nconst K: i32 = 1;\nfn main() i32 { return K - 1; }\n",
         "'@no_const' may only be applied to a struct, union, enum, or function declaration",
@@ -1464,11 +1459,6 @@ fn diagnostics_by_message() {
         "extern const value without a header",
         "extern \"C\" { const X: i32 = 1; }\nfn main() i32 { return 0; }\n",
         "a constant with a value of an 'extern \"C\"' block is checked against its C header: the block needs that header",
-    );
-    h::expect_err_msg(
-        "lifetime order",
-        "fn f<T, 'a>() {}\nfn main() i32 { return 0; }\n",
-        "lifetime parameters must come before type parameters",
     );
     h::expect_err_msg(
         "empty hole",

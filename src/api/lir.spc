@@ -13,7 +13,6 @@ import lir::eval as leval;
 import ast::ast as ast;
 import target::native as native;
 import target::table as tgt;
-import module::loader as loader;
 import driver::script as script;
 import driver::test as dtest;
 import ir::cpu_features as cf;
@@ -461,11 +460,11 @@ extend Program {
         return self.object_for(o, i);
     }
 
-    fn object_for(self: &Self, os: i32, isa: i32) Result<Vector<u8>, ApiError> {
+    fn emit_object_from(p: &lir::Package, os: i32, isa: i32) Result<Vector<u8>, ApiError> {
         let mut funcs = Vector::<u32>::new();
         let mut datas = Vector::<u32>::new();
-        for k in 0..self.p.syms.len() {
-            let y = self.p.syms[k];
+        for k in 0..p.syms.len() {
+            let y = p.syms[k];
             if y.def == lir::NONE {
                 continue;
             }
@@ -477,36 +476,25 @@ extend Program {
         }
         let mut out = Vector::<u8>::new();
         let mut err = String::new();
+        if !native::object(p, os, isa, &funcs, &datas, "", &mut out, &mut err) {
+            return Err(ApiError::new(Code::VerificationFailed, &err));
+        }
+        return Ok(out);
+    }
+
+    fn object_for(self: &Self, os: i32, isa: i32) Result<Vector<u8>, ApiError> {
         if native::needs_prepare(&self.p, os, isa) {
             let mut tmp = lir::Package::new(self.p.ptr_bytes);
             let _ = tmp.absorb(&self.p);
             tmp.cpu = self.p.cpu;
             tmp.debug = self.p.debug;
+            let mut err = String::new();
             if !native::prepare(&mut tmp, os, isa, &mut err) {
                 return Err(ApiError::new(Code::VerificationFailed, &err));
             }
-            let mut fs2 = Vector::<u32>::new();
-            let mut ds2 = Vector::<u32>::new();
-            for k in 0..tmp.syms.len() {
-                let y = tmp.syms[k];
-                if y.def == lir::NONE {
-                    continue;
-                }
-                if y.kind == lir::SK_FUNC {
-                    fs2.push(k as u32);
-                } else {
-                    ds2.push(k as u32);
-                }
-            }
-            if !native::object(&tmp, os, isa, &fs2, &ds2, "", &mut out, &mut err) {
-                return Err(ApiError::new(Code::VerificationFailed, &err));
-            }
-            return Ok(out);
+            return Self::emit_object_from(&tmp, os, isa);
         }
-        if !native::object(&self.p, os, isa, &funcs, &datas, "", &mut out, &mut err) {
-            return Err(ApiError::new(Code::VerificationFailed, &err));
-        }
-        return Ok(out);
+        return Self::emit_object_from(&self.p, os, isa);
     }
 
     /// Compile the program for the host, link it into a shared library with the compiler's own linker and load

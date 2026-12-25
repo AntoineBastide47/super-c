@@ -74,17 +74,6 @@ fn push_open(ses: &mut String, root: str, rel: str, src: str) {
     frame(ses, &b);
 }
 
-fn push_completion(ses: &mut String, root: str, rel: str, id: i64, line: i64, ch: i64) {
-    let mut b = String::new();
-    b.format_into("{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"textDocument/completion\",\"params\":{{", id);
-    b.push_str("\"textDocument\":{\"uri\":\"file://");
-    b.push_str(root);
-    b.push_byte(b'/');
-    b.push_str(rel);
-    b.format_into("\"}},\"position\":{{\"line\":{},\"character\":{}}}}}}}", line, ch);
-    frame(ses, &b);
-}
-
 fn push_req_at(ses: &mut String, root: str, rel: str, id: i64, method: str, line: i64, ch: i64) {
     let mut b = String::new();
     b.format_into("{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"", id);
@@ -195,18 +184,18 @@ fn lsp_completion_suite() {
     push_init(&mut ses, root);
     // v1: lexical scope + loop labels (clean initial build).
     push_open(&mut ses, root, "src/main.spc", SCOPE_AND_LABEL_SRC);
-    push_completion(&mut ses, root, "src/main.spc", 2, 7, 4);
-    push_completion(&mut ses, root, "src/main.spc", 3, 17, 4);
-    push_completion(&mut ses, root, "src/main.spc", 4, 22, 15);
+    push_req_at(&mut ses, root, "src/main.spc", 2, "textDocument/completion", 7, 4);
+    push_req_at(&mut ses, root, "src/main.spc", 3, "textDocument/completion", 17, 4);
+    push_req_at(&mut ses, root, "src/main.spc", 4, "textDocument/completion", 22, 15);
     // v2: cross-module member privacy after `b.`.
     push_did_change_full(&mut ses, root, "src/main.spc", 2, PRIV_MAIN);
-    push_completion(&mut ses, root, "src/main.spc", 5, 4, 14);
+    push_req_at(&mut ses, root, "src/main.spc", 5, "textDocument/completion", 4, 14);
     // v3: attribute names right after '@'.
     push_did_change_full(&mut ses, root, "src/main.spc", 3, "@\nfn main() i32 {\n    return 0;\n}\n");
-    push_completion(&mut ses, root, "src/main.spc", 6, 0, 1);
+    push_req_at(&mut ses, root, "src/main.spc", 6, "textDocument/completion", 0, 1);
     // v4: @platform(...) arguments.
     push_did_change_full(&mut ses, root, "src/main.spc", 4, "@platform(mac)\nfn main() i32 {\n    return 0;\n}\n");
-    push_completion(&mut ses, root, "src/main.spc", 7, 0, 13);
+    push_req_at(&mut ses, root, "src/main.spc", 7, "textDocument/completion", 0, 13);
     // v5: @derive(...) prelude interfaces.
     push_did_change_full(
         &mut ses,
@@ -215,7 +204,7 @@ fn lsp_completion_suite() {
         5,
         "@derive(Clo)\nstruct P {\n    pub x: i32,\n}\n\nfn main() i32 {\n    return 0;\n}\n",
     );
-    push_completion(&mut ses, root, "src/main.spc", 8, 0, 11);
+    push_req_at(&mut ses, root, "src/main.spc", 8, "textDocument/completion", 0, 11);
     // v6: @derive(...) visibility across imported vs unimported package modules.
     push_did_change_full(
         &mut ses,
@@ -224,10 +213,10 @@ fn lsp_completion_suite() {
         6,
         "import util;\n\n@derive(Vis)\nstruct P {\n    pub x: i32,\n}\n\nfn main() i32 {\n    util::touch();\n    return 0;\n}\n",
     );
-    push_completion(&mut ses, root, "src/main.spc", 9, 2, 11);
+    push_req_at(&mut ses, root, "src/main.spc", 9, "textDocument/completion", 2, 11);
     // v7: import paths after `import `.
     push_did_change_full(&mut ses, root, "src/main.spc", 7, "import \nfn main() i32 {\n    return 0;\n}\n");
-    push_completion(&mut ses, root, "src/main.spc", 10, 0, 7);
+    push_req_at(&mut ses, root, "src/main.spc", 10, "textDocument/completion", 0, 7);
     push_shutdown_exit(&mut ses, 99);
     p.mkfile("session.bin", &ses);
 
@@ -361,7 +350,7 @@ fn lsp_navigation_and_hover_suite() {
     frame(&mut ses, &b);
 
     // Attribute expression names on align_mod.spc.
-    push_completion(&mut ses, root, "src/align_mod.spc", 11, 2, 9);
+    push_req_at(&mut ses, root, "src/align_mod.spc", 11, "textDocument/completion", 2, 9);
     push_req_at(&mut ses, root, "src/align_mod.spc", 12, "textDocument/hover", 2, 9);
     push_req_at(&mut ses, root, "src/align_mod.spc", 13, "textDocument/definition", 2, 9);
     b.clear();
@@ -1430,7 +1419,7 @@ fn lsp_generic_headers() {
     push_req_at(&mut ses, root, "src/main.spc", 3, "textDocument/signatureHelp", 7, 18);
     push_did_change_full(&mut ses, root, "src/main.spc", 2, GENERIC_BROKEN);
     push_req_at(&mut ses, root, "src/main.spc", 4, "textDocument/signatureHelp", 2, 47);
-    push_completion(&mut ses, root, "src/main.spc", 5, 2, 47);
+    push_req_at(&mut ses, root, "src/main.spc", 5, "textDocument/completion", 2, 47);
     push_shutdown_exit(&mut ses, 9);
     p.mkfile("session.bin", &ses);
     assert_eq(lsp_run(root), 0);

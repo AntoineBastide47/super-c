@@ -56,7 +56,7 @@ extend Cfg {
 
     /// Reset-and-fill in place, keeping vector capacity across bodies (the reusable-context path).
     pub(package) fn build_into(self: &mut Self, b: &ir::CoreBody) {
-        let c = self; // keep the body below identical to the by-value builder
+        let c = self;
         let n = b.blocks_len() as u32;
         c.nblocks = n;
         c.succ.clear_copy();

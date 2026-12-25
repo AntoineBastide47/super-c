@@ -168,7 +168,7 @@ extend Eval {
         for i in 0..args.len() {
             self.tmp.push(args[i]);
         }
-        if self.enter(pk, s.def, NONE, T_NONE, 0) {
+        if self.enter(pk, s.def, NONE, T_NONE) {
             self.exec(pk);
         }
         return self.result();
@@ -253,7 +253,7 @@ extend Eval {
 
     // Push a frame for body `bi` with the arguments in `tmp` (one word each, wide values in order) as its
     // entry parameters; its result goes to the caller's word `ret_word`.
-    fn enter(self: &mut Self, pk: &Package, bi: u32, ret_word: u32, ret_ty: u8, nfixed_words: u32) bool {
+    fn enter(self: &mut Self, pk: &Package, bi: u32, ret_word: u32, ret_ty: u8) bool {
         if self.frames.len() as u32 >= self.max_depth {
             return self.stop(iri::IT_TRAP_BUDGET_DEPTH, "call depth exceeded");
         }
@@ -306,7 +306,6 @@ extend Eval {
         for j in w..self.tmp.len() {
             self.vargs.push(self.tmp[j]);
         }
-        let _ = nfixed_words;
         self.frames.push(
             Frame {
                 body: bi,
@@ -977,7 +976,7 @@ extend Eval {
                 ast::pick(ob.kind == OB_STACK, "use after return", "use after free"),
             );
         }
-        if off + n > ob.size {
+        if n > ob.size || off > ob.size - n {
             return self.stop(iri::IT_TRAP_UB_OOB, "out-of-bounds access");
         }
         *out_base = ob.base + off;
@@ -1194,10 +1193,6 @@ extend Eval {
                 return 0;
             }
         }
-        if d.readonly {
-            // Read-only data stays readable; a store through it is a constant's mutation, which the
-            // lowering never emits.
-        }
         return o;
     }
 
@@ -1232,7 +1227,7 @@ extend Eval {
             return self.intercept(ic, pk.spell(sy.name), t.ty, dst);
         }
         if sy.def != NONE && sy.kind == SK_FUNC {
-            return self.enter(pk, sy.def, dst, t.ty, 0);
+            return self.enter(pk, sy.def, dst, t.ty);
         }
         return self.stop(EV_FFI, pk.spell(sy.name));
     }
@@ -1816,7 +1811,6 @@ pub(package) fn outcome_text(p: &Package, o: &Outcome, out: &mut String) {
     }
 }
 
-// The words a value of type `t` takes.
 /// `int_fold`'s outcomes: the result, or the trap the operation raises.
 pub(package) const FOLD_OK: u8 = 0;
 pub(package) const FOLD_DIV_ZERO: u8 = 1;
@@ -1903,7 +1897,6 @@ const fn value_words(t: u8, ptr: u32) u32 {
     return (type_bytes(t, ptr) + 7) / 8;
 }
 
-// `x` truncated to its low `bits` bits.
 /// The f32 encoding of IEEE binary16 encoding `h`: exact; a NaN quiet, its payload's bits on top (as
 /// FCVT and VCVTPH2PS give it).
 pub(package) const fn half_to_f32_bits(h: u32) u32 {
@@ -1975,7 +1968,6 @@ pub(package) const fn f32_bits_to_half(x: u32) u32 {
     return s | ef << 10 | r & 0x3FF;
 }
 
-// The 128-bit product of `x` and `y`: its low and high words.
 /// Integer operation `op` (`O_ADD` to `O_NOT`) on 128-bit `x` and `y` (low and high words; `O_NEG` and
 /// `O_NOT` read `x` alone): FOLD_OK and the result's words, or the trap it raises. The evaluator's
 /// arithmetic, which the optimizer folds with.
@@ -2202,7 +2194,6 @@ const fn set_lane(vals: &mut Vector<u64>, w: u32, k: u32, bits: u32, v: u64) {
     vals[at] = vals[at] & ~mask | trunc_bits(v, bits) << sh;
 }
 
-// Whether `op` (add, subtract, multiply) of the `ty` integers `x` and `y` leaves the type's range.
 /// Whether checked operation `op` (`O_ADDO`, `O_SUBO`, `O_MULO`) of `x` and `y` of type `ty` overflows.
 pub(package) const fn overflows(op: u8, ty: u8, ptr: u32, signed: bool, x: u64, y: u64) bool {
     let bits = type_bits(ty, ptr);
@@ -2396,7 +2387,12 @@ pub(package) const fn scalar_convert(op: u8, aux: u16, from: u8, to: u8, ptr: u3
     } else {
         2.0f64.powi(tb as i32)
     };
-    if v != v || v <= lo - 1.0 || v >= hi {
+    let under = if signed && tb == 64 {
+        v < lo
+    } else {
+        v <= lo - 1.0
+    };
+    if v != v || under || v >= hi {
         if aux == CV_UNCHECKED {
             return false;
         }

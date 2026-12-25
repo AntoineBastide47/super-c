@@ -20,6 +20,7 @@ import std::numa as numa;
 import std::parallel::channel as chan;
 import tests::harness as h;
 import tests::cli_harness as cli;
+import tests::codegen::lir_harness as lh;
 
 const OPT_BUDGET: lu::Budgets = lu::Budgets {
     peel: 0,
@@ -33,21 +34,6 @@ const OPT_BUDGET: lu::Budgets = lu::Budgets {
     fin: 0,
 };
 
-fn parse_and_verify(text: str) Package {
-    let mut err = String::new();
-    let q = lparse::parse(text, &mut err);
-    assert(q.is_some(), err.as_str());
-    let p = q.unwrap();
-    let mut v = verify::Verifier::new();
-    for i in 0..p.syms.len() {
-        let s = p.syms[i];
-        if s.def != NONE && s.kind == SK_FUNC {
-            assert(v.check(&p, p.spell(s.name), &p.bodies[s.def as usize]), v.err.as_str());
-        }
-    }
-    return p;
-}
-
 fn body_text(p: &Package, name: str) String {
     let si = p.find_symbol(name);
     assert(si != NONE, name);
@@ -58,8 +44,8 @@ fn body_text(p: &Package, name: str) String {
 }
 
 fn opt_pkg(text: str) (Package, Package) {
-    let before = parse_and_verify(text);
-    let mut after = parse_and_verify(text);
+    let before = lh::parse_and_verify(text);
+    let mut after = lh::parse_and_verify(text);
     let none = Vector::<bool>::new();
     lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: OPT_BUDGET });
     let mut v = verify::Verifier::new();
@@ -92,7 +78,7 @@ b0(v0: ptr, v1: ptr):
   sys.sfence
   ret v2
 )";
-    let p = parse_and_verify(src);
+    let p = lh::parse_and_verify(src);
     let printed = body_text(&p, "stream_ops");
     assert(printed.as_str().contains("sys.prefetch_r0"), "prints sys.prefetch_r0");
     assert(printed.as_str().contains("sys.prefetch_w0"), "prints sys.prefetch_w0");
@@ -103,7 +89,7 @@ b0(v0: ptr, v1: ptr):
     assert(printed.as_str().contains("store ") && printed.as_str().contains(" nt"), "prints store nt");
     assert(printed.as_str().contains("sys.sfence"), "prints sys.sfence");
     let full = format("lir ptr 8\nsym @stream_ops fn global\n{}", printed.as_str());
-    let _ = parse_and_verify(&full);
+    let _ = lh::parse_and_verify(&full);
 
     // Codegen on ARM64 (macOS), x86-64 (Linux), and wasm32 (WASI, ptr 4).
     let si = p.find_symbol("stream_ops");
@@ -132,7 +118,7 @@ b0(v0: ptr, v1: ptr):
   sys.sfence
   ret v2
 )";
-    let p32 = parse_and_verify(src32);
+    let p32 = lh::parse_and_verify(src32);
     let si32 = p32.find_symbol("stream_ops");
     let funcs32: []u32 = [si32];
     let mut obj32 = Vector::<u8>::new();

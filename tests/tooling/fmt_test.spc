@@ -2,7 +2,6 @@
 // idempotence (fmt(fmt(x)) == fmt(x)) baked into every golden, and the semantic oracle: the emitted
 // C of an ugly program and of its formatted form must be byte-identical.
 import fmt::builder as fbld;
-import ast::ast as *;
 import tests::harness as h;
 import tests::cli_harness as cli;
 import module::loader as loader;
@@ -488,8 +487,6 @@ fn golden_pattern_mut_binding() {
 // section separated by a colon; empty sections keep their colons. Covers the asm-operand formatter.
 @test
 fn asm_statement_formatting() {
-    // Inline assembly operands (outputs, inputs, clobbers) pass through verbatim, colon-separated;
-    // empty sections keep their colons. Canonical form is stable and covers the asm-operand formatter.
     let SRC: str = "fn add_one(x: i32) i32 {\n    let mut out: i32 = 0;\n    asm(\"addl $1, %0\" : \"=r\"(out) : \"r\"(x));\n    return out;\n}\nfn barrier() {\n    asm(\"\" :  :  : \"memory\");\n}\n";
     expect_fmt(SRC, SRC);
 }

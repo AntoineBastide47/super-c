@@ -5,7 +5,6 @@
 //   - Phase 4a: ARM64 `a64mir::optimize` spill promotion + `spill_cleared` + `used_regs`
 //   - Phase 4b: x86-64 `x64gen::Gen` post-RA pass on SysV and Windows x64
 import std::parallel::runtime as rt;
-import std::platform::env as penv;
 import lir::ir as *;
 import lir::parse as lparse;
 import lir::verify as lver;
@@ -24,21 +23,7 @@ import target::wasmgen as wasmgen;
 import target::wasmobj as wo;
 import target::native as nat;
 import target::table as tgt;
-
-fn parse_pkg(text: str) Package {
-    let mut err = String::new();
-    let q = lparse::parse(text, &mut err);
-    assert(q.is_some(), err.as_str());
-    let p = q.unwrap();
-    let mut v = lver::Verifier::new();
-    for i in 0..p.syms.len() {
-        let s = p.syms[i];
-        if s.def != NONE && s.kind == SK_FUNC {
-            assert(v.check(&p, p.spell(s.name), &p.bodies[s.def as usize]), v.err.as_str());
-        }
-    }
-    return p;
-}
+import tests::codegen::lir_harness as lh;
 
 @test
 fn live_avoid_mask_steers_softly_and_never_forces_spills() {
@@ -60,7 +45,7 @@ b2:
 b3:
   ret v3
 )";
-    let p = parse_pkg(src);
+    let p = lh::parse_and_verify(src);
     let b = &p.bodies[p.syms[p.find_symbol("sum") as usize].def as usize];
     let mut live = lv::Live::new();
     live.run(b);
@@ -152,7 +137,7 @@ b0(v0: i64):
   v1 = call.i64 @leaf_cold(v0) : (i64) -> i64
   ret v1
 )";
-    let mut p = parse_pkg(src);
+    let mut p = lh::parse_and_verify(src);
     let ns = p.syms.len();
     let s_hot = p.find_symbol("leaf_hot") as usize;
     let s_cold = p.find_symbol("leaf_cold") as usize;
@@ -552,7 +537,7 @@ b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
 )";
     for win_i in 0..2u32 {
         let win = win_i != 0;
-        let mut p = parse_pkg(src);
+        let mut p = lh::parse_and_verify(src);
         p.tail = true;
         let mut o1 = ob::Obj::new();
         let mut g1 = x64gen::Gen::new(&p, &mut o1, win);
@@ -916,7 +901,7 @@ b1(v6: i64, v7: f64):
 b2:
   ret v10
 )";
-    let mut wp = parse_pkg(win_src);
+    let mut wp = lh::parse_and_verify(win_src);
     wp.tail = true;
     let mut obj = ob::Obj::new();
     let mut xg = x64gen::Gen::new(&wp, &mut obj, true);
@@ -943,7 +928,7 @@ b0(v0: i32, v1: i32):
   v4, v5 = mulo.s.i32 v2, v1
   ret v4
 )";
-    let wmp = parse_pkg(wasm_src);
+    let wmp = lh::parse_and_verify(wasm_src);
     let mut wobj = wo::WObj::new();
     let mut wg = wasmgen::Gen::new(&wmp, &mut wobj);
     let wfs = wmp.find_symbol("wrap_ops");
@@ -967,7 +952,7 @@ b0(v0: v4i32, v1: v4i32, v2: v4i32):
   v4 = vop.min.s.v4i32 (v3, v2)
   ret v4
 )";
-    let mut vp = parse_pkg(vec_src);
+    let mut vp = lh::parse_and_verify(vec_src);
     vp.tail = true;
     let mut obj = ob::Obj::new();
     let mut ag = a64gen::Gen::new(&vp, &mut obj, true, false);
@@ -1353,7 +1338,7 @@ b0(v0: i64, v1: i64):
 b1(v4: i64):
   ret v4
 )";
-    let mut ap = parse_pkg(adj_src);
+    let mut ap = lh::parse_and_verify(adj_src);
     ap.tail = true;
     let mut aobj = ob::Obj::new();
     let mut ag = x64gen::Gen::new(&ap, &mut aobj, true);
@@ -1386,7 +1371,7 @@ b2:
   v7 = select.i64 v6, v5, v0
   ret v7
 )";
-    let mut vp = parse_pkg(vf_src);
+    let mut vp = lh::parse_and_verify(vf_src);
     vp.tail = true;
     // Under x64mir, greedy RA keeps the overflow flag live across the call in a CSR with 0 spills.
     let mut vobj_mir = ob::Obj::new();
@@ -1410,7 +1395,7 @@ b0(v0: f64):
   v3 = load.f64 v1 align 3
   ret v3
 )";
-    let mut lp = parse_pkg(leaf_src);
+    let mut lp = lh::parse_and_verify(leaf_src);
     lp.tail = true;
     let mut lobj = ob::Obj::new();
     let mut lg = x64gen::Gen::new(&lp, &mut lobj, true);
@@ -1445,7 +1430,7 @@ b2:
   v7 = sub.i32 v3, v1
   ret v7
 )";
-    let wp = parse_pkg(wasm_src);
+    let wp = lh::parse_and_verify(wasm_src);
     let mut wobj = wo::WObj::new();
     let mut wg = wasmgen::Gen::new(&wp, &mut wobj);
     let wfs = wp.find_symbol("chain_locals");
@@ -1478,7 +1463,7 @@ fn @dummy
 b0:
   ret
 )";
-    let p = parse_pkg(src);
+    let p = lh::parse_and_verify(src);
     let mut obj = ob::Obj::new();
     let mut g = a64gen::Gen::new(&p, &mut obj, false, true);
     g.tick_thunks();
@@ -1570,7 +1555,7 @@ b1:
 b2:
   ret v2
 )";
-    let p1 = parse_pkg(call_src);
+    let p1 = lh::parse_and_verify(call_src);
     let mut o1 = ob::Obj::new();
     let mut g1 = x64gen::Gen::new(&p1, &mut o1, true);
     let sy1 = p1.find_symbol("win_call_f32");
@@ -1615,7 +1600,7 @@ b2:
   v29 = fadd.f64 v28, v15
   ret v29
 )";
-    let p2 = parse_pkg(bare_src);
+    let p2 = lh::parse_and_verify(bare_src);
     let mut o2 = ob::Obj::new();
     let mut g2 = x64gen::Gen::new(&p2, &mut o2, true);
     let sy2 = p2.find_symbol("win_bare_pressure");
@@ -1660,7 +1645,7 @@ b0(v0: i64):
   v2 = mul.i64 v0, v1
   ret v2
 )";
-    let mut p = parse_pkg(src);
+    let mut p = lh::parse_and_verify(src);
     let os = tgt::axis_index("wasm", false);
     let isa = tgt::axis_index("wasm32", true);
     let mut err = String::new();
@@ -1748,7 +1733,7 @@ b4:
   v8 = load.i32 v1 align 2
   ret v8
 )";
-    let mut p = parse_pkg(src);
+    let mut p = lh::parse_and_verify(src);
     let os = tgt::axis_index("wasm", false);
     let isa = tgt::axis_index("wasm32", true);
     let mut err = String::new();
@@ -1885,9 +1870,9 @@ b5(v14: i64):
   v16 = add.i64 v15, v1
   ret v16
 )";
-    let mut p_off = parse_pkg(src);
+    let mut p_off = lh::parse_and_verify(src);
     p_off.tail = false;
-    let mut p_on = parse_pkg(src);
+    let mut p_on = lh::parse_and_verify(src);
     p_on.tail = true;
 
     let sym = p_on.find_symbol("merge_and_thread");
@@ -2254,7 +2239,7 @@ fn x64_postreg_drop_rel_preserves_cjt_rel_idx() {
 
     for w in 0..2 {
         let win = w == 1;
-        let mut p = parse_pkg(&src);
+        let mut p = lh::parse_and_verify(&src);
         p.tail = true;
         let sym = p.find_symbol("dispatch");
         let mut obj = ob::Obj::new();
@@ -2325,7 +2310,7 @@ b1(v6: i64):
 b2:
   ret v13
 )";
-    let mut p = parse_pkg(src);
+    let mut p = lh::parse_and_verify(src);
     let ns = p.syms.len();
     let s_inst = p.find_symbol("inst_leaf") as usize;
     let s_same = p.find_symbol("own_same_unit_leaf") as usize;
@@ -2387,7 +2372,7 @@ b3: unlikely
 b4:
   ret v0
 )";
-    let mut p = parse_pkg(src);
+    let mut p = lh::parse_and_verify(src);
     p.tail = true;
     let sym = p.find_symbol("check");
     let mut oa = ob::Obj::new();
@@ -2528,7 +2513,7 @@ b2:
   store v2, v1+16 align 0
   ret
 )";
-    let p = parse_pkg(src);
+    let p = lh::parse_and_verify(src);
     let sym = p.find_symbol("make_layout");
     let mut oa = ob::Obj::new();
     let mut ga = a64gen::Gen::new(&p, &mut oa, true, false);

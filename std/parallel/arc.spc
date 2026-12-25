@@ -272,19 +272,23 @@ unsafe extend<T: Send + Sync> Weak<T> as Sync {}
 // owns the teardown: it deep-frees the value, then releases the strong handles' weak reference.
 extend<T> Arc<T> as Free {
     pub fn free(self: &mut Arc<T>) {
+        let p = self.ptr;
+        if p == null {
+            return;
+        }
+        self.ptr = null;
         // AcqRel, not Release + an Acquire fence on the zero path: the decrement chain is what orders every
         // handle's LAST payload access before the teardown (a `WaitGroup` doner is still inside the gate
         // after publishing zero, and only this drop orders that use before a free), and a standalone fence
         // is outside TSan's memory model, so the race gate could never check the fence form.
-        let prev = unsafe atomic::sub_usize(&mut (*self.ptr).strong, 1, atomics::MemoryOrder::AcqRel as i32);
+        let prev = unsafe atomic::sub_usize(&mut (*p).strong, 1, atomics::MemoryOrder::AcqRel as i32);
         if prev == 1 {
             // Free the value THROUGH a raw pointer (no-op if T isn't Free), like Box::free; freeing the
             // place directly would be a conditional move out of a dereference.
-            let vp = (&mut unsafe (*self.ptr).value) as *mut T;
+            let vp = (&mut unsafe (*p).value) as *mut T;
             vp.free();
-            let _collective = Weak::<T>::from_block(self.ptr);
+            let _collective = Weak::<T>::from_block(p);
         }
-        self.ptr = null;
     }
 }
 

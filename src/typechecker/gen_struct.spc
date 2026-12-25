@@ -541,7 +541,6 @@ extend GenCloner {
         return commit_vec(self.dst_ast(), &dst_ids);
     }
 
-    // Collect concrete source fields of `ty0` by delegating to `TypeChecker::tc_gen_src_fields`.
     fn collect_src_fields(self: &mut Self, ty0: TypeId, out: &mut Vector<tc::GenBinder>) bool {
         if ty0 == TYPE_NONE || ty0 == TYPE_ERROR {
             return false;
@@ -565,7 +564,6 @@ extend GenCloner {
         return ok;
     }
 
-    // Evaluate a compile-time expression against active `self.binders` using `TypeChecker::tc_gen_eval`.
     fn eval_binder_val(self: &mut Self, id: NodeId) tc::GenVal {
         let p = self.pkg();
         let hm = self.dst_mod;
@@ -590,7 +588,7 @@ extend GenCloner {
                 },
             );
         }
-        return checker.tc_gen_eval(self.src_mod, id, &self.gp[0], &self.ga[0], self.gn, tok::Span::empty(), false);
+        return checker.tc_gen_eval(self.src_mod, id, &self.gp[0], &self.ga[0], self.gn);
     }
 
     fn eval_binder_cond(self: &mut Self, id: NodeId) i32 {
@@ -3435,8 +3433,6 @@ fn rewrite_package(
     }
 }
 
-/// Desugar all generative structs and struct-literal `inline for` blocks across `p` into plain
-/// concrete structs and methods before `check_package_wide` and `borrowck_all`.
 fn escape_c_str_lit(raw: str) String {
     let mut out = String::with_capacity(raw.len() + 4);
     out.push_byte(b'"');

@@ -3,6 +3,7 @@
 // message of a block's length less one, a block, a block and one, and outputs past one block.
 import std::crypto::secret as *;
 import std::crypto::sha3;
+import tests::stdlib::tape as *;
 
 // Bytes `i * 7 + 1` modulo 256 for `i` in `0..n`.
 fn ramp(n: usize) Vector<Secret<u8>> {
@@ -13,18 +14,6 @@ fn ramp(n: usize) Vector<Secret<u8>> {
     return v;
 }
 
-// `b` as lowercase hex.
-fn hex(b: []Secret<u8>) String {
-    let digits = "0123456789abcdef";
-    let mut s = String::new();
-    for x in b {
-        let v = x.declassify();
-        s.push_byte(digits.byte_at((v >> 4) as usize));
-        s.push_byte(digits.byte_at((v & 15) as usize));
-    }
-    return s;
-}
-
 // The SHA3-256 digest of `m` as hex.
 fn hex256(m: []Secret<u8>) String {
     let d = sha3::sha3_256(m);
@@ -32,7 +21,7 @@ fn hex256(m: []Secret<u8>) String {
     for x in d {
         v.push(x);
     }
-    return hex(&v);
+    return secret_hex(&v);
 }
 
 // The SHA3-512 digest of `m` as hex.
@@ -42,7 +31,7 @@ fn hex512(m: []Secret<u8>) String {
     for x in d {
         v.push(x);
     }
-    return hex(&v);
+    return secret_hex(&v);
 }
 
 @test
@@ -105,12 +94,12 @@ fn shake_outputs() {
     for n in [0usize, 1, 167, 168, 169, 337] {
         let mut out = ramp(n);
         sha3::shake128(&m128, &mut out);
-        assert_eq(hex(&out).as_str(), s128.slice(0, 2 * n));
+        assert_eq(secret_hex(&out).as_str(), s128.slice(0, 2 * n));
     }
     for n in [0usize, 1, 135, 136, 137, 273] {
         let mut out = ramp(n);
         sha3::shake256(&m256, &mut out);
-        assert_eq(hex(&out).as_str(), s256.slice(0, 2 * n));
+        assert_eq(secret_hex(&out).as_str(), s256.slice(0, 2 * n));
     }
 }
 

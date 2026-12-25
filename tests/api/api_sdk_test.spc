@@ -44,17 +44,6 @@ fn main(args: Vector<str>) i32 {
 }
 )";
 
-// Attach the repository's compiler under `<proj>/vendor/superc`: symlink `src` on POSIX, copy on Windows/Wasm.
-fn vendor_superc(proj: &cli::Proj, repo: str) {
-    assert(proj.copyfile("vendor/superc/build.toml", format("{}/build.toml", repo).as_str()), "the manifest copies");
-    let src = format("{}/src", repo);
-    let dst = format("{}/vendor/superc/src", proj.dir());
-    if !cli::on_windows() && !cli::on_wasm() && fs::symlink(&src, &dst).is_ok() {
-        return;
-    }
-    cli::copy_tree(&src, &dst);
-}
-
 // Run `exe` with `args` from working directory `dir`.
 fn run_in(exe: str, dir: str, args: str) cli::CliResult {
     let mut cmd = if args.len() == 0 {
@@ -71,7 +60,7 @@ fn check_sdk_example_unmodified(name: str) {
     let repo = process::current_dir().unwrap();
     let std_dir = format("{}/std", repo.as_str());
     let proj = cli::proj_new();
-    vendor_superc(&proj, &repo);
+    cli::vendor_superc(&proj, &repo);
     let dir = format("{}/docs/compiler-api/examples/{}", repo.as_str(), name);
     assert(proj.copyfile("build.toml", format("{}/build.toml", dir.as_str()).as_str()), "the example's manifest");
     assert(proj.copyfile("main.spc", format("{}/main.spc", dir.as_str()).as_str()), "the example's source");
@@ -115,7 +104,7 @@ fn the_sdk_examples_build_and_run() {
     }
     let std_dir = format("{}/std", repo.as_str());
     let proj = cli::proj_new();
-    vendor_superc(&proj, &repo);
+    cli::vendor_superc(&proj, &repo);
     let examples: [(str, str); 4] = [
         ("diagnostics", "ex_diagnostics.spc"),
         ("rename", "ex_rename.spc"),

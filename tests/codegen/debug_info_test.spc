@@ -194,27 +194,6 @@ fn objects(dir: str, rel: str, out: &mut Vector<String>) {
     }
 }
 
-fn read_bytes(path: str) Vector<u8> {
-    let mut out = Vector::<u8>::new();
-    let f = stdio::fopen(path, "rb");
-    if f == null {
-        return out;
-    }
-    let mut buf: [u8; 4096] = [0; 4096];
-    // Each step reads up to 4 KiB until a short read.
-    loop {
-        let n = unsafe stdio::fread((&mut buf[0]) as *mut u8, 1, 4096, f);
-        for i in 0..n {
-            out.push(unsafe buf[i]);
-        }
-        if n < 4096 {
-            break;
-        }
-    }
-    unsafe stdio::fclose(f);
-    return out;
-}
-
 // Whether the line table `dump` (llvm-dwarfdump's `--debug-line`) has a row for line `line` of `file`
 // (its only file).
 fn has_row(dump: &String, line: u32) bool {
@@ -272,8 +251,8 @@ fn line_tables_verify_and_leave_the_code_unchanged() {
         // The registry's sentinels are zero-filled: some object has bytes.
         let mut any = false;
         for k in 0..objs.len() {
-            let with = read_bytes(format("{}/d{}/debug/raw{}", p.dir(), t, objs.at(k).as_str()).as_str());
-            let without = read_bytes(format("{}/n{}/nog/raw{}", p.dir(), t, objs.at(k).as_str()).as_str());
+            let with = cli::read_bytes(format("{}/d{}/debug/raw{}", p.dir(), t, objs.at(k).as_str()).as_str());
+            let without = cli::read_bytes(format("{}/n{}/nog/raw{}", p.dir(), t, objs.at(k).as_str()).as_str());
             assert(with.len() >= without.len(), "debug information takes nothing away");
             let iw = image_bytes(&with);
             any = any || iw.len() != 0;
@@ -284,8 +263,8 @@ fn line_tables_verify_and_leave_the_code_unchanged() {
             continue;
         }
         let main = format("d{}/debug/raw/main.o", t);
-        let ow = read_bytes(format("{}/{}", p.dir(), main.as_str()).as_str());
-        let on = read_bytes(format("{}/n{}/nog/raw/main.o", p.dir(), t).as_str());
+        let ow = cli::read_bytes(format("{}/{}", p.dir(), main.as_str()).as_str());
+        let on = cli::read_bytes(format("{}/n{}/nog/raw/main.o", p.dir(), t).as_str());
         assert(ow.len() > on.len(), "debug information adds sections to main's object");
         let v = tool(p.dir(), &dd, format("--verify {}", main.as_str()).as_str());
         assert(v.contains("No errors."), "the debug information verifies");

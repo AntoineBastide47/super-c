@@ -561,9 +561,8 @@ const fn int_literal(t: str) i64 {
         base = 2;
         i = 2;
     } else if n > 1 && t.byte_at(0) == b'0' {
-        // C reads a leading 0 as octal.
+        // C reads a leading 0 as octal; keep i = 0 so suffixed zero literals like 0u/0L parse.
         base = 8;
-        i = 1;
     }
     let mut v: i64 = 0;
     let mut any = false;
@@ -1100,6 +1099,9 @@ fn rec_layout(
                 _ => b'q',
             };
             if r.is_union {
+                if wb != 0 {
+                    push_leaf(out, 0, code);
+                }
                 offs.push(0);
                 at = ast_max(at, fs);
                 al = ast_max(al, pick(c.ms_bitfields || r.fields[k].name.len() != 0, fa, 1u32));
@@ -2339,18 +2341,49 @@ const fn strip_parens(v: str) str {
 }
 
 const fn is_float_text(v: str) bool {
-    let mut dot = false;
-    for i in 0..v.len() {
-        let ch = v.byte_at(i);
-        if ch == b'.' {
-            dot = true;
-        } else if (ch == b'e' || ch == b'E') && i != 0 {
-            dot = true;
-        } else if !is_digit(ch) && ch != b'+' && ch != b'-' && ch != b'f' && ch != b'F' && ch != b'l' && ch != b'L' {
+    let n = v.len();
+    let mut i: usize = 0;
+    let mut has_int = false;
+    while i < n && is_digit(v.byte_at(i)) {
+        has_int = true;
+        i = i + 1;
+    }
+    let mut has_dot = false;
+    let mut has_frac = false;
+    if i < n && v.byte_at(i) == b'.' {
+        has_dot = true;
+        i = i + 1;
+        while i < n && is_digit(v.byte_at(i)) {
+            has_frac = true;
+            i = i + 1;
+        }
+    }
+    if !has_int && !has_frac {
+        return false;
+    }
+    let mut has_exp = false;
+    if i < n && (v.byte_at(i) == b'e' || v.byte_at(i) == b'E') {
+        has_exp = true;
+        i = i + 1;
+        if i < n && (v.byte_at(i) == b'+' || v.byte_at(i) == b'-') {
+            i = i + 1;
+        }
+        let mut exp_digits = false;
+        while i < n && is_digit(v.byte_at(i)) {
+            exp_digits = true;
+            i = i + 1;
+        }
+        if !exp_digits {
             return false;
         }
     }
-    return dot;
+    if !has_dot && !has_exp {
+        return false;
+    }
+    if i < n && (v.byte_at(i) == b'f' || v.byte_at(i) == b'F' || v.byte_at(i) == b'l' || v.byte_at(i) == b'L') {
+        i = i + 1;
+    }
+    return i == n;
 }
 
 // Turn one macro replacement into a typed Super-C constant: an integer, float or string literal, or an
@@ -2361,11 +2394,31 @@ fn macro_const(name: str, raw: str, c: &Collected, dump: str, out: &mut ConstDef
     if v.len() == 0 {
         return false;
     }
-    if v.byte_at(0) == b'"' && v.byte_at(v.len() - 1) == b'"' {
-        out.name.push_str(name);
-        out.ty.push_str("str<'static>");
-        out.value.push_str(v);
-        return true;
+    if v.len() >= 2 && v.byte_at(0) == b'"' && v.byte_at(v.len() - 1) == b'"' {
+        let mut single_str = true;
+        let mut si: usize = 1;
+        while si < v.len() - 1 {
+            let sc = v.byte_at(si);
+            if sc == b'\\' {
+                if si + 1 >= v.len() - 1 {
+                    single_str = false;
+                    break;
+                }
+                si = si + 2;
+                continue;
+            }
+            if sc == b'"' {
+                single_str = false;
+                break;
+            }
+            si = si + 1;
+        }
+        if single_str {
+            out.name.push_str(name);
+            out.ty.push_str("str<'static>");
+            out.value.push_str(v);
+            return true;
+        }
     }
     let mut body = v;
     let mut neg = false;
@@ -2970,7 +3023,6 @@ extend Lexer {
             if self.kind == TK_EOF || self.at_punct(b'}') {
                 break;
             }
-            let before = self.pos;
             if self.at_punct(b',') {
                 self.advance();
                 continue;
@@ -3025,10 +3077,6 @@ extend Lexer {
             if !self.at_punct(b',') && !self.at_punct(b'}') {
                 e.ok = false;
                 break;
-            }
-            if self.pos == before && self.kind != TK_EOF {
-                e.ok = false;
-                self.advance();
             }
         }
         // Consume the rest of the body whatever happened, so the declaration after it still parses.
@@ -3668,7 +3716,7 @@ extend Lexer {
                     &mut isfn,
                     &mut ps,
                     &mut va,
-                    true,
+                    false,
                     &mut adim,
                     dump,
                 );
@@ -3680,9 +3728,9 @@ extend Lexer {
                         keep = false;
                     }
                 }
-                if nm.len() != 0 && td && self.vec != 0 && ty.ptr == 0 && !isfn {
+                if nm.len() != 0 && td && self.vec != 0 && ty.ptr == 0 && !isfn && adim == -1 {
                     c.record_vector(&nm, &ty, self.vec);
-                } else if nm.len() != 0 && td {
+                } else if nm.len() != 0 && td && adim == -1 {
                     c.record_typedef(&nm, &ty, isfn);
                 }
                 if nm.len() != 0 && isfn && st {
@@ -3849,7 +3897,7 @@ extend Collected {
             }
             el = self.aliases[ai as usize].sub.clone();
         }
-        let e = if el.as_str() == "c_char" {
+        let e = if el.as_str() == "char" {
             "i8"
         } else {
             el.as_str()

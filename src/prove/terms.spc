@@ -1197,7 +1197,16 @@ pub(package) fn vec_decommit_trunc<T: Copy>(v: &mut Vector<T>, keep_len: usize, 
     let used_bytes = v.len() * sizeof(T);
     let cap_bytes = v.capacity() * sizeof(T);
     if cap_bytes > va_cap_bytes {
-        v.truncate_copy(keep_len);
+        let keep = keep_len.min(v.len());
+        let mut fresh = if keep == 0 {
+            Vector::<T>::new()
+        } else {
+            Vector::<T>::with_capacity(keep)
+        };
+        for i in 0..keep {
+            fresh.push(*v.at(i));
+        }
+        *v = fresh;
         return;
     }
     v.truncate_copy(keep_len);
@@ -1939,10 +1948,10 @@ extend Terms {
             old_cap * 2
         };
         if new_cap <= self.ix_ctrl.capacity() {
-            vec_simd_fill_u8(&mut self.ix_ctrl, new_cap, CTRL_EMPTY);
+            self.ix_ctrl.assign_fill(new_cap, CTRL_EMPTY);
         } else {
             let mut nc = Vector::<u8>::new();
-            vec_simd_fill_u8(&mut nc, new_cap, CTRL_EMPTY);
+            nc.assign_fill(new_cap, CTRL_EMPTY);
             self.ix_ctrl = nc;
         }
         if new_cap > self.ix_vals.len() {
@@ -2444,36 +2453,8 @@ extend Terms {
         if hit != NONE {
             return hit;
         }
-        let k_ix = if op == T_CALL && unlikely(k.is_seq_tag()) {
-            let l0 = k.limb(0);
-            if l0 == 2 {
-                if self.seq_len_kix == NONE {
-                    self.seq_len_kix = self.nums.len() as u32;
-                    self.nums.push(k);
-                }
-                self.seq_len_kix
-            } else if l0 == 3 {
-                if self.seq_at_kix == NONE {
-                    self.seq_at_kix = self.nums.len() as u32;
-                    self.nums.push(k);
-                }
-                self.seq_at_kix
-            } else if l0 == 10 {
-                if self.seq_viewa_kix == NONE {
-                    self.seq_viewa_kix = self.nums.len() as u32;
-                    self.nums.push(k);
-                }
-                self.seq_viewa_kix
-            } else {
-                let ix = self.nums.len() as u32;
-                self.nums.push(k);
-                ix
-            }
-        } else {
-            let ix = self.nums.len() as u32;
-            self.nums.push(k);
-            ix
-        };
+        let k_ix = self.nums.len() as u32;
+        self.nums.push(k);
         return self.insert_new(Term { a: a, b: b, k_ix: k_ix, w: w, op: op, sg: sg }, h, slot);
     }
 
@@ -3716,8 +3697,8 @@ extend Terms {
         if w == W_INT {
             return self.boolean(true);
         }
-        let z = self.int(Num::zero(), w, sg);
         if w == W_NAT {
+            let z = self.int(Num::zero(), w, sg);
             return self.cmp(T_LE, z, t);
         }
         let (lo, hi) = Terms::range(w, sg);
@@ -3730,19 +3711,7 @@ extend Terms {
 
     pub(package) fn in_range(self: &mut Self, t: u32) u32 {
         let x = self.ts[t as usize];
-        if exact_w(x.w) {
-            if x.w == W_INT {
-                return self.boolean(true);
-            }
-            let z = self.int(Num::zero(), x.w, x.sg);
-            return self.cmp(T_LE, z, t);
-        }
-        let (lo, hi) = Terms::range(x.w, x.sg);
-        let l = self.int(lo, x.w, x.sg);
-        let h = self.int(hi, x.w, x.sg);
-        let c1 = self.cmp(T_LE, l, t);
-        let c2 = self.cmp(T_LE, t, h);
-        return self.and(c1, c2);
+        return self.in_type(t, x.w, x.sg);
     }
 
     // The bounds of atom `t`, None where it has none: its type's range, narrowed for a remainder by a
@@ -4065,11 +4034,6 @@ pub(package) fn vec_prep_u32(v: &mut Vector<u32>, n: usize) {
     } else {
         v.truncate_copy(n);
     }
-}
-
-@inline
-pub(package) fn vec_simd_fill_u8(v: &mut Vector<u8>, n: usize, val: u8) {
-    v.assign_fill(n, val);
 }
 
 @inline

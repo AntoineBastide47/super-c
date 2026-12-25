@@ -754,21 +754,15 @@ extend<T, A: Allocator> Deque<T, A> {
             unsafe memmove(self.ptr, self.ptr + self.head, Deque::<T, A>::bytes(self.len));
             self.head = 0;
         }
-        self.resize_block(target);
+        self.shrink_block(target);
     }
 
-    // Reallocate the block to `new_cap` slots (`T` not zero-sized; a first block when `cap` is 0). The slots
-    // below both capacities keep their elements: the ring moves after a growth and before a shrink.
-    fn resize_block(self: &mut Deque<T, A>, new_cap: usize)
-        requires sizeof(T) != 0 && new_cap > 0 && new_cap <= Deque::<T, A>::max_cap() && self.head < new_cap && self.len <= new_cap
+    // Reallocate an existing block to `new_cap` slots without ordering `new_cap` against `self.cap`.
+    fn shrink_block(self: &mut Deque<T, A>, new_cap: usize)
+        requires sizeof(T) != 0 && self.cap > 0 && new_cap > 0 && new_cap <= Deque::<T, A>::max_cap() && self.head < new_cap && self.len <= new_cap
         requires (new_cap & new_cap - 1) == 0
         ensures self.head == old(self.head) && self.len == old(self.len) && self.cap == new_cap
     {
-        if self.cap == 0 {
-            self.ptr = (unsafe self.alloc.alloc(Deque::<T, A>::bytes(new_cap), alignof(T))) as *mut T;
-            self.cap = new_cap;
-            return;
-        }
         let p = (unsafe self.alloc.realloc(
             self.ptr,
             Deque::<T, A>::bytes(self.cap),
@@ -779,7 +773,7 @@ extend<T, A: Allocator> Deque<T, A> {
         self.cap = new_cap;
     }
 
-    // `resize_block` to a larger capacity: the slots of the old block keep their elements.
+    // Grow the block to `new_cap` slots, preserving the elements of the old block.
     const fn grow_block(self: &mut Deque<T, A>, new_cap: usize)
         requires sizeof(T) != 0 && new_cap > self.cap && new_cap <= Deque::<T, A>::max_cap() && (new_cap & new_cap - 1) == 0
         ensures self.head == old(self.head) && self.len == old(self.len) && self.cap == new_cap

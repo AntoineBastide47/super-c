@@ -405,10 +405,6 @@ extend UniSt {
 
     // Does a region of `rs` arriving at slot `s` break the slot's declared regions by its variance:
     // covariant, it must outlive them; contravariant, they must outlive it; invariant, both?
-    const fn fails_at(self: &Self, rs: u64, s: usize) bool {
-        return self.fails_at_vr(rs, s, self.vr[s]);
-    }
-
     const fn fails_at_vr(self: &Self, rs: u64, s: usize, v: u8) bool {
         let sk = self.sk[s];
         if v != 1 && self.fails(rs, sk) {
@@ -667,7 +663,7 @@ pub(package) fn bc_run_stages(ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &i
     let sskip = stage_skip(ft);
     let on9 = ctx.st.pr.on;
     let tb = if ctx.st.all {
-        platform_ns()
+        std::parallel::platform::now_ns()
     } else {
         0u64
     };
@@ -728,7 +724,6 @@ pub(package) fn bc_run_stages(ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &i
     // move/init solution decides each recorded one before liveness reads the rows.
     if ctx.facts.drop_uses.len() != 0 {
         if mv_need {
-            ctx.ensure_cfg(body);
             ctx.ensure_moves(body);
             ow.mark_covered(body.module, &mut ctx.forest);
         }
@@ -783,7 +778,7 @@ pub(package) fn bc_run_stages(ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &i
         if !lv_need && !mv_need {
             ctx.st.t[BT_CFG_SKIP] += 1;
         }
-        let dt = platform_ns() - t0.ns;
+        let dt = std::parallel::platform::now_ns() - t0.ns;
         ctx.st.top_insert(
             dt,
             body.module as u64 << 32 | body.owner.node as u64,
@@ -792,7 +787,7 @@ pub(package) fn bc_run_stages(ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &i
     }
     if ctx.st.all {
         ctx.st.body_ns.push(body.module as u64 << 32 | body.owner.node as u64);
-        ctx.st.body_ns.push(platform_ns() - tb);
+        ctx.st.body_ns.push(std::parallel::platform::now_ns() - tb);
     }
 }
 
@@ -915,10 +910,6 @@ pub(package) fn bc_validate_elaborated(ow: &mut bfx::Owner, body: &ir::CoreBody)
         );
         assert(false, "an elaborated body verifies and releases every value once");
     }
-}
-
-fn platform_ns() u64 {
-    return std::parallel::platform::now_ns();
 }
 
 // The diagnostic code of flow category `cat` (`CAT_*`, dense from 0).
@@ -1061,14 +1052,14 @@ extend tc::TypeChecker {
         let m = self.cur_module();
         let mut lw = bc_lw_take(ctx, pkg, m, fnid);
         let tl0 = if ctx.st.all {
-            platform_ns()
+            std::parallel::platform::now_ns()
         } else {
             0u64
         };
         let lowered = lw.lower_fn(fnid);
         if tl0 != 0 {
             ctx.st.lower_ns.push(m as u64 << 32 | fnid as u64);
-            ctx.st.lower_ns.push(platform_ns() - tl0);
+            ctx.st.lower_ns.push(std::parallel::platform::now_ns() - tl0);
         }
         if !lowered {
             self.bc_lower_err(&lw, fnid);
@@ -1283,32 +1274,25 @@ extend tc::TypeChecker {
             if tagged || tc_tagged {
                 let mut conv = ir::CoreBody::compact_from(body);
                 ir_ct::skip_contracts(&mut conv, false, ow.p().pat_checks_run(), null, false);
-                let mut cm = Vector::<irt::TailMiss>::new();
-                let done = irt::convert(&mut conv, ow, &mut cm);
-                if tagged {
-                    for i in 0..cm.len() {
-                        let ms = *cm.at(i);
-                        let why = self.bc_tail_reason(&conv, &ms, false);
-                        self.bc_tail_err(ms.span, why);
-                    }
-                }
-                let mut tcf: u32 = 0;
-                if tc_tagged {
-                    let mut tm = Vector::<irt::TailMiss>::new();
-                    tcf = irt::check_tail_calls(&conv, ow, &mut tm);
-                    for i in 0..tm.len() {
-                        let ms = *tm.at(i);
-                        let why = self.bc_tail_reason(&conv, &ms, true);
-                        self.bc_tail_call_err(ms.span, why);
-                    }
-                }
-                return done + cm.len() as u32, tcf;
+                return self.bc_tail_calls_on(ow, ctx, &mut conv, tagged, tc_tagged, false);
             }
             return 0, 0;
         }
+        return self.bc_tail_calls_on(ow, ctx, body, tagged, tc_tagged, true);
+    }
+
+    fn bc_tail_calls_on(
+        self: &mut Self,
+        ow: &mut bfx::Owner,
+        ctx: &mut BorrowCtx,
+        body: &mut ir::CoreBody,
+        tagged: bool,
+        tc_tagged: bool,
+        validate: bool,
+    ) (u32, u32) {
         let mut misses = Vector::<irt::TailMiss>::new();
         let done = irt::convert(body, ow, &mut misses);
-        if done != 0 && ctx.validate {
+        if validate && done != 0 && ctx.validate {
             bc_validate_elaborated(ow, body);
         }
         if tagged {
@@ -2827,7 +2811,7 @@ extend tc::TypeChecker {
             let rs = u.all(e.from);
             for i in 0..u.cnt[tor as usize] {
                 let s = (u.base[tor as usize] + i) as usize;
-                if (!vis || u.cv[s]) && u.fails_at(u.typed(rs, s), s) {
+                if (!vis || u.cv[s]) && u.fails_at_vr(u.typed(rs, s), s, u.vr[s]) {
                     return true;
                 }
             }
@@ -2835,7 +2819,7 @@ extend tc::TypeChecker {
         }
         let param_store = vis || e.to < f.nuniversal && u.phl[e.to as usize] != bfx::BF_NONE;
         let mut pvr = Vector::<u64>::new();
-        if param_store && m != EM_COARSE {
+        if param_store {
             let mut si: u32 = 0;
             let blk = body.block(self.bc_uni_site(f, e.point, &mut si) as u32);
             if si < blk.stmt_len && body.stmt(blk.stmt_start + si).kind == ir::ST_ASSIGN {
@@ -3015,19 +2999,18 @@ extend tc::TypeChecker {
             self.bc_uni_ty_vr(ow, y.as_data.elem, iv, depth + 1, out);
         } else if y.kind == TypeKind::TYPE_ARRAY {
             self.bc_uni_ty_vr(ow, y.as_data.arr.elem, v, depth + 1, out);
-        } else if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
-            let vm = ow.var_mask(y.module, y.as_data.decl, 0);
-            let nlt = self.mod_ast_ref(y.module).lifetimes_of(y.as_data.decl).len;
+        } else if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM || y.kind == TypeKind::TYPE_INSTANCE {
+            let (dm, dd) = if y.kind == TypeKind::TYPE_INSTANCE {
+                let it = *self.ast_ref().instance(y.as_data.inst);
+                (it.module, it.decl)
+            } else {
+                (y.module, y.as_data.decl)
+            };
+            let vm = ow.var_mask(dm, dd, 0);
+            let nlt = self.mod_ast_ref(dm).lifetimes_of(dd).len;
             for k in 0..nlt {
                 let pv = bfx::Owner::var_slot(vm, k);
-                let cv = bfx::Owner::var_combine(
-                    v,
-                    if pv == 0 {
-                        1
-                    } else {
-                        pv
-                    },
-                );
+                let cv = bfx::Owner::var_combine(v, pick(pv == 0, 1u32, pv));
                 out.push(
                     if cv == 3 {
                         2u64
@@ -3038,41 +3021,13 @@ extend tc::TypeChecker {
                     },
                 );
             }
-        } else if y.kind == TypeKind::TYPE_INSTANCE {
-            let it = *self.ast_ref().instance(y.as_data.inst);
-            let vm = ow.var_mask(it.module, it.decl, 0);
-            let nlt = self.mod_ast_ref(it.module).lifetimes_of(it.decl).len;
-            for k in 0..nlt {
-                let pv = bfx::Owner::var_slot(vm, k);
-                let cv = bfx::Owner::var_combine(
-                    v,
-                    if pv == 0 {
-                        1
-                    } else {
-                        pv
-                    },
-                );
-                out.push(
-                    if cv == 3 {
-                        2u64
-                    } else if cv == 2 {
-                        1u64
-                    } else {
-                        0u64
-                    },
-                );
-            }
-            for i in 0..it.n {
-                let pv = bfx::Owner::var_slot(vm, nlt + i);
-                let cv = bfx::Owner::var_combine(
-                    v,
-                    if pv == 0 {
-                        1
-                    } else {
-                        pv
-                    },
-                );
-                self.bc_uni_ty_vr(ow, it.args[i as usize], cv, depth + 1, out);
+            if y.kind == TypeKind::TYPE_INSTANCE {
+                let it = *self.ast_ref().instance(y.as_data.inst);
+                for i in 0..it.n {
+                    let pv = bfx::Owner::var_slot(vm, nlt + i);
+                    let cv = bfx::Owner::var_combine(v, pick(pv == 0, 1u32, pv));
+                    self.bc_uni_ty_vr(ow, it.args[i as usize], cv, depth + 1, out);
+                }
             }
         } else if y.kind == TypeKind::TYPE_DYN && self.ast_ref().dyn_fn_sig(&y) == TYPE_NONE {
             out.push(vr);
@@ -3583,43 +3538,13 @@ extend tc::TypeChecker {
         for i in 0..args.len {
             let aid = a.list(args)[i as usize];
             if a.at_const(aid).kind == NodeKind::NODE_LIFETIME && k < nlt {
-                let mut lf = inner;
-                if ov != 0 {
-                    let pv = if is_iface {
-                        3u64
-                    } else {
-                        bfx::Owner::var_slot(vm, k)
-                    };
-                    lf = UA_BEHIND | bfx::Owner::var_combine(
-                        ov,
-                        if pv == 0 {
-                            1
-                        } else {
-                            pv
-                        },
-                    ) << 17;
-                }
+                let lf = Self::bc_uni_slot_flags(inner, ov, is_iface, vm, k);
                 self.bc_uni_lt_or_outer(ow, u, m, aid, tn, k, lf, &mut ou);
                 k += 1;
             }
         }
         while k < nlt {
-            let mut lf = inner;
-            if ov != 0 {
-                let pv = if is_iface {
-                    3u64
-                } else {
-                    bfx::Owner::var_slot(vm, k)
-                };
-                lf = UA_BEHIND | bfx::Owner::var_combine(
-                    ov,
-                    if pv == 0 {
-                        1
-                    } else {
-                        pv
-                    },
-                ) << 17;
-            }
+            let lf = Self::bc_uni_slot_flags(inner, ov, is_iface, vm, k);
             self.bc_uni_lt_or_outer(ow, u, m, NODE_NONE, tn, k, lf, &mut ou);
             k += 1;
         }
@@ -3627,22 +3552,7 @@ extend tc::TypeChecker {
         for i in 0..args.len {
             let aid = a.list(args)[i as usize];
             if a.at_const(aid).kind != NodeKind::NODE_LIFETIME {
-                let mut tf = inner;
-                if ov != 0 {
-                    let pv = if is_iface {
-                        3u64
-                    } else {
-                        bfx::Owner::var_slot(vm, nlt + ti)
-                    };
-                    tf = UA_BEHIND | bfx::Owner::var_combine(
-                        ov,
-                        if pv == 0 {
-                            1
-                        } else {
-                            pv
-                        },
-                    ) << 17;
-                }
+                let tf = Self::bc_uni_slot_flags(inner, ov, is_iface, vm, nlt + ti);
                 if ti >= nargs || !self.bc_uni_rec(ow, u, m, ext, aid, self.bc_uni_arg(ty, ti), tf, depth + 1, &mut ou) {
                     return false;
                 }
@@ -3660,6 +3570,18 @@ extend tc::TypeChecker {
             ti += 1;
         }
         return true;
+    }
+
+    const fn bc_uni_slot_flags(inner: u64, ov: u64, is_iface: bool, vm: u64, slot: u32) u64 {
+        if ov == 0 {
+            return inner;
+        }
+        let pv = if is_iface {
+            3u64
+        } else {
+            bfx::Owner::var_slot(vm, slot)
+        };
+        return UA_BEHIND | bfx::Owner::var_combine(ov, pick(pv == 0, 1u64, pv)) << 17;
     }
 
     fn bc_uni_lt_or_outer(

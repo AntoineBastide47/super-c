@@ -68,7 +68,7 @@ const fn n_succ(b: &ir::CoreBody, x: u32) u32 {
         return 0;
     }
     if t.kind == ir::TM_SWITCH {
-        if const_switch_edge(b, x) != NONE {
+        if ir::const_switch_edge(b, x) != ir::IR_NONE {
             return 1;
         }
         return t.sw_len + 1;
@@ -76,18 +76,11 @@ const fn n_succ(b: &ir::CoreBody, x: u32) u32 {
     return 1;
 }
 
-/// The live edge of switch block `x` when it switches on a literal (`ir::const_switch_edge`); NONE
-/// otherwise. Removing the dead edges keeps them out of reachability, dominance, loop discovery, and
-/// the final C layout.
-pub(package) const fn const_switch_edge(b: &ir::CoreBody, x: u32) u32 {
-    return ir::const_switch_edge(b, x);
-}
-
 // Raw k-th successor block (pre-threading).
 const fn raw_succ(b: &ir::CoreBody, x: u32, k: u32) u32 {
     let t = b.block(x).term;
     if t.kind == ir::TM_SWITCH {
-        let ce = const_switch_edge(b, x);
+        let ce = ir::const_switch_edge(b, x);
         let sk = if ce == NONE {
             k
         } else {
@@ -686,9 +679,6 @@ extend CFlow {
             let mut brk = NONE;
             for mi in 0..self.s_members.len() {
                 let x = *self.s_members.at(mi);
-                if !*self.reach.at(x as usize) {
-                    continue;
-                }
                 for k in *self.s_sstart.at(x as usize)..*self.s_sstart.at((x + 1) as usize) {
                     let s = *self.s_succ.at(k as usize);
                     if !*self.s_inloop.at(s as usize) {
@@ -730,6 +720,10 @@ extend CFlow {
                     let s = self.succ(b, x, k);
                     if s == h || !self.in_loop(h, s) {
                         continue;
+                    }
+                    if *self.s_rrpo.at(s as usize) == NONE {
+                        m = NONE;
+                        break;
                     }
                     m = if m == NONE {
                         s

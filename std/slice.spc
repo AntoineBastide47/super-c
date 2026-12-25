@@ -1,5 +1,3 @@
-import std::spec::arith;
-
 // Slice<T> / SliceMut<T>: borrowed (ptr, len) views over a contiguous run of `T`. Non-owning; they
 // never allocate or resize; the backing storage outlives them. `Slice<T>` is read-only; `SliceMut<T>`
 // permits in-place writes and is exclusive like Rust's `&mut [T]` (not `Copy`). These are the prelude
@@ -679,10 +677,6 @@ lemma heap_place_end<T, L: SortLess<T>>(sb: Seq<T>, x: T, i0: int)
 
 lemma heap_place_cf<T, L: SortLess<T>>(sb: Seq<T>, x: T, root: int, n: int, i: int)
     requires 0 <= root && root <= i && i < n && n <= sb.len()
-    requires cell_free::<T>() && L::ordered() && heap_from::<T, L>(sb, root, n) && (i > root ==> !L::lt_spec(
-        &sb[(i - 1) / 2],
-        &x,
-    )) && (2 * i + 1 < n ==> !L::lt_spec(&x, &sb[2 * i + 1])) && (2 * i + 2 < n ==> !L::lt_spec(&x, &sb[2 * i + 2])) ==> true
     ensures cell_free::<T>() && L::ordered() && heap_from::<T, L>(sb, root, n) && (i > root ==> !L::lt_spec(
         &sb[(i - 1) / 2],
         &x,
@@ -3302,8 +3296,6 @@ fn part_hoare_slice<T, P: SortPred<T>>(v: []mut T, lo: usize, hi: usize, left: P
     }
     return l - lo;
 }
-
-// Remove unused `part_hoare`.
 
 // Partition `v[lo..hi)` around the pivot at `pi`: elements less than it, the pivot at the returned
 // index `mid` (`lo <= mid < hi`), the rest. Also reports whether the input was already partitioned.
@@ -8914,10 +8906,6 @@ fn sort_stable_impl<T, A: Allocator, L: SortLess<T>>(v: []mut T, alloc0: A, less
     }
     unsafe alloc.dealloc(buf_ptr, n * sizeof(T), alignof(T));
 }
-
-// Verified LSD radix sort moved below `sort_stable_in_place_impl`.
-
-// Merge moved above `powersort_power`.
 
 // Copy `count` elements from `src[si..si + count)` to non-overlapping `dst[di..di + count)`.
 @always_inline
@@ -24393,6 +24381,7 @@ lemma part_step4_ok<T: SimdElement + Ord, const STRICT: usize>(
     sb: Seq<T>,
     sn: Seq<T>,
     s0: Seq<T>,
+    bag0: Seq<T>,
     lo: int,
     wl: int,
     rl: int,
@@ -24416,7 +24405,7 @@ lemma part_step4_ok<T: SimdElement + Ord, const STRICT: usize>(
     requires sn.subrange(wl, wl + 4) == simd_seq(vp)
     requires sn.subrange(wr - 4, wr) == simd_seq(vp)
     requires seq_perm(simd_seq(vp), simd_seq(cur))
-    requires seq_perm(part_bag(sb, lo, wl, rl, rr, wr, hi, buf), s0.subrange(lo, hi))
+    requires seq_perm(part_bag(sb, lo, wl, rl, rr, wr, hi, buf), bag0)
     requires forall a in lo..wl { part_left(sb[a], piv, STRICT) }
     requires forall b in wr..hi { !part_left(sb[b], piv, STRICT) }
     requires forall i in 0..lt { part_left(simd_seq(vp)[i], piv, STRICT) }
@@ -24441,7 +24430,7 @@ lemma part_step4_ok<T: SimdElement + Ord, const STRICT: usize>(
             hi,
             buf,
         ),
-        s0.subrange(lo, hi),
+        bag0,
     )
     ensures forall a in lo..wl + lt { part_left(sn[a], piv, STRICT) }
     ensures forall b in wr - (4 - lt)..hi { !part_left(sn[b], piv, STRICT) }
@@ -24470,11 +24459,7 @@ lemma part_step4_ok<T: SimdElement + Ord, const STRICT: usize>(
     assert simd_seq(vp).take(lt).concat(simd_seq(vp).skip(lt)) == simd_seq(vp) by {};
     assert sn.subrange(wl, wl2).concat(sn.subrange(wr2, wr)) == simd_seq(vp) by {};
     part_step_bag_perm(sb, sn, lo, wl, rl, rr, wr, hi, buf, take_l, 4, lt);
-    perm_trans_cf(
-        part_bag(sn, lo, wl2, rl2, rr2, wr2, hi, buf),
-        part_bag(sb, lo, wl, rl, rr, wr, hi, buf),
-        s0.subrange(lo, hi),
-    );
+    perm_trans_cf(part_bag(sn, lo, wl2, rl2, rr2, wr2, hi, buf), part_bag(sb, lo, wl, rl, rr, wr, hi, buf), bag0);
     part_left_extend_left::<T, STRICT>(sb, sn, simd_seq(vp), lo, wl, lt, piv);
     part_left_extend_right::<T, STRICT>(sb, sn, simd_seq(vp), wr, hi, lt, piv);
 }
@@ -25401,6 +25386,128 @@ const fn simd_part_drain8_v4<
 }
 
 @always_inline
+const fn simd_part_tail4_and_1_v4<
+    T: SimdElement + Ord + Copy,
+    K: SimdMax,
+    O: SimdOrder<T, K, 4>,
+    M: SimdPartMask4<T>,
+    const STRICT: usize
+>(
+    v: []mut T,
+    lo: usize,
+    wl0: usize,
+    rl0: usize,
+    rr0: usize,
+    wr0: usize,
+    hi: usize,
+    piv: T,
+    piv_k: K,
+    pv: Simd<K, 4>,
+    ord: O,
+) (usize, usize)
+    requires lo <= wl0 && wl0 <= rl0 && rl0 <= rr0 && rr0 <= wr0 && wr0 <= hi && hi <= v.len()
+    requires rl0 as int - wl0 as int + (wr0 as int - rr0 as int) >= 8
+    requires piv_k == O::to_key_spec(piv) && pv[0] == piv_k && pv[1] == piv_k && pv[2] == piv_k && pv[3] == piv_k
+    requires forall a in lo as int..wl0 as int { part_left(v.view()[a], piv, STRICT) }
+    requires forall b in wr0 as int..hi as int { !part_left(v.view()[b], piv, STRICT) }
+    ensures |res| lo <= res.0 && res.0 <= res.1 && res.1 <= hi && v.view().len() == old(v.view()).len()
+    ensures |res| res.1 as int - res.0 as int == rl0 as int - wl0 as int + (wr0 as int - rr0 as int)
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures |res| seq_perm(
+        part_bag(
+            v.view(),
+            lo as int,
+            res.0 as int,
+            res.0 as int,
+            res.0 as int,
+            res.1 as int,
+            hi as int,
+            Seq::<T>::empty(),
+        ),
+        part_bag(old(v.view()), lo as int, wl0 as int, rl0 as int, rr0 as int, wr0 as int, hi as int, Seq::<T>::empty()),
+    )
+    ensures |res| forall a in lo as int..res.0 as int { part_left(v.view()[a], piv, STRICT) }
+    ensures |res| forall b in res.1 as int..hi as int { !part_left(v.view()[b], piv, STRICT) }
+    panics if false
+{
+    ghost let s0 = v.view();
+    ghost let empty_buf = Seq::<T>::empty();
+    ghost let bag0 = part_bag(s0, lo as int, wl0 as int, rl0 as int, rr0 as int, wr0 as int, hi as int, empty_buf);
+    seq_eq_outside_refl(s0, lo as int, hi as int);
+    seq_perm_refl(bag0);
+    let mut wl = wl0;
+    let mut rl = rl0;
+    let mut rr = rr0;
+    let mut wr = wr0;
+    while rr - rl >= 4
+        invariant lo <= wl && wl <= rl && rl <= rr && rr <= wr && wr <= hi && hi <= v.len()
+        invariant v.view().len() == s0.len() && piv_k == O::to_key_spec(piv)
+        invariant rl as int - wl as int + (wr as int - rr as int) == rl0 as int - wl0 as int + (wr0 as int - rr0 as int)
+        invariant seq_eq_outside(v.view(), s0, lo as int, hi as int)
+        invariant seq_perm(
+            part_bag(v.view(), lo as int, wl as int, rl as int, rr as int, wr as int, hi as int, empty_buf),
+            bag0,
+        )
+        invariant forall a in lo as int..wl as int { part_left(v.view()[a], piv, STRICT) }
+        invariant forall b in wr as int..hi as int { !part_left(v.view()[b], piv, STRICT) }
+        decreases rr - rl
+    {
+        ghost let sb = v.view();
+        ghost let rl_i = rl;
+        ghost let rr_i = rr;
+        let take_l = rl - wl <= wr - rr;
+        let src = if take_l {
+            rl
+        } else {
+            rr - 4
+        };
+        let cur = simd_load_v4_at(v, src);
+        rl = rl + if take_l {
+            4
+        } else {
+            0
+        };
+        rr = rr - if take_l {
+            0
+        } else {
+            4
+        };
+        let (vp, lt) = simd_part_one_v4::<T, K, O, M, STRICT>(cur, pv, ord);
+        simd_v4_key_to_part_left::<T, K, O, STRICT>(vp, lt, piv, pv[0], ord);
+        simd_double_store_v4(v, wl, wr, vp);
+        part_step4_ok::<T, STRICT>(
+            sb,
+            v.view(),
+            s0,
+            bag0,
+            lo as int,
+            wl as int,
+            rl_i as int,
+            rr_i as int,
+            wr as int,
+            hi as int,
+            empty_buf,
+            take_l,
+            cur,
+            vp,
+            lt as int,
+            piv,
+        );
+        wl = wl + lt;
+        wr = wr - (4 - lt);
+    }
+    ghost let st0 = v.view();
+    let (wl1, wr1) = simd_part_tail1_ord::<T, K, O, STRICT>(v, lo, wl, rl, rr, wr, hi, piv, piv_k, ord);
+    seq_eq_outside_trans(v.view(), st0, s0, lo as int, hi as int);
+    perm_trans_cf(
+        part_bag(v.view(), lo as int, wl1 as int, wl1 as int, wl1 as int, wr1 as int, hi as int, empty_buf),
+        part_bag(st0, lo as int, wl as int, rl as int, rr as int, wr as int, hi as int, empty_buf),
+        bag0,
+    );
+    return (wl1, wr1);
+}
+
+@always_inline
 const fn simd_part_small_v4<
     T: SimdElement + Ord + Copy,
     K: SimdMax,
@@ -25430,68 +25537,12 @@ const fn simd_part_small_v4<
         simd_seq_props(r0);
     };
     part_bag_init(s0, lo as int, hi as int, 4, buf0);
-    let mut wl = lo;
-    let mut rl = lo + 4;
-    let mut rr = hi - 4;
-    let mut wr = hi;
-    while rr - rl >= 4
-        invariant lo <= wl && wl <= rl && rl <= rr && rr <= wr && wr <= hi && hi <= v.len()
-        invariant v.view().len() == s0.len() && piv_k == O::to_key_spec(piv)
-        invariant rl as int - wl as int + (wr as int - rr as int) == 8
-        invariant seq_eq_outside(v.view(), s0, lo as int, hi as int)
-        invariant seq_perm(
-            part_bag(v.view(), lo as int, wl as int, rl as int, rr as int, wr as int, hi as int, buf0),
-            s0.subrange(lo as int, hi as int),
-        )
-        invariant forall a in lo as int..wl as int { part_left(v.view()[a], piv, STRICT) }
-        invariant forall b in wr as int..hi as int { !part_left(v.view()[b], piv, STRICT) }
-        decreases rr - rl
-    {
-        ghost let sb = v.view();
-        ghost let rl0 = rl;
-        ghost let rr0 = rr;
-        let take_l = rl - wl <= wr - rr;
-        let src = if take_l {
-            rl
-        } else {
-            rr - 4
-        };
-        let cur = simd_load_v4_at(v, src);
-        rl = rl + if take_l {
-            4
-        } else {
-            0
-        };
-        rr = rr - if take_l {
-            0
-        } else {
-            4
-        };
-        let (vp, lt) = simd_part_one_v4::<T, K, O, M, STRICT>(cur, pv, ord);
-        simd_v4_key_to_part_left::<T, K, O, STRICT>(vp, lt, piv, pv[0], ord);
-        simd_double_store_v4(v, wl, wr, vp);
-        part_step4_ok::<T, STRICT>(
-            sb,
-            v.view(),
-            s0,
-            lo as int,
-            wl as int,
-            rl0 as int,
-            rr0 as int,
-            wr as int,
-            hi as int,
-            buf0,
-            take_l,
-            cur,
-            vp,
-            lt as int,
-            piv,
-        );
-        wl = wl + lt;
-        wr = wr - (4 - lt);
-    }
+    let wl = lo;
+    let rl = lo + 4;
+    let rr = hi - 4;
+    let wr = hi;
     ghost let st0 = v.view();
-    let (wl1, wr1) = simd_part_tail1_ord::<T, K, O, STRICT>(v, lo, wl, rl, rr, wr, hi, piv, piv_k, ord);
+    let (wl1, wr1) = simd_part_tail4_and_1_v4::<T, K, O, M, STRICT>(v, lo, wl, rl, rr, wr, hi, piv, piv_k, pv, ord);
     ghost let sb0 = v.view();
     seq_eq_outside_trans(sb0, st0, s0, lo as int, hi as int);
     part_bag_add_buf_perm(
@@ -25638,64 +25689,8 @@ const fn simd_part_large_v4<
         wl = wl4;
         wr = wr4;
     }
-    while rr - rl >= 4
-        invariant lo <= wl && wl <= rl && rl <= rr && rr <= wr && wr <= hi && hi <= v.len()
-        invariant v.view().len() == s0.len() && piv_k == O::to_key_spec(piv)
-        invariant rl as int - wl as int + (wr as int - rr as int) == 32
-        invariant seq_eq_outside(v.view(), s0, lo as int, hi as int)
-        invariant seq_perm(
-            part_bag(v.view(), lo as int, wl as int, rl as int, rr as int, wr as int, hi as int, buf0),
-            s0.subrange(lo as int, hi as int),
-        )
-        invariant forall a in lo as int..wl as int { part_left(v.view()[a], piv, STRICT) }
-        invariant forall b in wr as int..hi as int { !part_left(v.view()[b], piv, STRICT) }
-        decreases rr - rl
-    {
-        ghost let sb = v.view();
-        ghost let rl0 = rl;
-        ghost let rr0 = rr;
-        let take_l = rl - wl <= wr - rr;
-        let src = if take_l {
-            rl
-        } else {
-            rr - 4
-        };
-        let cur = simd_load_v4_at(v, src);
-        rl = rl + if take_l {
-            4
-        } else {
-            0
-        };
-        rr = rr - if take_l {
-            0
-        } else {
-            4
-        };
-        let (vp, lt) = simd_part_one_v4::<T, K, O, M, STRICT>(cur, pv, ord);
-        simd_v4_key_to_part_left::<T, K, O, STRICT>(vp, lt, piv, pv[0], ord);
-        simd_double_store_v4(v, wl, wr, vp);
-        part_step4_ok::<T, STRICT>(
-            sb,
-            v.view(),
-            s0,
-            lo as int,
-            wl as int,
-            rl0 as int,
-            rr0 as int,
-            wr as int,
-            hi as int,
-            buf0,
-            take_l,
-            cur,
-            vp,
-            lt as int,
-            piv,
-        );
-        wl = wl + lt;
-        wr = wr - (4 - lt);
-    }
     ghost let st0 = v.view();
-    let (wl1, wr1) = simd_part_tail1_ord::<T, K, O, STRICT>(v, lo, wl, rl, rr, wr, hi, piv, piv_k, ord);
+    let (wl1, wr1) = simd_part_tail4_and_1_v4::<T, K, O, M, STRICT>(v, lo, wl, rl, rr, wr, hi, piv, piv_k, pv, ord);
     ghost let sb0 = v.view();
     seq_eq_outside_trans(sb0, st0, s0, lo as int, hi as int);
     part_bag_add_buf_perm(
@@ -25785,21 +25780,84 @@ interface SimdSortKernel<T: Ord + Copy>: Copy {
     fn is_sorted_range(self: Self, v: []mut T, lo: usize, hi: usize) bool
         requires lo <= hi && hi <= v.len()
         ensures |r| v.view() == old(v.view()) && r == seq_sorted_range::<T, OrdLess<T>>(v.view(), lo as int, hi as int);
-    fn partition_by(self: Self, v: []mut T, lo: usize, hi: usize, pi: usize) usize
-        requires lo <= pi && pi < hi && hi <= v.len()
-        ensures |r| lo <= r && r < hi && v.view().len() == old(v.view()).len()
+    fn partition_strict(self: Self, v: []mut T, lo: usize, hi: usize, piv: T) usize
+        requires lo <= hi && hi <= v.len()
+        ensures |mid| lo <= mid && mid <= hi && v.view().len() == old(v.view()).len()
         ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
         ensures seq_perm(v.view(), old(v.view()))
-        ensures |r| range_lt_elem::<T, OrdLess<T>>(v.view(), lo as int, r as int, r as int)
-        ensures |r| elem_le_range::<T, OrdLess<T>>(v.view(), r as int, r as int + 1, hi as int);
-    fn partition_equal(self: Self, v: []mut T, lo: usize, hi: usize, pi: usize) usize
-        requires lo <= pi && pi < hi && hi <= v.len()
-        ensures |r| 1 <= r && r <= hi - lo && v.view().len() == old(v.view()).len()
+        ensures |mid| forall a in lo as int..mid as int { T::less(&v.view()[a], &piv) }
+        ensures |mid| forall b in mid as int..hi as int { !T::less(&v.view()[b], &piv) };
+    fn partition_nonstrict(self: Self, v: []mut T, lo: usize, hi: usize, piv: T) usize
+        requires lo <= hi && hi <= v.len()
+        ensures |mid| lo <= mid && mid <= hi && v.view().len() == old(v.view()).len()
         ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
         ensures seq_perm(v.view(), old(v.view()))
-        ensures v.view()[lo as int] == old(v.view())[pi as int]
-        ensures |r| forall q in lo as int..lo as int + r as int { !T::less(&v.view()[lo as int], &v.view()[q]) }
-        ensures |r| forall q in lo as int + r as int..hi as int { T::less(&v.view()[lo as int], &v.view()[q]) };
+        ensures |mid| forall a in lo as int..mid as int { !T::less(&piv, &v.view()[a]) }
+        ensures |mid| forall b in mid as int..hi as int { T::less(&piv, &v.view()[b]) };
+}
+
+const fn simd_kernel_partition_by<T: Ord + Copy, S: SimdSortKernel<T>>(
+    kern: S,
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    pi: usize,
+) usize
+    requires lo <= pi && pi < hi && hi <= v.len()
+    ensures |r| lo <= r && r < hi && v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures |r| range_lt_elem::<T, OrdLess<T>>(v.view(), lo as int, r as int, r as int)
+    ensures |r| elem_le_range::<T, OrdLess<T>>(v.view(), r as int, r as int + 1, hi as int)
+{
+    ghost let s0 = v.view();
+    slice_swap(v, lo, pi);
+    ghost let s1 = v.view();
+    swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
+    let piv = unsafe v.ptr[lo];
+    let mid = kern.partition_strict(v, lo + 1, hi, piv);
+    ghost let s2 = v.view();
+    seq_perm_trans(s2, s1, s0);
+    seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
+    seq_eq_outside_widen(s2, s1, lo as int + 1, hi as int, lo as int, hi as int);
+    seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
+    let r = mid - 1;
+    slice_swap(v, lo, r);
+    swap_eq_outside_cf(s2, v.view(), lo as int, hi as int, lo as int, r as int);
+    seq_perm_trans(v.view(), s2, s0);
+    seq_eq_outside_trans(v.view(), s2, s0, lo as int, hi as int);
+    part_by_finish::<T, OrdLess<T>>(s2, v.view(), lo as int, r as int, hi as int);
+    return r;
+}
+
+const fn simd_kernel_partition_equal<T: Ord + Copy, S: SimdSortKernel<T>>(
+    kern: S,
+    v: []mut T,
+    lo: usize,
+    hi: usize,
+    pi: usize,
+) usize
+    requires lo <= pi && pi < hi && hi <= v.len()
+    ensures |r| 1 <= r && r <= hi - lo && v.view().len() == old(v.view()).len()
+    ensures seq_eq_outside(v.view(), old(v.view()), lo as int, hi as int)
+    ensures seq_perm(v.view(), old(v.view()))
+    ensures v.view()[lo as int] == old(v.view())[pi as int]
+    ensures |r| forall q in lo as int..lo as int + r as int { !T::less(&v.view()[lo as int], &v.view()[q]) }
+    ensures |r| forall q in lo as int + r as int..hi as int { T::less(&v.view()[lo as int], &v.view()[q]) }
+{
+    ghost let s0 = v.view();
+    slice_swap(v, lo, pi);
+    ghost let s1 = v.view();
+    swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
+    let piv = unsafe v.ptr[lo];
+    let mid = kern.partition_nonstrict(v, lo + 1, hi, piv);
+    ghost let s2 = v.view();
+    seq_perm_trans(s2, s1, s0);
+    seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
+    seq_eq_outside_widen(s2, s1, lo as int + 1, hi as int, lo as int, hi as int);
+    seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
+    T::less_irrefl(&piv);
+    return mid - lo;
 }
 
 @derive(Copy)
@@ -25827,41 +25885,14 @@ extend<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 2>> SimdKerne
         return simd_is_sorted_mut_vec::<T, K, 2, O>(v, lo, hi, self.ord);
     }
 
-    pub const fn partition_by(self: Self, v: []mut T, lo: usize, hi: usize, pi: usize) usize {
-        ghost let s0 = v.view();
-        slice_swap(v, lo, pi);
-        ghost let s1 = v.view();
-        swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
-        let piv = unsafe v.ptr[lo];
-        let mid = simd_partition_v2::<T, K, O, 1>(v, lo + 1, hi, piv, self.ord);
-        ghost let s2 = v.view();
-        seq_perm_trans(s2, s1, s0);
-        seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
-        seq_eq_outside_widen(s2, s1, lo as int + 1, hi as int, lo as int, hi as int);
-        seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
-        let r = mid - 1;
-        slice_swap(v, lo, r);
-        swap_eq_outside_cf(s2, v.view(), lo as int, hi as int, lo as int, r as int);
-        seq_perm_trans(v.view(), s2, s0);
-        seq_eq_outside_trans(v.view(), s2, s0, lo as int, hi as int);
-        part_by_finish::<T, OrdLess<T>>(s2, v.view(), lo as int, r as int, hi as int);
-        return r;
+    @always_inline
+    pub const fn partition_strict(self: Self, v: []mut T, lo: usize, hi: usize, piv: T) usize {
+        return simd_partition_v2::<T, K, O, 1>(v, lo, hi, piv, self.ord);
     }
 
-    pub const fn partition_equal(self: Self, v: []mut T, lo: usize, hi: usize, pi: usize) usize {
-        ghost let s0 = v.view();
-        slice_swap(v, lo, pi);
-        ghost let s1 = v.view();
-        swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
-        let piv = unsafe v.ptr[lo];
-        let mid = simd_partition_v2::<T, K, O, 0>(v, lo + 1, hi, piv, self.ord);
-        ghost let s2 = v.view();
-        seq_perm_trans(s2, s1, s0);
-        seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
-        seq_eq_outside_widen(s2, s1, lo as int + 1, hi as int, lo as int, hi as int);
-        seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
-        T::less_irrefl(&piv);
-        return mid - lo;
+    @always_inline
+    pub const fn partition_nonstrict(self: Self, v: []mut T, lo: usize, hi: usize, piv: T) usize {
+        return simd_partition_v2::<T, K, O, 0>(v, lo, hi, piv, self.ord);
     }
 }
 
@@ -25890,41 +25921,14 @@ extend<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>> SimdKerne
         return simd_is_sorted_mut_vec::<T, K, 4, O>(v, lo, hi, self.ord);
     }
 
-    pub const fn partition_by(self: Self, v: []mut T, lo: usize, hi: usize, pi: usize) usize {
-        ghost let s0 = v.view();
-        slice_swap(v, lo, pi);
-        ghost let s1 = v.view();
-        swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
-        let piv = unsafe v.ptr[lo];
-        let mid = simd_partition_v4::<T, K, O, SimdPartMask32, 1>(v, lo + 1, hi, piv, self.ord);
-        ghost let s2 = v.view();
-        seq_perm_trans(s2, s1, s0);
-        seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
-        seq_eq_outside_widen(s2, s1, lo as int + 1, hi as int, lo as int, hi as int);
-        seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
-        let r = mid - 1;
-        slice_swap(v, lo, r);
-        swap_eq_outside_cf(s2, v.view(), lo as int, hi as int, lo as int, r as int);
-        seq_perm_trans(v.view(), s2, s0);
-        seq_eq_outside_trans(v.view(), s2, s0, lo as int, hi as int);
-        part_by_finish::<T, OrdLess<T>>(s2, v.view(), lo as int, r as int, hi as int);
-        return r;
+    @always_inline
+    pub const fn partition_strict(self: Self, v: []mut T, lo: usize, hi: usize, piv: T) usize {
+        return simd_partition_v4::<T, K, O, SimdPartMask32, 1>(v, lo, hi, piv, self.ord);
     }
 
-    pub const fn partition_equal(self: Self, v: []mut T, lo: usize, hi: usize, pi: usize) usize {
-        ghost let s0 = v.view();
-        slice_swap(v, lo, pi);
-        ghost let s1 = v.view();
-        swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
-        let piv = unsafe v.ptr[lo];
-        let mid = simd_partition_v4::<T, K, O, SimdPartMask32, 0>(v, lo + 1, hi, piv, self.ord);
-        ghost let s2 = v.view();
-        seq_perm_trans(s2, s1, s0);
-        seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
-        seq_eq_outside_widen(s2, s1, lo as int + 1, hi as int, lo as int, hi as int);
-        seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
-        T::less_irrefl(&piv);
-        return mid - lo;
+    @always_inline
+    pub const fn partition_nonstrict(self: Self, v: []mut T, lo: usize, hi: usize, piv: T) usize {
+        return simd_partition_v4::<T, K, O, SimdPartMask32, 0>(v, lo, hi, piv, self.ord);
     }
 }
 
@@ -25958,53 +25962,26 @@ extend<T: SimdMax> SimdKernelV16Bit<T> as SimdSortKernel<T> {
         );
     }
 
-    pub const fn partition_by(self: Self, v: []mut T, lo: usize, hi: usize, pi: usize) usize {
-        ghost let s0 = v.view();
-        slice_swap(v, lo, pi);
-        ghost let s1 = v.view();
-        swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
-        let piv = unsafe v.ptr[lo];
-        let mid = simd_partition_v4::<T, T, SimdIntOrder<T, 4>, SimdPartMask16, 1>(
+    @always_inline
+    pub const fn partition_strict(self: Self, v: []mut T, lo: usize, hi: usize, piv: T) usize {
+        return simd_partition_v4::<T, T, SimdIntOrder<T, 4>, SimdPartMask16, 1>(
             v,
-            lo + 1,
+            lo,
             hi,
             piv,
             SimdIntOrder::<T, 4> { max_val: self.max_val },
         );
-        ghost let s2 = v.view();
-        seq_perm_trans(s2, s1, s0);
-        seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
-        seq_eq_outside_widen(s2, s1, lo as int + 1, hi as int, lo as int, hi as int);
-        seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
-        let r = mid - 1;
-        slice_swap(v, lo, r);
-        swap_eq_outside_cf(s2, v.view(), lo as int, hi as int, lo as int, r as int);
-        seq_perm_trans(v.view(), s2, s0);
-        seq_eq_outside_trans(v.view(), s2, s0, lo as int, hi as int);
-        part_by_finish::<T, OrdLess<T>>(s2, v.view(), lo as int, r as int, hi as int);
-        return r;
     }
 
-    pub const fn partition_equal(self: Self, v: []mut T, lo: usize, hi: usize, pi: usize) usize {
-        ghost let s0 = v.view();
-        slice_swap(v, lo, pi);
-        ghost let s1 = v.view();
-        swap_eq_outside_cf(s0, s1, lo as int, hi as int, lo as int, pi as int);
-        let piv = unsafe v.ptr[lo];
-        let mid = simd_partition_v4::<T, T, SimdIntOrder<T, 4>, SimdPartMask16, 0>(
+    @always_inline
+    pub const fn partition_nonstrict(self: Self, v: []mut T, lo: usize, hi: usize, piv: T) usize {
+        return simd_partition_v4::<T, T, SimdIntOrder<T, 4>, SimdPartMask16, 0>(
             v,
-            lo + 1,
+            lo,
             hi,
             piv,
             SimdIntOrder::<T, 4> { max_val: self.max_val },
         );
-        ghost let s2 = v.view();
-        seq_perm_trans(s2, s1, s0);
-        seq_eq_outside_at(s2, s1, lo as int + 1, hi as int, lo as int);
-        seq_eq_outside_widen(s2, s1, lo as int + 1, hi as int, lo as int, hi as int);
-        seq_eq_outside_trans(s2, s1, s0, lo as int, hi as int);
-        T::less_irrefl(&piv);
-        return mid - lo;
     }
 }
 
@@ -26167,7 +26144,7 @@ fn simd_pdq<T: Ord + Copy, S: SimdSortKernel<T>>(
         }
         if has_pred && !less.lt(&unsafe v.ptr[pred], &unsafe v.ptr[pi]) {
             ghost let sb = v.view();
-            let k = kern.partition_equal(v, lo, hi, pi);
+            let k = simd_kernel_partition_equal(kern, v, lo, hi, pi);
             pdq_eq_step_cf::<T, OrdLess<T>>(
                 less,
                 v.view(),
@@ -26184,7 +26161,7 @@ fn simd_pdq<T: Ord + Copy, S: SimdSortKernel<T>>(
             continue;
         }
         ghost let sb_part = v.view();
-        let mid = kern.partition_by(v, lo, hi, pi);
+        let mid = simd_kernel_partition_by(kern, v, lo, hi, pi);
         pdq_keep_cf::<T, OrdLess<T>>(
             v.view(),
             sb_part,
@@ -26350,7 +26327,7 @@ fn simd_select_with<T: Ord + Copy, S: SimdSortKernel<T>>(v: []mut T, k: usize, k
         let (pi, _) = sort_choose_pivot(v, lo, hi, less);
         if has_pred && !less.lt(&unsafe v.ptr[pred], &unsafe v.ptr[pi]) {
             ghost let sb = v.view();
-            let eq = kern.partition_equal(v, lo, hi, pi);
+            let eq = simd_kernel_partition_equal(kern, v, lo, hi, pi);
             select_eq_step_cf::<T, OrdLess<T>>(
                 less,
                 v.view(),
@@ -26371,7 +26348,7 @@ fn simd_select_with<T: Ord + Copy, S: SimdSortKernel<T>>(v: []mut T, k: usize, k
             continue;
         }
         ghost let sb_part = v.view();
-        let mid = kern.partition_by(v, lo, hi, pi);
+        let mid = simd_kernel_partition_by(kern, v, lo, hi, pi);
         select_keep_cf::<T, OrdLess<T>>(
             v.view(),
             sb_part,

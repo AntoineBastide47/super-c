@@ -544,16 +544,6 @@ fn to_bytes(h: [Secret<u32>; 8]) [Secret<u8>; 32]
     ];
 }
 
-// Block `b` on state `h`.
-@constant_time
-fn absorb_block(msg: []Secret<u8>, b: usize, h: [Secret<u32>; 8], hw: bool) [Secret<u32>; 8]
-    requires (b as int + 1) * 64 <= padded_len(msg.len() as int)
-    ensures |r| state_values(r) == compress(state_values(h), block(msg, b as int))
-{
-    let m = load_block(msg, b);
-    return compress_on(h, m, hw);
-}
-
 lemma hashes_step(msg: []Secret<u8>, b: int)
     requires b >= 0
     ensures hashes(msg, b + 1) == compress(hashes(msg, b), block(msg, b))
@@ -567,7 +557,8 @@ fn absorb(msg: []Secret<u8>, b: usize, h: [Secret<u32>; 8], hw: bool) [Secret<u3
     ensures |r| state_values(r) == hashes(msg, b as int + 1)
 {
     hashes_step(msg, b as int);
-    return absorb_block(msg, b, h, hw);
+    let m = load_block(msg, b);
+    return compress_on(h, m, hw);
 }
 
 // ---- The processor's SHA-256 instructions ----
@@ -831,25 +822,14 @@ spec fn abef_cdgh(s: [u32; 8]) [u32; 8] {
     return [s[5], s[4], s[1], s[0], s[7], s[6], s[3], s[2]];
 }
 
-// The first four words of `x`, and the last four.
-spec fn first4(x: [u32; 8]) [u32; 4] {
-    return [x[0], x[1], x[2], x[3]];
-}
-
-spec fn last4(x: [u32; 8]) [u32; 4] {
-    return [x[4], x[5], x[6], x[7]];
-}
-
 // Two SHA256RNDS2 are four rounds: the first gives A, B, E, F after two, which are C, D, G, H after four.
 lemma intel_rnds2_is_round4(s: [u32; 8], w: [u32; 4], k: [u32; 4])
-    ensures intel_sha256_rnds2(last4(abef_cdgh(s)), first4(abef_cdgh(s)), add4(w, k)) == last4(
-        abef_cdgh(round4(s, w, k)),
-    )
+    ensures intel_sha256_rnds2(hi4(abef_cdgh(s)), lo4(abef_cdgh(s)), add4(w, k)) == hi4(abef_cdgh(round4(s, w, k)))
     ensures intel_sha256_rnds2(
-        first4(abef_cdgh(s)),
-        last4(abef_cdgh(round4(s, w, k))),
+        lo4(abef_cdgh(s)),
+        hi4(abef_cdgh(round4(s, w, k))),
         [w[2].wrapping_add(k[2]), w[3].wrapping_add(k[3]), w[2].wrapping_add(k[2]), w[3].wrapping_add(k[3])],
-    ) == first4(abef_cdgh(round4(s, w, k)))
+    ) == lo4(abef_cdgh(round4(s, w, k)))
 {
     let s1 = round(s, w[0], k[0]);
     let s2 = round(s1, w[1], k[1]);
@@ -899,11 +879,11 @@ fn rounds_x64(h: [Secret<u32>; 8], m: [Secret<u32>; 16], t: u32, s: [Secret<u32>
     let half = sha256rnds2(cdgh, abef, wk);
     let full = sha256rnds2(abef, half, [wk[2], wk[3], wk[2], wk[3]]);
     assert words4(wk) == add4(sched4(m, t), k4(t)) by {};
-    assert words4(abef) == first4(state_values(s)) && words4(cdgh) == last4(state_values(s)) by {};
-    assert words4(half) == last4(abef_cdgh(round4(rounds(state_values(h), m, t), sched4(m, t), k4(t)))) by {
+    assert words4(abef) == lo4(state_values(s)) && words4(cdgh) == hi4(state_values(s)) by {};
+    assert words4(half) == hi4(abef_cdgh(round4(rounds(state_values(h), m, t), sched4(m, t), k4(t)))) by {
         intel_rnds2_is_round4(rounds(state_values(h), m, t), sched4(m, t), k4(t));
     };
-    assert words4(full) == first4(abef_cdgh(round4(rounds(state_values(h), m, t), sched4(m, t), k4(t)))) by {
+    assert words4(full) == lo4(abef_cdgh(round4(rounds(state_values(h), m, t), sched4(m, t), k4(t)))) by {
         intel_rnds2_is_round4(rounds(state_values(h), m, t), sched4(m, t), k4(t));
     };
     rounds_four(state_values(h), m, t);

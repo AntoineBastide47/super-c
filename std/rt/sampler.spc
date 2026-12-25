@@ -54,8 +54,6 @@ extern "C" {
 
 // Raw C allocator so sampler tables bypass the leak tracker.
 extern "C" "stdlib.h" {
-    @import("malloc")
-    fn c_malloc(n: usize) *mut void;
     @import("calloc")
     fn c_calloc(count: usize, n: usize) *mut void;
     @import("free")

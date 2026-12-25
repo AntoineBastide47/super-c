@@ -103,8 +103,6 @@ const PORTABLE: Kernels = Kernels {
     abs_diff_u8: abs_diff_u8_v,
 };
 
-// The kernels PORTABLE runs over vectors, by index.
-const PORTED: [usize; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 // The arithmetic kernels (wrapping integer operators): saxpy_f32, dot_f32_tree, sum_i32, abs_diff_u8. On
 // x86_64 each runs within 10% of the hand-written kernel of the build's level, or the benchmark fails.
 const ARITH: [usize; 4] = [0, 2, 4, 10];
@@ -189,7 +187,7 @@ pub fn simd_baseline(_b: &mut bench::Bencher) {
                 if t == 1 {
                     portable_ns = ns;
                 }
-                if t > 1 && ported(k) && ARCH == Arch::X86_64 && isa == tier {
+                if t > 1 && ARCH == Arch::X86_64 && isa == tier {
                     println("simd_gap\t{}\t{}\t{}\t{}", names()[k], tier, bytes, portable_ns / ns);
                     let mut arith = false;
                     for a in ARITH {
@@ -211,7 +209,7 @@ pub fn simd_baseline(_b: &mut bench::Bencher) {
                 }
                 if t == 0 {
                     scalar_ns = ns;
-                } else if t == 1 && ported(k) && ns > scalar_ns * 1.15 {
+                } else if t == 1 && ns > scalar_ns * 1.15 {
                     bench::fail(
                         format(
                             "portable {} at {} bytes: {} ns per element, the scalar loop {}",
@@ -330,16 +328,6 @@ pub fn dispatch_first(b: &mut bench::Bencher) {
         }
     }
     bench::black_box(x);
-}
-
-// Whether PORTABLE runs kernel `k` over vectors.
-const fn ported(k: usize) bool {
-    for p in PORTED {
-        if p == k {
-            return true;
-        }
-    }
-    return false;
 }
 
 // The implementations this CPU runs: the scalar loops, the portable vectors, then each table a C file

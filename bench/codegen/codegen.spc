@@ -74,7 +74,6 @@ extern "C" {
     fn c_w_fmaxr(s: *const f32, n: usize) f32;
     fn c_m_u8sum(s: *const u8, n: usize) u32;
     fn c_x_aosw(v: *mut V3, n: usize, d: f32);
-    fn c_z_fold(s: *const u32, n: usize) u32;
     fn c_w_condsum(s: *const i32, n: usize) i32;
     fn c_w_cmpcount(a: *const u32, b: *const u32, n: usize) usize;
     fn c_w_sad(a: *const u8, b: *const u8, n: usize) u32;
@@ -143,7 +142,6 @@ extern "C" {
     fn c_w_fmaxr(s: *const f32, n: usize) f32;
     fn c_m_u8sum(s: *const u8, n: usize) u32;
     fn c_x_aosw(v: *mut V3, n: usize, d: f32);
-    fn c_z_fold(s: *const u32, n: usize) u32;
     fn c_w_condsum(s: *const i32, n: usize) i32;
     fn c_w_cmpcount(a: *const u32, b: *const u32, n: usize) usize;
     fn c_w_sad(a: *const u8, b: *const u8, n: usize) u32;
@@ -697,12 +695,6 @@ fn x_aosw(v: []mut V3, d: f32) {
 
 @arch(!wasm32)
 @noinline
-fn z_fold(s: []u32) u32 {
-    return iter::fold(s.iter(), 0u32, |a: u32, x: &u32| a.wrapping_add(*x));
-}
-
-@arch(!wasm32)
-@noinline
 fn w_condsum(s: []i32) i32 {
     let mut t: i32 = 0;
     for i in 0..s.len() {
@@ -1050,45 +1042,25 @@ pub fn codegen_select(_b: &mut bench::Bencher) {
             "chain"
         };
         let xs = inputs(0xFFFFFFFF, random);
-        if m < 2 {
-            row(
-                "s_max",
-                mode,
-                time(&xs, |x: u32| s_max(x as i32, (x << 7) as i32) as u64),
-                time(&xs, |x: u32| (unsafe c_s_max(x as i32, (x << 7) as i32)) as u64),
-            );
-            row(
-                "s_clamp",
-                mode,
-                time(&xs, |x: u32| s_clamp(x as i32, -1000000, 1000000) as u64),
-                time(&xs, |x: u32| (unsafe c_s_clamp(x as i32, -1000000, 1000000)) as u64),
-            );
-            row(
-                "s_cmp3",
-                mode,
-                time(&xs, |x: u32| s_cmp3(x as i32, (x << 7) as i32) as u64),
-                time(&xs, |x: u32| (unsafe c_s_cmp3(x as i32, (x << 7) as i32)) as u64),
-            );
-        } else {
-            row(
-                "s_max",
-                mode,
-                chain(&xs, |x: u32| s_max(x as i32, (x << 7) as i32) as u64),
-                chain(&xs, |x: u32| (unsafe c_s_max(x as i32, (x << 7) as i32)) as u64),
-            );
-            row(
-                "s_clamp",
-                mode,
-                chain(&xs, |x: u32| s_clamp(x as i32, -1000000, 1000000) as u64),
-                chain(&xs, |x: u32| (unsafe c_s_clamp(x as i32, -1000000, 1000000)) as u64),
-            );
-            row(
-                "s_cmp3",
-                mode,
-                chain(&xs, |x: u32| s_cmp3(x as i32, (x << 7) as i32) as u64),
-                chain(&xs, |x: u32| (unsafe c_s_cmp3(x as i32, (x << 7) as i32)) as u64),
-            );
-        }
+        let dep = m == 2;
+        row(
+            "s_max",
+            mode,
+            measure(&xs, dep, |x: u32| s_max(x as i32, (x << 7) as i32) as u64),
+            measure(&xs, dep, |x: u32| (unsafe c_s_max(x as i32, (x << 7) as i32)) as u64),
+        );
+        row(
+            "s_clamp",
+            mode,
+            measure(&xs, dep, |x: u32| s_clamp(x as i32, -1000000, 1000000) as u64),
+            measure(&xs, dep, |x: u32| (unsafe c_s_clamp(x as i32, -1000000, 1000000)) as u64),
+        );
+        row(
+            "s_cmp3",
+            mode,
+            measure(&xs, dep, |x: u32| s_cmp3(x as i32, (x << 7) as i32) as u64),
+            measure(&xs, dep, |x: u32| (unsafe c_s_cmp3(x as i32, (x << 7) as i32)) as u64),
+        );
     }
 }
 
@@ -1504,8 +1476,8 @@ pub fn codegen_vectors(_b: &mut bench::Bencher) {
     row(
         "z_fold",
         "random",
-        time(&xs, |x: u32| z_fold(words[0..(512 + x % 512) as usize]) as u64),
-        time(&xs, |x: u32| (unsafe c_z_fold(&words[0], (512 + x % 512) as usize)) as u64),
+        time(&xs, |x: u32| i_fold(words[0..(512 + x % 512) as usize]) as u64),
+        time(&xs, |x: u32| (unsafe c_i_fold(&words[0], (512 + x % 512) as usize)) as u64),
     );
     row(
         "w_condsum",

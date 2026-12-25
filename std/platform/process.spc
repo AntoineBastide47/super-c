@@ -244,7 +244,6 @@ extern "C" "windows.h" {
     const MAXIMUM_WAIT_OBJECTS: u32 = 64;
     const ERROR_ACCESS_DENIED: u32 = 5;
     const ERROR_INVALID_PARAMETER: u32 = 87;
-    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 }
 
 // From PSAPI version 2 on, `GetProcessMemoryInfo` names `K32GetProcessMemoryInfo`, which kernel32
@@ -798,11 +797,12 @@ pub fn wait_any(children: []mut Child) Result<(usize, ExitStatus), IoError> {
 /// `children` that ends meanwhile is reaped and lost; InvalidInput when no child is left to wait for.
 @platform(windows)
 pub fn wait_any(children: []mut Child) Result<(usize, ExitStatus), IoError> {
-    if first_live(children) == children.len() {
+    let fl = first_live(children);
+    if fl == children.len() {
         return invalid::<(usize, ExitStatus)>(IoOp::Wait);
     }
     // WaitForMultipleObjects takes 64 handles: more children are polled in groups, with a 10 ms wait on
-    // the first group between rounds. Ends when one child ends.
+    // the first group with a live handle between rounds. Ends when one child ends.
     loop {
         let first_ms = if children.len() <= 64 {
             INFINITE
@@ -819,7 +819,7 @@ pub fn wait_any(children: []mut Child) Result<(usize, ExitStatus), IoError> {
             }
             from += 64;
         }
-        if let Some(r) = wait_group(children, 0, 10)? {
+        if let Some(r) = wait_group(children, fl, 10)? {
             return Ok(r);
         }
     }

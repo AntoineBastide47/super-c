@@ -637,9 +637,7 @@ const fn native_lir_entry(e: &Entry) bool {
 /// `text` the run's features reach (`required` and `native_lir_entry`) and no run with fewer features
 /// reaches (`per` cases per entry at its lane count, lean programs of at most 256 cases without dead
 /// `rk<k>`/`lk<k>`/`pk<k>`): empty when the planned and lane-loop builds agree with non-empty output.
-pub(package) fn check(text: str, k: usize, parts: usize, per: u64) String {
-    let mut r = String::new();
-    let es = entries(text);
+fn select_active_entries(es: &Vector<Entry>, native_only: bool) Vector<usize> {
     let run = run_features(true);
     let base = run_features(false);
     let more = !cf::contains(base, run);
@@ -648,10 +646,17 @@ pub(package) fn check(text: str, k: usize, parts: usize, per: u64) String {
     for i in 0..es.len() {
         let e = es.at(i);
         let before = more && required(e, base, false) || w && required(e, run, false);
-        if model_ops(e).len() != 0 && native_lir_entry(e) && required(e, run, w) && !before {
+        if model_ops(e).len() != 0 && (!native_only || native_lir_entry(e)) && required(e, run, w) && !before {
             sel.push(i);
         }
     }
+    return sel;
+}
+
+pub(package) fn check(text: str, k: usize, parts: usize, per: u64) String {
+    let mut r = String::new();
+    let es = entries(text);
+    let sel = select_active_entries(&es, true);
     // Dealt in turn (entry i to part i mod parts), not in contiguous runs: the backend file groups
     // related entries, so a run of costly ones would make one part far longer than the others.
     let mut ks = Vector::<usize>::new();
@@ -709,18 +714,7 @@ pub(package) fn check(text: str, k: usize, parts: usize, per: u64) String {
 pub(package) fn check_c_calls(text: str) String {
     let mut r = String::new();
     let es = entries(text);
-    let run = run_features(true);
-    let base = run_features(false);
-    let more = !cf::contains(base, run);
-    let w = wide();
-    let mut sel = Vector::<usize>::new();
-    for i in 0..es.len() {
-        let e = es.at(i);
-        let before = more && required(e, base, false) || w && required(e, run, false);
-        if model_ops(e).len() != 0 && required(e, run, w) && !before {
-            sel.push(i);
-        }
-    }
+    let sel = select_active_entries(&es, false);
     let cs = cases_opts(&es, sel.index_range(0..sel.len()), 1, false, false);
     let no_wrap = Vector::<bool>::new();
     let mut seen = String::new();

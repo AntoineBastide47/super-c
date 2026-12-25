@@ -2,30 +2,13 @@
 // invariants (modeled on Rust #27282, #42987, #48832, #56379, #61188, #78123).
 import tests::harness as h;
 
-fn assert_ok(label: str, src: str) {
-    let c = h::compile(src, h::STAGE_TYPECHECK);
-    if !c.ok() {
-        eprintln("{}: stage {}: {}", label, c.stage, str::from_cbuf(c.first));
-    }
-    assert(c.ok(), label);
-}
-
-fn check_err(fails: &mut i32, label: str, src: str, needle: str) {
-    let c = h::compile(src, h::STAGE_TYPECHECK);
-    let first = str::from_cbuf(c.first);
-    if c.ok() || !c.msg_has(needle) {
-        eprintln("FAIL {}: stage {}: {} (want '{}')", label, c.stage, first, needle);
-        *fails += 1;
-    }
-}
-
 // Group 1: Match/switch guard soundness (Rust #27282) and ref-pattern ownership (10 cases).
 @test
 fn rust_soundness_match_guards() {
     let mut fails = 0;
 
     // 1. Rust #27282: guard mutating the matched enum scrutinee while arm binds a ref to payload.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "Rust #27282: guard cannot mutate matched scrutinee while payload borrowed",
         M"(fn main() i32 {
@@ -39,7 +22,7 @@ fn rust_soundness_match_guards() {
     );
 
     // 2. Guard mutating outer variable borrowed by scrutinee.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "guard cannot mutate variable borrowed by scrutinee",
         M"(fn main() i32 {
@@ -54,7 +37,7 @@ fn rust_soundness_match_guards() {
     );
 
     // 3. Guarded arm does not count toward exhaustiveness (even `if true`).
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "guarded arm does not cover variant",
         "enum E { A, B }\nfn f(e: E) i32 { return switch e { A if true => 1, B => 2 }; }\nfn main() i32 { return f(E::A); }\n",
@@ -62,7 +45,7 @@ fn rust_soundness_match_guards() {
     );
 
     // 4. Guarded wildcard does not cover remaining variants.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "guarded wildcard is non-exhaustive",
         "fn f(x: i32) i32 { return switch x { _ if x > 0 => 1 }; }\nfn main() i32 { return f(1); }\n",
@@ -70,7 +53,7 @@ fn rust_soundness_match_guards() {
     );
 
     // 5. Moving a Free payload out of &E in switch arm is rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "cannot move Free payload out of &E in switch",
         M"(fn sink(s: String) i32 { return s.len() as i32; }
@@ -85,7 +68,7 @@ fn main() i32 { let o = Some(String::from_str("hi")); return bad(&o); })",
     );
 
     // 6. Moving a Free payload out of &mut E in switch arm is rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "cannot move Free payload out of &mut E in switch",
         M"(fn sink(s: String) i32 { return s.len() as i32; }
@@ -100,7 +83,7 @@ fn main() i32 { let mut o = Some(String::from_str("hi")); return bad(&mut o); })
     );
 
     // 7. Or-pattern binding missing on one alternative rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "or-pattern binding missing in alternative",
         "enum E { A(i32), B }\nfn f(e: E) i32 { return switch e { A(x) | B => x }; }\nfn main() i32 { return f(E::B); }\n",
@@ -108,7 +91,7 @@ fn main() i32 { let mut o = Some(String::from_str("hi")); return bad(&mut o); })
     );
 
     // 8. Or-pattern with payload bindings rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "or-pattern binding rejected",
         "enum E { A(i32), B(bool) }\nfn f(e: E) i32 { return switch e { A(x) | B(x) => 1 }; }\nfn main() i32 { return f(E::A(1)); }\n",
@@ -116,7 +99,7 @@ fn main() i32 { let mut o = Some(String::from_str("hi")); return bad(&mut o); })
     );
 
     // 9. Qualified variant pattern naming wrong enum rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "qualified variant from wrong enum",
         "enum E { A }\nenum F { A }\nfn f(e: E) i32 { return switch e { F::A => 1 }; }\nfn main() i32 { return f(E::A); }\n",
@@ -124,7 +107,7 @@ fn main() i32 { let mut o = Some(String::from_str("hi")); return bad(&mut o); })
     );
 
     // 10. Guard cannot move Free scrutinee and also use it in arm body.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "guard moving Free value cannot reuse in arm",
         M"(fn take(s: String) bool { return s.len() > 0; }
@@ -145,7 +128,7 @@ fn main() i32 {
 @test
 fn rust_soundness_exhaustiveness() {
     // Valid exhaustive cases bundled in one compile (cases 11-18).
-    assert_ok(
+    h::assert_tc_ok(
         "exhaustive switch valid cases",
         M"(enum Color { R, G, B }
 struct Flag { pub on: bool, pub c: Color }
@@ -233,7 +216,7 @@ fn main() i32 {
     let mut fails = 0;
 
     // 19. Off-by-one u8 range missing 127.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "u8 range gap at 127 is non-exhaustive",
         "fn f(x: u8) i32 { return switch x { 0..127 => 1, 128..=255 => 2 }; }\nfn main() i32 { return f(0); }\n",
@@ -241,7 +224,7 @@ fn main() i32 {
     );
 
     // 20. Off-by-one i8 range missing i8::MIN (-128).
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "i8 range missing -128 is non-exhaustive",
         "fn f(x: i8) i32 { return switch x { -127..=127 => 1 }; }\nfn main() i32 { return f(0); }\n",
@@ -249,7 +232,7 @@ fn main() i32 {
     );
 
     // 21. Half-open u8 range 0..255 misses 255.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "u8 half-open 0..255 misses 255",
         "fn f(x: u8) i32 { return switch x { 0..255 => 1 }; }\nfn main() i32 { return f(0); }\n",
@@ -257,7 +240,7 @@ fn main() i32 {
     );
 
     // 22. Tuple missing (false, false).
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "bool tuple missing (false, false)",
         "fn f(t: (bool, bool)) i32 { return switch t { (true, true) => 1, (true, false) => 2, (false, true) => 3 }; }\nfn main() i32 { return f((true, true)); }\n",
@@ -265,7 +248,7 @@ fn main() i32 {
     );
 
     // 23. Nested Option<Option<bool>> missing Some(None).
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "nested Option missing Some(None)",
         "fn f(o: Option<Option<bool>>) i32 { return switch o { Some(Some(true)) => 1, Some(Some(false)) => 2, None => 3 }; }\nfn main() i32 { return f(None); }\n",
@@ -273,7 +256,7 @@ fn main() i32 {
     );
 
     // 24. Slice pattern missing empty slice [].
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "slice pattern missing empty []",
         "fn f(s: []i32) i32 { return switch s { [x] => x, [x, y, ..] => x + y }; }\nfn main() i32 { return 0; }\n",
@@ -281,7 +264,7 @@ fn main() i32 {
     );
 
     // 25. Slice pattern missing 1-element slice [x].
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "slice pattern missing [x]",
         "fn f(s: []i32) i32 { return switch s { [] => 0, [x, y, ..] => x + y }; }\nfn main() i32 { return 0; }\n",
@@ -289,7 +272,7 @@ fn main() i32 {
     );
 
     // 26. Fixed array pattern wrong length rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "array pattern length mismatch",
         "fn f(a: [i32; 2]) i32 { return switch a { [x, y, z] => x + y + z }; }\nfn main() i32 { return 0; }\n",
@@ -297,7 +280,7 @@ fn main() i32 {
     );
 
     // 27. Duplicate enum discriminant rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "duplicate enum discriminant rejected",
         "enum Bad { A = 5, B = 5 }\nfn main() i32 { return 0; }\n",
@@ -305,7 +288,7 @@ fn main() i32 {
     );
 
     // 28. Enum discriminant outside i32 range rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "enum discriminant outside i32 rejected",
         "enum Bad { A = 3000000000 }\nfn main() i32 { return 0; }\n",
@@ -319,7 +302,7 @@ fn main() i32 {
 @test
 fn rust_soundness_type_and_control_rules() {
     // Valid never & loop return paths (cases 29-31).
-    assert_ok(
+    h::assert_tc_ok(
         "never and guaranteed loop return paths",
         M"(// 29. panic() / never coerces to any branch type.
 fn never_branch(c: bool) i32 {
@@ -351,7 +334,7 @@ fn main() i32 { return never_branch(true) + loop_proves_return(2) + never_switch
     let mut fails = 0;
 
     // 32. Missing return path in non-void function.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "missing return path",
         "fn f(c: bool) i32 { if c { return 1; } }\nfn main() i32 { return f(true); }\n",
@@ -359,7 +342,7 @@ fn main() i32 { return never_branch(true) + loop_proves_return(2) + never_switch
     );
 
     // 33. while true does not prove return (can be zero iterations statically).
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "while true does not prove return",
         "fn f() i32 { while true { return 1; } }\nfn main() i32 { return f(); }\n",
@@ -367,7 +350,7 @@ fn main() i32 { return never_branch(true) + loop_proves_return(2) + never_switch
     );
 
     // 34. loop with break does not prove return.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "loop with break does not prove return",
         "fn f(c: bool) i32 { loop { if c { break; } return 1; } }\nfn main() i32 { return f(false); }\n",
@@ -375,10 +358,15 @@ fn main() i32 { return never_branch(true) + loop_proves_return(2) + never_switch
     );
 
     // 35. Int-float mixed arithmetic rejected.
-    check_err(&mut fails, "int + float rejected", "fn main() i32 { let _ = 1 + 2.0; return 0; }\n", "mismatched types");
+    h::check_tc_err(
+        &mut fails,
+        "int + float rejected",
+        "fn main() i32 { let _ = 1 + 2.0; return 0; }\n",
+        "mismatched types",
+    );
 
     // 36. Integer literal assigned to float rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "int literal assigned to f32 rejected",
         "fn main() i32 { let f: f32 = 1; return f as i32; }\n",
@@ -386,7 +374,7 @@ fn main() i32 { return never_branch(true) + loop_proves_return(2) + never_switch
     );
 
     // 37. Unary minus on unsigned type rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "unary minus on u32 rejected",
         "fn main() i32 { let x: u32 = -1; return x as i32; }\n",
@@ -394,7 +382,7 @@ fn main() i32 { return never_branch(true) + loop_proves_return(2) + never_switch
     );
 
     // 38. Unary minus on suffixed unsigned 0u32 rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "unary minus on 0u32 rejected",
         "fn main() i32 { let x = -0u32; return x as i32; }\n",
@@ -402,7 +390,7 @@ fn main() i32 { return never_branch(true) + loop_proves_return(2) + never_switch
     );
 
     // 39. Out-of-range i32 literal rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "0x80000000 out of range for i32",
         "fn main() i32 { let x: i32 = 0x80000000; return x; }\n",
@@ -410,7 +398,7 @@ fn main() i32 { return never_branch(true) + loop_proves_return(2) + never_switch
     );
 
     // 40. Out-of-range u8 literal rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "256 out of range for u8",
         "fn main() i32 { let x: u8 = 256; return x as i32; }\n",
@@ -418,7 +406,7 @@ fn main() i32 { return never_branch(true) + loop_proves_return(2) + never_switch
     );
 
     // 41. Out-of-range float literal for f32 (subnormal underflow to 0) rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "1e-50 out of range for f32",
         "fn main() i32 { let x: f32 = 1e-50; return x as i32; }\n",
@@ -426,7 +414,7 @@ fn main() i32 { return never_branch(true) + loop_proves_return(2) + never_switch
     );
 
     // 42. Single-step reference-to-different-pointer cast rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "ref cast changing pointee type rejected",
         "fn main() i32 { let x: i32 = 1; let p = (&x) as *const u8; return (p != null) as i32; }\n",
@@ -434,7 +422,7 @@ fn main() i32 { return never_branch(true) + loop_proves_return(2) + never_switch
     );
 
     // 43. Auto-deref through raw pointer rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "raw pointer auto-deref rejected",
         "struct S { pub v: i32 }\nfn f(p: *const S) i32 { return p.v; }\nfn main() i32 { return 0; }\n",
@@ -442,7 +430,7 @@ fn main() i32 { return never_branch(true) + loop_proves_return(2) + never_switch
     );
 
     // 44. Reading bool field of union outside unsafe rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "union read of bool requires unsafe",
         M"(union U { pub b: u8, pub flag: bool }
@@ -454,7 +442,7 @@ fn main() i32 {
     );
 
     // 45. Reading enum field of union outside unsafe rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "union read of enum requires unsafe",
         M"(enum E { A = 0, B = 1 }
@@ -467,7 +455,7 @@ fn main() i32 {
     );
 
     // 46. Reading &i32 field of union outside unsafe rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "union read of ref requires unsafe",
         M"(union U<'a> { pub n: usize, pub r: &'a i32 }
@@ -479,7 +467,7 @@ fn main() i32 {
     );
 
     // 47. Duplicate field in struct literal rejected.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "duplicate field in struct literal",
         "struct S { pub a: i32, pub b: i32 }\nfn main() i32 { let s = S { a: 1, a: 2, b: 3 }; return s.a; }\n",
@@ -487,7 +475,7 @@ fn main() i32 {
     );
 
     // 48. Pattern type u32 is 1.. rejects 0 literal.
-    check_err(
+    h::check_tc_err(
         &mut fails,
         "pattern type u32 is 1.. rejects 0",
         "fn nz(x: u32 is 1..) u32 { return x; }\nfn main() i32 { return nz(0) as i32; }\n",

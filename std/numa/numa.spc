@@ -269,22 +269,22 @@ struct RawFillCtx {
 unsafe extend RawFillCtx as Send {}
 unsafe extend RawFillCtx as Sync {}
 
-/// Copy `src` into `dst` in parallel across page-aligned 64 KiB chunks for NUMA first-touch bandwidth.
-/// Uses non-temporal streaming stores when `src.len() >= 512 KiB` on discrete-memory targets.
-/// Panics if `dst.len() != src.len()`.
-pub fn copy_parallel(dst: []mut u8, src: []u8) {
-    assert(dst.len() == src.len(), "numa::copy_parallel: length mismatch");
+fn copy_parallel_impl(dst: []mut u8, src: []u8, force_stream: bool) {
     let total = src.len();
     if total == 0 {
         return;
     }
     if total < PAR_CHUNK_BYTES * 2 {
-        unsafe {
-            let _ = cstring::memcpy(dst.ptr, src.ptr, total);
+        if force_stream {
+            unsafe vol::copy_non_temporal(dst.ptr, src.ptr, total);
+        } else {
+            unsafe {
+                let _ = cstring::memcpy(dst.ptr, src.ptr, total);
+            }
         }
         return;
     }
-    let stream = NT_STREAM_AUTO && total >= NT_STREAM_THRESHOLD;
+    let stream = force_stream || NT_STREAM_AUTO && total >= NT_STREAM_THRESHOLD;
     let nchunks = (total + PAR_CHUNK_BYTES - 1) / PAR_CHUNK_BYTES;
     let ctx = RawCopyCtx { dst: dst.ptr, src: src.ptr, total: total };
     pdata::range(
@@ -308,20 +308,22 @@ pub fn copy_parallel(dst: []mut u8, src: []u8) {
     );
 }
 
-/// Fill `dst` with `val` in parallel across page-aligned 64 KiB chunks for NUMA first-touch placement.
-/// Uses non-temporal streaming stores when `dst.len() >= 512 KiB` on discrete-memory targets.
-pub fn fill_parallel(dst: []mut u8, val: u8) {
+fn fill_parallel_impl(dst: []mut u8, val: u8, force_stream: bool) {
     let total = dst.len();
     if total == 0 {
         return;
     }
     if total < PAR_CHUNK_BYTES * 2 {
-        unsafe {
-            let _ = cstring::memset(dst.ptr, val, total);
+        if force_stream {
+            unsafe vol::fill_non_temporal(dst.ptr, val, total);
+        } else {
+            unsafe {
+                let _ = cstring::memset(dst.ptr, val, total);
+            }
         }
         return;
     }
-    let stream = NT_STREAM_AUTO && total >= NT_STREAM_THRESHOLD;
+    let stream = force_stream || NT_STREAM_AUTO && total >= NT_STREAM_THRESHOLD;
     let nchunks = (total + PAR_CHUNK_BYTES - 1) / PAR_CHUNK_BYTES;
     let ctx = RawFillCtx { dst: dst.ptr, total: total, val: val };
     pdata::range(
@@ -345,59 +347,29 @@ pub fn fill_parallel(dst: []mut u8, val: u8) {
     );
 }
 
+/// Copy `src` into `dst` in parallel across page-aligned 64 KiB chunks for NUMA first-touch bandwidth.
+/// Uses non-temporal streaming stores when `src.len() >= 512 KiB` on discrete-memory targets.
+/// Panics if `dst.len() != src.len()`.
+pub fn copy_parallel(dst: []mut u8, src: []u8) {
+    assert(dst.len() == src.len(), "numa::copy_parallel: length mismatch");
+    copy_parallel_impl(dst, src, false);
+}
+
+/// Fill `dst` with `val` in parallel across page-aligned 64 KiB chunks for NUMA first-touch placement.
+/// Uses non-temporal streaming stores when `dst.len() >= 512 KiB` on discrete-memory targets.
+pub fn fill_parallel(dst: []mut u8, val: u8) {
+    fill_parallel_impl(dst, val, false);
+}
+
 /// Stream `src` into `dst` using non-temporal stores across parallel 64 KiB chunks when large,
 /// bypassing cache allocation for outputs exceeding LLC. Panics if `dst.len() != src.len()`.
 pub fn copy_non_temporal(dst: []mut u8, src: []u8) {
     assert(dst.len() == src.len(), "numa::copy_non_temporal: length mismatch");
-    let total = src.len();
-    if total == 0 {
-        return;
-    }
-    if total < PAR_CHUNK_BYTES * 2 {
-        unsafe vol::copy_non_temporal(dst.ptr, src.ptr, total);
-        return;
-    }
-    let nchunks = (total + PAR_CHUNK_BYTES - 1) / PAR_CHUNK_BYTES;
-    let ctx = RawCopyCtx { dst: dst.ptr, src: src.ptr, total: total };
-    pdata::range(
-        0..nchunks,
-        |ci| {
-            let off = ci * PAR_CHUNK_BYTES;
-            let rem = ctx.total - off;
-            let len = if rem < PAR_CHUNK_BYTES {
-                rem
-            } else {
-                PAR_CHUNK_BYTES
-            };
-            unsafe vol::copy_non_temporal(ctx.dst + off, ctx.src + off, len);
-        },
-    );
+    copy_parallel_impl(dst, src, true);
 }
 
 /// Stream `val` into `dst` using non-temporal stores across parallel 64 KiB chunks when large,
 /// bypassing cache allocation for outputs exceeding LLC.
 pub fn fill_non_temporal(dst: []mut u8, val: u8) {
-    let total = dst.len();
-    if total == 0 {
-        return;
-    }
-    if total < PAR_CHUNK_BYTES * 2 {
-        unsafe vol::fill_non_temporal(dst.ptr, val, total);
-        return;
-    }
-    let nchunks = (total + PAR_CHUNK_BYTES - 1) / PAR_CHUNK_BYTES;
-    let ctx = RawFillCtx { dst: dst.ptr, total: total, val: val };
-    pdata::range(
-        0..nchunks,
-        |ci| {
-            let off = ci * PAR_CHUNK_BYTES;
-            let rem = ctx.total - off;
-            let len = if rem < PAR_CHUNK_BYTES {
-                rem
-            } else {
-                PAR_CHUNK_BYTES
-            };
-            unsafe vol::fill_non_temporal(ctx.dst + off, ctx.val, len);
-        },
-    );
+    fill_parallel_impl(dst, val, true);
 }

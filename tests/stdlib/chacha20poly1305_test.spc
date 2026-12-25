@@ -6,6 +6,7 @@ import std::crypto::secret as *;
 import std::crypto::chacha20;
 import std::crypto::poly1305;
 import std::crypto::chacha20poly1305 as aead;
+import tests::stdlib::tape as *;
 
 // The bytes that hex text `h` spells.
 fn unhex(h: str) Vector<Secret<u8>> {
@@ -29,19 +30,7 @@ fn hex_tag(t: [Secret<u8>; 16]) String {
     for x in t {
         v.push(x);
     }
-    return hex(&v);
-}
-
-// `b` as lowercase hex.
-fn hex(b: []Secret<u8>) String {
-    let digits = "0123456789abcdef";
-    let mut s = String::new();
-    for x in b {
-        let v = x.declassify();
-        s.push_byte(digits.byte_at((v >> 4) as usize));
-        s.push_byte(digits.byte_at((v & 15) as usize));
-    }
-    return s;
+    return secret_hex(&v);
 }
 
 // The 32-byte key that hex text `h` spells.
@@ -95,7 +84,7 @@ fn chacha(key: str, nonce: [u8; 12], counter: u32, input: []Secret<u8>) String {
     if out.len() == input.len() {
         chacha20::chacha20(key32(key), nonce, counter, input, &mut out);
     }
-    return hex(&out);
+    return secret_hex(&out);
 }
 
 @test
@@ -138,8 +127,8 @@ fn seal_open(key: [Secret<u8>; 32], nonce: [u8; 12], aad: []Secret<u8>, pt: []Se
     }
     let t = aead::seal(key, nonce, aad, pt, &mut ct);
     assert(aead::open(key, nonce, aad, &ct, t, &mut back), "open rejected its own tag");
-    assert_eq(hex(&back).as_str(), hex(pt).as_str());
-    return (hex(&ct), hex_tag(t));
+    assert_eq(secret_hex(&back).as_str(), secret_hex(pt).as_str());
+    return (secret_hex(&ct), hex_tag(t));
 }
 
 @test
@@ -202,5 +191,5 @@ fn aead_rejects_forgeries() {
     let mut bad_aad = copy_of(&aad);
     bad_aad[0] = bad_aad[0] ^ Secret::new(1u8);
     assert(!aead::open(key, nonce, &bad_aad, &ct, t, &mut out), "changed data passed");
-    assert_eq(hex(&out).as_str(), hex(ramp(65, 9, 0).as_slice()).as_str());
+    assert_eq(secret_hex(&out).as_str(), secret_hex(ramp(65, 9, 0).as_slice()).as_str());
 }

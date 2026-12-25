@@ -87,17 +87,8 @@ fn posix_open_flags(read: bool, write: bool, create: bool, truncate: bool) i32 {
     return f;
 }
 
-@platform(linux)
-fn async_open_impl(path: str, read: bool, write: bool, create: bool, truncate: bool) Result<AsyncFile, IoError> {
-    let mut cpath = String::from_str(path);
-    let flags = posix_open_flags(read, write, create, truncate);
-    if runtime::current() != null && proactor::uring_active() {
-        let fd = unsafe proactor::uring_openat(cpath.cstr(), flags as u32, 0o666u32);
-        if fd < 0 {
-            return Err(perror::last_error(IoOp::Open));
-        }
-        return Ok(AsyncFile { fd: fd, pos: 0 });
-    }
+@platform(!windows)
+fn posix_open_fallback(cpath: &mut String, flags: i32) Result<AsyncFile, IoError> {
     if runtime::current() != null {
         let paddr = cpath.cstr() as usize;
         let fd = blocking::call(
@@ -121,31 +112,25 @@ fn async_open_impl(path: str, read: bool, write: bool, create: bool, truncate: b
     return Ok(AsyncFile { fd: fd, pos: 0 });
 }
 
+@platform(linux)
+fn async_open_impl(path: str, read: bool, write: bool, create: bool, truncate: bool) Result<AsyncFile, IoError> {
+    let mut cpath = String::from_str(path);
+    let flags = posix_open_flags(read, write, create, truncate);
+    if runtime::current() != null && proactor::uring_active() {
+        let fd = unsafe proactor::uring_openat(cpath.cstr(), flags as u32, 0o666u32);
+        if fd < 0 {
+            return Err(perror::last_error(IoOp::Open));
+        }
+        return Ok(AsyncFile { fd: fd, pos: 0 });
+    }
+    return posix_open_fallback(&mut cpath, flags);
+}
+
 @platform(macos | ios | android | wasm)
 fn async_open_impl(path: str, read: bool, write: bool, create: bool, truncate: bool) Result<AsyncFile, IoError> {
     let mut cpath = String::from_str(path);
     let flags = posix_open_flags(read, write, create, truncate);
-    if runtime::current() != null {
-        let paddr = cpath.cstr() as usize;
-        let fd = blocking::call(
-            fn() i32 {
-                let r = unsafe fcntl::open(ptr::from_addr_mut::<char>(paddr), flags, 0o666i32);
-                if r < 0 {
-                    return -errno::errno();
-                }
-                return r;
-            },
-        );
-        if fd < 0 {
-            return Err(perror::code_error(-fd, IoOp::Open));
-        }
-        return Ok(AsyncFile { fd: fd, pos: 0 });
-    }
-    let fd = unsafe fcntl::open(cpath.cstr(), flags, 0o666i32);
-    if fd < 0 {
-        return Err(perror::last_error(IoOp::Open));
-    }
-    return Ok(AsyncFile { fd: fd, pos: 0 });
+    return posix_open_fallback(&mut cpath, flags);
 }
 
 @platform(windows)
@@ -201,6 +186,11 @@ extend AsyncFile {
             }
             return Ok(n as usize);
         }
+        return self.read_at_posix(offset, buf);
+    }
+
+    @platform(!windows)
+    fn read_at_posix(self: &AsyncFile, offset: u64, buf: []mut u8) Result<usize, IoError> {
         if runtime::current() != null {
             let fd = self.fd;
             let addr = buf.ptr as usize;
@@ -236,30 +226,7 @@ extend AsyncFile {
         if buf.len() == 0 {
             return Ok(0);
         }
-        if runtime::current() != null {
-            let fd = self.fd;
-            let addr = buf.ptr as usize;
-            let len = buf.len();
-            let off = offset as i64;
-            let n = blocking::call(
-                fn() isize {
-                    let r = unsafe pread(fd, ptr::from_addr_mut::<void>(addr), len, off);
-                    if r < 0 {
-                        return -(errno::errno() as isize);
-                    }
-                    return r;
-                },
-            );
-            if n < 0 {
-                return Err(perror::code_error((-n) as i32, IoOp::Read));
-            }
-            return Ok(n as usize);
-        }
-        let n = unsafe pread(self.fd, buf.ptr, buf.len(), offset as i64);
-        if n < 0 {
-            return Err(perror::last_error(IoOp::Read));
-        }
-        return Ok(n as usize);
+        return self.read_at_posix(offset, buf);
     }
 
     /// Positional asynchronous read at `offset` into `buf`.
@@ -307,6 +274,11 @@ extend AsyncFile {
             }
             return Ok(n as usize);
         }
+        return self.write_at_posix(offset, buf);
+    }
+
+    @platform(!windows)
+    fn write_at_posix(self: &AsyncFile, offset: u64, buf: []u8) Result<usize, IoError> {
         if runtime::current() != null {
             let fd = self.fd;
             let addr = buf.ptr as usize;
@@ -342,30 +314,7 @@ extend AsyncFile {
         if buf.len() == 0 {
             return Ok(0);
         }
-        if runtime::current() != null {
-            let fd = self.fd;
-            let addr = buf.ptr as usize;
-            let len = buf.len();
-            let off = offset as i64;
-            let n = blocking::call(
-                fn() isize {
-                    let r = unsafe pwrite(fd, ptr::from_addr_mut::<void>(addr), len, off);
-                    if r < 0 {
-                        return -(errno::errno() as isize);
-                    }
-                    return r;
-                },
-            );
-            if n < 0 {
-                return Err(perror::code_error((-n) as i32, IoOp::Write));
-            }
-            return Ok(n as usize);
-        }
-        let n = unsafe pwrite(self.fd, buf.ptr, buf.len(), offset as i64);
-        if n < 0 {
-            return Err(perror::last_error(IoOp::Write));
-        }
-        return Ok(n as usize);
+        return self.write_at_posix(offset, buf);
     }
 
     /// Positional asynchronous write at `offset` from `buf`.
@@ -424,18 +373,8 @@ extend AsyncFile {
         return Ok(Unit {});
     }
 
-    /// Flush file data and metadata to storage asynchronously.
-    @platform(linux)
-    pub fn fsync(self: &AsyncFile) Result<Unit, IoError> {
-        if self.fd < 0 {
-            return Err(IoError::new(IoErrorKind::InvalidInput, IoOp::Sync));
-        }
-        if runtime::current() != null && proactor::uring_active() {
-            if unsafe proactor::uring_fsync(self.fd, false) != 0 {
-                return Err(perror::last_error(IoOp::Sync));
-            }
-            return Ok(Unit {});
-        }
+    @platform(!windows)
+    fn fsync_posix(self: &AsyncFile) Result<Unit, IoError> {
         let fd = self.fd;
         if runtime::current() != null {
             let rc = blocking::call(
@@ -456,6 +395,21 @@ extend AsyncFile {
             return Err(perror::last_error(IoOp::Sync));
         }
         return Ok(Unit {});
+    }
+
+    /// Flush file data and metadata to storage asynchronously.
+    @platform(linux)
+    pub fn fsync(self: &AsyncFile) Result<Unit, IoError> {
+        if self.fd < 0 {
+            return Err(IoError::new(IoErrorKind::InvalidInput, IoOp::Sync));
+        }
+        if runtime::current() != null && proactor::uring_active() {
+            if unsafe proactor::uring_fsync(self.fd, false) != 0 {
+                return Err(perror::last_error(IoOp::Sync));
+            }
+            return Ok(Unit {});
+        }
+        return self.fsync_posix();
     }
 
     /// Flush file data to storage asynchronously (`IORING_FSYNC_DATASYNC` on Linux).
@@ -497,26 +451,7 @@ extend AsyncFile {
         if self.fd < 0 {
             return Err(IoError::new(IoErrorKind::InvalidInput, IoOp::Sync));
         }
-        let fd = self.fd;
-        if runtime::current() != null {
-            let rc = blocking::call(
-                fn() i32 {
-                    return if unsafe unistd::fsync(fd) == 0 {
-                        0
-                    } else {
-                        -errno::errno()
-                    };
-                },
-            );
-            if rc < 0 {
-                return Err(perror::code_error(-rc, IoOp::Sync));
-            }
-            return Ok(Unit {});
-        }
-        if unsafe unistd::fsync(fd) != 0 {
-            return Err(perror::last_error(IoOp::Sync));
-        }
-        return Ok(Unit {});
+        return self.fsync_posix();
     }
 
     @platform(macos | ios | android | wasm)
@@ -1463,6 +1398,42 @@ extend IoRing {
         self.reg_files.clear();
     }
 
+    @platform(linux)
+    fn rw_fixed_uring(
+        self: &mut IoRing,
+        fd: i32,
+        bv: RegBufView,
+        buf_idx: u16,
+        offset: u64,
+        want: usize,
+        opcode: u8,
+        op: IoOp,
+    ) Result<usize, IoError> {
+        let sqe = unsafe sc_uring::sc_uring_get_sqe(&mut self.ring);
+        if sqe == null {
+            return Err(IoError::new(IoErrorKind::WouldBlock, op));
+        }
+        let ud = self.next_ud;
+        self.next_ud = ud + 1;
+        unsafe {
+            (*sqe).opcode = opcode;
+            (*sqe).fd = fd;
+            (*sqe).addr = bv.addr as u64;
+            (*sqe).len = want as u32;
+            (*sqe).off = offset;
+            (*sqe).buf_index = buf_idx;
+            (*sqe).user_data = ud;
+        }
+        let mut cqe = unsafe Reflect::zeroed::<sc_uring::IoUringCqe>();
+        if !io_ring_wait_cqe(self, ud, &mut cqe) {
+            return Err(IoError::new(IoErrorKind::Other, op));
+        }
+        if cqe.res < 0 {
+            return Err(perror::code_error(-cqe.res, op));
+        }
+        return Ok(cqe.res as usize);
+    }
+
     /// Read from `file` at `offset` into registered buffer `buf_idx` (`IORING_OP_READ_FIXED`).
     @platform(linux)
     pub fn read_fixed(self: &mut IoRing, file: &AsyncFile, buf_idx: u16, offset: u64, len: usize) Result<usize, IoError> {
@@ -1470,35 +1441,9 @@ extend IoRing {
             return Err(IoError::new(IoErrorKind::InvalidInput, IoOp::Read));
         }
         let bv = *self.reg_bufs.at(buf_idx as usize);
-        let want = if len < bv.len {
-            len
-        } else {
-            bv.len
-        };
+        let want = len.min(bv.len);
         if self.active && self.bufs_reg {
-            let sqe = unsafe sc_uring::sc_uring_get_sqe(&mut self.ring);
-            if sqe == null {
-                return Err(IoError::new(IoErrorKind::WouldBlock, IoOp::Read));
-            }
-            let ud = self.next_ud;
-            self.next_ud = ud + 1;
-            unsafe {
-                (*sqe).opcode = sc_uring::IORING_OP_READ_FIXED;
-                (*sqe).fd = file.fd;
-                (*sqe).addr = bv.addr as u64;
-                (*sqe).len = want as u32;
-                (*sqe).off = offset;
-                (*sqe).buf_index = buf_idx;
-                (*sqe).user_data = ud;
-            }
-            let mut cqe = unsafe Reflect::zeroed::<sc_uring::IoUringCqe>();
-            if !io_ring_wait_cqe(self, ud, &mut cqe) {
-                return Err(IoError::new(IoErrorKind::Other, IoOp::Read));
-            }
-            if cqe.res < 0 {
-                return Err(perror::code_error(-cqe.res, IoOp::Read));
-            }
-            return Ok(cqe.res as usize);
+            return self.rw_fixed_uring(file.fd, bv, buf_idx, offset, want, sc_uring::IORING_OP_READ_FIXED, IoOp::Read);
         }
         let s = unsafe SliceMut::<u8> { ptr: ptr::from_addr_mut::<u8>(bv.addr), len: want };
         return file.read_at(offset, s);
@@ -1510,11 +1455,7 @@ extend IoRing {
             return Err(IoError::new(IoErrorKind::InvalidInput, IoOp::Read));
         }
         let bv = *self.reg_bufs.at(buf_idx as usize);
-        let want = if len < bv.len {
-            len
-        } else {
-            bv.len
-        };
+        let want = len.min(bv.len);
         let s = unsafe SliceMut::<u8> { ptr: ptr::from_addr_mut::<u8>(bv.addr), len: want };
         return file.read_at(offset, s);
     }
@@ -1529,35 +1470,9 @@ extend IoRing {
             return Err(IoError::new(IoErrorKind::InvalidInput, IoOp::Write));
         }
         let bv = *self.reg_bufs.at(buf_idx as usize);
-        let want = if len < bv.len {
-            len
-        } else {
-            bv.len
-        };
+        let want = len.min(bv.len);
         if self.active && self.bufs_reg {
-            let sqe = unsafe sc_uring::sc_uring_get_sqe(&mut self.ring);
-            if sqe == null {
-                return Err(IoError::new(IoErrorKind::WouldBlock, IoOp::Write));
-            }
-            let ud = self.next_ud;
-            self.next_ud = ud + 1;
-            unsafe {
-                (*sqe).opcode = sc_uring::IORING_OP_WRITE_FIXED;
-                (*sqe).fd = file.fd;
-                (*sqe).addr = bv.addr as u64;
-                (*sqe).len = want as u32;
-                (*sqe).off = offset;
-                (*sqe).buf_index = buf_idx;
-                (*sqe).user_data = ud;
-            }
-            let mut cqe = unsafe Reflect::zeroed::<sc_uring::IoUringCqe>();
-            if !io_ring_wait_cqe(self, ud, &mut cqe) {
-                return Err(IoError::new(IoErrorKind::Other, IoOp::Write));
-            }
-            if cqe.res < 0 {
-                return Err(perror::code_error(-cqe.res, IoOp::Write));
-            }
-            return Ok(cqe.res as usize);
+            return self.rw_fixed_uring(file.fd, bv, buf_idx, offset, want, sc_uring::IORING_OP_WRITE_FIXED, IoOp::Write);
         }
         let s = unsafe Slice::<u8> { ptr: ptr::from_addr_mut::<u8>(bv.addr), len: want };
         return file.write_at(offset, s);
@@ -1623,12 +1538,7 @@ extend IoRing {
             }
             return Ok(cqe.res as usize);
         }
-        let fd = *self.reg_files.at(file_slot as usize);
-        let n = unsafe pread(fd, ptr::from_addr_mut::<void>(bv.addr), want, offset as i64);
-        if n < 0 {
-            return Err(perror::last_error(IoOp::Read));
-        }
-        return Ok(n as usize);
+        return self.pread_fixed_both_posix(file_slot, bv, offset, want);
     }
 
     @platform(windows)
@@ -1654,6 +1564,19 @@ extend IoRing {
         return Ok(n as usize);
     }
 
+    @platform(!windows)
+    fn pread_fixed_both_posix(self: &IoRing, file_slot: u32, bv: RegBufView, offset: u64, want: usize) Result<
+        usize,
+        IoError
+    > {
+        let fd = *self.reg_files.at(file_slot as usize);
+        let n = unsafe pread(fd, ptr::from_addr_mut::<void>(bv.addr), want, offset as i64);
+        if n < 0 {
+            return Err(perror::last_error(IoOp::Read));
+        }
+        return Ok(n as usize);
+    }
+
     @platform(macos | ios | android | wasm)
     pub fn read_fixed_both(self: &mut IoRing, file_slot: u32, buf_idx: u16, offset: u64, len: usize) Result<
         usize,
@@ -1663,17 +1586,8 @@ extend IoRing {
             return Err(IoError::new(IoErrorKind::InvalidInput, IoOp::Read));
         }
         let bv = *self.reg_bufs.at(buf_idx as usize);
-        let want = if len < bv.len {
-            len
-        } else {
-            bv.len
-        };
-        let fd = *self.reg_files.at(file_slot as usize);
-        let n = unsafe pread(fd, ptr::from_addr_mut::<void>(bv.addr), want, offset as i64);
-        if n < 0 {
-            return Err(perror::last_error(IoOp::Read));
-        }
-        return Ok(n as usize);
+        let want = len.min(bv.len);
+        return self.pread_fixed_both_posix(file_slot, bv, offset, want);
     }
 
     /// Allocate and register a provided buffer ring (`count` must be a power of two, >= 2).
@@ -1780,28 +1694,20 @@ extend MultishotAccept {
         if ring.active && (proactor::uring_caps() & sc_uring::CAP_MULTISHOT) != 0 {
             loop {
                 if !self.armed {
-                    let sqe = unsafe sc_uring::sc_uring_get_sqe(&mut ring.ring);
+                    let mut sqe = unsafe sc_uring::sc_uring_get_sqe(&mut ring.ring);
                     if sqe == null {
                         let _ = unsafe sc_uring::sc_uring_submit_and_wait(&mut ring.ring, 0, false, 0);
-                        let sqe2 = unsafe sc_uring::sc_uring_get_sqe(&mut ring.ring);
-                        if sqe2 == null {
+                        sqe = unsafe sc_uring::sc_uring_get_sqe(&mut ring.ring);
+                        if sqe == null {
                             return Err(IoError::new(IoErrorKind::WouldBlock, IoOp::Accept));
                         }
-                        unsafe {
-                            (*sqe2).opcode = sc_uring::IORING_OP_ACCEPT;
-                            (*sqe2).ioprio = sc_uring::IORING_ACCEPT_MULTISHOT;
-                            (*sqe2).fd = self.listen_fd;
-                            (*sqe2).op_flags = sc_uring::SOCK_NONBLOCK | sc_uring::SOCK_CLOEXEC;
-                            (*sqe2).user_data = self.ud;
-                        }
-                    } else {
-                        unsafe {
-                            (*sqe).opcode = sc_uring::IORING_OP_ACCEPT;
-                            (*sqe).ioprio = sc_uring::IORING_ACCEPT_MULTISHOT;
-                            (*sqe).fd = self.listen_fd;
-                            (*sqe).op_flags = sc_uring::SOCK_NONBLOCK | sc_uring::SOCK_CLOEXEC;
-                            (*sqe).user_data = self.ud;
-                        }
+                    }
+                    unsafe {
+                        (*sqe).opcode = sc_uring::IORING_OP_ACCEPT;
+                        (*sqe).ioprio = sc_uring::IORING_ACCEPT_MULTISHOT;
+                        (*sqe).fd = self.listen_fd;
+                        (*sqe).op_flags = sc_uring::SOCK_NONBLOCK | sc_uring::SOCK_CLOEXEC;
+                        (*sqe).user_data = self.ud;
                     }
                     self.armed = true;
                 }
@@ -1920,9 +1826,6 @@ extend MultishotRecv {
 @platform(linux)
 fn io_ring_attach_pbuf(self: &mut IoRing, br: &mut BufRing, slab: *mut u8, count: u32, buf_size: usize, bgid: u16) {
     let st = br.state;
-    if st == null {
-        return;
-    }
     if self.active && (proactor::uring_caps() & sc_uring::CAP_PBUF_RING) != 0 {
         let kr = unsafe sc_uring::sc_uring_setup_pbuf_ring(&mut self.ring, count, bgid);
         if kr != null {

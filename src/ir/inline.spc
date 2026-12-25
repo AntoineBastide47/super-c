@@ -1422,7 +1422,6 @@ struct InlineVetCtx {
     nk: usize,
     nchunks: usize,
     vec_prog: bool,
-    lir_only_iface: bool,
     lir_mode: bool,
 }
 
@@ -1445,15 +1444,6 @@ fn inline_vet_chunk(raw: *mut void, c: usize) {
         if ctx.vec_prog && lw.closures.len() == 0 && holds_vector(&lw.body, p) {
             out.vec_k.push(key);
             out.vec_b.push(ir::CoreBody::compact_from(&lw.body));
-        }
-        // When LIR inlines (`native && lir_opt`) and the program has no SIMD (`!vec_prog`), Core IR
-        // only queries `InlineStore` in `bound_calls` (for interface conformance methods).
-        if ctx.lir_only_iface {
-            let a = p.module_ast_const(d.module);
-            let ext = extend_of(a, d.node);
-            if ext == NODE_NONE || a.ext(ext).extend_def.interface_type == NODE_NONE {
-                continue;
-            }
         }
         let at = called_bit(base, d);
         if at < 0 || (unsafe *(ctx.called + at as usize / 64) >> at as u64 % 64 & 1) == 0 {
@@ -1589,7 +1579,6 @@ extend InlineStore {
                 nk: nk,
                 nchunks: nchunks,
                 vec_prog: vec_prog,
-                lir_only_iface: false,
                 lir_mode: lir_mode,
             };
             par::chunks(nchunks, p.jobs, inline_vet_chunk, &mut vctx);

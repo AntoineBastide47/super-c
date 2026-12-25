@@ -791,9 +791,6 @@ extend Server {
     // True when `path` is already known to the server: owned by a resident root, recorded in an
     // evicted batch root's file table, or present in the last workspace directory walk (`swept`).
     const fn is_known_file(self: &Self, path: str) bool {
-        if self.owning_root(path) >= 0 {
-            return true;
-        }
         for r in 0..self.roots.len() {
             if self.root_module(r, path) >= 0 {
                 return true;
@@ -1726,7 +1723,7 @@ extend Server {
                 }
             }
             if !has_work {
-                if self.is_batch(r) && self.roots.at(r).pkg.modules.len() != 0 {
+                if self.is_batch(r) {
                     self.evict_root(r);
                 }
                 continue;
@@ -1791,7 +1788,6 @@ extend Server {
         self.bc_unpublished = self.bc_unpublished || changed;
         if self.bc_unpublished && !bc_stop(sp, false) {
             self.republish(f);
-            changed = false;
         }
         // Cooperative background sweep for deferred workspace-batch chunks: builds one bounded chunk
         // at a time, yields immediately to any incoming request/edit/open/close, and evicts each
@@ -1839,9 +1835,6 @@ extend Server {
             } else {
                 return;
             }
-        }
-        if self.bc_unpublished && !bc_stop(sp, false) {
-            self.republish(f);
         }
     }
 

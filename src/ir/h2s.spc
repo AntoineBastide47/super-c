@@ -46,8 +46,6 @@ struct Cand {
     max_cap: u64,
     observes_cap: bool,
     ok: bool,
-    has_init: bool,
-    has_drop: bool,
 }
 
 // One recognized constructor site (call or inlined empty aggregate).
@@ -550,7 +548,6 @@ extend H2s {
         if b.entry_field_ranges.len() == 0 {
             return u64::MAX;
         }
-        let p = b.place(pl);
         let mut best = u64::MAX;
         let mut k: usize = 0;
         while k + 2 < b.entry_field_ranges.len() {
@@ -568,7 +565,6 @@ extend H2s {
             }
             k += 3;
         }
-        let _ = p;
         return best;
     }
 
@@ -848,20 +844,31 @@ extend H2s {
             if fpl < b.places_len() as u32 {
                 let fp = b.place(fpl);
                 if fp.base == p.base && fp.proj_len == p.proj_len + 1 {
-                    let last = b.proj(fp.proj_start + fp.proj_len - 1);
-                    if last.kind == ir::PJ_FIELD && last.data != ir::PJ_UNION_FIELD {
-                        let vt = if fp.proj_len == 1 {
-                            b.local(fp.base).ty
-                        } else {
-                            b.proj(fp.proj_start + fp.proj_len - 2).ty
-                        };
-                        if self.fx.is_prelude_field(b, vt, last.sub, "len") {
-                            let sg = (hdr & 1) != 0;
-                            let lo = b.entry_field_ranges[k + 1];
-                            let hi = b.entry_field_ranges[k + 2];
-                            if !sg || lo as i64 >= 0 && hi as i64 >= 0 {
-                                if hi < best {
-                                    best = hi;
+                    let mut pref_ok = true;
+                    for pi in 0..p.proj_len {
+                        let a_pr = b.proj(fp.proj_start + pi);
+                        let b_pr = b.proj(p.proj_start + pi);
+                        if a_pr.kind != b_pr.kind || a_pr.data != b_pr.data || a_pr.sub != b_pr.sub {
+                            pref_ok = false;
+                            break;
+                        }
+                    }
+                    if pref_ok {
+                        let last = b.proj(fp.proj_start + fp.proj_len - 1);
+                        if last.kind == ir::PJ_FIELD && last.data != ir::PJ_UNION_FIELD {
+                            let vt = if fp.proj_len == 1 {
+                                b.local(fp.base).ty
+                            } else {
+                                b.proj(fp.proj_start + fp.proj_len - 2).ty
+                            };
+                            if self.fx.is_prelude_field(b, vt, last.sub, "len") {
+                                let sg = (hdr & 1) != 0;
+                                let lo = b.entry_field_ranges[k + 1];
+                                let hi = b.entry_field_ranges[k + 2];
+                                if !sg || lo as i64 >= 0 && hi as i64 >= 0 {
+                                    if hi < best {
+                                        best = hi;
+                                    }
                                 }
                             }
                         }
@@ -1409,8 +1416,9 @@ extend H2s {
                                 },
                             );
                             all_init_const = false;
-                        } else if mname == "with_capacity" && tm.args_len == 1 {
-                            let cop = b.oper_arg(tm.args_start as usize);
+                        } else if mname == "with_capacity" && tm.args_len == 1 || mname == "with_capacity_in" && tm.args_len == 2 {
+                            let with_alloc = tm.args_len == 2;
+                            let cop = b.oper_arg((tm.args_start + pick(with_alloc, 1u32, 0u32)) as usize);
                             let ub = self.ub_operand(b, pkg, cop, bi);
                             if ub == u64::MAX {
                                 c.ok = false;
@@ -1433,38 +1441,13 @@ extend H2s {
                                 InitSite {
                                     blk: bi,
                                     stmt_idx: ir::IR_NONE,
-                                    has_alloc: false,
+                                    has_alloc: with_alloc,
                                     val_op: ir::IR_NONE,
-                                    alloc_op: ir::IR_NONE,
-                                },
-                            );
-                        } else if mname == "with_capacity_in" && tm.args_len == 2 {
-                            let cop = b.oper_arg((tm.args_start + 1) as usize);
-                            let ub = self.ub_operand(b, pkg, cop, bi);
-                            if ub == u64::MAX {
-                                c.ok = false;
-                                return;
-                            }
-                            if ub > init_cap_ub {
-                                init_cap_ub = ub;
-                            }
-                            let op_c = b.operand(cop);
-                            if op_c.kind == ir::OP_CONST {
-                                if first_const_cap == u64::MAX {
-                                    first_const_cap = ub;
-                                } else if first_const_cap != ub {
-                                    all_init_const = false;
-                                }
-                            } else {
-                                all_init_const = false;
-                            }
-                            self.inits.push(
-                                InitSite {
-                                    blk: bi,
-                                    stmt_idx: ir::IR_NONE,
-                                    has_alloc: true,
-                                    val_op: ir::IR_NONE,
-                                    alloc_op: b.oper_arg(tm.args_start as usize),
+                                    alloc_op: if with_alloc {
+                                        b.oper_arg(tm.args_start as usize)
+                                    } else {
+                                        ir::IR_NONE
+                                    },
                                 },
                             );
                         } else {
@@ -1580,8 +1563,6 @@ extend H2s {
             c.ok = false;
             return;
         }
-        c.has_init = true;
-        c.has_drop = self.drops.len() != 0;
         for u in 0..nl {
             if self.role[u] == 3 && self.ref_uses[u] > 1 {
                 c.ok = false;
@@ -1732,26 +1713,10 @@ extend H2s {
                 return true;
             }
             if mname == "extend_from_slice" && tm.args_len == 2 {
-                if self.grows.len() >= MAX_PUSH_SITES {
-                    return false;
-                }
-                let dl = self.ub_view_len(b, pkg, b.oper_arg((tm.args_start + 1) as usize));
-                if dl == u64::MAX {
-                    return false;
-                }
-                self.grows.push(GrowSite { blk: bi, delta: dl, reserve: 0, len_cap: u64::MAX });
-                return true;
+                return self.record_view_grow(b, pkg, tm, bi);
             }
             if (mname == "reserve" || mname == "reserve_exact") && tm.args_len == 2 {
-                if self.grows.len() >= MAX_PUSH_SITES {
-                    return false;
-                }
-                let add = self.ub_operand(b, pkg, b.oper_arg((tm.args_start + 1) as usize), bi);
-                if add == u64::MAX {
-                    return false;
-                }
-                self.grows.push(GrowSite { blk: bi, delta: 0, reserve: add, len_cap: u64::MAX });
-                return true;
+                return self.record_reserve_grow(b, pkg, tm, bi);
             }
             return false;
         }
@@ -1790,28 +1755,36 @@ extend H2s {
             return true;
         }
         if mname == "push_str" && tm.args_len == 2 {
-            if self.grows.len() >= MAX_PUSH_SITES {
-                return false;
-            }
-            let dl = self.ub_view_len(b, pkg, b.oper_arg((tm.args_start + 1) as usize));
-            if dl == u64::MAX {
-                return false;
-            }
-            self.grows.push(GrowSite { blk: bi, delta: dl, reserve: 0, len_cap: u64::MAX });
-            return true;
+            return self.record_view_grow(b, pkg, tm, bi);
         }
         if (mname == "reserve" || mname == "reserve_exact") && tm.args_len == 2 {
-            if self.grows.len() >= MAX_PUSH_SITES {
-                return false;
-            }
-            let add = self.ub_operand(b, pkg, b.oper_arg((tm.args_start + 1) as usize), bi);
-            if add == u64::MAX {
-                return false;
-            }
-            self.grows.push(GrowSite { blk: bi, delta: 0, reserve: add, len_cap: u64::MAX });
-            return true;
+            return self.record_reserve_grow(b, pkg, tm, bi);
         }
         return false;
+    }
+
+    fn record_view_grow(self: &mut Self, b: &ir::CoreBody, pkg: &loader::Package, tm: &ir::Terminator, bi: u32) bool {
+        if self.grows.len() >= MAX_PUSH_SITES {
+            return false;
+        }
+        let dl = self.ub_view_len(b, pkg, b.oper_arg((tm.args_start + 1) as usize));
+        if dl == u64::MAX {
+            return false;
+        }
+        self.grows.push(GrowSite { blk: bi, delta: dl, reserve: 0, len_cap: u64::MAX });
+        return true;
+    }
+
+    fn record_reserve_grow(self: &mut Self, b: &ir::CoreBody, pkg: &loader::Package, tm: &ir::Terminator, bi: u32) bool {
+        if self.grows.len() >= MAX_PUSH_SITES {
+            return false;
+        }
+        let add = self.ub_operand(b, pkg, b.oper_arg((tm.args_start + 1) as usize), bi);
+        if add == u64::MAX {
+            return false;
+        }
+        self.grows.push(GrowSite { blk: bi, delta: 0, reserve: add, len_cap: u64::MAX });
+        return true;
     }
 
     // Classify a field projection on `l` (role 1) or `&l` / `&mut l` (role 2/3) into `FP_*`.
@@ -2780,8 +2753,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, ow: &mut bfx::Owner, z: &mut H2s) u32
         max_cap: 0,
         observes_cap: false,
         ok: false,
-        has_init: false,
-        has_drop: false,
     }; MAX_CANDS];
     let mut ncands: usize = 0;
     let mid = lw.body.module;
@@ -2811,8 +2782,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, ow: &mut bfx::Owner, z: &mut H2s) u32
             max_cap: 0,
             observes_cap: false,
             ok: false,
-            has_init: false,
-            has_drop: false,
         };
         ncands += 1;
     }

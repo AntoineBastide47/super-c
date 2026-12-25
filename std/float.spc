@@ -907,12 +907,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return (F + 1) * 30103 / 100000 + 2;
     }
 
-    /// Scientific notation, `-d.dddde+dd`, with trailing zeros trimmed. NaN prints `nan`, infinities
-    /// `inf`/`-inf`, zeros `0`/`-0`. Deliberately NOT a `Format` conformance: a conformance emits for
-    /// every instance, this body instantiates the two-sizes-wider format, and that pairing would demand
-    /// ever wider floats without end. As a plain method it exists only where a call asks for it.
-    pub fn to_string(self: &Float<E, F, FAMILY>) String {
-        static_assert(E <= 28, "decimal text runs in a format two exponent bits wider; cap E at 28");
+    fn to_string_wide<const EW: usize>(self: &Float<E, F, FAMILY>) String {
         if self.is_nan() {
             return String::from_str("nan");
         }
@@ -929,9 +924,9 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             return out;
         }
         let a = self.abs();
-        let mut w = Float::<{E + 2}, {F + 96}, IEEE>::convert(&a);
-        let ten = Float::<{E + 2}, {F + 96}, IEEE>::from_f64(10.0);
-        let one = Float::<{E + 2}, {F + 96}, IEEE>::one();
+        let mut w = Float::<EW, {F + 96}, IEEE>::convert(&a);
+        let ten = Float::<EW, {F + 96}, IEEE>::from_f64(10.0);
+        let one = Float::<EW, {F + 96}, IEEE>::one();
         // Estimate the decimal exponent from the binary one, then correct: the estimate is within one.
         let mut eb: i64 = 0;
         let _ = w.decode_sig3(&mut eb);
@@ -941,7 +936,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         } else {
             d10 as u64
         };
-        let scale = Float::<{E + 2}, {F + 96}, IEEE>::pow10_wide(mag);
+        let scale = Float::<EW, {F + 96}, IEEE>::pow10_wide(mag);
         if d10 >= 0 {
             w = w / scale;
         } else {
@@ -961,7 +956,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         // exponent, whose first p + 1 digits the same text holds.
         let p = Float::<E, F, FAMILY>::decimal_digits();
         let mut whole = UInt::<{F + 96}>::zero();
-        let scaled = w * Float::<{E + 2}, {F + 96}, IEEE>::pow10_wide(p as u64);
+        let scaled = w * Float::<EW, {F + 96}, IEEE>::pow10_wide(p as u64);
         scaled.to_uint(&mut whole);
         let owned = whole.to_string();
         let text = owned.as_str();
@@ -1016,10 +1011,29 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return out;
     }
 
+    /// Scientific notation, `-d.dddde+dd`, with trailing zeros trimmed. NaN prints `nan`, infinities
+    /// `inf`/`-inf`, zeros `0`/`-0`. Deliberately NOT a `Format` conformance: a conformance emits for
+    /// every instance, this body instantiates the wider format, and that pairing would demand ever wider
+    /// floats without end. As a plain method it exists only where a call asks for it.
+    pub fn to_string(self: &Float<E, F, FAMILY>) String {
+        static_assert(E <= 28, "decimal text runs in a format at least two exponent bits wider; cap E at 28");
+        if E < 18 {
+            return self.to_string_wide::<20>();
+        }
+        return self.to_string_wide::<{E + 2}>();
+    }
+
     /// Parse `[-]ddd[.ddd][e[+-]ddd]`, plus `nan`, `inf` and `-inf`. None on anything malformed. A FINITE_ONLY
     /// format has no infinity, so `inf` saturates to max_finite, as an overflowing literal does.
     pub fn from_str(s: str) Option<Float<E, F, FAMILY>> {
-        static_assert(E <= 28, "decimal text runs in a format two exponent bits wider; cap E at 28");
+        static_assert(E <= 28, "decimal text runs in a format at least two exponent bits wider; cap E at 28");
+        if E < 18 {
+            return Float::<E, F, FAMILY>::from_str_wide::<20>(s);
+        }
+        return Float::<E, F, FAMILY>::from_str_wide::<{E + 2}>(s);
+    }
+
+    fn from_str_wide<const EW: usize>(s: str) Option<Float<E, F, FAMILY>> {
         let n = s.len();
         let mut i: usize = 0;
         let mut negv = false;
@@ -1126,8 +1140,8 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         } else {
             total as u64
         };
-        let p10 = Float::<{E + 2}, {F + 96}, IEEE>::pow10_wide(mag);
-        let mut acc = Float::<{E + 2}, {F + 96}, IEEE>::from_uint(&digs);
+        let p10 = Float::<EW, {F + 96}, IEEE>::pow10_wide(mag);
+        let mut acc = Float::<EW, {F + 96}, IEEE>::from_uint(&digs);
         if total >= 0 {
             acc = acc * p10;
         } else {
@@ -1189,7 +1203,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         let sn = self.sign();
         let on = other.sign();
         if sn != on {
-            return sn && !(self.is_zero() && other.is_zero());
+            return sn;
         }
         if sn {
             return other.bits < self.bits;

@@ -8,7 +8,6 @@
 // re-lowerings and wrappers) and never a body twice (`CoreBody.elaborated`). `verify_drops` is the
 // validation build's independent check of an elaborated body.
 import ast::ast as *;
-import module::loader as loader;
 import lexer::token as tok;
 import ir::core as ir;
 import borrowck::move_paths as mp;
@@ -22,6 +21,7 @@ pub(package) const DK_COND: u8 = 1; // reachable with differing init states: one
 pub(package) const DK_FIELD: u8 = 2; // partial move upstream: this entry drops one still-owned sub-place
 pub(package) const DK_OVER: u8 = 3; // assignment overwrites an initialized value: free it first (path = PlaceId)
 pub(package) const DK_OVERC: u8 = 4; // overwrite of a maybe-moved value: the local's flag guards the free
+pub(package) const DK_FIELD_COND: u8 = 5; // partial move upstream: this entry drops a maybe-held sub-place guarded by a per-path flag
 
 pub(package) struct DropAt {
     pub(package) local: u32,
@@ -36,7 +36,6 @@ pub(package) struct DropAt {
     pub(package) fty: TypeId,
 }
 
-/// A drop of `local`'s move path `path` at statement `stmt` of `block`.
 const fn drop_at(local: u32, path: u32, kind: u8, stmt: u32, block: u32) DropAt {
     return DropAt {
         local: local,
@@ -53,8 +52,23 @@ const fn drop_at(local: u32, path: u32, kind: u8, stmt: u32, block: u32) DropAt 
 /// A MOVE event of a root local's path (stmt 0xFFFFFFFF = at the block's terminator).
 pub(package) struct MoveAt {
     pub(package) local: u32,
+    pub(package) path: u32,
     pub(package) stmt: u32,
     pub(package) block: u32,
+}
+
+const fn path_is_ancestor(forest: &mp::MoveForest, anc: u32, mut p: u32) bool {
+    while p != mp::MP_NONE {
+        if p == anc {
+            return true;
+        }
+        p = forest.parent[p as usize];
+    }
+    return false;
+}
+
+const fn path_overlaps(forest: &mp::MoveForest, a: u32, b: u32) bool {
+    return path_is_ancestor(forest, a, b) || path_is_ancestor(forest, b, a);
 }
 
 pub(package) struct Schedule {
@@ -90,7 +104,6 @@ fn place_over_class(a: &Ast, b: &ir::CoreBody, pl: &ir::Place) u8 {
     return cls;
 }
 
-// Append all CFG successor block ids of `bi` to `out`.
 fn push_block_succs(b: &ir::CoreTables, bi: usize, out: &mut Vector<u32>) {
     out.truncate(0);
     let t = b.blocks.at(bi).term;
@@ -290,7 +303,12 @@ pub(package) fn elaborate_into(
                     // FIELD moves clear the root local's guard flag too: an overwrite drop of a
                     // conditionally-moved FIELD must not free what the branch moved out
                     sched.moves.push(
-                        MoveAt { local: forest.paths.at(e.path() as usize).base, stmt: sx as u32, block: bi as u32 },
+                        MoveAt {
+                            local: forest.paths.at(e.path() as usize).base,
+                            path: e.path(),
+                            stmt: sx as u32,
+                            block: bi as u32,
+                        },
                     );
                 }
                 df::apply_event(forest, &e, scratch, sub, mi, di, mm);
@@ -320,7 +338,14 @@ pub(package) fn elaborate_into(
                                 // the exact flag state (eliminating dead drops and promoting proven-true ones).
                                 if bits::bit_get(&cx.cut_locals, pl0.base) {
                                     sched.drops.push(drop_at(pl0.base, s.place, DK_OVERC, sx as u32, bi as u32));
-                                    cx.cut_sets.push(MoveAt { local: pl0.base, stmt: sx as u32, block: bi as u32 });
+                                    cx.cut_sets.push(
+                                        MoveAt {
+                                            local: pl0.base,
+                                            path: forest.local_root[pl0.base as usize],
+                                            stmt: sx as u32,
+                                            block: bi as u32,
+                                        },
+                                    );
                                 } else {
                                     sched.drops.push(drop_at(pl0.base, s.place, DK_OVER, sx as u32, bi as u32));
                                 }
@@ -394,6 +419,8 @@ pub(package) fn elaborate_into(
                                     forest,
                                     mi,
                                     di,
+                                    mm,
+                                    true,
                                     l,
                                     child,
                                     sx as u32,
@@ -420,6 +447,8 @@ pub(package) fn elaborate_into(
                         forest,
                         mi,
                         di,
+                        mm,
+                        false,
                         l,
                         root,
                         sx as u32,
@@ -449,6 +478,8 @@ pub(package) fn elaborate_into(
                                 forest,
                                 mi,
                                 di,
+                                mm,
+                                false,
                                 l,
                                 child,
                                 sx as u32,
@@ -488,7 +519,12 @@ pub(package) fn elaborate_into(
                     // FIELD moves clear the root local's guard flag too: an overwrite drop of a
                     // conditionally-moved FIELD must not free what the branch moved out
                     sched.moves.push(
-                        MoveAt { local: forest.paths.at(e.path() as usize).base, stmt: sx as u32, block: bi as u32 },
+                        MoveAt {
+                            local: forest.paths.at(e.path() as usize).base,
+                            path: e.path(),
+                            stmt: sx as u32,
+                            block: bi as u32,
+                        },
                     );
                 }
                 df::apply_event(forest, &e, scratch, sub, mi, di, mm);
@@ -500,7 +536,12 @@ pub(package) fn elaborate_into(
             let e = *facts.events.at(ev as usize);
             if e.kind() == bf::EV_MOVE || e.kind() == bf::EV_MOVE_CUT {
                 sched.moves.push(
-                    MoveAt { local: forest.paths.at(e.path() as usize).base, stmt: 0xFFFFFFFFu32, block: bi as u32 },
+                    MoveAt {
+                        local: forest.paths.at(e.path() as usize).base,
+                        path: e.path(),
+                        stmt: 0xFFFFFFFFu32,
+                        block: bi as u32,
+                    },
                 );
             }
             ev += 1;
@@ -805,7 +846,6 @@ const fn payload_count(ow: &bf::Owner, mid: ModuleId, forest: &mp::MoveForest, d
     return vn.as_data.variant.payload.len;
 }
 
-// The number of tracked children of path `p`.
 const fn child_count(forest: &mp::MoveForest, p: u32) i64 {
     let mut n: i64 = 0;
     let mut c = forest.paths.at(p as usize).first_child;
@@ -829,6 +869,8 @@ fn part_drops(
     forest: &mp::MoveForest,
     mi: &Vector<u64>,
     di: &Vector<u64>,
+    mm: &Vector<u64>,
+    allow_cond: bool,
     l: u32,
     p: u32,
     stmt: u32,
@@ -840,12 +882,16 @@ fn part_drops(
     forest.subtree(p, scratch, sub);
     let mut all_di = true;
     let mut any_mi = false;
+    let mut sub_mm = false;
     for i in 0..sub.len() {
         if !bits::bit_get(di, sub[i]) {
             all_di = false;
         }
         if bits::bit_get(mi, sub[i]) {
             any_mi = true;
+        }
+        if sub[i] != p && bits::bit_get(mm, sub[i]) {
+            sub_mm = true;
         }
     }
     if all_di {
@@ -858,7 +904,15 @@ fn part_drops(
         return true; // moved out whole
     }
     if !bits::bit_get(di, p) {
-        return false;
+        if !allow_cond {
+            return false;
+        }
+        if !sub_mm {
+            if ow.owns(b.owner, b.module, forest.paths.at(p as usize).ty) {
+                drops.push(drop_at(l, p, DK_FIELD_COND, stmt, block));
+            }
+            return true;
+        }
     }
     let mut c = forest.paths.at(p as usize).first_child;
     if c != mp::MP_NONE && (forest.paths.at(c as usize).elem >> 56) as u8 == ir::PJ_DOWNCAST {
@@ -888,7 +942,7 @@ fn part_drops(
     }
     let mark = drops.len();
     while c != mp::MP_NONE {
-        if !part_drops(ow, b, forest, mi, di, l, c, stmt, block, drops, scratch, sub) {
+        if !part_drops(ow, b, forest, mi, di, mm, allow_cond, l, c, stmt, block, drops, scratch, sub) {
             drops.truncate(mark);
             return false;
         }
@@ -971,21 +1025,50 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
     // holds a value: at entry for an argument, after a whole-local store, a cut-store re-arm, or a
     // call that writes the local; false at entry for any other local, at every storage-live and
     // after every move. The guarded Drop carries the flag local in `args_start` (args_len 1).
+    // Per-path guard for `DK_FIELD_COND`: `cond_p[fi]` is `MP_NONE` for whole-local flags and the
+    // guarded move path for field flags.
+    let mut cond_p = Vector::<u32>::new();
+    let mut has_field_cond = false;
     for d in 0..sched.drops.len() {
         let da = *sched.drops.at(d);
-        if da.kind != DK_COND && da.kind != DK_OVERC {
-            continue;
+        if da.kind == DK_COND || da.kind == DK_OVERC {
+            if flag[da.local as usize] != NO_FLAG {
+                continue;
+            }
+            let fi = cond_l.len() as u32;
+            cond_l.push(da.local);
+            cond_p.push(mp::MP_NONE);
+            bt.locals.push(
+                ir::LocalDecl::anon(
+                    Ast::builtin(BuiltinType::BT_BOOL),
+                    ir::LS_TEMP,
+                    bt.locals.at(da.local as usize).span,
+                ),
+            );
+            cond_f.push(bt.locals.len() as u32 - 1);
+            flag.set(da.local as usize, fi);
+        } else if da.kind == DK_FIELD_COND {
+            let mut found = false;
+            for fi in 0..cond_l.len() {
+                if cond_l[fi] == da.local && cond_p[fi] == da.path {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                cond_l.push(da.local);
+                cond_p.push(da.path);
+                bt.locals.push(
+                    ir::LocalDecl::anon(
+                        Ast::builtin(BuiltinType::BT_BOOL),
+                        ir::LS_TEMP,
+                        bt.locals.at(da.local as usize).span,
+                    ),
+                );
+                cond_f.push(bt.locals.len() as u32 - 1);
+                has_field_cond = true;
+            }
         }
-        if flag[da.local as usize] != NO_FLAG {
-            continue;
-        }
-        let fi = cond_l.len() as u32;
-        cond_l.push(da.local);
-        bt.locals.push(
-            ir::LocalDecl::anon(Ast::builtin(BuiltinType::BT_BOOL), ir::LS_TEMP, bt.locals.at(da.local as usize).span),
-        );
-        cond_f.push(bt.locals.len() as u32 - 1);
-        flag.set(da.local as usize, fi);
     }
     let nst = bt.statements.len() as u32;
     // The scheduled whole-value drops per block in schedule order (statement order within a block),
@@ -1043,7 +1126,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
                 cut + 1 - run_start
             };
             let l = da.local;
-            if kind == DK_FIELD {
+            if kind == DK_FIELD || kind == DK_FIELD_COND {
                 // the still-owned part: a member no place names (the path is the root) from its
                 // decl, index and type; else the path's projection chain from the root
                 let mp0 = *forest.paths.at(da.path as usize);
@@ -1071,6 +1154,14 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             if kind == DK_COND || kind == DK_OVERC {
                 t.args_len = 1;
                 t.args_start = cond_f[flag[l as usize] as usize];
+            } else if kind == DK_FIELD_COND {
+                for fi in 0..cond_l.len() {
+                    if cond_l[fi] == l && cond_p[fi] == da.path {
+                        t.args_len = 1;
+                        t.args_start = cond_f[fi];
+                        break;
+                    }
+                }
             }
             bt.blocks[cur as usize].stmt_start = run_start;
             bt.blocks[cur as usize].stmt_len = keep;
@@ -1119,25 +1210,44 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
         // moves attached to each original block's post-split tail (`2*nst..2*nst+nb2`).
         for mvi in 0..sched.moves.len() {
             let mv = *sched.moves.at(mvi);
-            let sl = flag[mv.local as usize];
-            if sl == NO_FLAG {
-                continue;
-            }
-            if mv.stmt != 0xFFFFFFFFu32 {
-                clr_at.push(mv.stmt);
+            let at_key = if mv.stmt != 0xFFFFFFFFu32 {
+                mv.stmt
             } else {
-                clr_at.push(2 * nst + blk_tail[mv.block as usize]);
+                2 * nst + blk_tail[mv.block as usize]
+            };
+            let sl = flag[mv.local as usize];
+            if sl != NO_FLAG {
+                clr_at.push(at_key);
+                clr_fl.push(sl);
             }
-            clr_fl.push(sl);
+            if has_field_cond {
+                for fi in 0..nf {
+                    if cond_p[fi] != mp::MP_NONE && cond_l[fi] == mv.local && path_overlaps(forest, mv.path, cond_p[fi]) {
+                        clr_at.push(at_key);
+                        clr_fl.push(fi as u32);
+                    }
+                }
+            }
         }
         for csi in 0..cx.cut_sets.len() {
             let cs = *cx.cut_sets.at(csi);
             let sl = flag[cs.local as usize];
-            if sl == NO_FLAG {
-                continue;
+            if sl != NO_FLAG {
+                clr_at.push(nst + cs.stmt);
+                clr_fl.push(sl);
             }
-            clr_at.push(nst + cs.stmt);
-            clr_fl.push(sl);
+            if has_field_cond {
+                for fi in 0..nf {
+                    if cond_p[fi] != mp::MP_NONE && cond_l[fi] == cs.local && path_is_ancestor(
+                        forest,
+                        cs.path,
+                        cond_p[fi],
+                    ) {
+                        clr_at.push(nst + cs.stmt);
+                        clr_fl.push(fi as u32);
+                    }
+                }
+            }
         }
         let nk = 2 * nst as usize + nb2;
         ins_off.clear();
@@ -1202,11 +1312,44 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
                         fl_val.set(row + sl as usize, FW_FALSE);
                         fl_sp.set(row + sl as usize, st.span);
                     }
-                } else if st.kind == ir::ST_ASSIGN && bt.places.at(st.place as usize).proj_len == 0 {
-                    let sl = flag[bt.places.at(st.place as usize).base as usize];
-                    if sl != NO_FLAG {
-                        fl_val.set(row + sl as usize, FW_TRUE);
-                        fl_sp.set(row + sl as usize, st.span);
+                    if has_field_cond {
+                        for fi in 0..nf {
+                            if cond_p[fi] != mp::MP_NONE && cond_l[fi] == st.a {
+                                fl_val.set(row + fi, FW_FALSE);
+                                fl_sp.set(row + fi, st.span);
+                            }
+                        }
+                    }
+                } else if st.kind == ir::ST_ASSIGN {
+                    let apl = *bt.places.at(st.place as usize);
+                    if apl.proj_len == 0 {
+                        let sl = flag[apl.base as usize];
+                        if sl != NO_FLAG {
+                            fl_val.set(row + sl as usize, FW_TRUE);
+                            fl_sp.set(row + sl as usize, st.span);
+                        }
+                        if has_field_cond {
+                            for fi in 0..nf {
+                                if cond_p[fi] != mp::MP_NONE && cond_l[fi] == apl.base {
+                                    fl_val.set(row + fi, FW_TRUE);
+                                    fl_sp.set(row + fi, st.span);
+                                }
+                            }
+                        }
+                    } else if has_field_cond && st.place as usize < forest.place_path.len() {
+                        let ap = forest.place_path[st.place as usize];
+                        if ap != mp::MP_NONE {
+                            for fi in 0..nf {
+                                if cond_p[fi] != mp::MP_NONE && cond_l[fi] == apl.base && path_is_ancestor(
+                                    forest,
+                                    ap,
+                                    cond_p[fi],
+                                ) {
+                                    fl_val.set(row + fi, FW_TRUE);
+                                    fl_sp.set(row + fi, st.span);
+                                }
+                            }
+                        }
                     }
                 }
                 for c in ins_off[nst as usize + sx as usize]..ins_off[nst as usize + sx as usize + 1] {
@@ -1223,12 +1366,35 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             }
             if blk.term.kind == ir::TM_CALL {
                 for k in 0..blk.term.dests_len {
-                    let dp = *bt.places.at(bt.dest_pool[(blk.term.dests_start + k) as usize] as usize);
+                    let dpid = bt.dest_pool[(blk.term.dests_start + k) as usize];
+                    let dp = *bt.places.at(dpid as usize);
                     if dp.proj_len == 0 {
                         let sl = flag[dp.base as usize];
                         if sl != NO_FLAG {
                             fl_val.set(row + sl as usize, FW_TRUE);
                             fl_sp.set(row + sl as usize, blk.term.span);
+                        }
+                        if has_field_cond {
+                            for fi in 0..nf {
+                                if cond_p[fi] != mp::MP_NONE && cond_l[fi] == dp.base {
+                                    fl_val.set(row + fi, FW_TRUE);
+                                    fl_sp.set(row + fi, blk.term.span);
+                                }
+                            }
+                        }
+                    } else if has_field_cond && dpid as usize < forest.place_path.len() {
+                        let ap = forest.place_path[dpid as usize];
+                        if ap != mp::MP_NONE {
+                            for fi in 0..nf {
+                                if cond_p[fi] != mp::MP_NONE && cond_l[fi] == dp.base && path_is_ancestor(
+                                    forest,
+                                    ap,
+                                    cond_p[fi],
+                                ) {
+                                    fl_val.set(row + fi, FW_TRUE);
+                                    fl_sp.set(row + fi, blk.term.span);
+                                }
+                            }
                         }
                     }
                 }

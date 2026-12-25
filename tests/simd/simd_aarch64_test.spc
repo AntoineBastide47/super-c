@@ -354,7 +354,11 @@ fn neon_memory_bindings_state_their_range() {
         let t = line.trim();
         if t.starts_with("pub fn vld") || t.starts_with("pub fn vst") {
             n += 1;
-            let want = pick(t.starts_with("pub fn vld"), "@reads(ptr, ", "@writes(ptr, ");
+            let want = if t.starts_with("pub fn vld") {
+                "@reads(ptr, "
+            } else {
+                "@writes(ptr, "
+            };
             if !prev.as_str().starts_with(want) {
                 eprintln("{}: {}", t, prev.as_str());
             }
@@ -449,13 +453,6 @@ fn build_run(p: &cli::Proj, flags: str) i32 {
         eprintln("{}{}", cli::read_text(&out).as_str(), cli::read_text(&err).as_str());
     }
     return rc;
-}
-
-const fn pick<T>(c: bool, a: T, b: T) T {
-    if c {
-        return a;
-    }
-    return b;
 }
 
 @arch(aarch64)

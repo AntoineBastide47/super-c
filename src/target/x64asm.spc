@@ -171,20 +171,8 @@ const fn cond_of(w: str) i32 {
 
 // ---- Lexing ----
 
-const fn lower(c: u8) u8 {
-    return tgt::asm_lower(c);
-}
-
 const fn is_ident(c: u8, first: bool) bool {
     return tgt::asm_is_ident(c, first, false);
-}
-
-const fn ws(s: str, i: &mut usize) {
-    tgt::asm_ws(s, i);
-}
-
-const fn eat(s: str, i: &mut usize, c: u8) bool {
-    return tgt::asm_eat(s, i, c);
 }
 
 const fn word<'a>(s: str<'a>, i: &mut usize) str<'a> {
@@ -325,7 +313,7 @@ const fn seg_of(w: str) u8 {
 // `%name` at `*i` (after spaces): the name, lowercase.
 fn percent_name(s: str, i: &mut usize, out: &mut String) bool {
     let mut j = *i;
-    ws(s, &mut j);
+    tgt::asm_ws(s, &mut j);
     if j >= s.len() || s.byte_at(j) != b'%' {
         return false;
     }
@@ -348,16 +336,16 @@ fn percent_name(s: str, i: &mut usize, out: &mut String) bool {
 // optional `+` or `-` terms of numbers. `o.dot` for `.`, `o.sym` with `fx` for a symbol.
 fn expr(s: str, i: &mut usize, o: &mut Opd, fx: &mut Fix, spec: &mut String) bool {
     let mut j = *i;
-    ws(s, &mut j);
+    tgt::asm_ws(s, &mut j);
     let mut v: i64 = 0;
     let mut first = true;
     loop {
-        ws(s, &mut j);
+        tgt::asm_ws(s, &mut j);
         let mut neg = false;
         if j < s.len() && (s.byte_at(j) == b'-' || s.byte_at(j) == b'+') {
             neg = s.byte_at(j) == b'-';
             j += 1;
-            ws(s, &mut j);
+            tgt::asm_ws(s, &mut j);
         } else if !first {
             break;
         }
@@ -372,7 +360,7 @@ fn expr(s: str, i: &mut usize, o: &mut Opd, fx: &mut Fix, spec: &mut String) boo
             while k < s.len() && s.byte_at(k) >= b'0' && s.byte_at(k) <= b'9' {
                 k += 1;
             }
-            if first && !neg && k < s.len() && (lower(s.byte_at(k)) == b'f' || lower(s.byte_at(k)) == b'b') && (k + 1 >= s.len() || !is_ident(
+            if first && !neg && k < s.len() && (tgt::asm_lower(s.byte_at(k)) == b'f' || tgt::asm_lower(s.byte_at(k)) == b'b') && (k + 1 >= s.len() || !is_ident(
                 s.byte_at(k + 1),
                 false,
             )) {
@@ -416,9 +404,9 @@ fn expr(s: str, i: &mut usize, o: &mut Opd, fx: &mut Fix, spec: &mut String) boo
 // One operand at `*i`.
 fn operand(s: str, i: &mut usize, o: &mut Opd, fx: &mut Fix, spec: &mut String) bool {
     *o = Opd::new();
-    o.star = eat(s, i, b'*');
+    o.star = tgt::asm_eat(s, i, b'*');
     let mut nm = String::new();
-    if eat(s, i, b'$') {
+    if tgt::asm_eat(s, i, b'$') {
         o.p = P::IMM;
         let mut e = Opd::new();
         if !expr(s, i, &mut e, fx, spec) || e.dot || e.sym {
@@ -430,7 +418,7 @@ fn operand(s: str, i: &mut usize, o: &mut Opd, fx: &mut Fix, spec: &mut String) 
     let save = *i;
     if percent_name(s, i, &mut nm) {
         let sg = seg_of(&nm);
-        if sg != 0 && eat(s, i, b':') {
+        if sg != 0 && tgt::asm_eat(s, i, b':') {
             o.seg = sg;
         } else {
             return reg_name(&nm, o);
@@ -441,7 +429,7 @@ fn operand(s: str, i: &mut usize, o: &mut Opd, fx: &mut Fix, spec: &mut String) 
     // Memory: [disp](base, index, scale), or a bare expression.
     o.p = P::MEM;
     let mut j = *i;
-    ws(s, &mut j);
+    tgt::asm_ws(s, &mut j);
     if j < s.len() && s.byte_at(j) != b'(' {
         if !expr(s, &mut j, o, fx, spec) {
             return false;
@@ -451,7 +439,7 @@ fn operand(s: str, i: &mut usize, o: &mut Opd, fx: &mut Fix, spec: &mut String) 
     if o.v != o.m.disp as i64 && !(o.v >= 0 && o.v <= 0xFFFFFFFF) {
         return false;
     }
-    if !eat(s, &mut j, b'(') {
+    if !tgt::asm_eat(s, &mut j, b'(') {
         o.bare = true;
         *i = j;
         return true;
@@ -469,7 +457,7 @@ fn operand(s: str, i: &mut usize, o: &mut Opd, fx: &mut Fix, spec: &mut String) 
             o.m.base = r.r;
         }
     }
-    if eat(s, &mut j, b',') {
+    if tgt::asm_eat(s, &mut j, b',') {
         if !percent_name(s, &mut j, &mut nm) || !reg_name(&nm, &mut r) || o.m.base == x::RIP {
             return false;
         }
@@ -480,8 +468,8 @@ fn operand(s: str, i: &mut usize, o: &mut Opd, fx: &mut Fix, spec: &mut String) 
             return false;
         }
         o.m.index = r.r;
-        if eat(s, &mut j, b',') {
-            ws(s, &mut j);
+        if tgt::asm_eat(s, &mut j, b',') {
+            tgt::asm_ws(s, &mut j);
             let mut sc: i64 = 0;
             if !unsigned(s, &mut j, &mut sc) {
                 return false;
@@ -498,7 +486,7 @@ fn operand(s: str, i: &mut usize, o: &mut Opd, fx: &mut Fix, spec: &mut String) 
             }
         }
     }
-    if !eat(s, &mut j, b')') {
+    if !tgt::asm_eat(s, &mut j, b')') {
         return false;
     }
     *i = j;
@@ -636,7 +624,7 @@ pub(package) fn assemble(text: str, tgt: i64, out: &mut Vector<u8>, fx: &mut Fix
     let mut mn = String::new();
     // Prefixes, then the mnemonic.
     loop {
-        ws(text, &mut i);
+        tgt::asm_ws(text, &mut i);
         if i < text.len() && text.byte_at(i) == b'{' {
             let st = i;
             while i < text.len() && text.byte_at(i) != b'}' {
@@ -677,7 +665,7 @@ pub(package) fn assemble(text: str, tgt: i64, out: &mut Vector<u8>, fx: &mut Fix
     }
     if mn.len() == 0 {
         // Prefixes alone: their bytes.
-        ws(text, &mut i);
+        tgt::asm_ws(text, &mut i);
         if i != text.len() || disp != 0 {
             err.format_into("expected an instruction in '{}'", text);
             return false;
@@ -700,7 +688,7 @@ pub(package) fn assemble(text: str, tgt: i64, out: &mut Vector<u8>, fx: &mut Fix
     fx.name.clear();
     fx.at = 0;
     fx.addend = 0;
-    ws(text, &mut i);
+    tgt::asm_ws(text, &mut i);
     if i < text.len() {
         loop {
             let mut o = Opd::new();
@@ -709,28 +697,28 @@ pub(package) fn assemble(text: str, tgt: i64, out: &mut Vector<u8>, fx: &mut Fix
                 return false;
             }
             ops.push(o);
-            if !eat(text, &mut i, b',') {
+            if !tgt::asm_eat(text, &mut i, b',') {
                 break;
             }
         }
         // An EVEX mask `{%kN}` and zeroing `{z}`.
-        while eat(text, &mut i, b'{') {
+        while tgt::asm_eat(text, &mut i, b'{') {
             let mut d = String::new();
             let mut ko = Opd::new();
             if percent_name(text, &mut i, &mut d) && reg_name(&d, &mut ko) && ko.cls == C::K && ko.r != 0 && kmask == 0 {
                 kmask = ko.r;
-            } else if eat(text, &mut i, b'z') && !zero {
+            } else if tgt::asm_eat(text, &mut i, b'z') && !zero {
                 zero = true;
             } else {
                 err.format_into("bad operand in '{}'", text);
                 return false;
             }
-            if !eat(text, &mut i, b'}') {
+            if !tgt::asm_eat(text, &mut i, b'}') {
                 err.format_into("bad operand in '{}'", text);
                 return false;
             }
         }
-        ws(text, &mut i);
+        tgt::asm_ws(text, &mut i);
         if i != text.len() || ops.len() > 4 {
             err.format_into("bad operands in '{}'", text);
             return false;

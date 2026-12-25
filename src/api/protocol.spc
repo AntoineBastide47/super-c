@@ -131,11 +131,6 @@ pub struct Server {
     payload: Vector<u8>, // the binary batch of the last answer
 }
 
-// A failed request.
-fn err<T>(code: Code, msg: str) Result<T, ApiError> {
-    return Err(ApiError::new(code, msg));
-}
-
 // Member `key` of `v` as an integer; `InvalidArgument` when absent or not an integer.
 fn int_of(v: &json::JSON, key: str) Result<i64, ApiError> {
     if let Some(x) = v.value(key) {
@@ -146,14 +141,14 @@ fn int_of(v: &json::JSON, key: str) Result<i64, ApiError> {
             }
         }
     }
-    return err::<i64>(Code::InvalidArgument, format("'{}' must be an integer", key).as_str());
+    return Err(ApiError::new(Code::InvalidArgument, format("'{}' must be an integer", key).as_str()));
 }
 
 // Member `key` of `v` as an offset into a text: an integer in `[0, 2^32)`.
 fn u32_of(v: &json::JSON, key: str) Result<u32, ApiError> {
     let n = int_of(v, key)?;
     if n < 0 || n > 0xFFFFFFFF {
-        return err::<u32>(Code::InvalidArgument, format("'{}' is out of range", key).as_str());
+        return Err(ApiError::new(Code::InvalidArgument, format("'{}' is out of range", key).as_str()));
     }
     return Ok(n as u32);
 }
@@ -165,7 +160,7 @@ fn str_of<'a>(v: &'a json::JSON, key: str) Result<str<'a>, ApiError> {
             return Ok(x.get_str());
         }
     }
-    return err::<str<'a>>(Code::InvalidArgument, format("'{}' must be a string", key).as_str());
+    return Err(ApiError::new(Code::InvalidArgument, format("'{}' must be a string", key).as_str()));
 }
 
 // Member `key` of `v` as an integer, `dflt` when absent.
@@ -238,7 +233,7 @@ struct Page {
 extend Page {
     fn new(cursor: i64, limit: i64) Result<Page, ApiError> {
         if cursor < 0 || limit < 0 {
-            return err::<Page>(Code::InvalidArgument, "'cursor' and 'limit' must not be negative");
+            return Err(ApiError::new(Code::InvalidArgument, "'cursor' and 'limit' must not be negative"));
         }
         let mut p = Page { out: String::with_capacity(256), cursor: cursor as usize, limit: limit as usize, next: -1 };
         p.out.push_str("{\"items\":[");
@@ -340,7 +335,7 @@ extend Server {
             return self.hello(params, out);
         }
         if !self.ready {
-            return err::<Unit>(Code::ProtocolFailed, "the first request must be 'hello'");
+            return Err(ApiError::new(Code::ProtocolFailed, "the first request must be 'hello'"));
         }
         if method == "cancel" {
             let _ = int_of(params, "target")?;
@@ -354,7 +349,7 @@ extend Server {
             return self.handle_lir(method, params, out);
         }
         if (self.granted & CAP_SESSION) == 0 {
-            return err::<Unit>(Code::UnsupportedCapability, "the 'session' capability is not granted");
+            return Err(ApiError::new(Code::UnsupportedCapability, "the 'session' capability is not granted"));
         }
         if method == "open_workspace" {
             return self.open_workspace(params, out);
@@ -380,7 +375,7 @@ extend Server {
                 let es = switch params.value("edits") {
                     Some(a) if a.is_array() => a,
                     _ => {
-                        return err::<Unit>(Code::InvalidArgument, "'edits' must be an array");
+                        return Err(ApiError::new(Code::InvalidArgument, "'edits' must be an array"));
                     },
                 };
                 for i in 0..es.size() {
@@ -408,12 +403,12 @@ extend Server {
             close_obj(out);
             return Ok(Unit {});
         }
-        return err::<Unit>(Code::ProtocolFailed, format("unknown method '{}'", method).as_str());
+        return Err(ApiError::new(Code::ProtocolFailed, format("unknown method '{}'", method).as_str()));
     }
 
     fn hello(self: &mut Self, params: &json::JSON, out: &mut String) Result<Unit, ApiError> {
         if self.ready {
-            return err::<Unit>(Code::ProtocolFailed, "'hello' comes once");
+            return Err(ApiError::new(Code::ProtocolFailed, "'hello' comes once"));
         }
         let mut speaks = false;
         if let Some(vs) = params.value("protocol_versions") {
@@ -425,7 +420,7 @@ extend Server {
             }
         }
         if !speaks {
-            return err::<Unit>(Code::VersionMismatch, "the server speaks protocol 1 alone");
+            return Err(ApiError::new(Code::VersionMismatch, "the server speaks protocol 1 alone"));
         }
         let mut grant: u32 = 0;
         for side in 0..2 {
@@ -438,7 +433,7 @@ extend Server {
             ) {
                 Some(a) if a.is_array() => a,
                 Some(_) => {
-                    return err::<Unit>(Code::ProtocolFailed, "capability lists must be arrays");
+                    return Err(ApiError::new(Code::ProtocolFailed, "capability lists must be arrays"));
                 },
                 None => {
                     continue;
@@ -447,13 +442,15 @@ extend Server {
             for i in 0..names.size() {
                 let n = names.at(i);
                 if !n.is_string() {
-                    return err::<Unit>(Code::ProtocolFailed, "a capability is a string");
+                    return Err(ApiError::new(Code::ProtocolFailed, "a capability is a string"));
                 }
                 let b = cap_bit(n.get_str()) & self.limits.grantable;
                 if b == 0 && side == 0 {
-                    return err::<Unit>(
-                        Code::UnsupportedCapability,
-                        format("the server does not grant capability '{}'", n.get_str()).as_str(),
+                    return Err(
+                        ApiError::new(
+                            Code::UnsupportedCapability,
+                            format("the server does not grant capability '{}'", n.get_str()).as_str(),
+                        ),
                     );
                 }
                 grant |= b;
@@ -496,12 +493,12 @@ extend Server {
                 return Ok(i);
             }
         }
-        return err::<usize>(Code::WrongWorkspace, "no open workspace has this id");
+        return Err(ApiError::new(Code::WrongWorkspace, "no open workspace has this id"));
     }
 
     fn open_workspace(self: &mut Self, params: &json::JSON, out: &mut String) Result<Unit, ApiError> {
         if self.workspaces.len() >= self.limits.max_workspaces {
-            return err::<Unit>(Code::Limit, "the server holds its most workspaces");
+            return Err(ApiError::new(Code::Limit, "the server holds its most workspaces"));
         }
         let kind = str_of(params, "kind")?;
         let path = str_of(params, "path")?;
@@ -519,13 +516,13 @@ extend Server {
                     for i in 0..members.len() {
                         let m = &members[i];
                         if !m.value.is_string() {
-                            return err::<Unit>(Code::InvalidArgument, "a file's text is a string");
+                            return Err(ApiError::new(Code::InvalidArgument, "a file's text is a string"));
                         }
                         mem.set(&m.key, m.value.get_str());
                     }
                 },
                 _ => {
-                    return err::<Unit>(Code::InvalidArgument, "'files' must be an object");
+                    return Err(ApiError::new(Code::InvalidArgument, "'files' must be an object"));
                 },
             }
         }
@@ -535,7 +532,7 @@ extend Server {
         } else if kind == "project" {
             ses::Session::open_project(path, cfg)?
         } else {
-            return err::<Unit>(Code::InvalidArgument, "'kind' is \"file\" or \"project\"");
+            return Err(ApiError::new(Code::InvalidArgument, "'kind' is \"file\" or \"project\""));
         };
         let id = self.next_id;
         self.next_id += 1;
@@ -551,23 +548,25 @@ extend Server {
         let cap = str_of(params, "capability")?;
         let bit = cap_bit(cap);
         if bit == 0 || (self.granted & bit) == 0 {
-            return err::<Unit>(Code::UnsupportedCapability, format("the '{}' capability is not granted", cap).as_str());
+            return Err(
+                ApiError::new(Code::UnsupportedCapability, format("the '{}' capability is not granted", cap).as_str()),
+            );
         }
         let method = str_of(params, "method")?;
         let w = self.workspace(params)?;
         let rev = int_of(params, "revision")?;
         let s = &mut self.workspaces[w].s;
         if rev < 0 || rev as u64 != s.revision() {
-            return err::<Unit>(Code::StaleHandle, "the revision is not the workspace's current one");
+            return Err(ApiError::new(Code::StaleHandle, "the revision is not the workspace's current one"));
         }
         if !s.checked() {
-            return err::<Unit>(Code::NotChecked, "the workspace has no analysis of this revision: commit first");
+            return Err(ApiError::new(Code::NotChecked, "the workspace has no analysis of this revision: commit first"));
         }
         let empty = json::JSON::object();
         let args = switch params.value("arguments") {
             Some(a) if a.is_object() => a,
             Some(_) => {
-                return err::<Unit>(Code::InvalidArgument, "'arguments' must be an object");
+                return Err(ApiError::new(Code::InvalidArgument, "'arguments' must be an object"));
             },
             None => &empty,
         };
@@ -576,7 +575,7 @@ extend Server {
         let ms = m.as_str();
         let binary = params.value_bool("binary");
         if binary && ms != "navigation.references" && ms != "navigation.find_symbols" {
-            return err::<Unit>(Code::InvalidArgument, "this query has no binary schema");
+            return Err(ApiError::new(Code::InvalidArgument, "this query has no binary schema"));
         }
         if ms == "session.diagnostics" {
             diagnostics(s, &mut pg)?;
@@ -671,7 +670,7 @@ extend Server {
         } else if ms == "navigation.find_symbols" {
             let n = int_or(args, "limit", 100)?;
             if n < 0 {
-                return err::<Unit>(Code::InvalidArgument, "'limit' must not be negative");
+                return Err(ApiError::new(Code::InvalidArgument, "'limit' must not be negative"));
             }
             let ls = sem::find_symbols(s, str_of(args, "query")?, n as usize)?;
             if binary {
@@ -737,7 +736,7 @@ extend Server {
                 }
             }
         } else {
-            return err::<Unit>(Code::ProtocolFailed, format("unknown query '{}'", ms).as_str());
+            return Err(ApiError::new(Code::ProtocolFailed, format("unknown query '{}'", ms).as_str()));
         }
         let t = pg.finish();
         out.push_string(&t);
@@ -746,7 +745,7 @@ extend Server {
 
     fn handle_lir(self: &mut Self, method: str, params: &json::JSON, out: &mut String) Result<Unit, ApiError> {
         if (self.granted & CAP_LIR) == 0 {
-            return err::<Unit>(Code::UnsupportedCapability, "the 'lir' capability is not granted");
+            return Err(ApiError::new(Code::UnsupportedCapability, "the 'lir' capability is not granted"));
         }
         let text = str_of(params, "text")?;
         let mut prog = alir::Program::parse(text)?;
@@ -778,7 +777,7 @@ extend Server {
             return Ok(Unit {});
         }
         if method != "lir.optimize" && method != "lir.object" {
-            return err::<Unit>(Code::ProtocolFailed, format("unknown method '{}'", method).as_str());
+            return Err(ApiError::new(Code::ProtocolFailed, format("unknown method '{}'", method).as_str()));
         }
         if params.value_bool("check_axioms") {
             prog.check_axioms()?;

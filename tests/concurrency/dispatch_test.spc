@@ -216,7 +216,7 @@ fn stack_overflow_hits_the_guard() {
 fn cached_stacks_are_reused() {
     rt::set_worker_count(2);
     let n: i64 = 64;
-    for round in 0..3 {
+    for round in 0..5 {
         let wg = sync::WaitGroup::new();
         wg.add(n);
         for _i in 0..n {

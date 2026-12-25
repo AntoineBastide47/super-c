@@ -260,15 +260,17 @@ pub fn for_tiles<T: Send, F: fn(usize, []mut T) + Send + Sync>(
     f: F,
 ) {
     assert(width <= stride, "for_tiles: width must not exceed stride");
+    if count == 0 {
+        return;
+    }
     let dw = unsafe sugar_write_buf(dst);
+    if width > dw.len || stride != 0 && count - 1 > (dw.len - width) / stride {
+        panic("for_tiles: tile out of bounds");
+    }
     data::range(
         0..count,
         |tile| {
             let lo = tile * stride;
-            let hi = lo + width;
-            if hi > dw.len {
-                panic("for_tiles: tile out of bounds");
-            }
             let sub = unsafe SliceMut::<T> { ptr: dw.ptr + lo, len: width };
             f(tile, sub);
         },

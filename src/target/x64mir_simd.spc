@@ -3326,13 +3326,7 @@ fn emit_vop_idiom(
             return true;
         }
         if cc == core::SIMD_FMA {
-            let rz = (ins.base - m::FP_BASE) as u8;
-            copy_vec(c, nb, rd, rz);
-            if nb == 64 {
-                c.evex_rr(0x66, 2, 0xB8, dd, rd, rx, ry);
-            } else {
-                c.vex_rr(0x66, 2, 0xB8, dd, nb == 32, rd, rx, ry);
-            }
+            emit_fma_vec(c, nb, dd, rd, rx, ry, (ins.base - m::FP_BASE) as u8);
             return true;
         }
         // Float numeric min/max (IEEE / C fmin/fmax).
@@ -3584,10 +3578,7 @@ fn emit_vop_masked_mem(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c:
             c.kmov_kr(n, 1, rm);
             let mut ix = ri;
             if ib == 4 {
-                splat_imm(c, true, inb.max(16), 4, SV0, 0x80000000);
-                c.evex_r(0x66, 1, 0xEF, false, inb / 32, SV0, SV0, ri);
-                c.mov_ri(SG1, 1u64 << (31 + scale as u32) as u64);
-                c.alu_rr(x::ADD, 8, SG0, SG1);
+                bias_u32_vsib_idx(c, inb, ri, scale);
                 ix = SV0;
             } else if ri == 4 || ri == rd {
                 copy_vec(c, inb, SV0, ri);
@@ -3647,10 +3638,7 @@ fn emit_vop_masked_mem(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c:
         let ll = nb.max(inb) / 32;
         let mut ix = ri;
         if ib == 4 {
-            splat_imm(c, true, inb.max(16), 4, SV0, 0x80000000);
-            c.evex_r(0x66, 1, 0xEF, false, inb / 32, SV0, SV0, ri);
-            c.mov_ri(SG1, 1u64 << (31 + scale as u32) as u64);
-            c.alu_rr(x::ADD, 8, SG0, SG1);
+            bias_u32_vsib_idx(c, inb, ri, scale);
             ix = SV0;
         } else if ri == 4 {
             copy_vec(c, inb, SV0, ri);
@@ -3660,6 +3648,22 @@ fn emit_vop_masked_mem(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c:
         return true;
     }
     return false;
+}
+
+fn bias_u32_vsib_idx(c: &mut x::Code, inb: u32, ri: u8, scale: u8) {
+    splat_imm(c, true, inb.max(16), 4, SV0, 0x80000000);
+    c.evex_r(0x66, 1, 0xEF, false, inb / 32, SV0, SV0, ri);
+    c.mov_ri(SG1, 1u64 << (31 + scale as u32) as u64);
+    c.alu_rr(x::ADD, 8, SG0, SG1);
+}
+
+fn emit_fma_vec(c: &mut x::Code, nb: u32, dd: bool, rd: u8, rx: u8, ry: u8, rz: u8) {
+    copy_vec(c, nb, rd, rz);
+    if nb == 64 {
+        c.evex_rr(0x66, 2, 0xB8, dd, rd, rx, ry);
+    } else {
+        c.vex_rr(0x66, 2, 0xB8, dd, nb == 32, rd, rx, ry);
+    }
 }
 
 fn resolve_simd_mem(mf: &m::MirFn, ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, cfg: &m::MirCfg) (
@@ -3884,13 +3888,6 @@ fn emit_vec_bin_bcst(
     return true;
 }
 
-fn emit_k1_cmp_ins(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code) bool {
-    let rx = (ins.src0 - m::FP_BASE) as u8;
-    let ry = (ins.src1 - m::FP_BASE) as u8;
-    emit_k1_cmp(c, (ms.aux & 0xFFFF) as u16, ms.src_ty, rx, ry);
-    return true;
-}
-
 /// Emit one post-RA `MI_SIMD` instruction (`mf.simds[ins.imm_idx]`) into `c`.
 pub(package) fn emit_simd(mf: &m::MirFn, ins: &m::MInst, cr: &mut place::Core, c: &mut x::Code, cfg: &m::MirCfg) bool {
     if ins.imm_idx as usize >= mf.simds.len() {
@@ -3904,20 +3901,22 @@ pub(package) fn emit_simd(mf: &m::MirFn, ins: &m::MInst, cr: &mut place::Core, c
         m::MS_VCMP_MEM => emit_vcmp_mem(mf, ms, ins, cr, c, cfg),
         m::MS_SPLAT_MEM => emit_splat_mem(mf, ms, ins, cr, c, cfg),
         m::MS_VEC_BIN_BCST => emit_vec_bin_bcst(mf, ms, ins, cr, c, cfg),
-        m::MS_K1_CMP => emit_k1_cmp_ins(ms, ins, c),
-        m::MS_VEC_FMA => {
-            let rd = (ins.dst - m::FP_BASE) as u8;
+        m::MS_K1_CMP => {
             let rx = (ins.src0 - m::FP_BASE) as u8;
             let ry = (ins.src1 - m::FP_BASE) as u8;
-            let rz = (ins.base - m::FP_BASE) as u8;
-            let nb = type_bytes(ms.ty, 8);
-            let dd = lane_type(ms.ty) == T_F64;
-            copy_vec(c, nb, rd, rz);
-            if nb == 64 {
-                c.evex_rr(0x66, 2, 0xB8, dd, rd, rx, ry);
-            } else {
-                c.vex_rr(0x66, 2, 0xB8, dd, nb == 32, rd, rx, ry);
-            }
+            emit_k1_cmp(c, (ms.aux & 0xFFFF) as u16, ms.src_ty, rx, ry);
+            true
+        },
+        m::MS_VEC_FMA => {
+            emit_fma_vec(
+                c,
+                type_bytes(ms.ty, 8),
+                lane_type(ms.ty) == T_F64,
+                (ins.dst - m::FP_BASE) as u8,
+                (ins.src0 - m::FP_BASE) as u8,
+                (ins.src1 - m::FP_BASE) as u8,
+                (ins.base - m::FP_BASE) as u8,
+            );
             true
         },
         m::MS_VCMP => {

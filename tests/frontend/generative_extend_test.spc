@@ -224,28 +224,24 @@ fn m2_runtime_batch() {
 
 @test
 fn m2_diagnostics() {
-    // Filtered-out field has no generated getter
     h::expect_err_msg(
         "filtered field has no generated method",
         "@attribute(targets = [Field])\nstruct Pub {}\nstruct S { @Pub a: i32, b: i32 }\nextend S {\n    inline for f in Reflect::fields_of::<S>() {\n        if f.has_attr::<Pub>() {\n            pub fn f.name(self: &Self) f.type { return self.(f.name); }\n        }\n    }\n}\nfn main() i32 { let s = S { a: 1, b: 2 }; return s.b(); }\n",
         "not a function",
     );
 
-    // Duplicate generated method name rejected
     h::expect_err_msg(
         "duplicate generated method rejected",
         "struct S { a: i32, b: i32 }\nextend S {\n    inline for f in Reflect::fields_of::<S>() {\n        pub fn same(self: &Self) i32 { return self.(f.name); }\n    }\n}\nfn main() i32 { return 0; }\n",
         "duplicate method 'same'",
     );
 
-    // Calling &mut self generated method on immutable receiver rejected
     h::expect_err_msg(
         "mut self generated method on immutable binding rejected",
         "struct S { a: i32 }\nextend S {\n    inline for f in Reflect::fields_of::<S>() {\n        pub fn f.name(self: &mut Self, v: f.type) { self.(f.name) = v; }\n    }\n}\nfn main() i32 { let s = S { a: 1 }; s.a(2); return 0; }\n",
         "immutable",
     );
 
-    // Incomplete interface conformance via generative extend rejected
     h::expect_err_msg(
         "incomplete generative conformance rejected",
         "interface I { fn x(self: &Self) i32; fn z(self: &Self) i32; }\nstruct P { x: i32 }\nextend P as I {\n    inline for f in Reflect::fields_of::<P>() {\n        fn f.name(self: &Self) f.type { return self.(f.name); }\n    }\n}\nfn main() i32 { return 0; }\n",

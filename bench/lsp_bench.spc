@@ -328,17 +328,13 @@ fn await_reply(d: &mut Drv, idk: &String, t0: u64, sm: &mut Sample) bool {
     return false;
 }
 
-const fn sample_new() Sample {
-    return Sample { ns: 0, pub_ns: 0, cyc: 0, calls: 0, bytes: 0 };
-}
-
 // One step: write `msgs`, read to the reply holding `idk`, and keep the figures under step `k` (or
 // nowhere when `k` is S_N).
 fn step(d: &mut Drv, k: usize, msgs: &String, idk: &String) bool {
     if msgs.len() == 0 {
         return false;
     }
-    let mut sm = sample_new();
+    let mut sm = Sample { ns: 0, pub_ns: 0, cyc: 0, calls: 0, bytes: 0 };
     let c0 = unsafe sys::sc_bs_cycles();
     let a0 = unsafe sys::sc_bs_alloc_calls();
     let b0 = unsafe sys::sc_bs_alloc_bytes();

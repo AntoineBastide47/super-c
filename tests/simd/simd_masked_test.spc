@@ -309,7 +309,11 @@ fn pick3(ok: bool) i32 {
         assert(semis == 1, "the range check is the store's own, just before it");
     }
     let modes: [str; 3] = ["0", "1", "2"];
-    for mi in pick_lane(lane)..3usize {
+    for mi in (if lane {
+        2usize
+    } else {
+        0usize
+    })..3usize {
         let mode = unsafe modes[mi];
         let r = h::diff_run(&b, mode);
         if r.exit != 0 {
@@ -405,14 +409,6 @@ fn masked_stores_borrow_their_slice() {
         src.format_into("{}\n    return *r;\n}}\n", c);
         h::expect_err_msg(c, &src, "cannot borrow this value as mutable while it is already borrowed as immutable");
     }
-}
-
-// The first mode the run reaches: the lane runs mode 2 alone (modes 0 and 1 need a signal handler).
-const fn pick_lane(lane: bool) usize {
-    if lane {
-        return 2;
-    }
-    return 0;
 }
 
 // Every rearranging, reducing and memory form over integer and float lanes, emitted and compiled with

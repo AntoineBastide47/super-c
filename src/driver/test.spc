@@ -124,7 +124,7 @@ const fn test_fn_ret_node(p: &loader::Package, am: ModuleId, fnode: NodeId) Node
     return a.slot_type_node(a.list(rets)[0]);
 }
 
-const fn test_fn_returns_nothing(p: &loader::Package, am: ModuleId, _src: *const char, fnode: NodeId) bool {
+const fn test_fn_returns_nothing(p: &loader::Package, am: ModuleId, fnode: NodeId) bool {
     let a = p.module_ast_const(am);
     let rets = a.ext(fnode).function.returns;
     if rets.len == 0 {
@@ -236,10 +236,10 @@ fn test_suite_type(p: &mut loader::Package, m: ModuleId, ext: NodeId, sp: tok::S
 }
 
 // Whether `fnode` has the teardown shape `fn(&mut <want>)` returning nothing.
-fn test_free_sig(p: &loader::Package, m: ModuleId, src: *const char, fnode: NodeId, want: DefId) bool {
+fn test_free_sig(p: &loader::Package, m: ModuleId, fnode: NodeId, want: DefId) bool {
     let a = p.module_ast_const(m);
     let params = a.ext(fnode).function.params;
-    if params.len != 1 || !test_fn_returns_nothing(p, m, src, fnode) {
+    if params.len != 1 || !test_fn_returns_nothing(p, m, fnode) {
         return false;
     }
     let pty = a.at_const(a.list(params)[0]).as_data.parameter.ty;
@@ -260,7 +260,6 @@ pub(package) fn test_plan_build(p: &mut loader::Package, plan: &mut TestPlan) {
         if !p.modules[m].has_ast || p.modules[m].prelude {
             continue;
         }
-        let src = p.modules[m].source.as_str().ptr() as *const char;
         let nattr = p.module_ast_const(m as ModuleId).attrs.len();
         for ai in 0..nattr {
             let at = p.module_ast_const(m as ModuleId).attrs[ai];
@@ -333,7 +332,7 @@ pub(package) fn test_plan_build(p: &mut loader::Package, plan: &mut TestPlan) {
                 if ext == NODE_NONE {
                     continue;
                 }
-                if !test_free_sig(p, m as ModuleId, src, at.owner, target) {
+                if !test_free_sig(p, m as ModuleId, at.owner, target) {
                     test_err(
                         p,
                         m as ModuleId,
@@ -356,7 +355,6 @@ pub(package) fn test_plan_build(p: &mut loader::Package, plan: &mut TestPlan) {
         if !p.modules[m].has_ast || p.modules[m].prelude {
             continue;
         }
-        let src = p.modules[m].source.as_str().ptr() as *const char;
         let nattr = p.module_ast_const(m as ModuleId).attrs.len();
         for ai in 0..nattr {
             let at = p.module_ast_const(m as ModuleId).attrs[ai];
@@ -388,7 +386,7 @@ pub(package) fn test_plan_build(p: &mut loader::Package, plan: &mut TestPlan) {
                 );
                 continue;
             }
-            if !test_free_sig(p, m as ModuleId, src, at.owner, want) {
+            if !test_free_sig(p, m as ModuleId, at.owner, want) {
                 test_err(
                     p,
                     m as ModuleId,
@@ -434,7 +432,6 @@ pub(package) fn test_plan_build(p: &mut loader::Package, plan: &mut TestPlan) {
         if !p.modules[m].has_ast || p.modules[m].prelude {
             continue;
         }
-        let src = p.modules[m].source.as_str().ptr() as *const char;
         let nattr = p.module_ast_const(m as ModuleId).attrs.len();
         for ai in 0..nattr {
             let at = p.module_ast_const(m as ModuleId).attrs[ai];
@@ -454,7 +451,7 @@ pub(package) fn test_plan_build(p: &mut loader::Package, plan: &mut TestPlan) {
                     continue;
                 }
             }
-            if !test_fn_returns_nothing(p, m as ModuleId, src, at.owner) {
+            if !test_fn_returns_nothing(p, m as ModuleId, at.owner) {
                 test_err(p, m as ModuleId, sp, "a '@test' function returns nothing");
                 continue;
             }

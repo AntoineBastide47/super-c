@@ -550,47 +550,14 @@ fn a_tree_sum_adds_by_halves() {
 // operation (`lir::opt` `lane_call`): `out` takes the sum, difference, product, `and`, `or` and `xor` of
 // the first lanes of `a` and `b`, one vector after the other.
 @noinline
-const fn int_lanes_u8(a: []u8, b: []u8, out: []mut u8) {
-    let (x, y) = (simd::load::<u8, 16>(a, 0), simd::load::<u8, 16>(b, 0));
+const fn int_lanes<T: SimdInt, const N: usize>(a: []T, b: []T, out: []mut T) {
+    let (x, y) = (simd::load::<T, N>(a, 0), simd::load::<T, N>(b, 0));
     simd::store(out, 0, x.wrapping_add(y));
-    simd::store(out, 16, x.wrapping_sub(y));
-    simd::store(out, 32, x.wrapping_mul(y));
-    simd::store(out, 48, x & y);
-    simd::store(out, 64, x | y);
-    simd::store(out, 80, x ^ y);
-}
-
-@noinline
-const fn int_lanes_u16(a: []u16, b: []u16, out: []mut u16) {
-    let (x, y) = (simd::load::<u16, 4>(a, 0), simd::load::<u16, 4>(b, 0));
-    simd::store(out, 0, x.wrapping_add(y));
-    simd::store(out, 4, x.wrapping_sub(y));
-    simd::store(out, 8, x.wrapping_mul(y));
-    simd::store(out, 12, x & y);
-    simd::store(out, 16, x | y);
-    simd::store(out, 20, x ^ y);
-}
-
-@noinline
-const fn int_lanes_u32(a: []u32, b: []u32, out: []mut u32) {
-    let (x, y) = (simd::load::<u32, 4>(a, 0), simd::load::<u32, 4>(b, 0));
-    simd::store(out, 0, x.wrapping_add(y));
-    simd::store(out, 4, x.wrapping_sub(y));
-    simd::store(out, 8, x.wrapping_mul(y));
-    simd::store(out, 12, x & y);
-    simd::store(out, 16, x | y);
-    simd::store(out, 20, x ^ y);
-}
-
-@noinline
-const fn int_lanes_u64(a: []u64, b: []u64, out: []mut u64) {
-    let (x, y) = (simd::load::<u64, 2>(a, 0), simd::load::<u64, 2>(b, 0));
-    simd::store(out, 0, x.wrapping_add(y));
-    simd::store(out, 2, x.wrapping_sub(y));
-    simd::store(out, 4, x.wrapping_mul(y));
-    simd::store(out, 6, x & y);
-    simd::store(out, 8, x | y);
-    simd::store(out, 10, x ^ y);
+    simd::store(out, N, x.wrapping_sub(y));
+    simd::store(out, 2 * N, x.wrapping_mul(y));
+    simd::store(out, 3 * N, x & y);
+    simd::store(out, 4 * N, x | y);
+    simd::store(out, 5 * N, x ^ y);
 }
 
 // The sum, difference, product and quotient of the first 4 lanes of `a` and `b` and the square root of
@@ -640,7 +607,7 @@ fn lane_arithmetic_wraps_and_rounds_as_scalars_do() {
         o32.push(0);
         o64.push(0);
     }
-    int_lanes_u8(a8[0..16], b8[0..16], o8[0..96]);
+    int_lanes::<u8, 16>(a8[0..16], b8[0..16], o8[0..96]);
     for k in 0..16usize {
         let (p, q) = (a8[k], b8[k]);
         let want: [u8; 6] = [p.wrapping_add(q), p.wrapping_sub(q), p.wrapping_mul(q), p & q, p | q, p ^ q];
@@ -650,9 +617,9 @@ fn lane_arithmetic_wraps_and_rounds_as_scalars_do() {
     }
     // Each window of the edge values.
     for at in 0..13usize {
-        int_lanes_u16(a16[at..at + 4], b16[at..at + 4], o16[0..24]);
-        int_lanes_u32(a32[at..at + 4], b32[at..at + 4], o32[0..24]);
-        int_lanes_u64(a64[at..at + 2], b64[at..at + 2], o64[0..12]);
+        int_lanes::<u16, 4>(a16[at..at + 4], b16[at..at + 4], o16[0..24]);
+        int_lanes::<u32, 4>(a32[at..at + 4], b32[at..at + 4], o32[0..24]);
+        int_lanes::<u64, 2>(a64[at..at + 2], b64[at..at + 2], o64[0..12]);
         for k in 0..4usize {
             let (p, q) = (a16[at + k], b16[at + k]);
             let want: [u16; 6] = [p.wrapping_add(q), p.wrapping_sub(q), p.wrapping_mul(q), p & q, p | q, p ^ q];

@@ -167,17 +167,13 @@ const C_SEC: f64 = sec(1.0f64);
 const C_EXP: f32 = exp(1.5f32);
 
 // A constant initializer evaluates at compile time; each must give the bits the run-time call gives.
-fn runtime_sin(x: f64) f64 {
-    return sin(x);
-}
-
 @test
 fn constant_evaluation_matches_run_time() {
     let two: f64 = 2.0;
     assert(f64_bits(C_SQRT) == f64_bits(sqrt(two)));
     assert(C_RADIANS == radians(vec3::new(90.0, 180.0, 360.0)));
     assert(C_POW == pow(dvec2::new(2.0, 3.0), dvec2::new(0.5, 1.5)));
-    assert(f64_bits(C_SIN) == f64_bits(runtime_sin(0.5)));
+    assert(f64_bits(C_SIN) == f64_bits(sin(0.5)));
     assert(f32_bits(C_ATAN2) == f32_bits(atan2(1.0f32, 2.0f32)));
     assert(f64_bits(C_SEC) == f64_bits(sec(1.0f64)));
     assert(f32_bits(C_EXP) == f32_bits(exp(1.5f32)));

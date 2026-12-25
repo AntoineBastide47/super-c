@@ -41,13 +41,11 @@ pub fn assert(condition: bool, ...) {
 
 /// Placeholder: the compiler lowers `assert_eq(a, b)` to a comparing trap; calls never reach this body.
 pub fn assert_eq(_condition: bool, ...) {
-    // Placeholder body (calls never reach it; see the header comment).
     unsafe abort();
 }
 
 /// Placeholder: the compiler lowers `assert_ne(a, b)` to a comparing trap; calls never reach this body.
 pub fn assert_ne(_condition: bool, ...) {
-    // Placeholder body (calls never reach it; see the header comment).
     unsafe abort();
 }
 

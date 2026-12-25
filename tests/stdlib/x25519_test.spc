@@ -3,6 +3,7 @@
 // reference implementation for a u-coordinate past p, one with bit 255 set, and 0.
 import std::crypto::secret as *;
 import std::crypto::x25519;
+import tests::stdlib::tape as *;
 
 // The 32 bytes that hex text `h` spells.
 fn unhex(h: str) [Secret<u8>; 32] {
@@ -18,21 +19,10 @@ fn unhex(h: str) [Secret<u8>; 32] {
     return v;
 }
 
-// `b` as lowercase hex.
-fn hex(b: [Secret<u8>; 32]) String {
-    let digits = "0123456789abcdef";
-    let mut s = String::new();
-    for x in b {
-        let v = x.declassify();
-        s.push_byte(digits.byte_at((v >> 4) as usize));
-        s.push_byte(digits.byte_at((v & 15) as usize));
-    }
-    return s;
-}
-
 // X25519 of scalar `k` and u-coordinate `u` (hex), as hex.
 fn x(k: str, u: str) String {
-    return hex(x25519::x25519(unhex(k), unhex(u)));
+    let r = x25519::x25519(unhex(k), unhex(u));
+    return secret_hex(&r[0..32]);
 }
 
 @test
@@ -63,10 +53,13 @@ fn rfc_iterated() {
         u = k;
         k = r;
         if i == 0 {
-            assert_eq(hex(k).as_str(), "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079");
+            assert_eq(
+                secret_hex(&k[0..32]).as_str(),
+                "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079",
+            );
         }
     }
-    assert_eq(hex(k).as_str(), "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51");
+    assert_eq(secret_hex(&k[0..32]).as_str(), "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51");
 }
 
 @test
@@ -75,11 +68,13 @@ fn rfc_diffie_hellman() {
     let b = unhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
     let pa = x25519::x25519_base(a);
     let pb = x25519::x25519_base(b);
-    assert_eq(hex(pa).as_str(), "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
-    assert_eq(hex(pb).as_str(), "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    assert_eq(secret_hex(&pa[0..32]).as_str(), "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+    assert_eq(secret_hex(&pb[0..32]).as_str(), "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
     let shared = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742";
-    assert_eq(hex(x25519::x25519(a, pb)).as_str(), shared);
-    assert_eq(hex(x25519::x25519(b, pa)).as_str(), shared);
+    let sab = x25519::x25519(a, pb);
+    let sba = x25519::x25519(b, pa);
+    assert_eq(secret_hex(&sab[0..32]).as_str(), shared);
+    assert_eq(secret_hex(&sba[0..32]).as_str(), shared);
 }
 
 // A u-coordinate of p + 5 is 5 (modulo p); bit 255 of the coordinate is cleared; 0 gives 0.

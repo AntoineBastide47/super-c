@@ -27,9 +27,9 @@ const fn small_fits_load(want: usize, cap: usize) bool {
         return false;
     }
     if cap < 64 {
-        return want * 4 < cap * 3;
+        return want < cap - cap / 4;
     }
-    return want * 8 < cap * 7;
+    return want < cap - cap / 8;
 }
 
 const fn small_reserve_cap(want: usize) usize {
@@ -260,16 +260,6 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
     }
 
     @always_inline
-    const fn inline_key_ptr(self: &SmallMap<K, V, N, A, S>, i: usize) *const K {
-        return unsafe (((&self.inline_keys) as *const Uninit<[K; N]>) as *const K + i);
-    }
-
-    @always_inline
-    const fn inline_val_ptr(self: &SmallMap<K, V, N, A, S>, i: usize) *const V {
-        return unsafe (((&self.inline_vals) as *const Uninit<[V; N]>) as *const V + i);
-    }
-
-    @always_inline
     const fn probe_slab(p: SlabPtrs<K, V>, cap: usize, key: &K, hash: u64, tag: u8) usize {
         let mask = cap - 1;
         let mut i = hash as usize & mask;
@@ -442,8 +432,8 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         let tag = small_tag(hash);
         if self.cap == 0 {
             for i in 0..self.len {
-                if self.inline_tags[i] == tag && unsafe *self.inline_key_ptr(i) == *key {
-                    return Some(unsafe &*self.inline_val_ptr(i));
+                if self.inline_tags[i] == tag && unsafe *uninit_ptr(&self.inline_keys, i) == *key {
+                    return Some(unsafe &*uninit_ptr(&self.inline_vals, i));
                 }
             }
             return None;
@@ -463,8 +453,8 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         let tag = small_tag(hash);
         if self.cap == 0 {
             for i in 0..self.len {
-                if self.inline_tags[i] == tag && unsafe *self.inline_key_ptr(i) == *key {
-                    return Some((unsafe &*self.inline_key_ptr(i), unsafe &*self.inline_val_ptr(i)));
+                if self.inline_tags[i] == tag && unsafe *uninit_ptr(&self.inline_keys, i) == *key {
+                    return Some((unsafe &*uninit_ptr(&self.inline_keys, i), unsafe &*uninit_ptr(&self.inline_vals, i)));
                 }
             }
             return None;
@@ -511,8 +501,8 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         let tag = small_tag(hash);
         if self.cap == 0 {
             for i in 0..self.len {
-                if self.inline_tags[i] == tag && key.equivalent(unsafe &*self.inline_key_ptr(i)) {
-                    return Some(unsafe &*self.inline_val_ptr(i));
+                if self.inline_tags[i] == tag && key.equivalent(unsafe &*uninit_ptr(&self.inline_keys, i)) {
+                    return Some(unsafe &*uninit_ptr(&self.inline_vals, i));
                 }
             }
             return None;
@@ -532,8 +522,8 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         let tag = small_tag(hash);
         if self.cap == 0 {
             for i in 0..self.len {
-                if self.inline_tags[i] == tag && key.equivalent(unsafe &*self.inline_key_ptr(i)) {
-                    return Some((unsafe &*self.inline_key_ptr(i), unsafe &*self.inline_val_ptr(i)));
+                if self.inline_tags[i] == tag && key.equivalent(unsafe &*uninit_ptr(&self.inline_keys, i)) {
+                    return Some((unsafe &*uninit_ptr(&self.inline_keys, i), unsafe &*uninit_ptr(&self.inline_vals, i)));
                 }
             }
             return None;
@@ -620,7 +610,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         let tag = small_tag(hash);
         if self.cap == 0 {
             for i in 0..self.len {
-                if self.inline_tags[i] == tag && unsafe *self.inline_key_ptr(i) == *key {
+                if self.inline_tags[i] == tag && unsafe *uninit_ptr(&self.inline_keys, i) == *key {
                     return Some(self.remove_inline_at(i));
                 }
             }
@@ -648,7 +638,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         let tag = small_tag(hash);
         if self.cap == 0 {
             for i in 0..self.len {
-                if self.inline_tags[i] == tag && key.equivalent(unsafe &*self.inline_key_ptr(i)) {
+                if self.inline_tags[i] == tag && key.equivalent(unsafe &*uninit_ptr(&self.inline_keys, i)) {
                     return Some(self.remove_inline_at(i));
                 }
             }
@@ -766,10 +756,8 @@ extend<'a, K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallM
             }
             let i = self.idx;
             self.idx = i + 1;
-            if self.left > 0 {
-                self.left = self.left - 1;
-            }
-            return Some((unsafe &*self.map.inline_key_ptr(i), unsafe &*self.map.inline_val_ptr(i)));
+            self.left = self.left - 1;
+            return Some((unsafe &*uninit_ptr(&self.map.inline_keys, i), unsafe &*uninit_ptr(&self.map.inline_vals, i)));
         }
         let p = slab_ptrs::<K, V>(self.map.slab, self.map.cap);
         let cap = self.map.cap;
@@ -780,9 +768,7 @@ extend<'a, K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallM
             if nz != 0 {
                 let i = self.idx + nz.trailing_zeros();
                 self.idx = i + 1;
-                if self.left > 0 {
-                    self.left = self.left - 1;
-                }
+                self.left = self.left - 1;
                 return Some((unsafe &*(p.keys + i), unsafe &*(p.vals + i)));
             }
             self.idx = self.idx + SMALL_GROUP;
@@ -791,9 +777,7 @@ extend<'a, K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallM
             let i = self.idx;
             self.idx = i + 1;
             if unsafe p.used[i] != 0 {
-                if self.left > 0 {
-                    self.left = self.left - 1;
-                }
+                self.left = self.left - 1;
                 return Some((unsafe &*(p.keys + i), unsafe &*(p.vals + i)));
             }
         }

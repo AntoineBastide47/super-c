@@ -291,26 +291,6 @@ fn hex(w: u32) String {
 
 // ---- The C compiler's assembler as the oracle ----
 
-fn read_bytes(path: str) Vector<u8> {
-    let mut out = Vector::<u8>::new();
-    let f = stdio::fopen(path, "rb");
-    if f == null {
-        return out;
-    }
-    let mut buf: [u8; 4096] = [0; 4096];
-    loop {
-        let n = unsafe stdio::fread((&mut buf[0]) as *mut u8, 1, 4096, f);
-        for i in 0..n {
-            out.push(unsafe buf[i]);
-        }
-        if n < 4096 {
-            break;
-        }
-    }
-    unsafe stdio::fclose(f);
-    return out;
-}
-
 const fn le(b: &Vector<u8>, at: usize, n: usize) u64 {
     let mut v: u64 = 0;
     for i in 0..n {
@@ -445,7 +425,7 @@ fn cc_assemble_xdata(src: str, flags: str, xdata: &mut Vector<u8>) Vector<u8> {
     let mut cmd = format("\"{}\" -c {} \"{}\" -o \"{}\"", cc.as_str(), flags, sp.as_str(), op.as_str());
     let mut out = Vector::<u8>::new();
     if cli::run_with(cmd.cstr(), null, null, null, "") == 0 {
-        let o = read_bytes(&op);
+        let o = cli::read_bytes(&op);
         out = text_section(&o);
         *xdata = coff_section(&o, ".xdata");
     }
@@ -558,7 +538,7 @@ fn a64_generated() {
     let mut words: u64 = 0;
     let mut bad: u32 = 0;
     for i in 0..objs.len() {
-        let o = read_bytes(&objs[i]);
+        let o = cli::read_bytes(&objs[i]);
         let t = text_section(&o);
         let mut k: usize = 0;
         while k + 4 <= t.len() {
@@ -631,7 +611,6 @@ const fn x64_mem(j: u32) x::Mem {
 
 const X64_MEMS: u32 = 7;
 
-// VSIB operand `j` of the samples (a vector index), false past the last.
 // Memory sample `j` with an index register (AMX's base and stride, `xt::K::MS`); false past the last.
 const fn x64_sib(j: u32, m: &mut x::Mem) bool {
     *m = (switch j {
@@ -979,7 +958,7 @@ fn x64_generated(os: str, flags: str) {
     let mut insts: u64 = 0;
     let mut bad: u32 = 0;
     for i in 0..objs.len() {
-        let o = read_bytes(&objs[i]);
+        let o = cli::read_bytes(&objs[i]);
         let t = text_section(&o);
         let mut k: usize = 0;
         while k < t.len() {
@@ -2115,7 +2094,7 @@ fn wasm_compare(what: str, ours: &Vector<u8>, text: str, sdk: str) {
         eprint("{}: the wasi-sdk's clang does not assemble {}\n", what, sp.as_str());
         assert(false, "the wasi-sdk's clang assembles it");
     }
-    let theirs = read_bytes(&op);
+    let theirs = cli::read_bytes(&op);
     let _ = fs::remove_all(&dir);
     let mut ba = Vector::<(usize, usize)>::new();
     let mut bb = Vector::<(usize, usize)>::new();
@@ -2215,7 +2194,7 @@ fn wasm_generated_code_round_trips() {
     let mut bad: u32 = 0;
     let mut re = Vector::<u8>::new();
     for i in 0..objs.len() {
-        let o = read_bytes(&objs[i]);
+        let o = cli::read_bytes(&objs[i]);
         let mut bodies = Vector::<(usize, usize)>::new();
         if !wasm_bodies(&o, &mut bodies) {
             continue;
@@ -2507,8 +2486,6 @@ fn template_registers_read_written_and_renamed() {
     assert_eq(o2.as_str(), "vpcmpd $2, %ymm12, %ymm0, %k0\naddps %xmm12, %xmm0");
 }
 
-// A result the body stores, then returns, is computed into the return register (`a64gen`'s `next_reg`),
-// which the dying load gives up after the call: no move follows the store.
 // Selects of integers and pointers on a computed condition, in every form the generators fold (plain, a
 // constant side, an increment, an absolute value, a maximum with 0, a 0 or 1, 32-bit and pointer ones): no
 // conditional branch, as the constant-time check relies on (`lir::ct`), on x86-64, arm64 and wasm32.
@@ -2654,20 +2631,8 @@ fn integer_selects_compile_without_a_branch() {
         ),
         err.as_str(),
     );
-    let mut bodies = Vector::<(usize, usize)>::new();
-    assert(wasm_bodies(&o, &mut bodies) && bodies.len() == 1, "one body");
-    let (w0, w1) = bodies[0];
-    all.clear();
-    let mut p2 = w0;
-    while p2 < w1 {
-        let mut s = String::new();
-        let l = wa::disassemble(&o, p2, w1, &mut s) as usize;
-        assert(l != 0, "the body decodes");
-        all.push_string(&s);
-        all.push_str("\n");
-        p2 += l;
-    }
-    let w = all.as_str();
+    let w_str = disasm_wasm_bodies(&o, 1);
+    let w = w_str.as_str();
     assert(w.find("br_if") < 0 && w.find("\nif") < 0 && w.find("select") >= 0, w);
 }
 
@@ -2686,33 +2651,27 @@ b0(v0: ptr):
   store v3, v0 align 2
   ret v3
 )";
-    let mut err = String::new();
-    let q = lparse::parse(lir, &mut err);
-    assert(q.is_some(), err.as_str());
-    let pk = q.unwrap();
-    let fs_: [u32; 1] = [pk.find_symbol("sr")];
-    let ds = Vector::<u32>::new();
-    let mut o = Vector::<u8>::new();
-    assert(
-        nat::object(
-            &pk,
-            tgt::axis_index("macos", false),
-            tgt::axis_index("aarch64", true),
-            fs_[0..1],
-            ds[0..0],
-            "",
-            &mut o,
-            &mut err,
-        ),
-        err.as_str(),
-    );
-    let code = text_section(&o);
-    let mut all = String::new();
-    for k in 0..code.len() / 4 {
-        assert(aa::disassemble(le(&code, 4 * k, 4) as u32, &mut all), "the word disassembles");
-        all.push_str("\n");
-    }
+    let all = code_of(lir, "sr", "macos", "aarch64", false);
     assert(all.as_str().find("add w0, ") >= 0 && all.as_str().find("mov x0") < 0, all.as_str());
+}
+
+fn disasm_wasm_bodies(o: &Vector<u8>, want_bodies: usize) String {
+    let mut bodies = Vector::<(usize, usize)>::new();
+    assert(wasm_bodies(o, &mut bodies) && bodies.len() == want_bodies, "wasm body count");
+    let mut all = String::new();
+    for bi in 0..bodies.len() {
+        let (w0, w1) = bodies[bi];
+        let mut p2 = w0;
+        while p2 < w1 {
+            let mut s = String::new();
+            let l = wa::disassemble(o.as_slice(), p2, w1, &mut s) as usize;
+            assert(l != 0, "the body decodes");
+            all.push_string(&s);
+            all.push_byte(b'\n');
+            p2 += l;
+        }
+    }
+    return all;
 }
 
 // The disassembly of function `name` of LIR `text`, compiled for target `os`/`isa` (sibling calls when
@@ -2737,6 +2696,9 @@ fn code_of(text: str, name: str, os: str, isa: str, tail: bool) String {
         &mut err,
     );
     assert(ok, err.as_str());
+    if isa == "wasm32" {
+        return disasm_wasm_bodies(&o, 1);
+    }
     let code = text_section(&o);
     let mut all = String::new();
     if isa == "x86_64" {
@@ -3015,37 +2977,7 @@ fn proved_compact_encodings_fire_across_targets() {
     let a = code_of(COMPACT_A64_ADD24, "g", "macos", "aarch64", false);
     assert(a.as_str().find("lsl #12") >= 0 && a.as_str().find("movz") < 0 && a.as_str().find("movk") < 0, a.as_str());
 
-    let mut err = String::new();
-    let pw = lparse::parse(COMPACT_WASM_SLOT, &mut err).unwrap();
-    let fw: [u32; 1] = [pw.find_symbol("h")];
-    let ds: [u32; 0] = [];
-    let mut o = Vector::<u8>::new();
-    assert(
-        nat::object(
-            &pw,
-            tgt::axis_index("wasm", false),
-            tgt::axis_index("wasm32", true),
-            fw[0..1],
-            ds[0..0],
-            "",
-            &mut o,
-            &mut err,
-        ),
-        err.as_str(),
-    );
-    let mut bodies = Vector::<(usize, usize)>::new();
-    assert(wasm_bodies(&o, &mut bodies) && bodies.len() == 1, "one body");
-    let (w0, w1) = bodies[0];
-    let mut w = String::new();
-    let mut p2 = w0;
-    while p2 < w1 {
-        let mut s = String::new();
-        let l = wa::disassemble(&o, p2, w1, &mut s) as usize;
-        assert(l != 0, "the body decodes");
-        w.push_string(&s);
-        w.push_byte(b'\n');
-        p2 += l;
-    }
+    let w = code_of(COMPACT_WASM_SLOT, "h", "wasm", "wasm32", false);
     assert(w.as_str().find("i32.store 20") >= 0 && w.as_str().find("i32.load 20") >= 0, w.as_str());
     assert(w.as_str().find("i32.const 16") < 0, w.as_str());
 }
@@ -3186,21 +3118,7 @@ fn tail_call_lowers_across_arm64_x64_win64_and_wasm32() {
         ),
         err.as_str(),
     );
-    let mut bodies = Vector::<(usize, usize)>::new();
-    assert(wasm_bodies(&wo_bytes, &mut bodies) && bodies.len() == 3, "three wasm bodies");
-    let mut w_all = String::new();
-    for bi in 0..bodies.len() {
-        let (w0, w1) = bodies[bi];
-        let mut p2 = w0;
-        while p2 < w1 {
-            let mut s = String::new();
-            let l = wa::disassemble(&wo_bytes, p2, w1, &mut s) as usize;
-            assert(l != 0, "wasm tail call instruction decodes");
-            w_all.push_string(&s);
-            w_all.push_byte(b'\n');
-            p2 += l;
-        }
-    }
+    let w_all = disasm_wasm_bodies(&wo_bytes, 3);
     assert(w_all.as_str().find("return_call ") >= 0, w_all.as_str());
     assert(w_all.as_str().find("return_call_indirect ") >= 0, w_all.as_str());
     let mut has_tf = false;

@@ -1160,16 +1160,7 @@ extend Resolver {
             if mq.mid >= 0 {
                 let tspan = self.name_span(mq.type_node);
                 self.resolve_module_decl(id, mq.mid as ModuleId, tspan, true, "type");
-                for i in 0..tp.args.len {
-                    self.resolve_generic_arg(self.child(tp.args, i));
-                }
-                let binds = self.ast.type_bindings(id);
-                for i in 0..binds.len {
-                    self.resolve_type(self.ast.at_const(self.child(binds, i)).as_data.type_alias.ty);
-                }
-                return;
-            }
-            if tp.parts.len > 0 {
+            } else if tp.parts.len > 0 {
                 let first = self.child(tp.parts, 0);
                 let name = self.name_span(first);
                 if span_is(self.source, name, "Self") {
@@ -1429,18 +1420,7 @@ extend Resolver {
                 }
                 self.scope_exit();
             } else if fk == NodeKind::NODE_FIELD_IF {
-                let ifs = self.ast.at_const(fid).as_data.if_stmt;
-                self.resolve_expr(ifs.condition);
-                if ifs.then_branch != NODE_NONE {
-                    self.resolve_init_fields(self.ast.at_const(ifs.then_branch).as_data.block.statements);
-                }
-                if ifs.else_branch != NODE_NONE {
-                    if self.ast.at_const(ifs.else_branch).kind == NodeKind::NODE_FIELD_IF {
-                        self.resolve_init_if(ifs.else_branch);
-                    } else {
-                        self.resolve_init_fields(self.ast.at_const(ifs.else_branch).as_data.block.statements);
-                    }
-                }
+                self.resolve_init_if(fid);
             }
         }
     }

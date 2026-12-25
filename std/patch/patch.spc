@@ -25,11 +25,6 @@ const fn addr_const<A>(x: &A) *const u8 {
 }
 
 @always_inline
-pub(package) const fn opt_is_some<V>(o: &Option<V>) bool {
-    return o.is_some();
-}
-
-@always_inline
 pub(package) unsafe const fn apply_slot<V>(slot_ptr: *mut u8, dst: &mut V) {
     let slot = &mut *(slot_ptr as *mut Option<V>);
     if let Some(v) = slot.take() {
@@ -84,7 +79,7 @@ extend<T> Patch<T> {
     pub fn is_empty(self: &Self) bool {
         let mut empty = true;
         inline for f in Reflect::fields(self) {
-            if opt_is_some(&f.value) {
+            if f.value.is_some() {
                 empty = false;
             }
         }

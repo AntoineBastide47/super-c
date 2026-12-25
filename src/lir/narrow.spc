@@ -29,7 +29,6 @@ const MAX_TRIP_BOUND: u64 = 1u64 << 48;
 const MODE_NONE: u8 = 0;
 const MODE_U: u8 = 1; // unsigned [0, 2^w - 1], extends via O_ZEXT
 const MODE_S: u8 = 2; // signed [-2^(w-1), 2^(w-1) - 1], extends via O_SEXT
-const MODE_BOTH: u8 = 3; // non-negative and fits signed [0, 2^(w-1) - 1]
 
 struct NarrowCtx<'a> {
     order: []'a u32,
@@ -819,23 +818,17 @@ pub(package) struct Narrow {
     want_mode: Vector<u8>,
     // Whether value feeds an `O_PTRADD` index (avoid narrowing below 32-bit / pointer width).
     ptr_idx: Vector<bool>,
-    // Use counts and narrow-boundary markers per value.
-    uses: Vector<u32>,
+    // Narrow-boundary markers per value.
     narrow_touch: Vector<bool>,
     // Connected-component union-find for profitability grouping.
     uf: Vector<u32>,
-    comp_ops: Vector<u32>,
     comp_real: Vector<u32>,
     comp_div: Vector<bool>,
     comp_vec: Vector<bool>,
     comp_narrow: Vector<bool>,
-    comp_loop: Vector<bool>,
-    comp_ptr: Vector<bool>,
     comp_ext: Vector<u32>,
     comp_loop_ext: Vector<u32>,
     comp_i128: Vector<bool>,
-    comp_drop: Vector<bool>,
-    comp_tw: Vector<u8>,
     // Slot narrowing scratch.
     slot_of: Vector<u32>, // per inst: slot index + 1 if derived from a stack slot, 0 otherwise
     slots: Vector<SlotInfo>,
@@ -868,21 +861,15 @@ extend Narrow {
             want_ty: Vector::<u8>::new(),
             want_mode: Vector::<u8>::new(),
             ptr_idx: Vector::<bool>::new(),
-            uses: Vector::<u32>::new(),
             narrow_touch: Vector::<bool>::new(),
             uf: Vector::<u32>::new(),
-            comp_ops: Vector::<u32>::new(),
             comp_real: Vector::<u32>::new(),
             comp_div: Vector::<bool>::new(),
             comp_vec: Vector::<bool>::new(),
             comp_narrow: Vector::<bool>::new(),
-            comp_loop: Vector::<bool>::new(),
-            comp_ptr: Vector::<bool>::new(),
             comp_ext: Vector::<u32>::new(),
             comp_loop_ext: Vector::<u32>::new(),
             comp_i128: Vector::<bool>::new(),
-            comp_drop: Vector::<bool>::new(),
-            comp_tw: Vector::<u8>::new(),
             slot_of: Vector::<u32>::new(),
             slots: Vector::<SlotInfo>::new(),
             val_n: Vector::<Value>::new(),
@@ -2758,16 +2745,14 @@ extend Narrow {
         fill(&mut self.want_ty, nv, T_NONE);
         fill(&mut self.want_mode, nv, MODE_NONE);
         fill(&mut self.ptr_idx, nv, false);
-        fill(&mut self.uses, nv, 0u32);
         fill(&mut self.narrow_touch, nv, false);
 
-        // Scan uses, pointer-index markers, and existing narrow source/sink touches.
+        // Scan pointer-index markers and existing narrow source/sink touches.
         for oi in 0..order.len() {
             let k = order[oi];
             let bk = b.blocks[k as usize];
             for i in bk.start..bk.start + bk.len {
                 let t = b.insts[i as usize];
-                let f = op_form(t.op);
                 if t.op == O_PTRADD && t.b != VNONE && (t.b & VFLAG) == 0 {
                     self.ptr_idx[self.vix(t.b)] = true;
                 }
@@ -2785,25 +2770,6 @@ extend Narrow {
                             self.narrow_touch[i as usize] = true;
                         } else if t.b != VNONE && (t.b & VFLAG) == 0 {
                             self.narrow_touch[self.vix(t.b)] = true;
-                        }
-                    }
-                }
-                if lv::operand_a(f) && t.a != VNONE && (t.a & VFLAG) == 0 {
-                    self.uses[self.vix(t.a)] += 1;
-                }
-                if lv::operand_b(f) && t.b != VNONE && (t.b & VFLAG) == 0 {
-                    self.uses[self.vix(t.b)] += 1;
-                }
-                if lv::operand_c(f) && t.c != VNONE && (t.c & VFLAG) == 0 {
-                    self.uses[self.vix(t.c)] += 1;
-                }
-                let ne = edge_count(t);
-                for ei in 0..ne {
-                    let ed = edge_of(b, t, ei);
-                    for q in 0..b.edge_nargs(ed) {
-                        let a = b.edge_arg(ed, q);
-                        if a != VNONE && (a & VFLAG) == 0 {
-                            self.uses[self.vix(a)] += 1;
                         }
                     }
                 }
@@ -3017,25 +2983,19 @@ extend Narrow {
             }
         }
 
-        fill(&mut self.comp_ops, nv, 0u32);
         fill(&mut self.comp_real, nv, 0u32);
         fill(&mut self.comp_div, nv, false);
         fill(&mut self.comp_vec, nv, false);
         fill(&mut self.comp_narrow, nv, false);
-        fill(&mut self.comp_loop, nv, false);
-        fill(&mut self.comp_ptr, nv, false);
         fill(&mut self.comp_ext, nv, 0u32);
         fill(&mut self.comp_loop_ext, nv, 0u32);
         fill(&mut self.comp_i128, nv, false);
-        fill(&mut self.comp_drop, nv, false);
-        fill(&mut self.comp_tw, nv, T_NONE);
 
         for x in 0..nv {
             if self.want_ty[x] == T_NONE {
                 continue;
             }
             let r = self.uf_find(x as u32) as usize;
-            self.comp_ops[r] += 1;
             let orig = if x < ni {
                 b.insts[x].ty
             } else {
@@ -3047,17 +3007,9 @@ extend Narrow {
             if self.narrow_touch[x] {
                 self.comp_narrow[r] = true;
             }
-            if self.ptr_idx[x] {
-                self.comp_ptr[r] = true;
-            }
             let blk = self.def_blk[x];
-            if blk != NONE {
-                if inner[blk as usize] != NONE {
-                    self.comp_loop[r] = true;
-                }
-                if allow_vec_narrow && self.vec_loop[blk as usize] {
-                    self.comp_vec[r] = true;
-                }
+            if blk != NONE && allow_vec_narrow && self.vec_loop[blk as usize] {
+                self.comp_vec[r] = true;
             }
             if x >= ni {
                 self.comp_real[r] += 1;
@@ -3081,46 +3033,14 @@ extend Narrow {
                 if self.want_ty[i as usize] == T_NONE && t.op != O_TRUNC && t.op != O_ICMP && t.op != O_ASSUME {
                     // Narrowed-slot store consumes narrow width directly (not a wide exit).
                     let is_narrow_store = t.op == O_STORE && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && t.a as usize < self.slot_of.len() && self.slot_of[t.a as usize] != 0 && self.slots[(self.slot_of[t.a as usize] - 1) as usize].new_ty != T_NONE;
-                    if lv::operand_a(f) && t.a != VNONE && (t.a & VFLAG) == 0 && self.want_ty[self.vix(t.a)] != T_NONE {
-                        let ax = self.vix(t.a);
-                        let r = self.uf_find(ax as u32) as usize;
-                        self.comp_ext[r] += 1;
-                        let dh = if self.def_blk[ax] != NONE {
-                            inner[self.def_blk[ax] as usize]
-                        } else {
-                            NONE
-                        };
-                        if dh != NONE && Narrow::in_loop(dh, k, inner, lparent) {
-                            self.comp_loop_ext[r] += 1;
-                        }
+                    if lv::operand_a(f) {
+                        self.note_wide_exit(t.a, k, inner, lparent);
                     }
-                    if !is_narrow_store && lv::operand_b(f) && t.b != VNONE && (t.b & VFLAG) == 0 && self.want_ty[self.vix(
-                        t.b,
-                    )] != T_NONE {
-                        let bx = self.vix(t.b);
-                        let r = self.uf_find(bx as u32) as usize;
-                        self.comp_ext[r] += 1;
-                        let dh = if self.def_blk[bx] != NONE {
-                            inner[self.def_blk[bx] as usize]
-                        } else {
-                            NONE
-                        };
-                        if dh != NONE && Narrow::in_loop(dh, k, inner, lparent) {
-                            self.comp_loop_ext[r] += 1;
-                        }
+                    if !is_narrow_store && lv::operand_b(f) {
+                        self.note_wide_exit(t.b, k, inner, lparent);
                     }
-                    if lv::operand_c(f) && t.c != VNONE && (t.c & VFLAG) == 0 && self.want_ty[self.vix(t.c)] != T_NONE {
-                        let cx = self.vix(t.c);
-                        let r = self.uf_find(cx as u32) as usize;
-                        self.comp_ext[r] += 1;
-                        let dh = if self.def_blk[cx] != NONE {
-                            inner[self.def_blk[cx] as usize]
-                        } else {
-                            NONE
-                        };
-                        if dh != NONE && Narrow::in_loop(dh, k, inner, lparent) {
-                            self.comp_loop_ext[r] += 1;
-                        }
+                    if lv::operand_c(f) {
+                        self.note_wide_exit(t.c, k, inner, lparent);
                     }
                 }
                 // Check edges feeding non-narrowed block parameters (e.g. a narrowed step feeding a wide loop header).
@@ -3131,21 +3051,8 @@ extend Narrow {
                     let tbk = b.blocks[tk as usize];
                     for q in 0..b.edge_nargs(ed) {
                         let px = ni + (tbk.param_start + q) as usize;
-                        let arg = b.edge_arg(ed, q);
-                        if self.want_ty[px] == T_NONE && arg != VNONE && (arg & VFLAG) == 0 && self.want_ty[self.vix(
-                            arg,
-                        )] != T_NONE {
-                            let ax = self.vix(arg);
-                            let r = self.uf_find(ax as u32) as usize;
-                            self.comp_ext[r] += 1;
-                            let dh = if self.def_blk[ax] != NONE {
-                                inner[self.def_blk[ax] as usize]
-                            } else {
-                                NONE
-                            };
-                            if dh != NONE && Narrow::in_loop(dh, k, inner, lparent) {
-                                self.comp_loop_ext[r] += 1;
-                            }
+                        if self.want_ty[px] == T_NONE {
+                            self.note_wide_exit(b.edge_arg(ed, q), k, inner, lparent);
                         }
                     }
                 }
@@ -3674,5 +3581,25 @@ extend Narrow {
         }
         self.rewrite(b, order, rpo, idom, slots_changed, out);
         return true;
+    }
+
+    const fn note_wide_exit(self: &mut Self, v: Value, k: u32, inner: []u32, lparent: []u32) {
+        if v == VNONE || (v & VFLAG) != 0 {
+            return;
+        }
+        let vx = self.vix(v);
+        if self.want_ty[vx] == T_NONE {
+            return;
+        }
+        let r = self.uf_find(vx as u32) as usize;
+        self.comp_ext[r] += 1;
+        let dh = if self.def_blk[vx] != NONE {
+            inner[self.def_blk[vx] as usize]
+        } else {
+            NONE
+        };
+        if dh != NONE && Narrow::in_loop(dh, k, inner, lparent) {
+            self.comp_loop_ext[r] += 1;
+        }
     }
 }

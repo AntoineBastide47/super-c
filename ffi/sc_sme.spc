@@ -24,7 +24,7 @@ pub const fn sc_sme_built() i32 {
 @arch(aarch64)
 @target_feature([cpu::Feature::Sme2])
 pub unsafe fn sc_sme_mul_f32(c: *mut f32, a: *const f32, b: *const f32, m: usize, k: usize, n: usize) i32 {
-    let l = (sc_sme_svl() / 4) as usize;
+    let l = (sc_sys_svl() / 4) as usize;
     let panels = m / l + (m % l != 0) as usize;
     // One allocation: the panels of `a` (panels * L * k floats), then the panel of `b` (4L * k floats).
     let pa = panel(k, panels * l + 4 * l, 4) as *mut f32;
@@ -42,7 +42,7 @@ pub unsafe fn sc_sme_mul_f32(c: *mut f32, a: *const f32, b: *const f32, m: usize
 @arch(aarch64)
 @target_feature([cpu::Feature::Sme2])
 pub unsafe fn sc_sme_mul_add_f32(c: *mut f32, a: *const f32, b: *const f32, m: usize, k: usize, n: usize) i32 {
-    let l = (sc_sme_svl() / 4) as usize;
+    let l = (sc_sys_svl() / 4) as usize;
     let panels = m / l + (m % l != 0) as usize;
     let pa = panel(k, panels * l + 4 * l, 4) as *mut f32;
     if pa == null {
@@ -58,7 +58,7 @@ pub unsafe fn sc_sme_mul_add_f32(c: *mut f32, a: *const f32, b: *const f32, m: u
 @arch(aarch64)
 @target_feature([cpu::Feature::SmeF64f64])
 pub unsafe fn sc_sme_mul_f64(c: *mut f64, a: *const f64, b: *const f64, m: usize, k: usize, n: usize) i32 {
-    let l = (sc_sme_svl() / 8) as usize;
+    let l = (sc_sys_svl() / 8) as usize;
     let panels = m / (2 * l) + (m % (2 * l) != 0) as usize;
     let pa = panel(k, panels * 2 * l + 4 * l, 8) as *mut f64;
     if pa == null {
@@ -112,7 +112,7 @@ pub unsafe fn sc_sme_mul_u8i8(c: *mut i32, a: *const u8, b: *const i8, m: usize,
 @arch(aarch64)
 @target_feature([cpu::Feature::Sme2])
 unsafe fn mul_i8_flip(c: *mut i32, a: *const i8, b: *const i8, m: usize, k: usize, n: usize, flip: u8) i32 {
-    let l = (sc_sme_svl() / 4) as usize;
+    let l = (sc_sys_svl() / 4) as usize;
     let g = k / 4 + (k % 4 != 0) as usize;
     let pm = (m / l + (m % l != 0) as usize) * l;
     let pn = (n / (4 * l) + (n % (4 * l) != 0) as usize) * 4 * l;
@@ -173,7 +173,7 @@ unsafe fn mul_i8_flip(c: *mut i32, a: *const i8, b: *const i8, m: usize, k: usiz
 @arch(aarch64)
 @target_feature([cpu::Feature::Sme2])
 pub unsafe fn sc_sme_mul_i16(c: *mut i32, a: *const i16, b: *const i16, m: usize, k: usize, n: usize) i32 {
-    let l = (sc_sme_svl() / 4) as usize;
+    let l = (sc_sys_svl() / 4) as usize;
     let g = k / 2 + (k % 2 != 0) as usize;
     let pm = (m / l + (m % l != 0) as usize) * l;
     let pn = (n / (4 * l) + (n % (4 * l) != 0) as usize) * 4 * l;
@@ -353,13 +353,6 @@ unsafe const fn widen(d: *mut f32, s: *const u64, len: usize, bf: bool) {
 @arch(aarch64)
 extern "C" {
     fn sc_sys_svl() u64;
-}
-
-// The streaming vector length in bytes (RDSVL), which the kernels' panels are sized by.
-@platform(macos | ios | linux | android)
-@arch(aarch64)
-fn sc_sme_svl() u64 {
-    return unsafe sc_sys_svl();
 }
 
 // The kernels below share one entry and one exit. Entry: save x19 to x28 and d8 to d15 (SMSTART and

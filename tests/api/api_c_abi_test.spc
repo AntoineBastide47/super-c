@@ -127,17 +127,6 @@ fn beside_the_client(dir: str, libdir: str) {
 @platform(!windows)
 fn beside_the_client(_dir: str, _libdir: str) {}
 
-// Attach the repository's compiler under `<proj>/vendor/superc`: symlink `src` on POSIX, copy on Windows/Wasm.
-fn vendor_superc(proj: &cli::Proj, repo: str) {
-    assert(proj.copyfile("vendor/superc/build.toml", format("{}/build.toml", repo).as_str()), "the manifest copies");
-    let src = format("{}/src", repo);
-    let dst = format("{}/vendor/superc/src", proj.dir());
-    if !cli::on_windows() && !cli::on_wasm() && fs::symlink(&src, &dst).is_ok() {
-        return;
-    }
-    cli::copy_tree(&src, &dst);
-}
-
 // Load the built shared library dynamically and verify its version and v1 function table.
 @platform(!wasm)
 fn verify_dylib(libdir: str) {
@@ -165,7 +154,7 @@ fn a_c_client_uses_libsuperc() {
         let _ = process::set_current_dir(&repo);
     }
     let proj = cli::proj_new();
-    vendor_superc(&proj, &repo);
+    cli::vendor_superc(&proj, &repo);
     assert(proj.copyfile("libsuperc.h", format("{}/sdk/libsuperc.h", repo.as_str()).as_str()), "the header copies");
     proj.mkfile("lib.spc", "import vendor::superc::src::api::c_abi;\n");
     proj.mkfile(

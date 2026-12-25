@@ -245,11 +245,6 @@ fn new_gen() Gen {
 }
 
 extend Gen {
-    // Record one id into the expected-free multiset.
-    fn push_id(self: &mut Gen, id: i32) {
-        self.exp.push(id);
-    }
-
     // Emit one scenario for shape `sh` and operation `op`; flush first if the id budget would overflow.
     fn scenario(self: &mut Gen, sh: *const char, op: i32) {
         if self.idc + id_need(op) > ID_CAP {
@@ -262,16 +257,16 @@ extend Gen {
         self.idc = self.idc + 1;
         let mut id1 = 0;
         let mut id2 = 0;
-        self.push_id(id0);
+        self.exp.push(id0);
         if id_need(op) >= 2 {
             id1 = 1 + self.idc;
             self.idc = self.idc + 1;
-            self.push_id(id1);
+            self.exp.push(id1);
         }
         if id_need(op) >= 3 {
             id2 = 1 + self.idc;
             self.idc = self.idc + 1;
-            self.push_id(id2);
+            self.exp.push(id2);
         }
 
         let mut e0 = Buf2048 {};
@@ -418,7 +413,7 @@ extend Gen {
     fn next_id(self: &mut Gen) i32 {
         let id = 1 + self.idc;
         self.idc = self.idc + 1;
-        self.push_id(id);
+        self.exp.push(id);
         return id;
     }
 

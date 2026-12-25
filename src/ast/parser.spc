@@ -300,10 +300,6 @@ extend Parser {
         return self.expect_fail(display);
     }
 
-    pub(package) fn consume_type_gt(self: &mut Self) bool {
-        return self.expect(TokenType::GreaterThan, "'>'");
-    }
-
     pub(package) const fn is_type_start(kind: TokenType) bool {
         return Parser::is_identifier_token(kind) || kind == TokenType::SelfUpper || kind == TokenType::Star || kind == TokenType::Ampersand || kind == TokenType::AmpersandAmpersand || kind == TokenType::LeftBracket || kind == TokenType::Fn || kind == TokenType::For;
     }
@@ -346,13 +342,31 @@ extend Parser {
         return self.ast.commit(mark);
     }
 
-    @always_inline
-    pub(package) fn callable_name(self: &mut Self) NodeId {
-        if !Parser::is_identifier_token(self.peek_type()) && !self.check(TokenType::SelfUpper) {
-            return self.error_skip("expected identifier");
+    const fn at_field_type(self: &Self) bool {
+        return Parser::is_identifier_token(self.peek_type()) && self.current + 2 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::Dot && self.tokens[self.current + 2].kind() == TokenType::Type;
+    }
+
+    fn parse_field_type(self: &mut Self, start: u32) NodeId {
+        let b = self.identifier();
+        self.advance(); // '.'
+        let tend = self.advance().end(); // 'type'
+        return self.mk(NodeKind::NODE_FIELD_TYPE, Span::new(start, tend), NodeAs { single: SingleData { value: b } });
+    }
+
+    fn maybe_field_name(self: &mut Self, name: NodeId) NodeId {
+        if self.check(TokenType::Dot) && self.current + 1 < self.tokens.len() && self.text_is(
+            self.tokens[self.current + 1],
+            "name",
+        ) {
+            self.advance(); // '.'
+            let nend = self.advance().end(); // 'name'
+            return self.mk(
+                NodeKind::NODE_FIELD_NAME,
+                Span::new(self.node_span(name).start, nend),
+                NodeAs { single: SingleData { value: name } },
+            );
         }
-        let token = self.advance();
-        return self.make_name(token.span());
+        return name;
     }
 
     pub(package) fn literal(self: &mut Self) NodeId {
@@ -457,12 +471,8 @@ extend Parser {
                 let e = self.parse_expression();
                 self.expect(TokenType::RightBrace, "'}'");
                 e
-            } else if Parser::is_identifier_token(self.peek_type()) && self.current + 2 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::Dot && self.tokens[self.current + 2].kind() == TokenType::Type {
-                let st = self.raw_peek().start();
-                let b = self.identifier();
-                self.advance(); // '.'
-                let tend = self.advance().end(); // 'type'
-                self.mk(NodeKind::NODE_FIELD_TYPE, Span::new(st, tend), NodeAs { single: SingleData { value: b } })
+            } else if self.at_field_type() {
+                self.parse_field_type(self.raw_peek().start())
             } else if Parser::is_identifier_token(self.peek_type()) || self.check(TokenType::SelfUpper) {
                 let st = self.raw_peek().start();
                 self.pattern_type_after(self.parse_type_arg_path(), st)
@@ -492,7 +502,7 @@ extend Parser {
             }
         }
         let args = self.ast.commit(mark);
-        self.consume_type_gt();
+        self.expect(TokenType::GreaterThan, "'>'");
         return args;
     }
 
@@ -916,21 +926,7 @@ extend Parser {
             return self.error_skip("expected 'fn' after 'for<..>' in a type");
         }
         if self.match(TokenType::Fn) {
-            self.expect(TokenType::LeftParen, "'('");
-            let params = self.parse_comma_types(TokenType::RightParen);
-            self.expect(TokenType::RightParen, "')'");
-            // The result names of a function type or a closure bind nothing.
-            let mut _names = NodeList { start: 0, len: 0 };
-            let returns = self.parse_function_returns(&mut _names);
-            let fnty = self.fin(
-                NodeKind::NODE_FUNCTION_TYPE,
-                start,
-                NodeAs { function_type: FunctionTypeData { params: params, returns: returns } },
-            );
-            if hr.len != 0 {
-                self.ast.set_lifetimes(fnty, hr);
-            }
-            return fnty;
+            return self.parse_fn_type_after_fn(start, hr, false);
         }
         if self.match(TokenType::LeftParen) {
             let elems = self.parse_comma_types(TokenType::RightParen);
@@ -957,15 +953,8 @@ extend Parser {
                 NodeAs { indirect_type: IndirectTypeData { ty: inner, qualifier: TYPE_QUAL_NONE } },
             );
         }
-        if Parser::is_identifier_token(self.peek_type()) && self.current + 2 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::Dot && self.tokens[self.current + 2].kind() == TokenType::Type {
-            let b = self.identifier();
-            self.advance(); // '.'
-            let tend = self.advance().end(); // 'type'
-            return self.mk(
-                NodeKind::NODE_FIELD_TYPE,
-                Span::new(start, tend),
-                NodeAs { single: SingleData { value: b } },
-            );
+        if self.at_field_type() {
+            return self.parse_field_type(start);
         }
         if Parser::is_identifier_token(self.peek_type()) || self.check(TokenType::SelfUpper) {
             return self.parse_type_path();
@@ -987,7 +976,7 @@ extend Parser {
             // Wrapped as NODE_GENERIC_PARAM, exactly as parse_generics_split produces for a declared
             // `<'a>`, so every consumer of a lifetime list (the side table, tc_lt_name, the formatter)
             // sees one shape. A bare NODE_LIFETIME here is read through the wrong union member.
-            let lstart = self.previous_end();
+            let lstart = self.raw_peek().start();
             let lt = self.parse_lifetime();
             self.ast.push(
                 self.fin_ext(
@@ -1002,6 +991,25 @@ extend Parser {
         }
         self.expect(TokenType::GreaterThan, "'>'");
         return self.ast.commit(mark);
+    }
+
+    fn parse_fn_type_after_fn(self: &mut Self, start: u32, hr: NodeList, allow_move: bool) NodeId {
+        let is_move = allow_move && self.match(TokenType::Move);
+        self.expect(TokenType::LeftParen, "'('");
+        let params = self.parse_comma_types(TokenType::RightParen);
+        self.expect(TokenType::RightParen, "')'");
+        // The result names of a function type or a closure bind nothing.
+        let mut _names = NodeList { start: 0, len: 0 };
+        let returns = self.parse_function_returns(&mut _names);
+        let fnty = self.fin(
+            NodeKind::NODE_FUNCTION_TYPE,
+            start,
+            NodeAs { function_type: FunctionTypeData { params: params, returns: returns, is_move: is_move } },
+        );
+        if hr.len != 0 {
+            self.ast.set_lifetimes(fnty, hr);
+        }
+        return fnty;
     }
 
     pub(package) fn parse_bound(self: &mut Self) NodeId {
@@ -1019,22 +1027,7 @@ extend Parser {
         }
         let start = self.raw_peek().start();
         self.advance();
-        let is_move = self.match(TokenType::Move);
-        self.expect(TokenType::LeftParen, "'('");
-        let params = self.parse_comma_types(TokenType::RightParen);
-        self.expect(TokenType::RightParen, "')'");
-        // The result names of a function type or a closure bind nothing.
-        let mut _names = NodeList { start: 0, len: 0 };
-        let returns = self.parse_function_returns(&mut _names);
-        let fnty = self.fin(
-            NodeKind::NODE_FUNCTION_TYPE,
-            start,
-            NodeAs { function_type: FunctionTypeData { params: params, returns: returns, is_move: is_move } },
-        );
-        if hr.len != 0 {
-            self.ast.set_lifetimes(fnty, hr);
-        }
-        return fnty;
+        return self.parse_fn_type_after_fn(start, hr, true);
     }
 
     pub(package) fn parse_bounds(self: &mut Self) NodeList {
@@ -1126,7 +1119,7 @@ extend Parser {
                 break;
             }
         }
-        self.consume_type_gt();
+        self.expect(TokenType::GreaterThan, "'>'");
         return self.ast.commit(mark);
     }
 
@@ -1173,14 +1166,14 @@ extend Parser {
     }
 
     // A spec function or a lemma (`at_ghost_fn`).
-    fn parse_ghost_fn(self: &mut Self) NodeId {
+    fn parse_ghost_fn(self: &mut Self, is_decl: bool, in_iface: bool) NodeId {
         let start = self.raw_peek().start();
         let lemma = self.text_is(self.raw_peek(), "lemma");
         self.advance();
         self.lemma_next = lemma;
         self.ghost_next = true;
         self.spec += 1;
-        let f = self.parse_function(true, false);
+        let f = self.parse_function(is_decl, in_iface);
         self.spec -= 1;
         self.ast.ext_mut(f).function.set(pick(lemma, FN_LEMMA, FN_SPEC), true);
         self.ast.at(f).span.start = start;
@@ -1640,18 +1633,9 @@ extend Parser {
         if !lemma {
             self.expect(TokenType::Fn, "'fn'");
         }
-        let mut name = self.callable_name();
-        if self.in_extend && self.check(TokenType::Dot) && self.current + 1 < self.tokens.len() && self.text_is(
-            self.tokens[self.current + 1],
-            "name",
-        ) {
-            self.advance(); // '.'
-            let nend = self.advance().end(); // 'name'
-            name = self.mk(
-                NodeKind::NODE_FIELD_NAME,
-                Span::new(self.node_span(name).start, nend),
-                NodeAs { single: SingleData { value: name } },
-            );
+        let mut name = self.identifier();
+        if self.in_extend {
+            name = self.maybe_field_name(name);
         }
         let mut lifetimes = NodeList { start: 0, len: 0 };
         let generics = self.parse_generics_split(&mut lifetimes);
@@ -1830,19 +1814,7 @@ extend Parser {
                 );
             }
         }
-        let mut name = self.identifier();
-        if self.check(TokenType::Dot) && self.current + 1 < self.tokens.len() && self.text_is(
-            self.tokens[self.current + 1],
-            "name",
-        ) {
-            self.advance(); // '.'
-            let nend = self.advance().end(); // 'name'
-            name = self.mk(
-                NodeKind::NODE_FIELD_NAME,
-                Span::new(self.node_span(name).start, nend),
-                NodeAs { single: SingleData { value: name } },
-            );
-        }
+        let name = self.maybe_field_name(self.identifier());
         self.expect(TokenType::Colon, "':'");
         let ty = self.parse_type();
         let fid = self.mk(
@@ -1926,20 +1898,11 @@ extend Parser {
         return self.ast.commit(mark);
     }
 
-    // Parse `inline for <ident> in <iterable> { <items> }` in a struct body (`mode == 0`),
-    // a struct initializer (`mode == 1`), or an `extend` block (`mode == 2`).
-    fn parse_field_for(self: &mut Self, mode: u8, is_gen: &mut bool) NodeId {
-        self.ast.has_gen_syntax = true;
-        let start = self.raw_peek().start();
-        self.advance(); // InlineFor
-        self.expect(TokenType::For, "'for'");
-        let binding = self.identifier();
-        self.expect(TokenType::In, "'in'");
-        let iterable = self.parse_range_mode(RangeContext::RANGE_FOR, ExpressionGrammar::EXPR_CONDITION);
+    fn parse_field_block(self: &mut Self, mode: u8, is_gen: &mut bool, pin_ext: bool) NodeId {
         let bstart = self.raw_peek().start();
         self.expect(TokenType::LeftBrace, "'{'");
         let outer_pin = self.pin_scope;
-        if mode == 2 {
+        if pin_ext && mode == 2 {
             self.pin_scope = true;
         }
         let mut dummy_base = NODE_NONE;
@@ -1950,9 +1913,24 @@ extend Parser {
         } else {
             self.parse_struct_field_items(true, is_gen)
         };
-        self.pin_scope = outer_pin;
+        if pin_ext {
+            self.pin_scope = outer_pin;
+        }
         self.expect(TokenType::RightBrace, "'}'");
-        let body = self.fin(NodeKind::NODE_BLOCK, bstart, NodeAs { block: BlockData { statements: items } });
+        return self.fin(NodeKind::NODE_BLOCK, bstart, NodeAs { block: BlockData { statements: items } });
+    }
+
+    // Parse `inline for <ident> in <iterable> { <items> }` in a struct body (`mode == 0`),
+    // a struct initializer (`mode == 1`), or an `extend` block (`mode == 2`).
+    fn parse_field_for(self: &mut Self, mode: u8, is_gen: &mut bool) NodeId {
+        self.ast.has_gen_syntax = true;
+        let start = self.raw_peek().start();
+        self.advance(); // InlineFor
+        self.expect(TokenType::For, "'for'");
+        let binding = self.identifier();
+        self.expect(TokenType::In, "'in'");
+        let iterable = self.parse_range_mode(RangeContext::RANGE_FOR, ExpressionGrammar::EXPR_CONDITION);
+        let body = self.parse_field_block(mode, is_gen, true);
         return self.mk_ext(
             NodeKind::NODE_FIELD_FOR,
             Span::new(start, self.node_span(body).end),
@@ -1965,35 +1943,13 @@ extend Parser {
         let start = self.raw_peek().start();
         self.advance(); // If
         let cond = self.parse_condition_expression();
-        let tstart = self.raw_peek().start();
-        self.expect(TokenType::LeftBrace, "'{'");
-        let mut dummy_base = NODE_NONE;
-        let titems = if mode == 1 {
-            self.parse_init_field_items(true, &mut dummy_base)
-        } else if mode == 2 {
-            self.parse_extend_items(true, is_gen)
-        } else {
-            self.parse_struct_field_items(true, is_gen)
-        };
-        self.expect(TokenType::RightBrace, "'}'");
-        let then_br = self.fin(NodeKind::NODE_BLOCK, tstart, NodeAs { block: BlockData { statements: titems } });
+        let then_br = self.parse_field_block(mode, is_gen, false);
         let mut else_br = NODE_NONE;
         if self.match(TokenType::Else) {
             if self.check(TokenType::If) {
                 else_br = self.parse_field_if(mode, is_gen);
             } else {
-                let estart = self.raw_peek().start();
-                self.expect(TokenType::LeftBrace, "'{'");
-                let mut dummy_base2 = NODE_NONE;
-                let eitems = if mode == 1 {
-                    self.parse_init_field_items(true, &mut dummy_base2)
-                } else if mode == 2 {
-                    self.parse_extend_items(true, is_gen)
-                } else {
-                    self.parse_struct_field_items(true, is_gen)
-                };
-                self.expect(TokenType::RightBrace, "'}'");
-                else_br = self.fin(NodeKind::NODE_BLOCK, estart, NodeAs { block: BlockData { statements: eitems } });
+                else_br = self.parse_field_block(mode, is_gen, false);
             }
         }
         let end_pos = if else_br != NODE_NONE {
@@ -2401,16 +2357,7 @@ extend Parser {
             } else if self.at_ghost_fn() {
                 // A spec function the interface's clauses state facts with (`Allocator::owns`), or a lemma, a
                 // law of them (`Eq::equiv_trans`): each conformance defines it, or takes its default body.
-                let sstart = self.raw_peek().start();
-                let lemma = self.text_is(self.raw_peek(), "lemma");
-                self.advance();
-                self.lemma_next = lemma;
-                self.ghost_next = true;
-                self.spec += 1;
-                let f = self.parse_function(false, true);
-                self.spec -= 1;
-                self.ast.ext_mut(f).function.set(pick(lemma, FN_LEMMA, FN_SPEC), true);
-                self.ast.at(f).span.start = sstart;
+                let f = self.parse_ghost_fn(false, true);
                 self.ast.push(f);
             } else {
                 self.error_here("expected interface item");
@@ -2454,13 +2401,17 @@ extend Parser {
             } else if self.check(TokenType::Unsafe) {
                 let f = self.parse_unsafe_fn();
                 if f != NODE_NONE {
-                    self.ast.ext_mut(f).function.vis = vis;
-                    self.reject_method_bench(&attrs, f);
-                    self.add_attrs_to(&mut attrs, f);
-                    self.ast.push(f);
+                    if self.ast.at_const(f).kind == NodeKind::NODE_FUNCTION {
+                        self.ast.ext_mut(f).function.vis = vis;
+                        self.reject_method_bench(&attrs, f);
+                        self.add_attrs_to(&mut attrs, f);
+                        self.ast.push(f);
+                    } else {
+                        self.error_here("expected extension item");
+                    }
                 }
             } else if self.at_ghost_fn() {
-                let f = self.parse_ghost_fn();
+                let f = self.parse_ghost_fn(true, false);
                 self.ast.ext_mut(f).function.vis = vis;
                 self.add_attrs_to(&mut attrs, f);
                 self.ast.push(f);
@@ -2795,8 +2746,10 @@ extend Parser {
                 },
                 Unsafe => {
                     id = self.parse_unsafe_fn();
-                    if id != NODE_NONE {
+                    if id != NODE_NONE && self.ast.at_const(id).kind == NodeKind::NODE_FUNCTION {
                         self.ast.ext_mut(id).function.vis = vis;
+                    } else if id != NODE_NONE && vis != VIS_PRIVATE {
+                        self.error_here("visibility modifier is not allowed on 'extend'");
                     }
                 },
                 Struct => {
@@ -2848,7 +2801,7 @@ extend Parser {
                         self.match(TokenType::Semicolon);
                         return NODE_NONE;
                     }
-                    id = self.parse_ghost_fn();
+                    id = self.parse_ghost_fn(true, false);
                     self.ast.ext_mut(id).function.vis = vis;
                 },
             }
@@ -3211,19 +3164,7 @@ extend Parser {
                 continue;
             }
             let field_start = self.raw_peek().start();
-            let mut name = self.identifier();
-            if self.check(TokenType::Dot) && self.current + 1 < self.tokens.len() && self.text_is(
-                self.tokens[self.current + 1],
-                "name",
-            ) {
-                self.advance(); // '.'
-                let nend = self.advance().end(); // 'name'
-                name = self.mk(
-                    NodeKind::NODE_FIELD_NAME,
-                    Span::new(self.node_span(name).start, nend),
-                    NodeAs { single: SingleData { value: name } },
-                );
-            }
+            let name = self.maybe_field_name(self.identifier());
             let mut value = name;
             if self.match(TokenType::Colon) {
                 value = self.parse_expression();
@@ -3477,7 +3418,7 @@ extend Parser {
                     self.advance();
                     if seen_rest {
                         self.errors.emit(
-                            dc::CONSTANT_PATTERN_CANNOT_MUT,
+                            dc::SLICE_PATTERN_AT_MOST_ONE_REST,
                             rstart,
                             2,
                             format("slice pattern can contain at most one '..'"),
@@ -4032,7 +3973,7 @@ extend Parser {
                     let rp = self.advance().end(); // ')'
                     self.mk(NodeKind::NODE_FIELD_NAME, Span::new(lp, rp), NodeAs { single: SingleData { value: b } })
                 } else {
-                    self.callable_name()
+                    self.identifier()
                 };
                 expr = self.mk(
                     NodeKind::NODE_MEMBER,
@@ -4090,7 +4031,7 @@ extend Parser {
                         expr = self.parse_struct_initializer_after(tp, start);
                     }
                 } else {
-                    let member = self.callable_name();
+                    let member = self.identifier();
                     expr = self.mk(
                         NodeKind::NODE_MEMBER,
                         Span::new(start, self.node_span(member).end),
@@ -5974,7 +5915,11 @@ extend Parser {
                     syntax.name
                 };
                 self.errors.emit_span(
-                    dc::EXPECTED_INTEGER_ARGUMENT,
+                    if wants_int {
+                        dc::EXPECTED_INTEGER_ARGUMENT
+                    } else {
+                        dc::EXPECTED_STRING_ARGUMENT
+                    },
                     t.span(),
                     String::from_str(
                         if wants_int {
@@ -6039,6 +5984,21 @@ extend Parser {
         out.arg = e;
         out.str_span = Span::new(self.tokens[syntax.arg_start - 1].end(), self.tokens[syntax.arg_end].start());
         return true;
+    }
+
+    fn parse_attr_target_bit(self: &mut Self, t: Token) u32 {
+        let bit = self.attr_target_bit(t);
+        if bit == 0 {
+            self.errors.emit_span(
+                dc::SYNTAX_ERROR,
+                t.span(),
+                format(
+                    "unknown '@attribute' target '{}'; expected Struct, Enum, Union, Field, Variant, Fn, Method, Extend, Interface, Const, Static, or All",
+                    diag::span_str(self.source, t.start(), t.end()),
+                ),
+            );
+        }
+        return bit;
     }
 
     // Parse `@attribute` options: `targets = [Struct, Field, ...]` (or single target) and `repeatable [= bool]`.
@@ -6110,17 +6070,8 @@ extend Parser {
                     i += 1;
                     let mut n_t: u32 = 0;
                     while i < count && self.attr_arg(syntax, i).kind() != TokenType::RightBracket {
-                        let t = self.attr_arg(syntax, i);
-                        let bit = self.attr_target_bit(t);
+                        let bit = self.parse_attr_target_bit(self.attr_arg(syntax, i));
                         if bit == 0 {
-                            self.errors.emit_span(
-                                dc::SYNTAX_ERROR,
-                                t.span(),
-                                format(
-                                    "unknown '@attribute' target '{}'; expected Struct, Enum, Union, Field, Variant, Fn, Method, Extend, Interface, Const, Static, or All",
-                                    diag::span_str(self.source, t.start(), t.end()),
-                                ),
-                            );
                             return;
                         }
                         mask |= bit;
@@ -6155,17 +6106,8 @@ extend Parser {
                     }
                     i += 1;
                 } else {
-                    let t = self.attr_arg(syntax, i);
-                    let bit = self.attr_target_bit(t);
+                    let bit = self.parse_attr_target_bit(self.attr_arg(syntax, i));
                     if bit == 0 {
-                        self.errors.emit_span(
-                            dc::SYNTAX_ERROR,
-                            t.span(),
-                            format(
-                                "unknown '@attribute' target '{}'; expected Struct, Enum, Union, Field, Variant, Fn, Method, Extend, Interface, Const, Static, or All",
-                                diag::span_str(self.source, t.start(), t.end()),
-                            ),
-                        );
                         return;
                     }
                     mask |= bit;
@@ -6664,7 +6606,7 @@ extend Parser {
                 break;
             }
             ma.owner = owner;
-            self.ast.add_meta(ma);
+            self.ast.metas.push(ma);
         }
         self.pending_metas.clear();
     }
@@ -6716,7 +6658,7 @@ extend Parser {
             }
             ca.owner = owner;
             ca.owner_kind = okind;
-            self.ast.add_custom_attr(ca);
+            self.ast.custom_attrs.push(ca);
         }
         self.pending_custom_attrs.clear();
     }

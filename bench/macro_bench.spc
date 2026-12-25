@@ -262,8 +262,9 @@ fn breakeven(name: str, body: fn() void) {
             c[side] = p.mcyc;
             let mut js = String::with_capacity(512);
             js.push_str("{\"v\":1,\"name\":");
-            bench::json_str(&mut js, name);
-            js.push_str("_breakeven");
+            let mut bname = String::from_str(name);
+            bname.push_str("_breakeven");
+            bench::json_str(&mut js, &bname);
             bench::json_identity(&mut js);
             js.push_str(",\"work\":");
             js.push_i64(steps[k]);

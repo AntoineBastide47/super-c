@@ -2,7 +2,6 @@
 // rejection, location-sensitive precision, two-phase behavior, or solver scaling, and runs the
 // full move/loan pipeline on a lowered body. Snippets typecheck WITHOUT the production borrow pass,
 // so rejection cases exercise this analysis alone; the reference solver must agree wherever it runs.
-import driver_shim as shim;
 import module::loader as loader;
 import ast::ast as *;
 import resolver::resolver as res;
@@ -15,77 +14,7 @@ import borrowck::facts as bfx;
 import borrowck::dataflow as bdf;
 import borrowck::loans as bln;
 import borrowck::flow_ir as bfi;
-
-fn t_resolve(p: &mut loader::Package, i: usize) bool {
-    let pkg = p as *const loader::Package;
-    let m = &mut p.modules[i];
-    let src = m.source.as_str().ptr() as *const char;
-    let len = m.source.len();
-    let mut r = res::Resolver::new(
-        unsafe &mut *(m.ast.get_mut() as *mut Ast),
-        unsafe str::from_raw(src as *const u8, len),
-        pkg,
-    );
-    r.resolve();
-    let had = r.has_errors();
-    if had {
-        r.log_errors();
-    }
-    return !had;
-}
-
-// Type checking only: the production borrow pass stays off so rejection snippets still lower.
-fn t_typecheck(p: &mut loader::Package, i: usize) bool {
-    let pkg = p as *mut loader::Package;
-    let m = &mut p.modules[i];
-    let src = m.source.as_str().ptr() as *const char;
-    let len = m.source.len();
-    let mut t = tc::TypeChecker::new(m.ast.get_mut(), unsafe str::from_raw(src as *const u8, len), pkg);
-    t.check();
-    let had = t.has_errors();
-    if had {
-        t.log_errors();
-    }
-    return !had;
-}
-
-fn typed_package(src: str) loader::Package {
-    let mut p = loader::package_from_source(src, "std", unsafe shim::sc_host_platform());
-    assert(p.ok, "snippet parses");
-    let pkg = (&mut p) as *mut loader::Package;
-    let mut cirv = iri::interp_new(pkg);
-    p.cir = &mut cirv;
-    let n = p.modules.len();
-    let mut ok = true;
-    for i in 0..n {
-        ok = t_resolve(&mut p, i) && ok;
-    }
-    assert(ok, "snippet resolves");
-    for i in 0..n {
-        ok = t_typecheck(&mut p, i) && ok;
-    }
-    assert(ok, "snippet typechecks");
-    p.cir = null;
-    return p;
-}
-
-fn find_fn(p: &loader::Package, name: str) NodeId {
-    let u = p.modules.len() - 1;
-    let a = p.module_ast_const(u as ModuleId);
-    let src = p.modules.at(u).source.as_str();
-    let items = a.at_const(a.root).as_data.program.items;
-    for i in 0..items.len {
-        let nid = a.list(items)[i as usize];
-        if a.at_const(nid).kind != NodeKind::NODE_FUNCTION {
-            continue;
-        }
-        let sp = a.at_const(a.ext(nid).function.name).as_data.name.text;
-        if src.slice(sp.start as usize, sp.end as usize) == name {
-            return nid;
-        }
-    }
-    return NODE_NONE;
-}
+import tests::harness as h;
 
 struct BorrowOut {
     pub moves: u32, // distinct move/init error sites
@@ -96,7 +25,7 @@ struct BorrowOut {
 // Lower `name`, run the full pipeline, and count DISTINCT error sites (loops and defers replay
 // statements, so raw error records repeat).
 fn analyze(p: &loader::Package, name: str) BorrowOut {
-    let node = find_fn(p, name);
+    let node = h::find_fn(p, name);
     assert(node != NODE_NONE, "function found");
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(p, u, node);
@@ -151,7 +80,7 @@ fn analyze(p: &loader::Package, name: str) BorrowOut {
 
 // The typed-IR feature bits of `name` (the loan-skip predicate's only input besides the signature).
 fn features_of(p: &loader::Package, name: str) u32 {
-    let node = find_fn(p, name);
+    let node = h::find_fn(p, name);
     assert(node != NODE_NONE, "function found");
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(p, u, node);
@@ -167,7 +96,7 @@ const fn clean(o: &BorrowOut) bool {
 // The optimized and reference solvers must produce identical required-point sets per loan, in the
 // row representation the optimized solver picks.
 fn ref_agrees(p: &loader::Package, name: str) bool {
-    let node = find_fn(p, name);
+    let node = h::find_fn(p, name);
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(p, u, node);
     assert(lw.lower_fn(node), "body lowers");
@@ -219,7 +148,7 @@ fn main() i32 { return 0; }
 
 @test
 fn move_and_loan_precision() {
-    let p = typed_package(CORE_CASES_SRC);
+    let p = h::typed_package(CORE_CASES_SRC);
     assert_eq(analyze(&p, "c_use_after_move").moves, 1);
     let r_raw = analyze(&p, "c_raw_ptr_free");
     assert(clean(&r_raw), "freeing through a raw pointer does not consume it");
@@ -265,7 +194,7 @@ fn many_loans_scale() {
         src.format_into("acc += *r{};\n", i);
     }
     src.push_str("return acc; }\nfn main() i32 { return 0; }\n");
-    let p = typed_package(&src);
+    let p = h::typed_package(&src);
     let r_ok70 = analyze(&p, "ok_70");
     assert(clean(&r_ok70), "dense loan set accepted");
     assert_eq(analyze(&p, "bad_70").conflicts, 1);
@@ -275,7 +204,7 @@ fn many_loans_scale() {
 fn reference_solver_agrees() {
     // Implementation fidelity: diamonds, loops, kills, reborrows, and two-phase shapes produce
     // identical required-point sets in both solvers.
-    let p = typed_package(
+    let p = h::typed_package(
         "fn f(c: bool, n: i32) i32 { let mut x = 1; let mut y = 2; let mut r = &x; if c { r = &y; } let mut acc = 0; let mut i = 0; while i < n { acc += *r; r = &x; i += 1; } let m = &mut x; *m = 4; return acc + x; }\nfn g() i32 { let mut v = Vector::<usize>::new(); v.push(v.len()); let mut x = 5; let r = &mut x; let r2 = &mut *r; *r2 = 6; return x; }\nfn main() i32 { return f(true, 2) + g(); }",
     );
     assert(ref_agrees(&p, "f"), "required sets agree");
@@ -285,7 +214,7 @@ fn reference_solver_agrees() {
 // Solve `name` with sparse and with dense rows: the two must agree (`Solver::assert_agrees`).
 // Returns the error count and whether the default row choice is sparse.
 fn rows_agree(p: &loader::Package, name: str) (usize, bool) {
-    let node = find_fn(p, name);
+    let node = h::find_fn(p, name);
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(p, u, node);
     assert(lw.lower_fn(node), "body lowers");
@@ -308,7 +237,7 @@ fn sparse_rows_agree_with_dense() {
     // Implementation fidelity: interval and point-list rows find the same errors, required points,
     // live points and in-scope bits as the dense bitsets, on small shapes and on a body large
     // enough that the default takes the sparse rows.
-    let p = typed_package(
+    let p = h::typed_package(
         "fn f(c: bool, n: i32) i32 { let mut x = 1; let mut y = 2; let mut r = &x; if c { r = &y; } let mut acc = 0; let mut i = 0; while i < n { acc += *r; r = &x; i += 1; } let m = &mut x; *m = 4; return acc + x; }\nfn g() i32 { let mut v = Vector::<usize>::new(); v.push(v.len()); let e = v.at(0); v.push(2); let mut x = 5; let r = &mut x; let r2 = &mut *r; *r2 = 6; return x + *e as i32; }\nfn h() &i32 { let x = 1; return &x; }\nfn main() i32 { return f(true, 2) + g() + *h(); }",
     );
     let (fe, _) = rows_agree(&p, "f");
@@ -322,7 +251,7 @@ fn sparse_rows_agree_with_dense() {
         src.push_str(format("let r{} = &a; if c {{ s += 1; }} a = a + 1; s = s + *r{};\n", k, k).as_str());
     }
     src.push_str("return s; }\n");
-    let q = typed_package(&src);
+    let q = h::typed_package(&src);
     let (le, lsparse) = rows_agree(&q, "main");
     assert(lsparse, "the long body takes the sparse rows");
     assert(le == 400, "every write under a live borrow is rejected");
@@ -346,10 +275,10 @@ fn out_of_order_accesses_solve_in_point_order() {
     src.push_str(
         "fn main() i32 { let mut a = Vector::<D>::new(); let mut b = Vector::<D>::new(); f(&mut a, &mut b); g(&mut b); return 0; }\n",
     );
-    let p = typed_package(&src);
+    let p = h::typed_package(&src);
     let u = (p.modules.len() - 1) as ModuleId;
     for (name, expect_late, expect_err) in [("f", true, false), ("g", false, true)] {
-        let node = find_fn(&p, name);
+        let node = h::find_fn(&p, name);
         let mut lw = irl::Lowerer::new(&p, u, node);
         assert(lw.lower_fn(node), "body lowers");
         let mut ow = bfx::Owner::new(&p);
@@ -397,8 +326,8 @@ fn entry_point_has_no_loan_in_scope() {
     // Implementation fidelity: the replay before a block's first point applies none of the block's
     // facts, so a loan issued later in the entry block is not in scope at point 0, and it is in
     // scope right after its issue.
-    let p = typed_package("fn main() i32 { let mut x = 1; let r = &mut x; *r = 2; return x; }");
-    let node = find_fn(&p, "main");
+    let p = h::typed_package("fn main() i32 { let mut x = 1; let r = &mut x; *r = 2; return x; }");
+    let node = h::find_fn(&p, "main");
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(&p, u, node);
     assert(lw.lower_fn(node), "body lowers");
@@ -433,7 +362,7 @@ fn main() i32 { return 0; }
 
 @test
 fn body_feature_bits() {
-    let p = typed_package(FEATURES_SRC);
+    let p = h::typed_package(FEATURES_SRC);
 
     // No carrier, no borrow op, no owned local, no split init: every stage may skip.
     let f0 = features_of(&p, "f_plain");

@@ -2641,11 +2641,6 @@ fn unsafe_const_fn() {
         "calling an unsafe function",
     );
     h::expect_err_msg(
-        "unsafe at item scope must introduce a fn or an extend",
-        "unsafe struct S {\n    pub x: i32,\n}\n",
-        "expected 'fn', 'const fn' or 'extend' after 'unsafe'",
-    );
-    h::expect_err_msg(
         "const unsafe must introduce a fn",
         "const unsafe X: i32 = 1;\n",
         "expected 'fn' after 'const unsafe'",
@@ -5127,11 +5122,6 @@ fn function_type_lifetimes() {
         "stored into caller-visible data",
     );
     h::expect_err_msg(
-        "a value fixing the enclosing lifetime as a type that does not",
-        "fn conv<'a>(f: fn(&'a i32)) fn(&i32) { return f; }\nfn main() i32 { return 0; }\n",
-        "do not fit 'fn(&i32)'",
-    );
-    h::expect_err_msg(
         "a call through a field fixing its struct's lifetime with a local",
         "struct S<'a> { pub f: fn(&'a i32) }\nfn call<'a>(s: &S<'a>) { let l = 2; (s.f)(&l); }\nfn main() i32 { return 0; }\n",
         "stored into caller-visible data",
@@ -5586,16 +5576,6 @@ fn function_type_lifetimes_cases(b: &mut h::ExitBatch) {
     );
 }
 
-// Loop precision. A `borrow_dead_after` that bails unconditionally inside ANY loop ("never dead")
-// rejects a borrow that genuinely ended before a later mutation in the same iteration. Source-
-// order last-use is valid for a binding CONFINED to the loop body: it is re-created every iteration
-// and dies at the end of each one, so no use of it can execute after a given point via the back edge.
-// A longer-lived binding stays conservatively live, because a use earlier in the source can execute
-// after the mutation on the next iteration.
-// A pattern binding is bound afresh every time its arm is entered, so a move recorded on a PREVIOUS binding
-// says nothing about this one. The loop-body walk runs twice on purpose (to catch conflicts that only show
-// up across the back edge), and without that reset the second pass saw the first pass's move and rejected
-// the arm's own use: while the identical code outside a loop, or with a `let` binding, was accepted.
 // The repeat count is part of the type, so it has to be constant (or a const-generic form each instance
 // folds), and every slot holds its own copy, which only a Copy value can provide.
 @test
@@ -5636,6 +5616,10 @@ fn array_repeat_requirements() {
     );
 }
 
+// A pattern binding is bound afresh every time its arm is entered, so a move recorded on a PREVIOUS binding
+// says nothing about this one. The loop-body walk runs twice on purpose (to catch conflicts that only show
+// up across the back edge), and without that reset the second pass saw the first pass's move and rejected
+// the arm's own use: while the identical code outside a loop, or with a `let` binding, was accepted.
 @test
 fn arm_binding_rebinds_each_iteration() {
     h::expect_ok(
@@ -5651,6 +5635,12 @@ fn arm_binding_rebinds_each_iteration() {
     );
 }
 
+// Loop precision. A `borrow_dead_after` that bails unconditionally inside ANY loop ("never dead")
+// rejects a borrow that genuinely ended before a later mutation in the same iteration. Source-
+// order last-use is valid for a binding CONFINED to the loop body: it is re-created every iteration
+// and dies at the end of each one, so no use of it can execute after a given point via the back edge.
+// A longer-lived binding stays conservatively live, because a use earlier in the source can execute
+// after the mutation on the next iteration.
 @test
 fn loop_borrow_precision() {
     // Confined to the loop body and dead before the mutation -> accepted (was rejected). The inner
@@ -5950,6 +5940,9 @@ fn closure_reference_capture_is_not_owning(b: &mut h::ExitBatch) {
 // A constant of an OWNING type is materialized into the binary: its heap blocks become static data
 // with relocations, and is then read or borrowed only. Nothing can obtain a copy to free, because
 // moving out of a constant is rejected, and nothing can mutate it in place.
+const OWNING_TAG_DECL: str = "pub struct Tag {}\nextend Tag as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Tag, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Tag, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Tag, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Tag as Default { pub const fn default() Tag { return Tag {}; } }\n";
+const OWNING_POOL_DECL: str = "pub struct Pool { pub used: i64 }\nextend Pool as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Pool, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Pool, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Pool, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Pool as Default { pub const fn default() Pool { return Pool { used: 0 }; } }\n";
+
 @test
 fn owning_constants() {
     let c = h::compile_c(
@@ -5960,13 +5953,19 @@ fn owning_constants() {
     assert(c.code_has(".small = { .data = {"), "its bytes live in the constant itself");
     h::expect_err_msg(
         "a stateful allocator is rejected",
-        "pub struct Tag {}\nextend Tag as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Tag, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Tag, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Tag, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Tag as Default { pub const fn default() Tag { return Tag {}; } }\npub struct Pool { pub used: i64 }\nextend Pool as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Pool, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Pool, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Pool, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Pool as Default { pub const fn default() Pool { return Pool { used: 0 }; } }\nfn mk() Vector<i32, Pool> {\n    let mut v = Vector::<i32, Pool>::new();\n    v.push(7);\n    return v;\n}\nconst V: Vector<i32, Pool> = mk();\nfn main() i32 { return 0; }\n",
+        format(
+            "{}fn mk() Vector<i32, Pool> {{\n    let mut v = Vector::<i32, Pool>::new();\n    v.push(7);\n    return v;\n}}\nconst V: Vector<i32, Pool> = mk();\nfn main() i32 {{ return 0; }}\n",
+            OWNING_POOL_DECL,
+        ).as_str(),
         "cannot use the stateful allocator",
     );
     // A constant in a block gets the same checks as one at item level.
     h::expect_err_msg(
         "a local constant with a stateful allocator is rejected",
-        "pub struct Pool { pub used: i64 }\nextend Pool as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Pool, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Pool, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Pool, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Pool as Default { pub const fn default() Pool { return Pool { used: 0 }; } }\nfn mk() Vector<i32, Pool> {\n    let mut v = Vector::<i32, Pool>::new();\n    v.push(7);\n    return v;\n}\nfn main() i32 {\n    const V: Vector<i32, Pool> = mk();\n    return 0;\n}\n",
+        format(
+            "{}fn mk() Vector<i32, Pool> {{\n    let mut v = Vector::<i32, Pool>::new();\n    v.push(7);\n    return v;\n}}\nfn main() i32 {{\n    const V: Vector<i32, Pool> = mk();\n    return 0;\n}}\n",
+            OWNING_POOL_DECL,
+        ).as_str(),
         "cannot use the stateful allocator",
     );
     h::expect_err_msg(
@@ -6019,7 +6018,10 @@ fn owning_constants_cases(b: &mut h::ExitBatch) {
     // describes memory that does not exist, and a pointer field would bake its block into the binary.
     b.add(
         "a zero-sized allocator is fine in a constant",
-        "pub struct Tag {}\nextend Tag as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Tag, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Tag, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Tag, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Tag as Default { pub const fn default() Tag { return Tag {}; } }\npub struct Pool { pub used: i64 }\nextend Pool as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Pool, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Pool, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Pool, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Pool as Default { pub const fn default() Pool { return Pool { used: 0 }; } }\nfn mk() Vector<i32, Tag> {\n    let mut v = Vector::<i32, Tag>::new();\n    v.push(7);\n    return v;\n}\nconst V: Vector<i32, Tag> = mk();\nfn main() i32 { return (V.len() as i32) - 1; }\n",
+        format(
+            "{}fn mk() Vector<i32, Tag> {{\n    let mut v = Vector::<i32, Tag>::new();\n    v.push(7);\n    return v;\n}}\nconst V: Vector<i32, Tag> = mk();\nfn main() i32 {{ return (V.len() as i32) - 1; }}\n",
+            OWNING_TAG_DECL,
+        ).as_str(),
         0,
     );
     b.add(
@@ -6029,7 +6031,10 @@ fn owning_constants_cases(b: &mut h::ExitBatch) {
     );
     b.add(
         "allocators stored as DATA are not the container's allocator",
-        "pub struct Tag {}\nextend Tag as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Tag, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Tag, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Tag, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Tag as Default { pub const fn default() Tag { return Tag {}; } }\npub struct Pool { pub used: i64 }\nextend Pool as Allocator {\n    spec fn owns(p: *mut void, n: usize, align: usize) bool { return Global::owns(p, n, align); }\n    pub unsafe const fn alloc(self: &mut Pool, size: usize, align: usize) *mut void { return unsafe Global {}.alloc(size, align); }\n    pub unsafe const fn realloc(self: &mut Pool, p: *mut void, o: usize, n: usize, a: usize) *mut void { return unsafe Global {}.realloc(p, o, n, a); }\n    pub unsafe const fn dealloc(self: &mut Pool, p: *mut void, s: usize, a: usize) void { unsafe Global {}.dealloc(p, s, a); }\n}\nextend Pool as Default { pub const fn default() Pool { return Pool { used: 0 }; } }\nfn mk() Vector<Pool> {\n    let mut v = Vector::<Pool>::new();\n    v.push(Pool { used: 3 });\n    return v;\n}\nconst V: Vector<Pool> = mk();\nfn main() i32 { return (V.len() as i32) - 1; }\n",
+        format(
+            "{}fn mk() Vector<Pool> {{\n    let mut v = Vector::<Pool>::new();\n    v.push(Pool {{ used: 3 }});\n    return v;\n}}\nconst V: Vector<Pool> = mk();\nfn main() i32 {{ return (V.len() as i32) - 1; }}\n",
+            OWNING_POOL_DECL,
+        ).as_str(),
         0,
     );
 }

@@ -380,11 +380,6 @@ const fn key_fact(kind: u8, ik: &fx::VKey, lk: &fx::VKey) Fact {
     return key_fact_lp(kind, ik, lk, &lp);
 }
 
-// Push `(iop, lop, const(w))` to `b.oper_pool` and return the starting pool index.
-fn push_group_ops(b: &mut ir::CoreBody, iop: u32, lop: u32, w: i64, ut: TypeId) u32 {
-    return b.push_group_ops(iop, lop, w, ut);
-}
-
 const fn bool_target(b: &ir::CoreBody, t: &ir::Terminator, v: bool) u32 {
     if t.kind != ir::TM_SWITCH || t.sw_len != 1 || t.a == ir::IR_NONE {
         return ir::IR_NONE;
@@ -2208,34 +2203,7 @@ extend Bce {
                     }
                 }
             } else if k2 == ir::RV_BINARY && (rv2.c == tt::TokenType::Plus as u8 || rv2.c == tt::TokenType::Minus as u8) {
-                let ka = self.vkey_c(b, rv2.a);
-                let kb = self.vkey_c(b, rv2.b);
-                let ao = b.operand(rv2.a);
-                let bo = b.operand(rv2.b);
-                let mut basex = ir::IR_NONE;
-                let mut ck: i64 = 0;
-                let mut aside = false;
-                if (ao.kind == ir::OP_COPY || ao.kind == ir::OP_MOVE) && kb.is_const {
-                    basex = self.fx.whole_local(b, ao.data);
-                    ck = if rv2.c == tt::TokenType::Plus as u8 {
-                        kb.c
-                    } else {
-                        0 - kb.c
-                    };
-                    aside = true;
-                } else if ka.is_const && rv2.c == tt::TokenType::Plus as u8 && (bo.kind == ir::OP_COPY || bo.kind == ir::OP_MOVE) {
-                    basex = self.fx.whole_local(b, bo.data);
-                    ck = ka.c;
-                }
-                if basex != ir::IR_NONE {
-                    let side = pick(aside, rv2.a, rv2.b);
-                    let mut baseoff: i64 = 0;
-                    if self.root_off(b, basex, side, &ik, &mut baseoff) {
-                        bind_aff = true;
-                        bind_off = baseoff + ck;
-                    }
-                }
-                if !self.quiet_step(bind_aff, bind_off, ik.off) {
+                if !self.check_affine_step(b, &rv2, &ik, &mut bind_aff, &mut bind_off) {
                     break; // an overflow trap would come before the group's panic
                 }
             } else if k2 == ir::RV_BINARY && (rv2.c == tt::TokenType::LessThan as u8 || rv2.c == tt::TokenType::LessThanEqual as u8) {
@@ -2287,7 +2255,7 @@ extend Bce {
         // rewrite this check to the group form: (index, len, width)
         let w = maxoff - ik.off + 1;
         let ut = b.rvalue(rid as u32).target;
-        let start = push_group_ops(b, iop, lop, w, ut);
+        let start = b.push_group_ops(iop, lop, w, ut);
         let mut rv0 = b.rvalue(rid as u32);
         rv0.a = start;
         rv0.b = 3;
@@ -2561,27 +2529,7 @@ extend Bce {
                 self.wsized = true;
             }
         } else if k2 == ir::RV_BINARY && (rv2.c == tt::TokenType::Plus as u8 || rv2.c == tt::TokenType::Minus as u8) {
-            let ka = self.vkey_c(b, rv2.a);
-            let kb = self.vkey_c(b, rv2.b);
-            let ao = b.operand(rv2.a);
-            let bo = b.operand(rv2.b);
-            let mut basex = ir::IR_NONE;
-            let mut ck: i64 = 0;
-            let mut side = rv2.a;
-            if (ao.kind == ir::OP_COPY || ao.kind == ir::OP_MOVE) && kb.is_const {
-                basex = self.fx.whole_local(b, ao.data);
-                ck = pick(rv2.c == tt::TokenType::Plus as u8, kb.c, 0 - kb.c);
-            } else if ka.is_const && rv2.c == tt::TokenType::Plus as u8 && (bo.kind == ir::OP_COPY || bo.kind == ir::OP_MOVE) {
-                basex = self.fx.whole_local(b, bo.data);
-                ck = ka.c;
-                side = rv2.b;
-            }
-            let mut baseoff: i64 = 0;
-            if basex != ir::IR_NONE && self.root_off(b, basex, side, ik, &mut baseoff) {
-                bind_aff = true;
-                bind_off = baseoff + ck;
-            }
-            if !self.quiet_step(bind_aff, bind_off, ik.off) {
+            if !self.check_affine_step(b, &rv2, ik, &mut bind_aff, &mut bind_off) {
                 return false; // an overflow trap would come before the widened guard's panic
             }
         } else if k2 == ir::RV_BINARY && (rv2.c == tt::TokenType::LessThan as u8 || rv2.c == tt::TokenType::LessThanEqual as u8 || rv2.c == tt::TokenType::GreaterThan as u8 || rv2.c == tt::TokenType::GreaterThanEqual as u8) {
@@ -2621,6 +2569,37 @@ extend Bce {
             self.rf_pl.push(bind_rf);
         }
         return true;
+    }
+
+    const fn check_affine_step(
+        self: &mut Self,
+        b: &ir::CoreBody,
+        rv2: &ir::Rvalue,
+        ik: &fx::VKey,
+        bind_aff: &mut bool,
+        bind_off: &mut i64,
+    ) bool {
+        let ka = self.vkey_c(b, rv2.a);
+        let kb = self.vkey_c(b, rv2.b);
+        let ao = b.operand(rv2.a);
+        let bo = b.operand(rv2.b);
+        let mut basex = ir::IR_NONE;
+        let mut ck: i64 = 0;
+        let mut side = rv2.a;
+        if (ao.kind == ir::OP_COPY || ao.kind == ir::OP_MOVE) && kb.is_const {
+            basex = self.fx.whole_local(b, ao.data);
+            ck = pick(rv2.c == tt::TokenType::Plus as u8, kb.c, 0 - kb.c);
+        } else if ka.is_const && rv2.c == tt::TokenType::Plus as u8 && (bo.kind == ir::OP_COPY || bo.kind == ir::OP_MOVE) {
+            basex = self.fx.whole_local(b, bo.data);
+            ck = ka.c;
+            side = rv2.b;
+        }
+        let mut baseoff: i64 = 0;
+        if basex != ir::IR_NONE && self.root_off(b, basex, side, ik, &mut baseoff) {
+            *bind_aff = true;
+            *bind_off = baseoff + ck;
+        }
+        return self.quiet_step(*bind_aff, *bind_off, ik.off);
     }
 
     // The place window table `dest`/`pl` binds local `x` to, else IR_NONE.
@@ -2946,7 +2925,7 @@ extend Bce {
         }
         // the comparison becomes IN_GROUP_FITS(index, len, width); true is the survivor
         let w = maxoff - ik.off + 1;
-        let start = push_group_ops(b, iop, lop, w, Ast::builtin(BuiltinType::BT_USIZE));
+        let start = b.push_group_ops(iop, lop, w, Ast::builtin(BuiltinType::BT_USIZE));
         let rid = b.stmt(sid).rvalue as usize;
         let tgt = b.rvalue(rid as u32).target;
         b.set_rv(rid as u32, ir::rv(ir::RV_INTRINSIC, start, 3, ir::IN_GROUP_FITS, tgt));
@@ -2971,7 +2950,6 @@ extend Bce {
         );
         return members;
     }
-    /// DropCtx emits.
     /// At join `j` of two forward edges from the branch of its immediate dominator `d` on `a < b`
     /// (or `a <= b`): a local each side copies, `a` on the true side and `b` on the false one, is
     /// their minimum (`l <= a`, `l <= b`); swapped, their maximum.
@@ -3477,7 +3455,11 @@ extend Bce {
                 continue;
             }
             let ek = self.fx.local_key(l);
-            let nlp = self.len_place_of(nk.l);
+            let nlp = if nk.off == 0 {
+                self.len_place_of(nk.l)
+            } else {
+                lenbind_none()
+            };
             let strict = self.ivm_strict[l as usize];
             if self.fold_proved(b, &ek, &nk, &nlp, !strict) {
                 self.ivb.push(IvBound { nk: nk, l: l, strict: strict });
@@ -3506,7 +3488,7 @@ extend Bce {
             for side in 0..2u32 {
                 let io = pick(side == 0, rv.a, rv.b);
                 let yo = pick(side == 0, rv.b, rv.a);
-                self.iv_try(b, h, e, stay, stay_rel(rv.c, side, in_t), io, yo);
+                self.iv_try(b, h, e, stay, stay_rel(rv.c, side, in_t), self.fx.def1[c as usize], io, yo);
                 self.mid_try(b, e, stay, stay_rel(rv.c, side, in_t), self.fx.def1[c as usize], io, yo);
             }
         }
@@ -3568,7 +3550,7 @@ extend Bce {
     }
 
     /// A counter read by operand `io` of exit test `e` (staying edge `stay`, which keeps `io rel yo`).
-    fn iv_try(self: &mut Self, b: &mut ir::CoreBody, h: u32, e: u32, stay: u32, rel: u8, io: u32, yo: u32) {
+    fn iv_try(self: &mut Self, b: &mut ir::CoreBody, h: u32, e: u32, stay: u32, rel: u8, cs: u32, io: u32, yo: u32) {
         let mut l = self.op_local(b, io);
         let st = self.iv_stamp;
         // `t = l + d` in the test's block, `t < y`: the test reads the counter at offset `d`
@@ -3627,9 +3609,6 @@ extend Bce {
         if wide && (k < 1 || k > 64 || srv.c != tt::TokenType::Plus as u8 && srv.c != tt::TokenType::PlusEqual as u8 || !(rel == tt::TokenType::LessThan as u8 && dd >= k - 1 || rel == tt::TokenType::LessThanEqual as u8 && dd >= k)) {
             return;
         }
-        if !wide && k != 1 {
-            return;
-        }
         let step: i64 = if srv.c == tt::TokenType::Plus as u8 || srv.c == tt::TokenType::PlusEqual as u8 {
             1
         } else if srv.c == tt::TokenType::Minus as u8 || srv.c == tt::TokenType::MinusEqual as u8 {
@@ -3644,6 +3623,25 @@ extend Bce {
         let mut ylp = lenbind_none();
         let mut yopid = ir::IR_NONE;
         if !yk.is_const && (yl == ir::IR_NONE || !yk.is_local || self.ivw_s[yl as usize] == st || self.fx.exposed[yl as usize]) {
+            // Find the block containing the exit comparison `cs`; every write to the limit must dominate it.
+            let mut use_b = ir::IR_NONE;
+            let eb = b.block(e);
+            if cs >= eb.stmt_start && cs < eb.stmt_start + eb.stmt_len {
+                use_b = e;
+            } else {
+                for q in 0..self.fx.lblocks.len() {
+                    let y = self.fx.lblocks[q];
+                    let yb = b.block(y);
+                    if cs >= yb.stmt_start && cs < yb.stmt_start + yb.stmt_len {
+                        use_b = y;
+                        break;
+                    }
+                }
+            }
+            if use_b == ir::IR_NONE {
+                return;
+            }
+            let mut use_s = cs;
             // through at most one more copy the loop makes
             let mut x = yl;
             let mut pop = ir::IR_NONE;
@@ -3651,7 +3649,14 @@ extend Bce {
                 if x == ir::IR_NONE || self.ivw_s[x as usize] != st || self.ivw_n[x as usize] != 1 || self.fx.exposed[x as usize] {
                     return;
                 }
-                let yrv = b.rvalue(b.stmt(self.ivw_i[x as usize]).rvalue);
+                let xb = self.ivw_b[x as usize];
+                let xs = self.ivw_i[x as usize];
+                if !self.fx.dominates(xb, use_b) || xb == use_b && xs >= use_s {
+                    return;
+                }
+                use_b = xb;
+                use_s = xs;
+                let yrv = b.rvalue(b.stmt(xs).rvalue);
                 let yop = b.operand(yrv.a);
                 if yrv.kind != ir::RV_USE || yop.kind != ir::OP_COPY && yop.kind != ir::OP_MOVE {
                     return;

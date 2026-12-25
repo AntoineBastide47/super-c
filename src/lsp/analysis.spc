@@ -722,9 +722,6 @@ fn import_surface(a: &Ast, src: str, out: &mut String) {
     }
 }
 
-// True when two parses of a module have the same module-arena tree (the node count, the kind at
-// every id, the child lists): every id then names the same declaration, so an importer's
-// resolutions into the module stay valid across the reparse.
 // Fingerprint `a`'s module-arena declaration shape right after platform filtering, before HIR or
 // typecheck appends desugars. Comparing this fingerprint replaces reparsing the old source.
 fn stamp_shape(a: &mut Ast) {
@@ -1097,6 +1094,9 @@ fn propagate_touched(
                     let mut k1 = p.idx().mod_items[m + 1];
                     if node != loader::REF_MODULE_WIDE {
                         k0 = slot_of(p, m, node);
+                        if k0 == SLOT_NONE {
+                            continue;
+                        }
                         k1 = k0 + 1;
                     }
                     for k in k0..k1 {
@@ -2017,7 +2017,7 @@ fn typecheck_set(
             let lw = lint && lsp_lint_wanted(p, i, root_file, lint_dir);
             if pass != 0 {
                 // The member runs again: its records are replaced whole, so resolve runs too.
-                drop_records(nd, i);
+                nd.retain(|d: &DiagRec| d.module as usize != i);
                 if !lsp_resolve_module(p, i, lw, nd) {
                     continue;
                 }
@@ -2129,11 +2129,6 @@ fn typecheck_set(
         st.passes += 1;
         order = dep_order(p, &again);
     }
-}
-
-// Drop module `i`'s records from `nd`: a module analyzed again replaces them whole.
-fn drop_records(nd: &mut Vector<DiagRec>, i: usize) {
-    nd.retain(|d: &DiagRec| d.module as usize != i);
 }
 
 // Drop module `i`'s records of pass `phase`; true when there was one.
@@ -2454,60 +2449,6 @@ fn repack_str(s: &mut String) {
     }
 }
 
-fn repack_u64_vec(v: &mut Vector<u64>) {
-    let n = v.len();
-    if n == 0 {
-        if v.capacity() != 0 {
-            *v = Vector::<u64>::new();
-        }
-        return;
-    }
-    if n * 8 > 32640 {
-        return;
-    }
-    let mut nv = Vector::<u64>::with_capacity(n);
-    for i in 0..n {
-        nv.push(v[i]);
-    }
-    *v = nv;
-}
-
-fn repack_u32_vec(v: &mut Vector<u32>) {
-    let n = v.len();
-    if n == 0 {
-        if v.capacity() != 0 {
-            *v = Vector::<u32>::new();
-        }
-        return;
-    }
-    if n * 4 > 32640 {
-        return;
-    }
-    let mut nv = Vector::<u32>::with_capacity(n);
-    for i in 0..n {
-        nv.push(v[i]);
-    }
-    *v = nv;
-}
-
-fn repack_u8_vec(v: &mut Vector<u8>) {
-    let n = v.len();
-    if n == 0 {
-        if v.capacity() != 0 {
-            *v = Vector::<u8>::new();
-        }
-        return;
-    }
-    if n > 32640 {
-        return;
-    }
-    let mut nv = Vector::<u8>::with_capacity(n);
-    for i in 0..n {
-        nv.push(v[i]);
-    }
-    *v = nv;
-}
-
 // One-shot small-buffer compaction after initial borrowck completes: frees abandoned worker slabs
 // and fragmented compile-time active slabs by copying surviving <= 32640 B retained buffers onto
 // densely packed main-thread slabs, then trimming empty slabs back to the OS.
@@ -2526,47 +2467,23 @@ fn repack_closed(p: &mut loader::Package, ovk: &Vector<i64>) {
             p.modules[i].ast.get_mut().repack_small();
         }
         if i < p.def_refs.len() {
-            let dr = &mut p.def_refs[i];
-            let dn = dr.len();
-            if dn == 0 {
-                if dr.capacity() != 0 {
-                    *dr = Vector::<loader::RefEdge>::new();
-                }
-            } else if dn * sizeof(loader::RefEdge) <= 32640 {
-                let mut nd = Vector::<loader::RefEdge>::with_capacity(dn);
-                for k in 0..dn {
-                    nd.push(*dr.at(k));
-                }
-                *dr = nd;
-            }
+            repack_small_vec(&mut p.def_refs[i]);
         }
         if i < p.item_edges.len() {
-            let ie = &mut p.item_edges[i];
-            let en = ie.len();
-            if en == 0 {
-                if ie.capacity() != 0 {
-                    *ie = Vector::<loader::RefEdge>::new();
-                }
-            } else if en * sizeof(loader::RefEdge) <= 32640 {
-                let mut ne = Vector::<loader::RefEdge>::with_capacity(en);
-                for k in 0..en {
-                    ne.push(*ie.at(k));
-                }
-                *ie = ne;
-            }
+            repack_small_vec(&mut p.item_edges[i]);
         }
         if i < p.recur.mods.len() {
             p.recur.mods[i].repack_small();
         }
     }
-    repack_u64_vec(&mut p.sched.key);
-    repack_u32_vec(&mut p.sched.by_node);
-    repack_u64_vec(&mut p.sched.by_node_key);
-    repack_u32_vec(&mut p.sched.top_lo);
-    repack_u32_vec(&mut p.sched.body_hi);
-    repack_u32_vec(&mut p.sched.pin_hi);
-    repack_u8_vec(&mut p.sched.state);
-    repack_u8_vec(&mut p.sched.ret_attr);
+    repack_small_vec(&mut p.sched.key);
+    repack_small_vec(&mut p.sched.by_node);
+    repack_small_vec(&mut p.sched.by_node_key);
+    repack_small_vec(&mut p.sched.top_lo);
+    repack_small_vec(&mut p.sched.body_hi);
+    repack_small_vec(&mut p.sched.pin_hi);
+    repack_small_vec(&mut p.sched.state);
+    repack_small_vec(&mut p.sched.ret_attr);
     Global::trim();
 }
 
@@ -3635,19 +3552,9 @@ pub(package) fn probe_begin(p: &mut loader::Package, target: i32, mi: usize, syn
     p.platform_filter_module(mi, target);
     stamp_shape(p.modules[mi].ast.get_mut());
     let new_a = p.modules[mi].ast.get_ref();
-    if old_sn == 0 || old_sh != new_a.shape_hash || old_sn != new_a.shape_nodes || old_sc != new_a.shape_children {
-        let _ = replace(p.modules[mi].ast.get_mut(), replace(&mut sv.ast, Ast::new(0)));
-        p.modules[mi].source = replace(&mut sv.source, String::new());
-        p.modules[mi].orig_src_len = sv.orig_src_len;
-        p.refresh_gen_syntax();
-        for k in 0..sv.rel_restore.len() {
-            p.release_source(sv.rel_restore[k] as usize);
-        }
-        sv.rel_restore.clear();
-        return sv;
-    }
+    let bad_shape = old_sn == 0 || old_sh != new_a.shape_hash || old_sn != new_a.shape_nodes || old_sc != new_a.shape_children;
     let mut scratch = Vector::<DiagRec>::new();
-    if !lsp_resolve_module(p, mi, false, &mut scratch) {
+    if bad_shape || !lsp_resolve_module(p, mi, false, &mut scratch) {
         let _ = replace(p.modules[mi].ast.get_mut(), replace(&mut sv.ast, Ast::new(0)));
         p.modules[mi].source = replace(&mut sv.source, String::new());
         p.modules[mi].orig_src_len = sv.orig_src_len;

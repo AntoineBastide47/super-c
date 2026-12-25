@@ -1708,7 +1708,7 @@ pub(package) fn call_vrename<G: RegGen + NativeGen>(
             let v = b.pool[(t.c + k) as usize];
             let x = g.cr_ref().vx(v);
             let vr = g.cr_ref().va[x as usize].reg;
-            let mut ok = tpl.len() != 0 && g.cr_ref().lay.whole_vreg(loc, g.cr_ref().vt(v)) && vr != NOREG && vr >= v0;
+            let mut ok = g.cr_ref().lay.whole_vreg(loc, g.cr_ref().vt(v)) && vr != NOREG && vr >= v0;
             let named = ok && (g.cr_ref().clob & bit(vr)) != 0 && vr != v0 + g.cr_ref().lay.parts[loc.p0 as usize].reg;
             if round == 0 && named {
                 wait[k as usize] = true;
@@ -1762,7 +1762,7 @@ pub(package) fn call_vrename<G: RegGen + NativeGen>(
     }
     let mut rmov = NONE;
     let rl = g.cr_ref().lay.ret;
-    if tpl.len() != 0 && rres == NOREG && g.cr_ref().lay.whole_vreg(rl, t.ty) && g.cr_ref().live_on(g.cr_ref().vx(i)) && if a64 {
+    if rres == NOREG && g.cr_ref().lay.whole_vreg(rl, t.ty) && g.cr_ref().live_on(g.cr_ref().vx(i)) && if a64 {
         !intrin::vlisted(tx, rreg)
     } else {
         !intrin::vfixed(tx, rreg as u8)

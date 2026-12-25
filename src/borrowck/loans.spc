@@ -102,12 +102,6 @@ pub(package) struct Solver {
 /// Origin x point cells above which a body takes the sparse rows.
 pub(package) const SPARSE_MIN_CELLS: u64 = 1u64 << 20;
 
-// The reference level (0, 1 or 2) a loan at level `d` reaches over a subset edge of kind `delta`,
-// or bf::SD_DROP when the edge drops it (see bf::SD_KEEP).
-const fn edge_level(delta: u8, d: u32) u32 {
-    return bf::sd_level(delta, d);
-}
-
 // A flood node: origin << 32 | level << 30 | point.
 const fn flood_node(o: u32, p: u32, d: u32) u64 {
     return o as u64 << 32 | d as u64 << 30 | p as u64;
@@ -1107,7 +1101,7 @@ extend Solver {
             // Subset edges at this point.
             for i in self.sub_pt_start[p as usize]..self.sub_pt_start[p as usize + 1] {
                 let e = *f.subsets.at(self.sub_by_point[i as usize] as usize);
-                let nd = edge_level(e.delta, d);
+                let nd = bf::sd_level(e.delta, d);
                 if e.from == o && nd != bf::SD_DROP as u32 && (self_org == bf::BF_NONE || e.to != self_org) {
                     let mut tp = p;
                     if self.cut_at(e.to, p) {
@@ -1533,7 +1527,7 @@ pub(package) fn solve_reference(b: &ir::CoreBody, f: &bf::BodyFacts, c: &df::Cfg
             }
             for i in 0..f.subsets.len() {
                 let e = *f.subsets.at(i);
-                let nd = edge_level(e.delta, d);
+                let nd = bf::sd_level(e.delta, d);
                 if e.point == p && e.from == o && nd != bf::SD_DROP as u32 && (self_org == bf::BF_NONE || e.to != self_org) {
                     let mut tp = p;
                     if sv.cut_at(e.to, p) {

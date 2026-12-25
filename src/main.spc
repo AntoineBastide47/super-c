@@ -249,12 +249,6 @@ fn lint_project(
         if co.target_cpu.len() != 0 {
             man.target_cpu = co.target_cpu.clone();
         }
-        for k in 0..co.no_trusted_code.len() {
-            man.no_trusted_code.push(co.no_trusted_code.at(k).clone());
-        }
-        for k in 0..co.forbid_capabilities.len() {
-            man.forbid_capabilities.push(co.forbid_capabilities.at(k).clone());
-        }
         if !bsys::check_features(&man, &co.target_features) {
             return 1;
         }
@@ -914,10 +908,6 @@ fn lint_one(path: str, root: str, std_dir: str, ce_steps: u32, ce_mem: u64, targ
 
 // Collect every .spc under `dir` recursively, in dir_entries order (dot-entries skipped). Returns 1
 // when a directory cannot be read (reported as a `cmd` error), else 0.
-fn spc_collect(dir: str, cmd: str, files: &mut Vector<String>) i32 {
-    return spc_collect_in(dir, cmd, files, null);
-}
-
 // Directory `dir` holds a build.toml: it is a project of its own.
 fn has_manifest(dir: str) bool {
     let mut man = String::from_str(dir);
@@ -2117,7 +2107,7 @@ fn run_fmt_paths(paths: &Vector<String>, check: bool, jobs: u32) i32 {
                 rc = 1;
             }
         } else if is_dir(p) {
-            if spc_collect(p, "fmt", &mut files) != 0 {
+            if spc_collect_in(p, "fmt", &mut files, null) != 0 {
                 rc = 1;
             }
         } else {
@@ -2276,40 +2266,7 @@ fn audit_run(
         return 1;
     }
     let alt = lint_alt();
-    let mut p = if files.len() == 1 && !has_man && alt.len() == 0 {
-        loader::set_load_jobs(jobs);
-        let f = files.at(0).as_str();
-        let mut pk = loader::package_load_prelude(
-            loader::dirname_of(f),
-            "",
-            std_dir,
-            co.target,
-            Vector::<String>::new(),
-            Vector::<String>::new(),
-        );
-        pk.arch = co.arch;
-        pk.features = cf::close(lf);
-        pk.bootstrap = co.bootstrap_tags;
-        pk.load_user(f, std_dir, co.target);
-        loader::set_load_jobs(1);
-        pk
-    } else {
-        let mut pk = lint_load_over(
-            &files,
-            ".",
-            alt,
-            std_dir,
-            co.target,
-            false,
-            Vector::<String>::new(),
-            Vector::<String>::new(),
-            jobs,
-        );
-        pk.arch = co.arch;
-        pk.features = cf::close(lf);
-        pk.bootstrap = co.bootstrap_tags;
-        pk
-    };
+    let mut p = load_pkg_files(&files, files.len() == 1 && !has_man && alt.len() == 0, ".", alt, std_dir, co, lf, jobs);
     if !p.ok {
         return 1;
     }
@@ -2459,7 +2416,7 @@ fn hotspot_run(
 
     if !static_only {
         if profile_file.len() != 0 {
-            if let Some(txt) = hotspot::read_profile_file(profile_file) {
+            if let Some(txt) = loader::read_file(profile_file) {
                 prof_text = txt;
                 has_rt = true;
                 prof_source = "file";
@@ -2657,7 +2614,7 @@ fn hotspot_run(
             if use_sampling {
                 bin_syms = hotspot::load_binary_symbols(&tmp_bin);
             }
-            if let Some(txt) = hotspot::read_profile_file(&tmp_prof) {
+            if let Some(txt) = loader::read_file(&tmp_prof) {
                 prof_text = txt;
                 has_rt = true;
                 prof_source = "live";
@@ -2765,7 +2722,10 @@ fn api_load_snapshot(target_path: str, co: &CommonOpts, cpu_set: cf::CpuFeatureS
     }
     let mut lf = cpu_set;
     let mut lerr = String::new();
-    let _ = cf::apply(&co.target_features, co.target, co.arch, true, &mut lf, &mut lerr);
+    if !cf::apply(&co.target_features, co.target, co.arch, true, &mut lf, &mut lerr) {
+        eprintln("error: {}", lerr.as_str());
+        return None;
+    }
     loader::set_load_target(co.arch, cf::close(lf));
     let mut files = Vector::<String>::new();
     let mut nested = Vector::<String>::new();
@@ -2806,46 +2766,69 @@ fn api_load_snapshot(target_path: str, co: &CommonOpts, cpu_set: cf::CpuFeatureS
         eprintln("api: no source files found in '{}'", target_path);
         return None;
     }
-    let mut p = if files.len() == 1 && !is_dir(target_path) {
-        loader::set_load_jobs(jobs);
-        let f = files.at(0).as_str();
-        let mut pk = loader::package_load_prelude(
-            loader::dirname_of(f),
-            "",
-            std_dir.as_str(),
-            co.target,
-            Vector::<String>::new(),
-            Vector::<String>::new(),
-        );
-        pk.arch = co.arch;
-        pk.features = cf::close(lf);
-        pk.bootstrap = co.bootstrap_tags;
-        pk.load_user(f, std_dir.as_str(), co.target);
-        loader::set_load_jobs(1);
-        pk
-    } else {
-        let mut pk = lint_load_over(
-            &files,
-            &root_dir,
-            &alt_dir,
-            std_dir.as_str(),
-            co.target,
-            false,
-            Vector::<String>::new(),
-            Vector::<String>::new(),
-            jobs,
-        );
-        pk.arch = co.arch;
-        pk.features = cf::close(lf);
-        pk.bootstrap = co.bootstrap_tags;
-        pk
-    };
+    let mut p = load_pkg_files(
+        &files,
+        files.len() == 1 && !is_dir(target_path),
+        &root_dir,
+        &alt_dir,
+        std_dir.as_str(),
+        co,
+        lf,
+        jobs,
+    );
     if !p.ok {
         return None;
     }
     p.jobs = jobs;
     p.platform_filter(co.target);
     return Some(apidiff::extract_package(&p));
+}
+
+fn load_pkg_files(
+    files: &Vector<String>,
+    single: bool,
+    root_dir: str,
+    alt_dir: str,
+    std_dir: str,
+    co: &CommonOpts,
+    lf: cf::CpuFeatureSet,
+    jobs: u32,
+) loader::Package {
+    let pk = if single {
+        loader::set_load_jobs(jobs);
+        let f = files.at(0).as_str();
+        let mut p0 = loader::package_load_prelude(
+            loader::dirname_of(f),
+            "",
+            std_dir,
+            co.target,
+            Vector::<String>::new(),
+            Vector::<String>::new(),
+        );
+        p0.arch = co.arch;
+        p0.features = cf::close(lf);
+        p0.bootstrap = co.bootstrap_tags;
+        p0.load_user(f, std_dir, co.target);
+        loader::set_load_jobs(1);
+        p0
+    } else {
+        let mut p0 = lint_load_over(
+            files,
+            root_dir,
+            alt_dir,
+            std_dir,
+            co.target,
+            false,
+            Vector::<String>::new(),
+            Vector::<String>::new(),
+            jobs,
+        );
+        p0.arch = co.arch;
+        p0.features = cf::close(lf);
+        p0.bootstrap = co.bootstrap_tags;
+        p0
+    };
+    return pk;
 }
 
 fn api_run(
@@ -3624,9 +3607,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 }
                 i = i + 1;
             }
-            if hotspot_sample_flag && hotspot_block_counts {
-                co.bad = true;
-            }
         },
         MODE_LINT => {
             while i < argc {
@@ -3648,9 +3628,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     extra.push(i);
                 }
                 i = i + 1;
-            }
-            if hotspot_sample_flag && hotspot_block_counts {
-                co.bad = true;
             }
         },
         MODE_COMMAND => {
@@ -3680,9 +3657,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 }
                 i = i + 1;
             }
-            if hotspot_sample_flag && hotspot_block_counts {
-                co.bad = true;
-            }
         },
         MODE_CLEAN => {
             while i < argc {
@@ -3694,9 +3668,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     co.reject(argv[i]);
                 }
                 i = i + 1;
-            }
-            if hotspot_sample_flag && hotspot_block_counts {
-                co.bad = true;
             }
         },
         MODE_TEST => {
@@ -3735,9 +3706,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 }
                 i = i + 1;
             }
-            if hotspot_sample_flag && hotspot_block_counts {
-                co.bad = true;
-            }
         },
         MODE_LSP => {
             while i < argc {
@@ -3747,9 +3715,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     co.reject(argv[i]);
                 }
                 i = i + 1;
-            }
-            if hotspot_sample_flag && hotspot_block_counts {
-                co.bad = true;
             }
         },
         MODE_NEW => {
@@ -3782,9 +3747,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     co.reject(arg);
                 }
                 i = i + 1;
-            }
-            if hotspot_sample_flag && hotspot_block_counts {
-                co.bad = true;
             }
         },
         MODE_VENDOR => {
@@ -3910,9 +3872,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     extra.push(i);
                 }
                 i = i + 1;
-            }
-            if hotspot_sample_flag && hotspot_block_counts {
-                co.bad = true;
             }
         },
         MODE_API => {
@@ -4382,12 +4341,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         man.override_profiles(co.opt, co.cg_on, co.cg_off);
         if co.target_cpu.len() != 0 {
             man.target_cpu = co.target_cpu.clone();
-        }
-        for k in 0..co.no_trusted_code.len() {
-            man.no_trusted_code.push(co.no_trusted_code.at(k).clone());
-        }
-        for k in 0..co.forbid_capabilities.len() {
-            man.forbid_capabilities.push(co.forbid_capabilities.at(k).clone());
         }
         if !bsys::check_features(&man, &co.target_features) {
             return 1;

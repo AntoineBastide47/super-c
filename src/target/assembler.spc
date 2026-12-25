@@ -72,7 +72,11 @@ pub(package) fn statements(text: str, hash_comment: bool, out: &mut Vector<Stmt>
                 }
                 j += 1;
             }
-            i = j + 2;
+            i = if j + 1 < n {
+                j + 2
+            } else {
+                n
+            };
             cur.push_byte(b' ');
             continue;
         }
@@ -200,6 +204,20 @@ struct Seh {
     pub(package) frame: u8,
     pub(package) codes: Vector<u8>,
     pub(package) groups: Vector<u32>,
+}
+
+const fn patch_a64_word(kind: u8, w: u32, delta: i64) (bool, u32) {
+    if kind == aa::FX_ADR {
+        if delta < -(1i64 << 20) || delta >= 1i64 << 20 {
+            return (false, w);
+        }
+        let u = delta as u32;
+        return (true, w & 0x9F00001F | (u & 3) << 29 | (u >> 2 & 0x7FFFF) << 5);
+    }
+    if (delta & 3) != 0 || !a::reaches(w, delta) {
+        return (false, w);
+    }
+    return (true, a::repatch(w, delta as i32));
 }
 
 extend Asm {
@@ -430,18 +448,9 @@ extend Asm {
         }
         let b = &o.secs[sec as usize].bytes;
         let w = b[at] as u32 | b[at + 1] as u32 << 8 | b[at + 2] as u32 << 16 | b[at + 3] as u32 << 24;
-        let mut nw = w;
-        if k == aa::FX_ADR {
-            if delta < -(1i64 << 20) || delta >= 1i64 << 20 {
-                return false;
-            }
-            let u = delta as u32;
-            nw = w & 0x9F00001F | (u & 3) << 29 | (u >> 2 & 0x7FFFF) << 5;
-        } else {
-            if (delta & 3) != 0 || !a::reaches(w, delta) {
-                return false;
-            }
-            nw = a::repatch(w, delta as i32);
+        let (ok, nw) = patch_a64_word(k, w, delta);
+        if !ok {
+            return false;
         }
         let bm = o.secs.index_mut(sec as usize);
         bm.bytes.set(at, (nw & 0xFF) as u8);
@@ -1170,6 +1179,7 @@ extend Asm {
             self.cfi.last = self.cfi.start;
             self.cfi.cfa = 0;
             self.cfi.at = o.cfi.len() as u32;
+            self.cfi.stack.clear();
             return true;
         }
         if !self.cfi.open {
@@ -1352,20 +1362,12 @@ extend Asm {
             if li >= 0 && a0.local_kind(kind) {
                 let d = a0.labels[li as usize].off as i64 + refs[i].addend - at as i64 * 4;
                 let w = words[base + at as usize];
-                if kind == aa::FX_ADR {
-                    if d < -(1i64 << 20) || d >= 1i64 << 20 {
-                        err.format_into("'{}' is out of the instruction's reach", refs[i].name.as_str());
-                        return false;
-                    }
-                    let u = d as u32;
-                    words.set(base + at as usize, w & 0x9F00001F | (u & 3) << 29 | (u >> 2 & 0x7FFFF) << 5);
-                } else {
-                    if (d & 3) != 0 || !a::reaches(w, d) {
-                        err.format_into("'{}' is out of the instruction's reach", refs[i].name.as_str());
-                        return false;
-                    }
-                    words.set(base + at as usize, a::repatch(w, d as i32));
+                let (ok, nw) = patch_a64_word(kind, w, d);
+                if !ok {
+                    err.format_into("'{}' is out of the instruction's reach", refs[i].name.as_str());
+                    return false;
                 }
+                words.set(base + at as usize, nw);
                 continue;
             }
             if li >= 0 || kind == aa::FX_B19 || kind == aa::FX_B14 || kind == aa::FX_ADR {

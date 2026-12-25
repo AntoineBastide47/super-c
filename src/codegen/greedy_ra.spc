@@ -514,64 +514,92 @@ const fn copy_cand_gt(a: CopyCand, b: CopyCand) bool {
     return a.inst < b.inst;
 }
 
-const fn sort_copy_cands(cands: &mut Vector<CopyCand>) {
-    let n = cands.len();
-    if n <= 1 {
-        return;
+const fn vreg_pools(cfg: &RaConfig, is_fp: bool, no_csr: bool, no_upper: bool) (u64, u64, u64) {
+    let base_pool = if is_fp {
+        if no_upper {
+            cfg.fp_alloc & ~0xFFFF00000000u64
+        } else {
+            cfg.fp_alloc
+        }
+    } else {
+        cfg.gp_alloc
+    } & PHYS_MASK;
+    let clr = if is_fp {
+        cfg.fp_caller
+    } else {
+        cfg.gp_caller
+    };
+    let cle = if is_fp {
+        cfg.fp_callee
+    } else {
+        cfg.gp_callee
+    };
+    let pool = if no_csr {
+        base_pool & clr
+    } else {
+        base_pool
+    };
+    return (pool, clr & pool, cle & pool);
+}
+
+fn can_promote_phys(
+    seg_pool: &Vector<Segment>,
+    reg_ranges: &Vector<Range>,
+    phys_segs: &Vector<Vector<PhysSeg>>,
+    vregs: &Vector<DynVreg>,
+    v: DynVreg,
+    sid: u32,
+    p: u8,
+    confs: &mut Vector<u32>,
+) bool {
+    if ranges_overlap(seg_pool, v.range, reg_ranges[p as usize]) {
+        return false;
     }
-    // Sort in descending priority (`copy_cand_gt(a, b)` comes first), so max-heap uses `copy_cand_gt` inverted.
-    let mut start = n / 2;
-    while start > 0 {
-        start -= 1;
-        let mut root = start;
-        loop {
-            let child = root * 2 + 1;
-            if child >= n {
-                break;
-            }
-            let mut swap_i = root;
-            if copy_cand_gt(cands[swap_i], cands[child]) {
-                swap_i = child;
-            }
-            if child + 1 < n && copy_cand_gt(cands[swap_i], cands[child + 1]) {
-                swap_i = child + 1;
-            }
-            if swap_i == root {
-                break;
-            }
-            let tmp = cands[root];
-            cands[root] = cands[swap_i];
-            cands[swap_i] = tmp;
-            root = swap_i;
+    phys_collect_conflicts(seg_pool, &phys_segs[p as usize], v.range, v.min_pos, v.max_pos, confs);
+    for ck in 0..confs.len() {
+        let cv = vregs[confs[ck] as usize];
+        if !cv.is_split_local || cv.vspill_id != sid {
+            return false;
         }
     }
-    let mut end = n - 1;
-    while end > 0 {
-        let tmp = cands[end];
-        cands[end] = cands[0];
-        cands[0] = tmp;
-        let mut root: usize = 0;
-        loop {
-            let child = root * 2 + 1;
-            if child >= end {
+    return true;
+}
+
+fn color_spill_group(
+    order: &Vector<SpillOrder>,
+    seg_pool: &Vector<Segment>,
+    vspill_range: &Vector<Range>,
+    start_color: usize,
+    color_members: &mut Vector<Vector<u32>>,
+    vspill_color: &mut Vector<u32>,
+) {
+    for i in 0..order.len() {
+        let s = order[i].vspill;
+        let sr = vspill_range[s as usize];
+        let mut chosen_c: u32 = NO_REG;
+        for c in start_color..color_members.len() {
+            let mut clash = false;
+            for m in 0..color_members[c].len() {
+                let other = color_members[c][m];
+                if ranges_overlap(seg_pool, sr, vspill_range[other as usize]) {
+                    clash = true;
+                    break;
+                }
+            }
+            if !clash {
+                chosen_c = c as u32;
                 break;
             }
-            let mut swap_i = root;
-            if copy_cand_gt(cands[swap_i], cands[child]) {
-                swap_i = child;
-            }
-            if child + 1 < end && copy_cand_gt(cands[swap_i], cands[child + 1]) {
-                swap_i = child + 1;
-            }
-            if swap_i == root {
-                break;
-            }
-            let t2 = cands[root];
-            cands[root] = cands[swap_i];
-            cands[swap_i] = t2;
-            root = swap_i;
         }
-        end -= 1;
+        if chosen_c == NO_REG {
+            chosen_c = color_members.len() as u32;
+            let mut v_mem = Vector::<u32>::new();
+            v_mem.push(s);
+            color_members.push(v_mem);
+        } else {
+            color_members[chosen_c as usize].push(s);
+        }
+        vspill_color[s as usize] = chosen_c;
     }
 }
 
@@ -583,126 +611,6 @@ const fn spill_order_lt(a: SpillOrder, b: SpillOrder) bool {
         return a.end < b.end;
     }
     return a.vspill < b.vspill;
-}
-
-const fn sort_spill_order(arr: &mut Vector<SpillOrder>) {
-    let n = arr.len();
-    if n <= 1 {
-        return;
-    }
-    let mut start = n / 2;
-    while start > 0 {
-        start -= 1;
-        let mut root = start;
-        loop {
-            let child = root * 2 + 1;
-            if child >= n {
-                break;
-            }
-            let mut swap_i = root;
-            if spill_order_lt(arr[swap_i], arr[child]) {
-                swap_i = child;
-            }
-            if child + 1 < n && spill_order_lt(arr[swap_i], arr[child + 1]) {
-                swap_i = child + 1;
-            }
-            if swap_i == root {
-                break;
-            }
-            let tmp = arr[root];
-            arr[root] = arr[swap_i];
-            arr[swap_i] = tmp;
-            root = swap_i;
-        }
-    }
-    let mut end = n - 1;
-    while end > 0 {
-        let tmp = arr[end];
-        arr[end] = arr[0];
-        arr[0] = tmp;
-        let mut root: usize = 0;
-        loop {
-            let child = root * 2 + 1;
-            if child >= end {
-                break;
-            }
-            let mut swap_i = root;
-            if spill_order_lt(arr[swap_i], arr[child]) {
-                swap_i = child;
-            }
-            if child + 1 < end && spill_order_lt(arr[swap_i], arr[child + 1]) {
-                swap_i = child + 1;
-            }
-            if swap_i == root {
-                break;
-            }
-            let t2 = arr[root];
-            arr[root] = arr[swap_i];
-            arr[swap_i] = t2;
-            root = swap_i;
-        }
-        end -= 1;
-    }
-}
-
-const fn sort_u32(arr: &mut Vector<u32>) {
-    let n = arr.len();
-    if n <= 1 {
-        return;
-    }
-    let mut start = n / 2;
-    while start > 0 {
-        start -= 1;
-        let mut root = start;
-        loop {
-            let child = root * 2 + 1;
-            if child >= n {
-                break;
-            }
-            let mut swap_i = root;
-            if arr[swap_i] < arr[child] {
-                swap_i = child;
-            }
-            if child + 1 < n && arr[swap_i] < arr[child + 1] {
-                swap_i = child + 1;
-            }
-            if swap_i == root {
-                break;
-            }
-            let tmp = arr[root];
-            arr[root] = arr[swap_i];
-            arr[swap_i] = tmp;
-            root = swap_i;
-        }
-    }
-    let mut end = n - 1;
-    while end > 0 {
-        let tmp = arr[end];
-        arr[end] = arr[0];
-        arr[0] = tmp;
-        let mut root: usize = 0;
-        loop {
-            let child = root * 2 + 1;
-            if child >= end {
-                break;
-            }
-            let mut swap_i = root;
-            if arr[swap_i] < arr[child] {
-                swap_i = child;
-            }
-            if child + 1 < end && arr[swap_i] < arr[child + 1] {
-                swap_i = child + 1;
-            }
-            if swap_i == root {
-                break;
-            }
-            let t2 = arr[root];
-            arr[root] = arr[swap_i];
-            arr[swap_i] = t2;
-            root = swap_i;
-        }
-        end -= 1;
-    }
 }
 
 @always_inline
@@ -2060,9 +1968,6 @@ fn promote_and_color_spills(
             continue;
         }
         let vid = sid_owner[sid];
-        if vid == NO_REG {
-            continue;
-        }
         let v = vregs[vid as usize];
         if !v.spilled || v.assigned_phys != PHYS_NONE || v.range.len == 0 || v.extra_stores_lo < v.extra_stores_hi || v.extra_reloads_lo < v.extra_reloads_hi {
             continue;
@@ -2088,34 +1993,7 @@ fn promote_and_color_spills(
             let sid = v.vspill_id;
             let no_csr = has_no_csr && v.orig_vreg as usize < nv && f.vreg_no_csr[v.orig_vreg as usize];
             let no_upper = has_no_upper && v.is_fp && v.orig_vreg as usize < nv && f.vreg_no_upper[v.orig_vreg as usize];
-            let base_pool = if v.is_fp {
-                if no_upper {
-                    cfg.fp_alloc & ~0xFFFF00000000u64
-                } else {
-                    cfg.fp_alloc
-                }
-            } else {
-                cfg.gp_alloc
-            } & PHYS_MASK;
-            let pool = if no_csr {
-                base_pool & if v.is_fp {
-                    cfg.fp_caller
-                } else {
-                    cfg.gp_caller
-                }
-            } else {
-                base_pool
-            };
-            let caller = if v.is_fp {
-                cfg.fp_caller
-            } else {
-                cfg.gp_caller
-            } & pool;
-            let callee = if v.is_fp {
-                cfg.fp_callee
-            } else {
-                cfg.gp_callee
-            } & pool;
+            let (_, caller, callee) = vreg_pools(cfg, v.is_fp, no_csr, no_upper);
             let allowed = caller | callee & used_csr;
             let mut chosen: u8 = PHYS_NONE;
             for hi in 0..4usize {
@@ -2123,19 +2001,7 @@ fn promote_and_color_spills(
                 if p >= 48 || (allowed >> p & 1u64) == 0 {
                     continue;
                 }
-                if ranges_overlap(seg_pool, v.range, reg_ranges[p as usize]) {
-                    continue;
-                }
-                phys_collect_conflicts(seg_pool, &phys_segs[p as usize], v.range, v.min_pos, v.max_pos, confs);
-                let mut ok = true;
-                for ck in 0..confs.len() {
-                    let cv = vregs[confs[ck] as usize];
-                    if !cv.is_split_local || cv.vspill_id != sid {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
+                if can_promote_phys(seg_pool, reg_ranges, phys_segs, vregs, v, sid, p, confs) {
                     chosen = p;
                     break;
                 }
@@ -2147,19 +2013,7 @@ fn promote_and_color_spills(
                     while m != 0 {
                         let p = m.trailing_zeros() as u8;
                         m &= m - 1;
-                        if ranges_overlap(seg_pool, v.range, reg_ranges[p as usize]) {
-                            continue;
-                        }
-                        phys_collect_conflicts(seg_pool, &phys_segs[p as usize], v.range, v.min_pos, v.max_pos, confs);
-                        let mut ok = true;
-                        for ck in 0..confs.len() {
-                            let cv = vregs[confs[ck] as usize];
-                            if !cv.is_split_local || cv.vspill_id != sid {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if ok {
+                        if can_promote_phys(seg_pool, reg_ranges, phys_segs, vregs, v, sid, p, confs) {
                             chosen = p;
                             break;
                         }
@@ -2241,68 +2095,29 @@ fn promote_and_color_spills(
             gp_order.push(so);
         }
     }
-    sort_spill_order(&mut fp_order);
-    sort_spill_order(&mut gp_order);
+    fp_order.sort_by(
+        |a: &SpillOrder, b: &SpillOrder| if spill_order_lt(*a, *b) {
+            -1
+        } else if spill_order_lt(*b, *a) {
+            1
+        } else {
+            0
+        },
+    );
+    gp_order.sort_by(
+        |a: &SpillOrder, b: &SpillOrder| if spill_order_lt(*a, *b) {
+            -1
+        } else if spill_order_lt(*b, *a) {
+            1
+        } else {
+            0
+        },
+    );
 
     let mut color_members = Vector::<Vector<u32>>::new();
-    for i in 0..fp_order.len() {
-        let s = fp_order[i].vspill;
-        let sr = vspill_range[s as usize];
-        let mut chosen_c: u32 = NO_REG;
-        for c in 0..color_members.len() {
-            let mut clash = false;
-            for m in 0..color_members[c].len() {
-                let other = color_members[c][m];
-                if ranges_overlap(seg_pool, sr, vspill_range[other as usize]) {
-                    clash = true;
-                    break;
-                }
-            }
-            if !clash {
-                chosen_c = c as u32;
-                break;
-            }
-        }
-        if chosen_c == NO_REG {
-            chosen_c = color_members.len() as u32;
-            let mut v_mem = Vector::<u32>::new();
-            v_mem.push(s);
-            color_members.push(v_mem);
-        } else {
-            color_members[chosen_c as usize].push(s);
-        }
-        vspill_color[s as usize] = chosen_c;
-    }
+    color_spill_group(&fp_order, seg_pool, vspill_range, 0, &mut color_members, vspill_color);
     let n_fp_colors = color_members.len();
-
-    for i in 0..gp_order.len() {
-        let s = gp_order[i].vspill;
-        let sr = vspill_range[s as usize];
-        let mut chosen_c: u32 = NO_REG;
-        for c in n_fp_colors..color_members.len() {
-            let mut clash = false;
-            for m in 0..color_members[c].len() {
-                let other = color_members[c][m];
-                if ranges_overlap(seg_pool, sr, vspill_range[other as usize]) {
-                    clash = true;
-                    break;
-                }
-            }
-            if !clash {
-                chosen_c = c as u32;
-                break;
-            }
-        }
-        if chosen_c == NO_REG {
-            chosen_c = color_members.len() as u32;
-            let mut v_mem = Vector::<u32>::new();
-            v_mem.push(s);
-            color_members.push(v_mem);
-        } else {
-            color_members[chosen_c as usize].push(s);
-        }
-        vspill_color[s as usize] = chosen_c;
-    }
+    color_spill_group(&gp_order, seg_pool, vspill_range, n_fp_colors, &mut color_members, vspill_color);
 
     let total_slots = color_members.len();
     out.num_slots = total_slots as u32;
@@ -3009,7 +2824,15 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         };
         cands.push(CopyCand { inst: i as u32, freq: freq, depth: blk.loop_depth, is_copy: is_cp });
     }
-    sort_copy_cands(&mut cands);
+    cands.sort_by(
+        |a: &CopyCand, b: &CopyCand| if copy_cand_gt(*a, *b) {
+            -1
+        } else if copy_cand_gt(*b, *a) {
+            1
+        } else {
+            0
+        },
+    );
 
     // 2a. Vreg-to-Vreg coalescing for `RAF_COPY` and `RAF_TIED` in descending frequency/depth order.
     for ci in 0..cands.len() {
@@ -3178,27 +3001,22 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         if (inst.fl & (RAF_COPY | RAF_TIED)) != 0 && inst.nwr >= 1 && inst.nrd >= 1 {
             let dst = inst.wr[0];
             let src = inst.rd[0];
-            if dst < VREG_BASE && src >= VREG_BASE && src != NO_REG {
-                let c = uf_find(&mut uf_parent, src - VREG_BASE) as usize;
-                let p = dst as u8;
-                let pool = if vregs[c].is_fp {
-                    cfg.fp_alloc
-                } else {
-                    cfg.gp_alloc
-                };
-                if p >= 16 == vregs[c].is_fp && (pool >> p & 1u64) != 0 {
-                    add_hint(&mut vregs[c], p, freq);
-                }
+            let (vr, pr) = if dst < VREG_BASE && src >= VREG_BASE && src != NO_REG {
+                (src - VREG_BASE, dst as u8)
             } else if src < VREG_BASE && dst >= VREG_BASE && dst != NO_REG {
-                let c = uf_find(&mut uf_parent, dst - VREG_BASE) as usize;
-                let p = src as u8;
+                (dst - VREG_BASE, src as u8)
+            } else {
+                (NO_REG, PHYS_NONE)
+            };
+            if vr != NO_REG {
+                let c = uf_find(&mut uf_parent, vr) as usize;
                 let pool = if vregs[c].is_fp {
                     cfg.fp_alloc
                 } else {
                     cfg.gp_alloc
                 };
-                if p >= 16 == vregs[c].is_fp && (pool >> p & 1u64) != 0 {
-                    add_hint(&mut vregs[c], p, freq);
+                if pr >= 16 == vregs[c].is_fp && (pool >> pr & 1u64) != 0 {
+                    add_hint(&mut vregs[c], pr, freq);
                 }
             }
         }
@@ -3271,34 +3089,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
 
         let no_csr = has_no_csr && v.orig_vreg as usize < nv && f.vreg_no_csr[v.orig_vreg as usize];
         let no_upper = has_no_upper && v.is_fp && v.orig_vreg as usize < nv && f.vreg_no_upper[v.orig_vreg as usize];
-        let base_pool = if v.is_fp {
-            if no_upper {
-                cfg.fp_alloc & ~0xFFFF00000000u64
-            } else {
-                cfg.fp_alloc
-            }
-        } else {
-            cfg.gp_alloc
-        } & PHYS_MASK;
-        let pool = if no_csr {
-            base_pool & if v.is_fp {
-                cfg.fp_caller
-            } else {
-                cfg.gp_caller
-            }
-        } else {
-            base_pool
-        };
-        let caller = if v.is_fp {
-            cfg.fp_caller
-        } else {
-            cfg.gp_caller
-        } & pool;
-        let callee = if v.is_fp {
-            cfg.fp_callee
-        } else {
-            cfg.gp_callee
-        } & pool;
+        let (pool, caller, callee) = vreg_pools(cfg, v.is_fp, no_csr, no_upper);
         let csr_allowed = if v.is_remat {
             v.raw_cost > remat_csr_thresh
         } else {
@@ -4272,7 +4063,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                         }
                     }
                 }
-                sort_u32(&mut tmp_insts);
+                tmp_insts.sort();
 
                 for bi in 0..tmp_insts.len() {
                     let b = tmp_insts[bi];
@@ -4845,7 +4636,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 }
                 cur_o = o.next;
             }
-            sort_u32(&mut tmp_insts);
+            tmp_insts.sort();
 
             for ii in 0..tmp_insts.len() {
                 let inst_i = tmp_insts[ii];
@@ -4922,7 +4713,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             }
             cur_o = o.next;
         }
-        sort_u32(&mut tmp_insts);
+        tmp_insts.sort();
 
         for ii in 0..tmp_insts.len() {
             let inst_i = tmp_insts[ii];

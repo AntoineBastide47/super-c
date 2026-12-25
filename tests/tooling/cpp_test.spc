@@ -40,12 +40,7 @@ const fn tok_class(c: u8) u32 {
 // The tokens of preprocessed text: line markers dropped, whitespace ignored. Written apart from the module
 // under test so that a shared fault cannot hide.
 fn tokens_of(text: str) Vector<String> {
-    return tokens_with(text, false);
-}
-
-// `tokens_of`, optionally without the `#pragma` lines.
-fn tokens_with(text: str, drop_pragmas: bool) Vector<String> {
-    let mut scan = scan_with(text, drop_pragmas);
+    let mut scan = scan_with(text, false);
     return replace(&mut scan.tokens, Vector::<String>::new());
 }
 
@@ -288,13 +283,9 @@ extend Host {
     }
 }
 
-fn cc_command(cc: str, tail: str) String {
-    return format("{} {}", cc, tail);
-}
-
 // Run the host C compiler with `tail`; stdout goes to `out`, stderr to `err`. The exit code.
 fn cc_run(cc: str, tail: str, out: str, err: str) i32 {
-    let mut cmd = cc_command(cc, tail);
+    let mut cmd = format("{} {}", cc, tail);
     let mut o = String::from_str(out);
     let mut e = String::from_str(err);
     return cli::run_with(cmd.cstr(), null, o.cstr(), e.cstr(), "");

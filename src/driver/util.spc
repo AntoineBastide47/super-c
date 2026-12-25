@@ -829,13 +829,8 @@ pub(package) fn ndk_llvm(out: &mut String) bool {
     }
     out.push_string(&ndk);
     out.push_str("/toolchains/llvm/prebuilt/");
-    out.push_str(ndk_host_tag());
+    out.push_str(tgt::os(unsafe shim::sc_host_platform()).ndk_host);
     return true;
-}
-
-// The NDK lays its prebuilt toolchains out per build host.
-const fn ndk_host_tag() str<'static> {
-    return tgt::os(unsafe shim::sc_host_platform()).ndk_host;
 }
 
 /// The wasi sysroot appended to `out`: `share/wasi-sysroot` of the wasi-sdk $WASI_SDK_PATH names, else

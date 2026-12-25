@@ -113,11 +113,6 @@ pub(package) fn obj_dir() String {
     return cache_subdir(OBJ_DIR);
 }
 
-/// The real path of `p`; empty when it does not resolve.
-pub(package) fn real_path(p: str) String {
-    return loader::real_path_of(p);
-}
-
 /// Mix `n` bytes at `p` into the two key lanes. Two independent lanes: a cached result served for the
 /// WRONG key would be silently wrong output, so the key is 128 bits, not 64.
 pub(package) const fn ch_mix_bytes(h1: &mut u64, h2: &mut u64, p: *const u8, n: usize) {

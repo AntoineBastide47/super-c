@@ -4,56 +4,6 @@ import std::collections::bits as *;
 import std::math::random as *;
 import tests::stdlib::tape as *;
 
-// Counts the calls and the live bytes of the blocks it forwards to Global.
-struct Counts {
-    pub allocs: usize,
-    pub reallocs: usize,
-    pub frees: usize,
-    pub live: usize,
-}
-
-@derive(Copy)
-struct Counting {
-    pub c: *mut Counts,
-}
-
-extend Counting as Allocator {
-    spec fn owns(ptr: *mut void, size: usize, align: usize) bool {
-        return Global::owns(ptr, size, align);
-    }
-
-    pub unsafe fn alloc(self: &mut Counting, size: usize, align: usize) *mut void {
-        {
-            (*self.c).allocs += 1;
-            (*self.c).live += size;
-        }
-        let mut g = Global {};
-        return g.alloc(size, align);
-    }
-
-    pub unsafe fn realloc(self: &mut Counting, ptr: *mut void, old_size: usize, new_size: usize, align: usize) *mut void {
-        {
-            if ptr == null {
-                (*self.c).allocs += 1;
-            } else {
-                (*self.c).reallocs += 1;
-            }
-            (*self.c).live = (*self.c).live - old_size + new_size;
-        }
-        let mut g = Global {};
-        return g.realloc(ptr, old_size, new_size, align);
-    }
-
-    pub unsafe fn dealloc(self: &mut Counting, ptr: *mut void, size: usize, align: usize) {
-        {
-            (*self.c).frees += 1;
-            (*self.c).live -= size;
-        }
-        let mut g = Global {};
-        g.dealloc(ptr, size, align);
-    }
-}
-
 const fn below(rng: &mut Pcg32, n: usize) usize {
     return rng.next_u32() as usize % n;
 }
@@ -589,7 +539,7 @@ fn bitset_range_past_n_panics() {
 // Random BitVec operations against a Vector<bool>, through a counting allocator.
 @test
 fn bitvec_differential_with_counting_allocator() {
-    let mut counts = Counts { allocs: 0, reallocs: 0, frees: 0, live: 0 };
+    let mut counts = Counts { allocs: 0, deallocs: 0, reallocs: 0, live_bytes: 0 };
     let al = Counting { c: &mut counts };
     {
         let mut rng = Pcg32::new(77, 3);
@@ -687,17 +637,17 @@ fn bitvec_differential_with_counting_allocator() {
         check_vec(&v, &r);
         assert(v.capacity() > 0);
         let c = unsafe &*al.c;
-        assert(c.live > 0);
+        assert(c.live_bytes > 0);
     }
-    assert_eq(counts.live, 0);
-    assert_eq(counts.allocs, counts.frees);
+    assert_eq(counts.live_bytes, 0);
+    assert_eq(counts.allocs, counts.deallocs);
     assert(counts.allocs > 1);
 }
 
 // Pushes grow the words geometrically: O(log n) reallocations for n pushes.
 @test
 fn bitvec_push_grows_geometrically() {
-    let mut counts = Counts { allocs: 0, reallocs: 0, frees: 0, live: 0 };
+    let mut counts = Counts { allocs: 0, deallocs: 0, reallocs: 0, live_bytes: 0 };
     let al = Counting { c: &mut counts };
     {
         let mut v = BitVec::<Counting>::new_in(al);
@@ -713,13 +663,13 @@ fn bitvec_push_grows_geometrically() {
         assert(c.reallocs <= 11);
         assert(v.capacity() >= 100000);
     }
-    assert_eq(counts.live, 0);
-    assert_eq(counts.frees, 1);
+    assert_eq(counts.live_bytes, 0);
+    assert_eq(counts.deallocs, 1);
 }
 
 @test
 fn bitvec_empty_allocates_nothing() {
-    let mut counts = Counts { allocs: 0, reallocs: 0, frees: 0, live: 0 };
+    let mut counts = Counts { allocs: 0, deallocs: 0, reallocs: 0, live_bytes: 0 };
     let al = Counting { c: &mut counts };
     {
         let v = BitVec::<Counting>::new_in(al);
@@ -734,7 +684,7 @@ fn bitvec_empty_allocates_nothing() {
         assert(v.fmt().eq_str("{}"));
     }
     assert_eq(counts.allocs, 0);
-    assert_eq(counts.frees, 0);
+    assert_eq(counts.deallocs, 0);
 }
 
 fn exercise_vec_len(n: usize) {

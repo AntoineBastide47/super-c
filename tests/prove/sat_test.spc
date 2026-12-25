@@ -14,10 +14,6 @@ const fn lit(v: u32, neg: bool) u32 {
     return v << 1 | neg as u32;
 }
 
-fn clause(c: &mut Cnf, ls: &Vector<u32>) {
-    c.extend_clause(ls);
-}
-
 fn clause2(c: &mut Cnf, a: u32, b: u32) {
     c.push_clause(a, b, NONE);
 }
@@ -87,7 +83,7 @@ fn pigeons(n: u32, holes: u32) Cnf {
         for h in 0..holes {
             ls.push(lit(1 + p * holes + h, false));
         }
-        clause(&mut c, &ls);
+        c.extend_clause(&ls);
     }
     for h in 0..holes {
         for p in 0..n {
@@ -603,6 +599,30 @@ const fn host_cmp(op: u8, w: u16, a: u64, b: u64) bool {
     };
 }
 
+fn check_frint(w: u16, a: u64) {
+    for md in 0..5u16 {
+        let mut tr = Terms::new();
+        let x = tr.int(u64_val(a), w, false);
+        let t = tr.make_k(T_FRINT, x, 0, w, false, u64_val(hfd(w) | md as u64 << 32));
+        let f = pick(w == 32, f32::from_bits(a as u32), f64::from_bits(a));
+        let g = if md == FR_ROUND {
+            f.round()
+        } else if md == FR_FLOOR {
+            f.floor()
+        } else if md == FR_CEIL {
+            f.ceil()
+        } else if md == FR_TRUNC {
+            f.trunc()
+        } else {
+            round_even(f)
+        };
+        let hv: u64 = pick(w == 32, (g as f32).to_bits(), g.to_bits());
+        if !bits_give(&mut tr, t, w, false, true, hv) {
+            assert(false, format("{:x} of width {} rounded by mode {}: host {:x}", a, w, md, hv).as_str());
+        }
+    }
+}
+
 @test
 fn float_conversions_and_comparisons_match_the_host() {
     let tws: [u16; 5] = [8, 16, 32, 64, 64];
@@ -654,53 +674,12 @@ fn float_conversions_and_comparisons_match_the_host() {
                 }
             }
             // Rounding to integral values, by each mode.
-            for md in 0..5u16 {
-                let mut tr = Terms::new();
-                let x = tr.int(u64_val(a), w, false);
-                let t = tr.make_k(T_FRINT, x, 0, w, false, u64_val(hfd(w) | md as u64 << 32));
-                let f = pick(w == 32, f32::from_bits(a as u32), f64::from_bits(a));
-                let g = if md == FR_ROUND {
-                    f.round()
-                } else if md == FR_FLOOR {
-                    f.floor()
-                } else if md == FR_CEIL {
-                    f.ceil()
-                } else if md == FR_TRUNC {
-                    f.trunc()
-                } else {
-                    round_even(f)
-                };
-                let hv: u64 = pick(w == 32, (g as f32).to_bits(), g.to_bits());
-                if !bits_give(&mut tr, t, w, false, true, hv) {
-                    assert(false, format("{:x} of width {} rounded by mode {}: host {:x}", a, w, md, hv).as_str());
-                }
-            }
+            check_frint(w, a);
         }
         // Halves and values near them, which each mode rounds its own way.
         for k in 0..64 {
             let v = (k as f64 - 32.0) * 0.25 + pick(k % 5 == 0, 1e-9, 0.0);
-            for md in 0..5u16 {
-                let a = pick(w == 32, (v as f32).to_bits(), v.to_bits());
-                let mut tr = Terms::new();
-                let x = tr.int(u64_val(a), w, false);
-                let t = tr.make_k(T_FRINT, x, 0, w, false, u64_val(hfd(w) | md as u64 << 32));
-                let f = pick(w == 32, f32::from_bits(a as u32), f64::from_bits(a));
-                let g = if md == FR_ROUND {
-                    f.round()
-                } else if md == FR_FLOOR {
-                    f.floor()
-                } else if md == FR_CEIL {
-                    f.ceil()
-                } else if md == FR_TRUNC {
-                    f.trunc()
-                } else {
-                    round_even(f)
-                };
-                let hv: u64 = pick(w == 32, (g as f32).to_bits(), g.to_bits());
-                if !bits_give(&mut tr, t, w, false, true, hv) {
-                    assert(false, format("{} of width {} rounded by mode {}: host {:x}", v, w, md, hv).as_str());
-                }
-            }
+            check_frint(w, pick(w == 32, (v as f32).to_bits(), v.to_bits()));
         }
         // Integers into floats: i32, i64 and u64 values, small, rounded and at the ends.
         for k in 0..80 {
@@ -1585,7 +1564,7 @@ fn rand_k_sat(seed: u64, nv: u32, nc: u32, k: u32) Cnf {
             let neg = (rng.next() & 1) != 0;
             ls.push(lit(v, neg));
         }
-        clause(&mut c, &ls);
+        c.extend_clause(&ls);
     }
     return c;
 }
@@ -1604,7 +1583,7 @@ fn long_watch_cnf(seed: u64, nv: u32, nc: u32, min_k: u32, max_k: u32) Cnf {
             let neg = (rng.next() & 1) != 0;
             ls.push(lit(v, neg));
         }
-        clause(&mut c, &ls);
+        c.extend_clause(&ls);
     }
     return c;
 }
@@ -1624,7 +1603,7 @@ fn mid_list_conflict_cnf() Cnf {
         for j in 0u32..6 {
             ls.push(lit(3 + (k + j) % 20, (j & 1) != 0));
         }
-        clause(&mut c, &ls);
+        c.extend_clause(&ls);
     }
     // Moving long clauses (length 12) watching `not x1` and `not x2`.
     for k in 0u32..10 {
@@ -1634,7 +1613,7 @@ fn mid_list_conflict_cnf() Cnf {
         for j in 0u32..10 {
             ls.push(lit(10 + (k + j) % 25, (k + j & 1) != 0));
         }
-        clause(&mut c, &ls);
+        c.extend_clause(&ls);
     }
     // Binary conflict when `x1` is true and `x2` is true: `not x1 or not x2`.
     clause2(&mut c, lit(1, true), lit(2, true));
@@ -1646,7 +1625,7 @@ fn mid_list_conflict_cnf() Cnf {
         for j in 0u32..8 {
             ls.push(lit(12 + (k + j) % 20, false));
         }
-        clause(&mut c, &ls);
+        c.extend_clause(&ls);
     }
     // Force x1 = true via a chain of clauses, making the whole formula UNSAT.
     clause2(&mut c, lit(1, false), lit(3, false));
@@ -1987,7 +1966,7 @@ fn failed_lit_cnf(chain: u32, holes: u32) Cnf {
     for i in 0..chain {
         kill.push(lit(base_fl + 4 * i, false));
     }
-    clause(&mut c, &kill);
+    c.extend_clause(&kill);
     return c;
 }
 

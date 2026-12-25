@@ -8,7 +8,6 @@ import driver::tuc as tuc;
 import emit::mangle as mbe;
 import module::loader as loader;
 import build_system::build as bsys;
-import ir::layout as lay;
 import ir::cpu_features as cf;
 import driver_shim as shim;
 import target::table as tgt;

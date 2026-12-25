@@ -133,8 +133,6 @@ fn pack_i32(f64_lanes: bool, ks: []i32) String {
     return a;
 }
 
-// The special-value cases of class module `m` ("mp", "mb", "mf") in one lane type: each function at
-// each special argument as `m::f(splat(x))[lane]`.
 // Whether class module `m` lacks function `f`: erf is precise only, erfc precise and balanced.
 const fn absent(m: str, f: str) bool {
     return m == "mf" && f.starts_with("erf") || m == "mb" && f == "erf";

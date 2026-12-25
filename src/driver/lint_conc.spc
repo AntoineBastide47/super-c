@@ -9,7 +9,7 @@ import module::loader as loader;
 import utils::errors as diag;
 import utils::diag_codes as dc;
 
-fn id_valid(a: &ast::Ast, id: ast::NodeId) bool {
+pub(package) fn id_valid(a: &ast::Ast, id: ast::NodeId) bool {
     if id == ast::NODE_NONE {
         return false;
     }
@@ -22,7 +22,7 @@ fn id_valid(a: &ast::Ast, id: ast::NodeId) bool {
     return raw < lim;
 }
 
-fn span_text<'a>(src: str<'a>, a: &ast::Ast, id: ast::NodeId) str<'a> {
+pub(package) fn span_text<'a>(src: str<'a>, a: &ast::Ast, id: ast::NodeId) str<'a> {
     if !id_valid(a, id) {
         return "";
     }
@@ -33,7 +33,7 @@ fn span_text<'a>(src: str<'a>, a: &ast::Ast, id: ast::NodeId) str<'a> {
     return "";
 }
 
-fn ident_name<'a>(src: str<'a>, a: &ast::Ast, id: ast::NodeId) str<'a> {
+pub(package) fn ident_name<'a>(src: str<'a>, a: &ast::Ast, id: ast::NodeId) str<'a> {
     if !id_valid(a, id) {
         return "";
     }

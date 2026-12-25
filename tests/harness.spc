@@ -33,12 +33,6 @@ import string as cstring;
 import errno;
 import unistd;
 
-// `tmpfile` (an anonymous, auto-removed temp stream) is declared in <stdio.h>, which super_rt always
-// includes, so a bare extern binding resolves without needing a header string.
-extern "C" {
-    fn tmpfile() *mut stdio::FILE;
-}
-
 /// Pipeline stages `compile` can stop after (`STAGE_TYPECHECK` includes the borrow check). A failing
 /// compile reports `STAGE_BORROWCK` when only the borrow check failed.
 pub(package) const STAGE_PARSE: i32 = 0;
@@ -92,7 +86,6 @@ pub(package) fn compile_std_bootstrap(src: str, stop: i32) Compiled {
     return compile_in(src, stop, true, -1, true);
 }
 
-// Run `src` through the pipeline up to `stop`, reporting the user module (index 0) diagnostics.
 /// Compile `src` in process through stage `stop` (STAGE_*), collecting diagnostics.
 pub(package) fn compile(src: str, stop: i32) Compiled {
     return compile_in(src, stop, false, -1, false);
@@ -275,7 +268,6 @@ fn parse_ast_opt(src: str, expand_derive: bool) ParsedAst {
     return r;
 }
 
-// True if `src` fails to lex or parse (the parse-stage rejection oracle).
 /// True when parsing `src` reports an error.
 pub(package) fn parse_has_error(src: str) bool {
     let mut s = String::from_str(src);
@@ -341,7 +333,6 @@ pub(package) fn compile_ast(src: str, stop: i32) CompiledAst {
 }
 
 // Inspection helpers over a returned AST (mirror tests/test_harness.h's th_* / ast_resolution).
-// The n-th node (0-based) of the given kind, in creation order; NODE_NONE if fewer than n+1 exist.
 /// The `nth` (0-based) node of `kind` in arena order, or NODE_NONE.
 pub(package) fn nth_kind(a: &Ast, kind: NodeKind, nth: usize) NodeId {
     let mut seen: usize = 0;
@@ -586,7 +577,6 @@ pub(package) struct RunResult {
     pub(package) out: *mut char,
 }
 
-extend RunResult {}
 extend RunResult as Free {
     pub fn free(self: &mut Self) {
         if self.out != null {
@@ -1020,7 +1010,6 @@ extend ExitBatch {
     }
 }
 
-// Require the snippet to compile cleanly AND its generated C to contain `needle`.
 /// Assert that `src` emits C containing `needle`.
 pub(package) fn expect_c(label: str, src: str, needle: str) {
     let c = compile_c(src);
@@ -2020,6 +2009,18 @@ fn reopen_items(p: &mut loader::Package, from: usize) {
     }
 }
 
+const fn slot_index(vectors: bool, arch: i32, bootstrap: bool, present: bool) i64 {
+    let k: usize = if vectors {
+        1
+    } else {
+        0
+    };
+    if bootstrap || arch >= 0 && arch != unsafe shim::sc_host_arch() || !present {
+        return -1;
+    }
+    return k as i64;
+}
+
 // The snapshot a compile can fork from, or -1: none was built (Windows), or the compile needs another
 // prelude (another instruction set, `--bootstrap-tags`).
 fn snap_index(vectors: bool, arch: i32, bootstrap: bool) i64 {
@@ -2028,10 +2029,7 @@ fn snap_index(vectors: bool, arch: i32, bootstrap: bool) i64 {
     } else {
         0
     };
-    if bootstrap || arch >= 0 && arch != unsafe shim::sc_host_arch() || unsafe SNAPS[k] == null {
-        return -1;
-    }
-    return k as i64;
+    return slot_index(vectors, arch, bootstrap, unsafe SNAPS[k] != null);
 }
 
 // The serialized prelude image a compile without `fork` can load from, or -1.
@@ -2041,10 +2039,7 @@ fn img_index(vectors: bool, arch: i32, bootstrap: bool) i64 {
     } else {
         0
     };
-    if bootstrap || arch >= 0 && arch != unsafe shim::sc_host_arch() || unsafe IMGS[k] == null {
-        return -1;
-    }
-    return k as i64;
+    return slot_index(vectors, arch, bootstrap, unsafe IMGS[k] != null);
 }
 
 // Build and save the checked prelude image for slot `k` into `slot`, optionally persisting it to
@@ -2255,4 +2250,129 @@ fn snap_child(k: usize, src: str, stop: i32, as_std: bool, emit: bool, user_only
     }
     let _ = unsafe unistd::close(fd);
     let _snap = unsafe *s;
+}
+
+/// Resolve module `i` of `p`, logging errors on failure.
+pub(package) fn t_resolve(p: &mut loader::Package, i: usize) bool {
+    let pkg = p as *const loader::Package;
+    let m = &mut p.modules[i];
+    let src = m.source.as_str().ptr() as *const char;
+    let len = m.source.len();
+    let mut r = res::Resolver::new(
+        unsafe &mut *(m.ast.get_mut() as *mut Ast),
+        unsafe str::from_raw(src as *const u8, len),
+        pkg,
+    );
+    r.resolve();
+    let had = r.has_errors();
+    if had {
+        r.log_errors();
+    }
+    return !had;
+}
+
+/// Type-check module `i` of `p` without running the borrow pass, logging errors on failure.
+pub(package) fn t_typecheck(p: &mut loader::Package, i: usize) bool {
+    let pkg = p as *mut loader::Package;
+    let m = &mut p.modules[i];
+    let src = m.source.as_str().ptr() as *const char;
+    let len = m.source.len();
+    let mut t = tc::TypeChecker::new(m.ast.get_mut(), unsafe str::from_raw(src as *const u8, len), pkg);
+    t.check();
+    let had = t.has_errors();
+    if had {
+        t.log_errors();
+    }
+    return !had;
+}
+
+/// Parse, resolve, and type-check `src` against the std prelude without running the borrow pass.
+pub(package) fn typed_package(src: str) loader::Package {
+    let mut p = loader::package_from_source(src, "std", unsafe shim::sc_host_platform());
+    assert(p.ok, "snippet parses");
+    let pkg = (&mut p) as *mut loader::Package;
+    let mut cirv = iri::interp_new(pkg);
+    p.cir = &mut cirv;
+    let n = p.modules.len();
+    let mut ok = true;
+    for i in 0..n {
+        ok = t_resolve(&mut p, i) && ok;
+    }
+    assert(ok, "snippet resolves");
+    for i in 0..n {
+        ok = t_typecheck(&mut p, i) && ok;
+    }
+    assert(ok, "snippet typechecks");
+    p.cir = null;
+    return p;
+}
+
+/// Top-level function named `name` in module `u` of `p`, or `NODE_NONE`.
+pub(package) fn find_fn_in_module(p: &loader::Package, u: usize, name: str) NodeId {
+    let a = p.module_ast_const(u as ModuleId);
+    let src = p.modules.at(u).source.as_str();
+    let items = a.at_const(a.root).as_data.program.items;
+    for i in 0..items.len {
+        let nid = a.list(items)[i as usize];
+        if a.at_const(nid).kind != NodeKind::NODE_FUNCTION {
+            continue;
+        }
+        let sp = a.at_const(a.ext(nid).function.name).as_data.name.text;
+        if src.slice(sp.start as usize, sp.end as usize) == name {
+            return nid;
+        }
+    }
+    return NODE_NONE;
+}
+
+/// Top-level function named `name` in the user (last) module of `p`, or `NODE_NONE`.
+pub(package) fn find_fn(p: &loader::Package, name: str) NodeId {
+    return find_fn_in_module(p, p.modules.len() - 1, name);
+}
+
+/// Assert `src` compiles at `STAGE_TYPECHECK`, printing the first error on failure.
+pub(package) fn assert_tc_ok(label: str, src: str) {
+    let c = compile(src, STAGE_TYPECHECK);
+    if !c.ok() {
+        eprintln("{}: stage {}: {}", label, c.stage, str::from_cbuf(c.first));
+    }
+    assert(c.ok(), label);
+}
+
+/// Record a failure in `fails` if `src` compiles cleanly at `STAGE_TYPECHECK` or lacks `needle`.
+pub(package) fn check_tc_err(fails: &mut i32, label: str, src: str, needle: str) {
+    let c = compile(src, STAGE_TYPECHECK);
+    let first = str::from_cbuf(c.first);
+    if c.ok() || !c.msg_has(needle) {
+        eprintln("FAIL {}: stage {}: {} (want '{}')", label, c.stage, first, needle);
+        *fails += 1;
+    }
+}
+
+/// Assert that `src` gives the same output built for debug and for release, and return the release
+/// build's `SC_LIR_PRINT=name` output.
+pub(package) fn same_and_printed(label: str, src: str, name: str) String {
+    let print = format("SC_LIR_PRINT={}", name);
+    let a = diff_build(src, ["--profile=debug"]);
+    let b = diff_build(src, ["--profile=release", print.as_str()]);
+    if !a.built || !b.built {
+        eprintln("{}: {}{}", label, a.diag.as_str(), b.diag.as_str());
+    }
+    assert(a.built && b.built, label);
+    let d = same_runs(&a, &b, [""]);
+    if d.len() != 0 {
+        eprintln("{}: {}", label, d.as_str());
+    }
+    assert(d.len() == 0, label);
+    if !simd_lane() {
+        return String::from_str(&b.diag);
+    }
+    let p = cli::proj_new();
+    p.mkfile("main.spc", src);
+    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", name, "build --profile=release main.spc -o app");
+    if !r.ok() {
+        r.show();
+    }
+    assert(r.ok(), label);
+    return String::from_str(r.text());
 }

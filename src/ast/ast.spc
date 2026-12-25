@@ -3479,7 +3479,7 @@ extend<T: Copy> ChunkPool<T> {
 
 // usize MAX on every target width: the cast wraps the u64 value at the target's pointer width, so
 // a 32-bit target gets 0xFFFFFFFF instead of a truncated always-false 64-bit literal.
-fn repack_small_vec<T: Copy>(v: &mut Vector<T>) {
+pub(package) fn repack_small_vec<T: Copy>(v: &mut Vector<T>) {
     let n = v.len();
     if n == 0 {
         if v.capacity() != 0 {
@@ -6732,14 +6732,6 @@ extend Ast {
         self.attr_vals.set(k, AttrVal { attr: i, ok: ok, v: v, w: w });
     }
 
-    pub(package) fn add_meta(self: &mut Self, m: MetaAttr) {
-        self.metas.push(m);
-    }
-
-    pub(package) fn add_custom_attr(self: &mut Self, c: CustomAttr) {
-        self.custom_attrs.push(c);
-    }
-
     pub(package) const fn type_concrete(self: &Self, t: TypeId) bool {
         return self.type_at(t).concrete;
     }
@@ -7606,16 +7598,7 @@ extend Ast {
                 }
                 if ifs.else_branch != NODE_NONE {
                     if self.at_const(ifs.else_branch).kind == NodeKind::NODE_FIELD_IF {
-                        let tmp = self.at_const(ifs.else_branch).as_data.if_stmt;
-                        if tmp.then_branch != NODE_NONE {
-                            let stmts = self.at_const(tmp.then_branch).as_data.block.statements;
-                            self.set_members(container, stmts);
-                        }
-                        if tmp.else_branch != NODE_NONE {
-                            let one = NodeList { start: 0, len: 0 };
-                            let _ = one;
-                            self.set_member_if(container, ifs.else_branch);
-                        }
+                        self.set_member_if(container, ifs.else_branch);
                     } else {
                         let stmts = self.at_const(ifs.else_branch).as_data.block.statements;
                         self.set_members(container, stmts);

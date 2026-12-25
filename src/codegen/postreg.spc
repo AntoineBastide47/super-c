@@ -1702,13 +1702,7 @@ const fn copy_eq_step(
 
 // CFG-wide forward redundant-copy and back-copy elimination (`mov A, B; ...; mov B, A`,
 // `mov A, X; mov B, X; ...; mov A, B`, and duplicate fallthrough edge moves across `jcc L; mov`).
-fn elim_red_copies(buf: &mut PostBuf) bool {
-    let nb = buf.blocks.len();
-    if nb == 0 {
-        return false;
-    }
-    let mut changed = false;
-    // Count incoming edges per block and mark blocks with indirect/external entry.
+fn build_cfg_preds(buf: &mut PostBuf, nb: usize, build_csr: bool) {
     buf.eq_pred_cnt.truncate(0);
     buf.eq_sole_pred.truncate(0);
     buf.eq_bad_in.truncate(0);
@@ -1722,12 +1716,10 @@ fn elim_red_copies(buf: &mut PostBuf) bool {
         if bk.ind_entry {
             buf.eq_bad_in.set(b, true);
         }
-        if bk.term == TERM_FALL || bk.term == TERM_COND {
-            if b + 1 < nb {
-                buf.eq_pred_cnt.set(b + 1, buf.eq_pred_cnt[b + 1] + 1);
-                buf.eq_sole_pred.set(b + 1, b as u32);
-                n_edges += 1;
-            }
+        if (bk.term == TERM_FALL || bk.term == TERM_COND) && b + 1 < nb {
+            buf.eq_pred_cnt.set(b + 1, buf.eq_pred_cnt[b + 1] + 1);
+            buf.eq_sole_pred.set(b + 1, b as u32);
+            n_edges += 1;
         }
         if bk.term == TERM_JMP || bk.term == TERM_COND {
             if bk.succ0 != NONE && bk.succ0 as usize < nb {
@@ -1745,36 +1737,48 @@ fn elim_red_copies(buf: &mut PostBuf) bool {
             }
         }
     }
+    if !build_csr {
+        return;
+    }
+    buf.eq_pred_off.truncate(0);
+    buf.eq_pred_off.resize_default(nb + 1);
+    for b in 0..nb {
+        buf.eq_pred_off.set(b + 1, buf.eq_pred_off[b] + buf.eq_pred_cnt[b]);
+    }
+    buf.eq_preds.truncate(0);
+    buf.eq_pred_cur.truncate(0);
+    buf.eq_preds.resize_default(n_edges);
+    buf.eq_pred_cur.resize_default(nb);
+    for b in 0..nb {
+        buf.eq_pred_cur.set(b, buf.eq_pred_off[b]);
+    }
+    for b in 0..nb {
+        let bk = buf.blocks[b];
+        if (bk.term == TERM_FALL || bk.term == TERM_COND) && b + 1 < nb {
+            let pos = buf.eq_pred_cur[b + 1] as usize;
+            buf.eq_preds.set(pos, b as u32);
+            buf.eq_pred_cur.set(b + 1, pos as u32 + 1);
+        }
+        if (bk.term == TERM_JMP || bk.term == TERM_COND) && bk.succ0 != NONE && bk.succ0 as usize < nb {
+            let s = bk.succ0 as usize;
+            let pos = buf.eq_pred_cur[s] as usize;
+            buf.eq_preds.set(pos, b as u32);
+            buf.eq_pred_cur.set(s, pos as u32 + 1);
+        }
+    }
+}
+
+fn elim_red_copies(buf: &mut PostBuf) bool {
+    let nb = buf.blocks.len();
+    if nb == 0 {
+        return false;
+    }
+    let mut changed = false;
     // For multi-block CFGs within budget (`1 < nb <= 512`), run bounded monotonic CFG forward intersection;
     // single-block bodies and CFGs above 512 blocks use the O(N) linear pass directly.
     let mut use_cfg = nb > 1 && nb <= 512;
+    build_cfg_preds(buf, nb, use_cfg);
     if use_cfg {
-        buf.eq_pred_off.truncate(0);
-        buf.eq_pred_off.resize_default(nb + 1);
-        for b in 0..nb {
-            buf.eq_pred_off.set(b + 1, buf.eq_pred_off[b] + buf.eq_pred_cnt[b]);
-        }
-        buf.eq_preds.truncate(0);
-        buf.eq_pred_cur.truncate(0);
-        buf.eq_preds.resize_default(n_edges);
-        buf.eq_pred_cur.resize_default(nb);
-        for b in 0..nb {
-            buf.eq_pred_cur.set(b, buf.eq_pred_off[b]);
-        }
-        for b in 0..nb {
-            let bk = buf.blocks[b];
-            if (bk.term == TERM_FALL || bk.term == TERM_COND) && b + 1 < nb {
-                let pos = buf.eq_pred_cur[b + 1] as usize;
-                buf.eq_preds.set(pos, b as u32);
-                buf.eq_pred_cur.set(b + 1, pos as u32 + 1);
-            }
-            if (bk.term == TERM_JMP || bk.term == TERM_COND) && bk.succ0 != NONE && bk.succ0 as usize < nb {
-                let s = bk.succ0 as usize;
-                let pos = buf.eq_pred_cur[s] as usize;
-                buf.eq_preds.set(pos, b as u32);
-                buf.eq_pred_cur.set(s, pos as u32 + 1);
-            }
-        }
         let tot = nb * 64;
         if buf.sp_reg.len() < tot {
             buf.sp_reg.resize_default(tot);
@@ -2048,67 +2052,7 @@ fn cse_mats(buf: &mut PostBuf, cfg: Cfg) bool {
     let use_cfg = nb > 1 && nb <= 256;
     let mut converged = false;
     if use_cfg {
-        // Build predecessor adjacency list reusing `eq_pred_*` scratch (same `CfgBlock` edge
-        // convention as `elim_red_copies`: implicit fallthrough `b -> b + 1` on `TERM_FALL`/`TERM_COND`,
-        // explicit branch `b -> succ0` on `TERM_JMP`/`TERM_COND`, indirect targets marked `eq_bad_in`).
-        buf.eq_pred_cnt.truncate(0);
-        buf.eq_sole_pred.truncate(0);
-        buf.eq_bad_in.truncate(0);
-        buf.eq_pred_cnt.resize_default(nb);
-        buf.eq_sole_pred.resize_default(nb);
-        buf.eq_bad_in.resize_default(nb);
-        buf.eq_bad_in.set(0, true);
-        let mut n_edges: usize = 0;
-        for b in 0..nb {
-            let bk = buf.blocks[b];
-            if bk.ind_entry {
-                buf.eq_bad_in.set(b, true);
-            }
-            if (bk.term == TERM_FALL || bk.term == TERM_COND) && b + 1 < nb {
-                buf.eq_pred_cnt.set(b + 1, buf.eq_pred_cnt[b + 1] + 1);
-                buf.eq_sole_pred.set(b + 1, b as u32);
-                n_edges += 1;
-            }
-            if (bk.term == TERM_JMP || bk.term == TERM_COND) && bk.succ0 != NONE && bk.succ0 as usize < nb {
-                let s = bk.succ0 as usize;
-                buf.eq_pred_cnt.set(s, buf.eq_pred_cnt[s] + 1);
-                buf.eq_sole_pred.set(s, b as u32);
-                n_edges += 1;
-            } else if bk.term == TERM_IND && bk.succ0 != NONE {
-                for j in bk.succ0..bk.succ1 {
-                    let t = buf.ind_succs[j as usize];
-                    if t != NONE && t as usize < nb {
-                        buf.eq_bad_in.set(t as usize, true);
-                    }
-                }
-            }
-        }
-        buf.eq_pred_off.truncate(0);
-        buf.eq_pred_off.resize_default(nb + 1);
-        for b in 0..nb {
-            buf.eq_pred_off.set(b + 1, buf.eq_pred_off[b] + buf.eq_pred_cnt[b]);
-        }
-        buf.eq_preds.truncate(0);
-        buf.eq_pred_cur.truncate(0);
-        buf.eq_preds.resize_default(n_edges);
-        buf.eq_pred_cur.resize_default(nb);
-        for b in 0..nb {
-            buf.eq_pred_cur.set(b, buf.eq_pred_off[b]);
-        }
-        for b in 0..nb {
-            let bk = buf.blocks[b];
-            if (bk.term == TERM_FALL || bk.term == TERM_COND) && b + 1 < nb {
-                let p = buf.eq_pred_cur[b + 1] as usize;
-                buf.eq_preds.set(p, b as u32);
-                buf.eq_pred_cur.set(b + 1, p as u32 + 1);
-            }
-            if (bk.term == TERM_JMP || bk.term == TERM_COND) && bk.succ0 != NONE && bk.succ0 as usize < nb {
-                let s = bk.succ0 as usize;
-                let p = buf.eq_pred_cur[s] as usize;
-                buf.eq_preds.set(p, b as u32);
-                buf.eq_pred_cur.set(s, p as u32 + 1);
-            }
-        }
+        build_cfg_preds(buf, nb, true);
         buf.mc_in_mask.truncate(0);
         buf.mc_out_mask.truncate(0);
         buf.mc_in_key.truncate(0);

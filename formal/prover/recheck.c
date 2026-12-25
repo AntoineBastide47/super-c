@@ -731,6 +731,160 @@ static void export_lrat_dimacs(const char *dir,
     fclose(fl);
 }
 
+static Clause *read_orig_clauses(Reader *rd, uint32_t m, bool inc, const char **err) {
+    Clause *orig = (Clause *)xcalloc(m, sizeof(Clause));
+    for (uint32_t i = 0; i < m; i++) {
+        if (!read_line(rd)) {
+            *err = inc ? "LRAT_INC unexpected EOF in clauses" : "LRAT unexpected EOF in clauses";
+            free_clauses(orig, m);
+            return NULL;
+        }
+        const char *p = rd->line;
+        uint32_t len = 0;
+        if (!expect_tok(&p, "C") || !parse_u32_tok(&p, &len)) {
+            *err = inc ? "LRAT_INC malformed C line" : "LRAT malformed C line";
+            free_clauses(orig, m);
+            return NULL;
+        }
+        orig[i].len = len;
+        orig[i].lits = (uint32_t *)xmalloc((size_t)len * sizeof(uint32_t));
+        for (uint32_t j = 0; j < len; j++) {
+            if (!parse_u32_tok(&p, &orig[i].lits[j])) {
+                *err = inc ? "LRAT_INC truncated C literals" : "LRAT truncated C literals";
+                free_clauses(orig, m);
+                return NULL;
+            }
+        }
+        if (!no_more_toks(&p)) {
+            *err = inc ? "LRAT_INC trailing tokens on C line" : "LRAT trailing tokens on C line";
+            free_clauses(orig, m);
+            return NULL;
+        }
+    }
+    return orig;
+}
+
+typedef const Clause *(*HintLookupFn)(uint32_t h, const void *ctx);
+
+static bool parse_and_check_s_line(const char **pp, uint32_t id, uint32_t n, uint32_t nl,
+                                   uint8_t *val, uint32_t **touched_p, size_t *touched_cap_p,
+                                   HintLookupFn lookup, const void *lookup_ctx, bool inc,
+                                   uint32_t **lits_out, uint32_t **hints_out, uint32_t *nh_out,
+                                   const char **err) {
+    const char *p = *pp;
+    uint32_t nh = 0;
+    uint32_t *lits = (uint32_t *)xmalloc((size_t)n * sizeof(uint32_t));
+    for (uint32_t j = 0; j < n; j++) {
+        if (!parse_u32_tok(&p, &lits[j])) {
+            *err = inc ? "LRAT_INC truncated S literals" : "LRAT truncated S literals";
+            free(lits);
+            return false;
+        }
+    }
+    if (!expect_tok(&p, "|") || !parse_u32_tok(&p, &nh)) {
+        *err = inc ? "LRAT_INC missing | or hint count" : "LRAT missing | or hint count";
+        free(lits);
+        return false;
+    }
+    uint32_t *hints = (uint32_t *)xmalloc((size_t)nh * sizeof(uint32_t));
+    for (uint32_t j = 0; j < nh; j++) {
+        if (!parse_u32_tok(&p, &hints[j])) {
+            *err = inc ? "LRAT_INC truncated hints" : "LRAT truncated hints";
+            free(lits);
+            free(hints);
+            return false;
+        }
+    }
+    if (!no_more_toks(&p)) {
+        *err = inc ? "LRAT_INC trailing tokens on S line" : "LRAT trailing tokens on S line";
+        free(lits);
+        free(hints);
+        return false;
+    }
+    size_t need = (size_t)n + (size_t)nh + 1u;
+    if (need > *touched_cap_p) {
+        *touched_cap_p = need * 2u;
+        *touched_p = (uint32_t *)xrealloc(*touched_p, *touched_cap_p * sizeof(uint32_t));
+    }
+    uint32_t *touched = *touched_p;
+    uint32_t ntouched = 0;
+    bool ok = true;
+    bool holds = false;
+    for (uint32_t j = 0; j < n; j++) {
+        uint32_t l = lits[j];
+        if (l >= nl) {
+            *err = inc ? "LRAT_INC literal out of bounds" : "LRAT literal out of bounds";
+            ok = false;
+            break;
+        }
+        if (val[l] == 1) {
+            holds = true;
+        }
+        uint32_t neg = l ^ 1u;
+        if (val[neg] == 0) {
+            val[neg] = 1;
+            val[l] = 2;
+            touched[ntouched++] = neg;
+        }
+    }
+    if (ok && !holds) {
+        for (uint32_t j = 0; j < nh; j++) {
+            uint32_t h = hints[j];
+            if (h == 0 || h >= id) {
+                *err = inc ? "LRAT_INC hint id out of bounds" : "LRAT hint id out of bounds";
+                ok = false;
+                break;
+            }
+            const Clause *hc = lookup(h, lookup_ctx);
+            uint32_t ulit = NONE_U32;
+            int res = scan_rup_hint(hc, val, nl, &ulit);
+            if (res < 0) {
+                *err = inc ? "LRAT_INC hint not unit or conflict" : "LRAT hint not unit or conflict";
+                ok = false;
+                break;
+            }
+            if (res == 0) {
+                holds = true;
+                break;
+            }
+            if (val[ulit] == 0) {
+                val[ulit] = 1;
+                val[ulit ^ 1u] = 2;
+                touched[ntouched++] = ulit;
+            }
+        }
+    }
+    undo_assigns(val, touched, ntouched);
+    if (!ok || !holds) {
+        if (ok) {
+            *err = inc ? "LRAT_INC step failed RUP check" : "LRAT step failed RUP check";
+        }
+        free(lits);
+        free(hints);
+        return false;
+    }
+    *lits_out = lits;
+    if (hints_out) {
+        *hints_out = hints;
+        *nh_out = nh;
+    } else {
+        free(hints);
+    }
+    *pp = p;
+    return true;
+}
+
+typedef struct {
+    const Clause *orig;
+    const Clause *derived;
+    uint32_t m;
+} LratLookupCtx;
+
+static const Clause *lrat_lookup_hint(uint32_t h, const void *vctx) {
+    const LratLookupCtx *c = (const LratLookupCtx *)vctx;
+    return (h <= c->m) ? &c->orig[h - 1u] : &c->derived[h - c->m - 1u];
+}
+
 static bool check_lrat(Reader *rd,
                        uint32_t nv,
                        uint32_t m,
@@ -742,36 +896,11 @@ static bool check_lrat(Reader *rd,
         return false;
     }
     uint32_t nl = 2u * nv;
-    Clause *orig = (Clause *)xcalloc(m, sizeof(Clause));
-    bool ok = true;
-    for (uint32_t i = 0; i < m; i++) {
-        if (!read_line(rd)) {
-            *err = "LRAT unexpected EOF in clauses";
-            free_clauses(orig, m);
-            return false;
-        }
-        const char *p = rd->line;
-        uint32_t len = 0;
-        if (!expect_tok(&p, "C") || !parse_u32_tok(&p, &len)) {
-            *err = "LRAT malformed C line";
-            free_clauses(orig, m);
-            return false;
-        }
-        orig[i].len = len;
-        orig[i].lits = (uint32_t *)xmalloc((size_t)len * sizeof(uint32_t));
-        for (uint32_t j = 0; j < len; j++) {
-            if (!parse_u32_tok(&p, &orig[i].lits[j])) {
-                *err = "LRAT truncated C literals";
-                free_clauses(orig, m);
-                return false;
-            }
-        }
-        if (!no_more_toks(&p)) {
-            *err = "LRAT trailing tokens on C line";
-            free_clauses(orig, m);
-            return false;
-        }
+    Clause *orig = read_orig_clauses(rd, m, false, err);
+    if (!orig) {
+        return false;
     }
+    bool ok = true;
 
     uint8_t *val = (uint8_t *)xcalloc(nl ? nl : 1, 1);
     uint32_t *touched = NULL;
@@ -822,107 +951,13 @@ static bool check_lrat(Reader *rd,
             ok = false;
             continue;
         }
-        uint32_t *lits = (uint32_t *)xmalloc((size_t)n * sizeof(uint32_t));
-        for (uint32_t j = 0; j < n; j++) {
-            if (!parse_u32_tok(&p, &lits[j])) {
-                *err = "LRAT truncated S literals";
-                free(lits);
-                ok = false;
-                break;
-            }
-        }
-        if (!ok) {
-            continue;
-        }
-        if (!expect_tok(&p, "|") || !parse_u32_tok(&p, &nh)) {
-            *err = "LRAT missing | or hint count";
-            free(lits);
+        uint32_t *lits = NULL;
+        uint32_t *hints = NULL;
+        LratLookupCtx lctx = {orig, derived, m};
+        if (!parse_and_check_s_line(&p, id, n, nl, val, &touched, &touched_cap,
+                                    lrat_lookup_hint, &lctx, false,
+                                    &lits, &hints, &nh, err)) {
             ok = false;
-            continue;
-        }
-        uint32_t *hints = (uint32_t *)xmalloc((size_t)nh * sizeof(uint32_t));
-        for (uint32_t j = 0; j < nh; j++) {
-            if (!parse_u32_tok(&p, &hints[j])) {
-                *err = "LRAT truncated hints";
-                free(lits);
-                free(hints);
-                ok = false;
-                break;
-            }
-        }
-        if (!ok) {
-            continue;
-        }
-        if (!no_more_toks(&p)) {
-            *err = "LRAT trailing tokens on S line";
-            free(lits);
-            free(hints);
-            ok = false;
-            continue;
-        }
-
-        size_t need = (size_t)n + (size_t)nh + 1u;
-        if (need > touched_cap) {
-            touched_cap = need * 2u;
-            touched = (uint32_t *)xrealloc(touched, touched_cap * sizeof(uint32_t));
-        }
-        uint32_t ntouched = 0;
-        bool holds = false;
-
-        for (uint32_t j = 0; j < n; j++) {
-            uint32_t l = lits[j];
-            if (l >= nl) {
-                *err = "LRAT literal out of bounds";
-                ok = false;
-                break;
-            }
-            if (val[l] == 1) {
-                holds = true; /* tautology */
-            }
-            uint32_t neg = l ^ 1u;
-            if (val[neg] == 0) {
-                val[neg] = 1;
-                val[l] = 2;
-                touched[ntouched++] = neg;
-            }
-        }
-
-        if (ok && !holds) {
-            for (uint32_t j = 0; j < nh; j++) {
-                uint32_t h = hints[j];
-                if (h == 0 || h >= id) {
-                    *err = "LRAT hint id out of bounds";
-                    ok = false;
-                    break;
-                }
-                const Clause *hc = (h <= m) ? &orig[h - 1u] : &derived[h - m - 1u];
-                uint32_t ulit = NONE_U32;
-                int res = scan_rup_hint(hc, val, nl, &ulit);
-                if (res < 0) {
-                    *err = "LRAT hint not unit or conflict";
-                    ok = false;
-                    break;
-                }
-                if (res == 0) {
-                    holds = true;
-                    break;
-                }
-                if (val[ulit] == 0) {
-                    val[ulit] = 1;
-                    val[ulit ^ 1u] = 2;
-                    touched[ntouched++] = ulit;
-                }
-            }
-        }
-        undo_assigns(val, touched, ntouched);
-
-        if (!ok || !holds) {
-            if (ok) {
-                *err = "LRAT step failed RUP check";
-                ok = false;
-            }
-            free(lits);
-            free(hints);
             continue;
         }
 
@@ -978,6 +1013,17 @@ typedef struct {
     Clause der;
 } IncEntry;
 
+typedef struct {
+    const Clause *orig;
+    const IncEntry *entries;
+} LratIncLookupCtx;
+
+static const Clause *lrat_inc_lookup_hint(uint32_t h, const void *vctx) {
+    const LratIncLookupCtx *c = (const LratIncLookupCtx *)vctx;
+    const IncEntry *he = &c->entries[h - 1u];
+    return he->is_orig ? &c->orig[he->orig_ci] : &he->der;
+}
+
 static bool check_lrat_inc(Reader *rd,
                            uint32_t nv,
                            uint32_t m,
@@ -988,34 +1034,9 @@ static bool check_lrat_inc(Reader *rd,
         return false;
     }
     uint32_t nl = 2u * nv;
-    Clause *orig = (Clause *)xcalloc(m, sizeof(Clause));
-    for (uint32_t i = 0; i < m; i++) {
-        if (!read_line(rd)) {
-            *err = "LRAT_INC unexpected EOF in clauses";
-            free_clauses(orig, m);
-            return false;
-        }
-        const char *p = rd->line;
-        uint32_t len = 0;
-        if (!expect_tok(&p, "C") || !parse_u32_tok(&p, &len)) {
-            *err = "LRAT_INC malformed C line";
-            free_clauses(orig, m);
-            return false;
-        }
-        orig[i].len = len;
-        orig[i].lits = (uint32_t *)xmalloc((size_t)len * sizeof(uint32_t));
-        for (uint32_t j = 0; j < len; j++) {
-            if (!parse_u32_tok(&p, &orig[i].lits[j])) {
-                *err = "LRAT_INC truncated C literals";
-                free_clauses(orig, m);
-                return false;
-            }
-        }
-        if (!no_more_toks(&p)) {
-            *err = "LRAT_INC trailing tokens on C line";
-            free_clauses(orig, m);
-            return false;
-        }
+    Clause *orig = read_orig_clauses(rd, m, true, err);
+    if (!orig) {
+        return false;
     }
 
     uint8_t *val = (uint8_t *)xcalloc(nl ? nl : 1, 1);
@@ -1100,108 +1121,12 @@ static bool check_lrat_inc(Reader *rd,
             ok = false;
             continue;
         }
-        uint32_t *lits = (uint32_t *)xmalloc((size_t)n * sizeof(uint32_t));
-        for (uint32_t j = 0; j < n; j++) {
-            if (!parse_u32_tok(&p, &lits[j])) {
-                *err = "LRAT_INC truncated S literals";
-                free(lits);
-                ok = false;
-                break;
-            }
-        }
-        if (!ok) {
-            continue;
-        }
-        if (!expect_tok(&p, "|") || !parse_u32_tok(&p, &nh)) {
-            *err = "LRAT_INC missing | or hint count";
-            free(lits);
+        uint32_t *lits = NULL;
+        LratIncLookupCtx lctx = {orig, entries};
+        if (!parse_and_check_s_line(&p, id, n, nl, val, &touched, &touched_cap,
+                                    lrat_inc_lookup_hint, &lctx, true,
+                                    &lits, NULL, &nh, err)) {
             ok = false;
-            continue;
-        }
-        uint32_t *hints = (uint32_t *)xmalloc((size_t)nh * sizeof(uint32_t));
-        for (uint32_t j = 0; j < nh; j++) {
-            if (!parse_u32_tok(&p, &hints[j])) {
-                *err = "LRAT_INC truncated hints";
-                free(lits);
-                free(hints);
-                ok = false;
-                break;
-            }
-        }
-        if (!ok) {
-            continue;
-        }
-        if (!no_more_toks(&p)) {
-            *err = "LRAT_INC trailing tokens on S line";
-            free(lits);
-            free(hints);
-            ok = false;
-            continue;
-        }
-
-        size_t need = (size_t)n + (size_t)nh + 1u;
-        if (need > touched_cap) {
-            touched_cap = need * 2u;
-            touched = (uint32_t *)xrealloc(touched, touched_cap * sizeof(uint32_t));
-        }
-        uint32_t ntouched = 0;
-        bool holds = false;
-
-        for (uint32_t j = 0; j < n; j++) {
-            uint32_t l = lits[j];
-            if (l >= nl) {
-                *err = "LRAT_INC literal out of bounds";
-                ok = false;
-                break;
-            }
-            if (val[l] == 1) {
-                holds = true;
-            }
-            uint32_t neg = l ^ 1u;
-            if (val[neg] == 0) {
-                val[neg] = 1;
-                val[l] = 2;
-                touched[ntouched++] = neg;
-            }
-        }
-
-        if (ok && !holds) {
-            for (uint32_t j = 0; j < nh; j++) {
-                uint32_t h = hints[j];
-                if (h == 0 || h >= id) {
-                    *err = "LRAT_INC hint id out of bounds";
-                    ok = false;
-                    break;
-                }
-                const IncEntry *he = &entries[h - 1u];
-                const Clause *hc = he->is_orig ? &orig[he->orig_ci] : &he->der;
-                uint32_t ulit = NONE_U32;
-                int res = scan_rup_hint(hc, val, nl, &ulit);
-                if (res < 0) {
-                    *err = "LRAT_INC hint not unit or conflict";
-                    ok = false;
-                    break;
-                }
-                if (res == 0) {
-                    holds = true;
-                    break;
-                }
-                if (val[ulit] == 0) {
-                    val[ulit] = 1;
-                    val[ulit ^ 1u] = 2;
-                    touched[ntouched++] = ulit;
-                }
-            }
-        }
-        undo_assigns(val, touched, ntouched);
-        free(hints);
-
-        if (!ok || !holds) {
-            if (ok) {
-                *err = "LRAT_INC step failed RUP check";
-                ok = false;
-            }
-            free(lits);
             continue;
         }
 
@@ -1655,9 +1580,6 @@ static bool tighten(LinVec *v, Big *k) {
             return true;
         }
     }
-    if (big_is_zero(&g)) {
-        return true;
-    }
     for (size_t j = 0; j < v->len; j++) {
         if (!big_div_euclid_pos(&v->data[j].c, &g, &v->data[j].c)) {
             return false;
@@ -1973,66 +1895,20 @@ static bool row_of(TheoryCtx *ctx,
            sum_up(out);
 }
 
-static bool cuts_to(TheoryCtx *ctx, uint32_t c) {
-    for (uint32_t x = ctx->ncut_built; x <= c; x++) {
-        const Cut *cut = &ctx->cuts[x];
-        Tree t = {NONE_U32, NONE_U32, NONE_U32, cut->upto};
-        bool ok = cut->mn != 0 && (uint64_t)cut->ms + cut->mn <= ctx->nmults;
-        LinVec acc = {0};
-        Big total = big_zero();
-        if (ok) {
-            LinVec row = {0};
-            for (uint32_t j = cut->ms; j < cut->ms + cut->mn; j++) {
-                const Mult *m = &ctx->mults[j];
-                Big k = big_zero();
-                if (!big_is_pos(&m->m) ||
-                    (m->r.kind == RW_CUT && m->r.i >= x) ||
-                    !row_of(ctx, &t, m->r, 0, &row, &k) ||
-                    !tighten(&row, &k)) {
-                    ok = false;
-                    break;
-                }
-                for (size_t q = 0; q < row.len; q++) {
-                    Big v;
-                    if (!big_mul(&row.data[q].c, &m->m, &v)) {
-                        ok = false;
-                        break;
-                    }
-                    lin_push(&acc, v, row.data[q].atom);
-                }
-                Big kv;
-                if (!ok || !big_mul(&k, &m->m, &kv) || !big_add(&total, &kv, &total)) {
-                    ok = false;
-                    break;
-                }
-            }
-            lin_free(&row);
-        }
-        ok = ok && tighten(&acc, &total);
-        ctx->cut_rows[x].k = total;
-        ctx->cut_rows[x].terms = acc;
-        ctx->cut_ok[x] = ok;
-        ctx->ncut_built = x + 1u;
-    }
-    return ctx->cut_ok[c];
-}
-
-static bool check_leaf(TheoryCtx *ctx, const Tree *t, const TreeNode *nd, size_t depth) {
-    if (nd->mn == 0 || (uint64_t)nd->ms + nd->mn > ctx->nmults) {
+static bool farkas_combine(TheoryCtx *ctx, const Tree *t, uint32_t ms, uint32_t mn,
+                           size_t depth, uint32_t max_cut, LinVec *acc, Big *total) {
+    if (mn == 0 || (uint64_t)ms + mn > ctx->nmults) {
         return false;
     }
-    LinVec acc = {0};
     LinVec row = {0};
-    Big total = big_zero();
     bool ok = true;
-    for (uint32_t j = nd->ms; j < nd->ms + nd->mn; j++) {
+    for (uint32_t j = ms; j < ms + mn; j++) {
         const Mult *m = &ctx->mults[j];
-        if (!big_is_pos(&m->m)) {
-            ok = false;
-            break;
-        }
         Big k = big_zero();
-        if (!row_of(ctx, t, m->r, depth, &row, &k) || !tighten(&row, &k)) {
+        if (!big_is_pos(&m->m) ||
+            (max_cut != NONE_U32 && m->r.kind == RW_CUT && m->r.i >= max_cut) ||
+            !row_of(ctx, t, m->r, depth, &row, &k) ||
+            !tighten(&row, &k)) {
             ok = false;
             break;
         }
@@ -2042,18 +1918,39 @@ static bool check_leaf(TheoryCtx *ctx, const Tree *t, const TreeNode *nd, size_t
                 ok = false;
                 break;
             }
-            lin_push(&acc, v, row.data[q].atom);
+            lin_push(acc, v, row.data[q].atom);
         }
         Big kv;
-        if (!ok || !big_mul(&k, &m->m, &kv) || !big_add(&total, &kv, &total)) {
+        if (!ok || !big_mul(&k, &m->m, &kv) || !big_add(total, &kv, total)) {
             ok = false;
             break;
         }
     }
-    if (ok) {
-        ok = sum_up(&acc) && acc.len == 0 && big_is_pos(&total);
-    }
     lin_free(&row);
+    return ok;
+}
+
+static bool cuts_to(TheoryCtx *ctx, uint32_t c) {
+    for (uint32_t x = ctx->ncut_built; x <= c; x++) {
+        const Cut *cut = &ctx->cuts[x];
+        Tree t = {NONE_U32, NONE_U32, NONE_U32, cut->upto};
+        LinVec acc = {0};
+        Big total = big_zero();
+        bool ok = farkas_combine(ctx, &t, cut->ms, cut->mn, 0, x, &acc, &total) &&
+                  tighten(&acc, &total);
+        ctx->cut_rows[x].k = total;
+        ctx->cut_rows[x].terms = acc;
+        ctx->cut_ok[x] = ok;
+        ctx->ncut_built = x + 1u;
+    }
+    return ctx->cut_ok[c];
+}
+
+static bool check_leaf(TheoryCtx *ctx, const Tree *t, const TreeNode *nd, size_t depth) {
+    LinVec acc = {0};
+    Big total = big_zero();
+    bool ok = farkas_combine(ctx, t, nd->ms, nd->mn, depth, NONE_U32, &acc, &total) &&
+              sum_up(&acc) && acc.len == 0 && big_is_pos(&total);
     lin_free(&acc);
     return ok;
 }

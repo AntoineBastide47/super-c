@@ -8,7 +8,6 @@ import ast::ast as *;
 import ir::core as ir;
 import ir::verify as irv;
 import lexer::token as tok;
-import driver_shim as shim;
 import module::loader as loader;
 import resolver::resolver as res;
 import typechecker::typechecker as tc;
@@ -74,13 +73,13 @@ fn check_in_fn(label: str, code: str, def: str, kind: str, present: bool) {
     assert(check_count(body, kind) != 0 == present, label);
 }
 
-fn expect_c_user_absent(label: str, src: str, needle: str) {
+fn expect_c_user(label: str, src: str, needle: str, present: bool) {
     let c = h::compile_c_user(src);
     assert(c.ok(), label);
-    if spelled(&c, needle) {
+    if spelled(&c, needle) != present {
         eprintln("{}", unsafe str::from_cstr(c.code));
     }
-    assert(!spelled(&c, needle), label);
+    assert(spelled(&c, needle) == present, label);
 }
 
 // Program `s` as a batch module: its one `fn main(argv: Vector<str>) i32` renamed `case_main`, public
@@ -795,19 +794,10 @@ fn verifier_rejects_malformed_checks() {
     assert_eq(irv::verify(&good, 4096, null), "");
 }
 
-fn expect_c_user_present(label: str, src: str, needle: str) {
-    let c = h::compile_c_user(src);
-    assert(c.ok(), label);
-    if !spelled(&c, needle) {
-        eprintln("{}", unsafe str::from_cstr(c.code));
-    }
-    assert(spelled(&c, needle), label);
-}
-
 fn affine_guard_removes_check(b: &mut h::ExitBatch) {
     // the exact `k + 1` value proven by the dominating guard re-proves at the access.
     let SRC: str = "fn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for i in 0..64 {\n        v.push(i);\n    }\n    let k = argv.len() + 20;\n    let mut s = 0;\n    if k + 1 < v.len() {\n        s += v[k + 1];\n    }\n    return s - 22;\n}\n";
-    expect_c_user_absent("affine guard removes the body check", SRC, "__sc_bounds(");
+    expect_c_user("affine guard removes the body check", SRC, "__sc_bounds(", false);
     b.add("affine guard behavior", SRC, 0);
 }
 
@@ -907,80 +897,10 @@ fn coalescing_blocked_by_mutation(b: &mut h::ExitBatch) {
     b.add("blocked group behavior", SRC, 0);
 }
 
-fn t_resolve(p: &mut loader::Package, i: usize) bool {
-    let pkg = p as *const loader::Package;
-    let m = &mut p.modules[i];
-    let src = m.source.as_str().ptr() as *const char;
-    let len = m.source.len();
-    let mut r = res::Resolver::new(
-        unsafe &mut *(m.ast.get_mut() as *mut Ast),
-        unsafe str::from_raw(src as *const u8, len),
-        pkg,
-    );
-    r.resolve();
-    let had = r.has_errors();
-    if had {
-        r.log_errors();
-    }
-    return !had;
-}
-
-fn t_typecheck(p: &mut loader::Package, i: usize) bool {
-    let pkg = p as *mut loader::Package;
-    let m = &mut p.modules[i];
-    let src = m.source.as_str().ptr() as *const char;
-    let len = m.source.len();
-    let mut t = tc::TypeChecker::new(m.ast.get_mut(), unsafe str::from_raw(src as *const u8, len), pkg);
-    t.check();
-    let had = t.has_errors();
-    if had {
-        t.log_errors();
-    }
-    return !had;
-}
-
-fn typed_package(src: str) loader::Package {
-    let mut p = loader::package_from_source(src, "std", unsafe shim::sc_host_platform());
-    assert(p.ok, "snippet parses");
-    let pkg = (&mut p) as *mut loader::Package;
-    let mut cirv = iri::interp_new(pkg);
-    p.cir = &mut cirv;
-    let n = p.modules.len();
-    let mut ok = true;
-    for i in 0..n {
-        ok = t_resolve(&mut p, i) && ok;
-    }
-    assert(ok, "snippet resolves");
-    for i in 0..n {
-        ok = t_typecheck(&mut p, i) && ok;
-    }
-    assert(ok, "snippet typechecks");
-    p.cir = null;
-    return p;
-}
-
-fn find_fn(p: &loader::Package, name: str) NodeId {
-    let u = p.modules.len() - 1;
-    let a = p.module_ast_const(u as ModuleId);
-    let src = p.modules.at(u).source.as_str();
-    let items = a.at_const(a.root).as_data.program.items;
-    for i in 0..items.len {
-        let nid = a.list(items)[i as usize];
-        if a.at_const(nid).kind != NodeKind::NODE_FUNCTION {
-            continue;
-        }
-        let sp = a.at_const(a.ext(nid).function.name).as_data.name.text;
-        if src.slice(sp.start as usize, sp.end as usize) == name {
-            return nid;
-        }
-    }
-    return NODE_NONE;
-}
-
 @test
 fn verifier_rejects_unchecked_projection() {
-    let p = typed_package("pub fn f(v: Simd<i32, 4>, i: usize) i32 {\n    return v[i];\n}\n");
-    let node = find_fn(&p, "f");
+    let p = h::typed_package("pub fn f(v: Simd<i32, 4>, i: usize) i32 {\n    return v[i];\n}\n");
+    let node = h::find_fn(&p, "f");
     assert(node != NODE_NONE, "f found");
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(&p, u, node);
@@ -1008,10 +928,10 @@ fn verifier_rejects_unchecked_projection() {
 
 @test
 fn verifier_rejects_unvalidated_slice_end() {
-    let p = typed_package(
+    let p = h::typed_package(
         "pub fn g(v: [i32; 4], a2: usize, b2: usize) usize {\n    let t: []i32 = unsafe v[a2..b2];\n    return t.len();\n}\n",
     );
-    let node = find_fn(&p, "g");
+    let node = h::find_fn(&p, "g");
     assert(node != NODE_NONE, "g found");
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(&p, u, node);
@@ -1121,11 +1041,7 @@ fn inline_omitted_aggregate_members(b: &mut h::ExitBatch) {
 fn sig_fact_survives_readonly_call() {
     // A shared-reference helper between the guard and the access cannot resize the vector, so the
     // guard fact survives and the check proves away.
-    expect_c_user_absent(
-        "read-only call keeps the guard fact",
-        "@noinline\nfn peek(v: &Vector<i32>) i32 {\n    if v.len() > 2 {\n        return *v.at(0);\n    }\n    return 0;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for i in 0..8 {\n        v.push(i);\n    }\n    let mut s = 0;\n    let k = argv.len() + 3;\n    if k < v.len() {\n        s += peek(&v);\n        s += v[k];\n    }\n    return s - 4 - (argv.len() as i32 - 1);\n}\n",
-        "__sc_bounds(",
-    );
+    expect_c_user("read-only call keeps the guard fact", SIG_PARITY_SRC, "__sc_bounds(", false);
 }
 
 @test
@@ -1324,7 +1240,7 @@ const JOIN_VERSIONS_ARE_PATH_SOUND_SRC: str = "fn get(v: []i32, s0: usize, c: bo
 @test
 fn join_versions_are_path_sound() {
     // After a join, the guard on `x` says nothing about `big`, whatever branch the walk saw last.
-    expect_c_user_present("the unrelated access keeps its check", JOIN_VERSIONS_ARE_PATH_SOUND_SRC, "__sc_bounds(");
+    expect_c_user("the unrelated access keeps its check", JOIN_VERSIONS_ARE_PATH_SOUND_SRC, "__sc_bounds(", true);
     let c = h::compile_c_user(
         "fn get_or(s: []i32, i: usize, c: bool) i32 {\n    if c || i < s.len() {\n        return s[i];\n    }\n    return 0;\n}\nfn get_and(s: []i32, i: usize, c: bool) i32 {\n    if c && i < s.len() {\n        return s[i];\n    }\n    return 0;\n}\n",
     );
@@ -1343,10 +1259,11 @@ const LOOP_HEADER_KILLS_LENGTHS_THE_LOOP_WRITES_SRC: str = "fn main(argv: Vector
 @test
 fn loop_header_kills_lengths_the_loop_writes() {
     // The bound read before the loop is stale on the second iteration once the body pops.
-    expect_c_user_present(
+    expect_c_user(
         "the popped vector keeps its check",
         LOOP_HEADER_KILLS_LENGTHS_THE_LOOP_WRITES_SRC,
         "__sc_bounds(",
+        true,
     );
 }
 
@@ -1374,7 +1291,7 @@ fn interval_facts_remove_strided_checks(b: &mut h::ExitBatch) {
 fn interval_join_keeps_the_hull(b: &mut h::ExitBatch) {
     // `k` is 2 or 5 after the join and the length is at least 8 past the guard.
     let SRC: str = "fn hull(s: []i32, c: bool) i32 {\n    if s.len() < 8 {\n        return 0;\n    }\n    let k: usize = if c {\n        2\n    } else {\n        5\n    };\n    return s[k];\n}\nfn masked(s: []i32, k: usize) i32 {\n    if s.len() >= 8 {\n        return s[k & 7] + s[k % 8];\n    }\n    return 0;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..8 {\n        v.push(k);\n    }\n    let s: []i32 = v[0..8];\n    return hull(s, argv.len() == 1) + masked(s, argv.len() + 8) - 4;\n}\n";
-    expect_c_user_absent("hull and mask bounds prove the accesses", SRC, "__sc_bounds(");
+    expect_c_user("hull and mask bounds prove the accesses", SRC, "__sc_bounds(", false);
     b.add("hull behavior", SRC, 0);
 }
 
@@ -1393,7 +1310,7 @@ fn reverse_range_loops(b: &mut h::ExitBatch) {
 fn interval_widening_terminates_on_nested_loops(b: &mut h::ExitBatch) {
     // Both headers widen; the branch bounds `j < i < 64` still prove the inner access.
     let SRC: str = "fn nested(s: []i32) i32 {\n    if s.len() < 64 {\n        return 0;\n    }\n    let mut t = 0;\n    let mut i: usize = 0;\n    while i < 64 {\n        let mut j: usize = 0;\n        while j < i {\n            t += s[j];\n            j += 1;\n        }\n        i += 1;\n    }\n    return t;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for _k in 0..64 {\n        v.push(1);\n    }\n    return nested(v[0..64]) - 2016 + argv.len() as i32 - 1;\n}\n";
-    expect_c_user_absent("the inner access is proven", SRC, "__sc_bounds(");
+    expect_c_user("the inner access is proven", SRC, "__sc_bounds(", false);
     b.add("nested behavior", SRC, 0);
 }
 
@@ -2493,9 +2410,9 @@ pub fn check_all(xs: []u32, dst: []mut u32, arr: &[u32; 8], i: usize, k: usize, 
     return s1 + s2 + s3;
 }
 )";
-    let p = typed_package(src);
+    let p = h::typed_package(src);
     let u = (p.modules.len() - 1) as ModuleId;
-    let node = find_fn(&p, "check_all");
+    let node = h::find_fn(&p, "check_all");
     assert(node != NODE_NONE, "check_all found");
     let mut lw = irl::Lowerer::new(&p, u, node);
     assert(lw.lower_fn(node), "check_all lowers");

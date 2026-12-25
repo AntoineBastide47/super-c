@@ -2,7 +2,6 @@
 // with views of other lengths a panic where the expression is built and where it is assigned; and an
 // assignment compiles to one vectorized loop with no overlap test.
 import std::math::expr as *;
-import tests::harness as h;
 import tests::cli_harness as cli;
 
 @test

@@ -30,12 +30,9 @@ pub(package) struct Opts {
     pub(package) mem: *mut lu::Mem, // the objects held in memory (`lu::take_held`)
 }
 
-// Symbol kinds and flags (the linking conventions').
-
 // An input file: its bytes in the blob, and where its parts start in the per-file tables.
 struct IFile {
     pub(package) path: u32,
-    pub(package) at: usize,
     pub(package) sym0: u32,
     pub(package) nsym: u32,
     pub(package) type0: u32, // `types`: the file's types
@@ -97,7 +94,6 @@ struct ISym {
     pub(package) name: u32, // `names` id; 0 for a section symbol
     pub(package) index: u32, // function, global, table or section index; data: segment
     pub(package) off: u32, // data: offset in the segment
-    pub(package) size: u32,
     pub(package) file: u32,
 }
 
@@ -106,7 +102,6 @@ struct GSym {
     pub(package) kind: u8,
     pub(package) sym: u32,
     pub(package) imp: u32, // `oimps` index
-    pub(package) addr: u32,
     pub(package) index: u32, // output function index (a defined or imported function)
     pub(package) weak_ref: bool, // every reference is weak
     pub(package) strong: bool, // a strong reference
@@ -126,7 +121,6 @@ extend GSym as lu::LinkGlobal {
             kind: lu::G_UNDEF,
             sym: lu::NONE,
             imp: lu::NONE,
-            addr: 0,
             index: lu::NONE,
             weak_ref: true,
             strong: false,
@@ -204,9 +198,7 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
         return false;
     }
     prune_imports(l, o, b);
-    if !assign_functions(l, o, b) {
-        return false;
-    }
+    assign_functions(l, o, b);
     populate_table(l, b);
     layout_memory(l, o);
     let mut m = Vector::<u8>::new();
@@ -304,7 +296,6 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
     let fi = l.files.len() as u32;
     let mut f = IFile {
         path: fi,
-        at: at,
         sym0: l.syms.len() as u32,
         nsym: 0,
         type0: l.ftypes.len() as u32,
@@ -449,13 +440,13 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                 let kind = b[q];
                 q += 1;
                 let flags = lu::read_uleb(b, &mut q) as u32;
-                let mut y = ISym { kind: kind, flags: flags, name: 0, index: 0, off: 0, size: 0, file: fi };
+                let mut y = ISym { kind: kind, flags: flags, name: 0, index: 0, off: 0, file: fi };
                 if kind == K_DATA {
                     y.name = l.st.names.intern(rd_name(b, &mut q));
                     if (flags & F_UNDEFINED) == 0 {
                         y.index = lu::read_uleb(b, &mut q) as u32;
                         y.off = lu::read_uleb(b, &mut q) as u32;
-                        y.size = lu::read_uleb(b, &mut q) as u32;
+                        let _ = lu::read_uleb(b, &mut q);
                     }
                 } else if kind == K_SECTION {
                     y.index = lu::read_uleb(b, &mut q) as u32;
@@ -787,7 +778,7 @@ const fn has_debug_secs(l: &L, o: &Opts) bool {
 // The output function indices: the imports, the live bodies (most-called first when no DWARF debug
 // sections are kept so frequent `call` immediates shrink to 1-2 byte LEB128), then `__wasm_call_ctors`;
 // the constructors, from the `.init_array` segments' relocations.
-fn assign_functions(l: &mut L, o: &Opts, b: []u8) bool {
+fn assign_functions(l: &mut L, o: &Opts, b: []u8) {
     l.func_order.truncate(0);
     for i in 0..l.funcs.len() {
         if l.funcs[i].live {
@@ -924,7 +915,6 @@ fn assign_functions(l: &mut L, o: &Opts, b: []u8) bool {
         l.ctor_fn = lu::NONE;
         l.ctor_ty = lu::NONE;
     }
-    return true;
 }
 
 // The segment of file `f` that holds blob offset `at` (lu::NONE: none).

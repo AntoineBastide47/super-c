@@ -357,12 +357,13 @@ fn tick_thunk(o: &mut ob::Obj, win: bool, cold: str, nm: str, callees: []str, gp
     o.frames.push(ob::OFrame { sym: k, size: size, cfi_at: c0, cfi_len: o.cfi.len() as u32 - c0, compact: 0, off: 0 });
 }
 
-// MOVUPS (`op` 0x11 a store, 0x10 a load) of xmm `r` at rsp + `off`.
-fn tick_movups(bs: &mut Vector<u8>, op: u8, r: u8, off: u32) {
+fn tick_mov_rsp(bs: &mut Vector<u8>, esc: bool, op: u8, r: u8, off: u32) {
     if r >= 8 {
         bs.push(0x44);
     }
-    bs.push(0x0F);
+    if esc {
+        bs.push(0x0F);
+    }
     bs.push(op);
     let rr = (r & 7) << 3;
     if off == 0 {
@@ -381,27 +382,27 @@ fn tick_movups(bs: &mut Vector<u8>, op: u8, r: u8, off: u32) {
     }
 }
 
+// MOVUPS (`op` 0x11 a store, 0x10 a load) of xmm `r` at rsp + `off`.
+fn tick_movups(bs: &mut Vector<u8>, op: u8, r: u8, off: u32) {
+    tick_mov_rsp(bs, true, op, r, off);
+}
+
 // MOV (`op` 0x89 store `r`, 0x8B load `r`) of 32-bit GP register `r` at rsp + `off`.
 fn tick_mov32(bs: &mut Vector<u8>, op: u8, r: u8, off: u32) {
-    if r >= 8 {
-        bs.push(0x44);
+    tick_mov_rsp(bs, false, op, r, off);
+}
+
+const fn remap_rotated(x: u32, hs: u32, ls: u32, le: u32, pre_len: u32, lbody: u32, tail_delta: i64) u32 {
+    if x < hs {
+        return x;
     }
-    bs.push(op);
-    let rr = (r & 7) << 3;
-    if off == 0 {
-        bs.push(0x04 | rr);
-        bs.push(0x24);
-    } else if off < 128 {
-        bs.push(0x44 | rr);
-        bs.push(0x24);
-        bs.push(off as u8);
-    } else {
-        bs.push(0x84 | rr);
-        bs.push(0x24);
-        for q in 0..4u32 {
-            bs.push((off >> 8 * q) as u8);
-        }
+    if x < ls {
+        return x + pre_len + lbody;
     }
+    if x < le {
+        return x - ls + hs + pre_len;
+    }
+    return (x as i64 + tail_delta) as u32;
 }
 
 // The layout of signature `sig` of body `b` into `out`, by Microsoft x64 (`win`; Super-C's own variant
@@ -823,8 +824,6 @@ extend Gen {
     }
 
     // ---- Values ----
-
-    // Whether memory value type `t` may be in a vector register: `in_vreg`, or with AVX2 a vector of 32
 
     const fn sc_conv(self: &Self, s: u32) bool {
         return self.win && place::sc_conv(self.cr.p(), s);
@@ -1686,10 +1685,6 @@ extend Gen {
         self.cr.rels.push(CRel { at: at, kind: x::R_PLT32, sym: os, addend: -4 });
     }
 
-    // Frame the body's code and define function symbol `s` with it, with its unwind rules. Shrink-wrapped
-    // (`shrink`), the prologue runs on each edge into the code past `ra` (its bytes before a jump, once per
-    // target) and the epilogue on each edge out; the warm code returns with `ret` and its sibling calls jump
-    // straight to the callee.
     // Remove the jump whose displacement is at `at` from the jumps `relax` shortens.
     fn drop_jump(self: &mut Self, at: u32) {
         for k in 0..self.c.jumps.len() {
@@ -1818,16 +1813,7 @@ extend Gen {
             }
         }
         let mut known_j = Vector::<u32>::with_capacity(self.cr.fix.len() + self.cr.epi.len() + self.cr.tails.len());
-        for q in 0..self.cr.fix.len() {
-            known_j.push((self.cr.fix[q] >> 32) as u32);
-        }
-        for q in 0..self.cr.epi.len() {
-            known_j.push(self.cr.epi[q]);
-        }
-        for q in 0..self.cr.tails.len() {
-            known_j.push((self.cr.tails[q] >> 32) as u32);
-        }
-        known_j.sort();
+        self.collect_known_jumps(&mut known_j);
         let mut intern_j = Vector::<u32>::new();
         for ji in 0..self.c.jumps.len() {
             let j = self.c.jumps[ji];
@@ -2185,8 +2171,8 @@ extend Gen {
         }
         for q in 0..self.cr.tails.len() {
             let t = self.cr.tails[q];
-            let at = (t >> 32) as u32;
-            self.cr.tails[q] = bmap[at as usize] as u64 << 32 | t & 0xFFFFFFFF;
+            let at = (t >> 32) as u32 & 0x7FFFFFFFu32;
+            self.cr.tails[q] = t & TAIL_YMM | bmap[at as usize] as u64 << 32 | t & 0xFFFFFFFF;
         }
         for q in 0..self.cr.rels.len() {
             let at = self.cr.rels[q].at;
@@ -2264,7 +2250,7 @@ extend Gen {
             }
         }
         for q in 0..self.cr.tails.len() {
-            let at = (self.cr.tails[q] >> 32) as u32;
+            let at = (self.cr.tails[q] >> 32) as u32 & 0x7FFFFFFFu32;
             known_j.push(at);
             if at >= 1 && at + 4 <= body_n && self.c.b[(at - 1) as usize] == 0xE9 {
                 split_end.push(at + 4);
@@ -2456,18 +2442,10 @@ extend Gen {
                         in_deg0[tc as usize] += 1;
                     }
                 }
-                let t1 = c_jcc_tgt[c];
-                if t1 != NONE && hi >= lo + 11 && blk_starts.binary_search(&(hi - 5)).is_err() {
-                    let tb1 = self.cr.blk_at[t1 as usize];
-                    if tb1 != NONE && tb1 < body_n {
-                        let tc1 = x64_chain_start(&c_lo, tb1);
-                        if tc1 != NONE && tc1 != c as u32 && tc1 != 0 && tc1 as usize != pin_last && c_zone[tc1 as usize] == c_zone[c] {
-                            succ2[c] = tc1;
-                            has_pred2[tc1 as usize] = true;
-                        }
-                    }
-                }
-            } else if c_is_epi[c] && c_jcc_tgt[c] != NONE && hi >= lo + 11 && blk_starts.binary_search(&(hi - 5)).is_err() {
+            }
+            if (t2 != NONE || c_is_epi[c]) && c_jcc_tgt[c] != NONE && hi >= lo + 11 && blk_starts.binary_search(
+                &(hi - 5),
+            ).is_err() {
                 let tb1 = self.cr.blk_at[c_jcc_tgt[c] as usize];
                 if tb1 != NONE && tb1 < body_n {
                     let tc1 = x64_chain_start(&c_lo, tb1);
@@ -2525,8 +2503,8 @@ extend Gen {
         }
         for q in 0..self.cr.tails.len() {
             let t = self.cr.tails[q];
-            let at = (t >> 32) as u32;
-            self.cr.tails[q] = x64_map_chain(&c_lo, &delta, body_n, at) as u64 << 32 | t & 0xFFFFFFFF;
+            let at = (t >> 32) as u32 & 0x7FFFFFFFu32;
+            self.cr.tails[q] = t & TAIL_YMM | x64_map_chain(&c_lo, &delta, body_n, at) as u64 << 32 | t & 0xFFFFFFFF;
         }
         for q in 0..self.cr.rels.len() {
             let at = self.cr.rels[q].at;
@@ -2595,14 +2573,6 @@ extend Gen {
             return;
         }
         // 1. Build forwarding map for single-`E9` forwarding blocks and thread all `fix` targets.
-        let mut blk_starts = Vector::<u32>::with_capacity(nb_blks);
-        for k in 0..nb_blks {
-            let at = self.cr.blk_at[k];
-            if at != NONE && at <= body_n {
-                blk_starts.push(at);
-            }
-        }
-        blk_starts.sort();
         let mut e9_at = Map::<u32, u32>::new(); // op_byte -> fix_idx
         for q in 0..self.cr.fix.len() {
             let at = (self.cr.fix[q] >> 32) as u32;
@@ -2663,16 +2633,7 @@ extend Gen {
             }
         }
         let mut known_j = Vector::<u32>::with_capacity(self.cr.fix.len() + self.cr.epi.len() + self.cr.tails.len());
-        for q in 0..self.cr.fix.len() {
-            known_j.push((self.cr.fix[q] >> 32) as u32);
-        }
-        for q in 0..self.cr.epi.len() {
-            known_j.push(self.cr.epi[q]);
-        }
-        for q in 0..self.cr.tails.len() {
-            known_j.push((self.cr.tails[q] >> 32) as u32);
-        }
-        known_j.sort();
+        self.collect_known_jumps(&mut known_j);
         for ji in 0..self.c.jumps.len() {
             let j = self.c.jumps[ji];
             if j + 4 <= body_n && known_j.binary_search(&j).is_err() {
@@ -2782,17 +2743,7 @@ extend Gen {
             }
             sblks.sort();
             let ns = sblks.len();
-            known_j.truncate(0);
-            for q in 0..self.cr.fix.len() {
-                known_j.push((self.cr.fix[q] >> 32) as u32);
-            }
-            for q in 0..self.cr.epi.len() {
-                known_j.push(self.cr.epi[q]);
-            }
-            for q in 0..self.cr.tails.len() {
-                known_j.push((self.cr.tails[q] >> 32) as u32);
-            }
-            known_j.sort();
+            self.collect_known_jumps(&mut known_j);
             intern_j.truncate(0);
             for ji in 0..self.c.jumps.len() {
                 let j = self.c.jumps[ji];
@@ -2904,7 +2855,7 @@ extend Gen {
                 }
                 if !bad {
                     for q in 0..self.cr.tails.len() {
-                        let ta = (self.cr.tails[q] >> 32) as u32;
+                        let ta = (self.cr.tails[q] >> 32) as u32 & 0x7FFFFFFFu32;
                         if ta >= ls && ta < le {
                             bad = true;
                             break;
@@ -3033,16 +2984,7 @@ extend Gen {
                     continue;
                 }
                 let f = self.cr.fix[q];
-                let x = (f >> 32) as u32;
-                let nx = if x < hs {
-                    x
-                } else if x < ls {
-                    x + pre_len + lbody
-                } else if x < le {
-                    x - ls + hs + pre_len
-                } else {
-                    (x as i64 + tail_delta) as u32
-                };
+                let nx = remap_rotated((f >> 32) as u32, hs, ls, le, pre_len, lbody, tail_delta);
                 self.cr.fix[wf] = nx as u64 << 32 | f & 0xFFFFFFFF;
                 wf += 1;
             }
@@ -3053,16 +2995,7 @@ extend Gen {
                 if x == le - 4 {
                     continue;
                 }
-                let nx = if x < hs {
-                    x
-                } else if x < ls {
-                    x + pre_len + lbody
-                } else if x < le {
-                    x - ls + hs + pre_len
-                } else {
-                    (x as i64 + tail_delta) as u32
-                };
-                self.c.jumps[wj] = nx;
+                self.c.jumps[wj] = remap_rotated(x, hs, ls, le, pre_len, lbody, tail_delta);
                 wj += 1;
             }
             self.c.jumps.truncate(wj);
@@ -3078,106 +3011,81 @@ extend Gen {
             }
             self.c.jumps.sort();
             for q in 0..self.cr.epi.len() {
-                let x = self.cr.epi[q];
-                self.cr.epi[q] = if x < hs {
-                    x
-                } else if x < ls {
-                    x + pre_len + lbody
-                } else if x < le {
-                    x - ls + hs + pre_len
-                } else {
-                    (x as i64 + tail_delta) as u32
-                };
+                self.cr.epi[q] = remap_rotated(self.cr.epi[q], hs, ls, le, pre_len, lbody, tail_delta);
             }
             if self.cr.epi.len() > 1 {
                 self.cr.epi.sort();
             }
             for q in 0..self.cr.tails.len() {
                 let t = self.cr.tails[q];
-                let x = (t >> 32) as u32 & 0x7FFFFFFFu32;
-                let nx = if x < hs {
-                    x
-                } else if x < ls {
-                    x + pre_len + lbody
-                } else if x < le {
-                    x - ls + hs + pre_len
-                } else {
-                    (x as i64 + tail_delta) as u32
-                };
+                let nx = remap_rotated((t >> 32) as u32 & 0x7FFFFFFFu32, hs, ls, le, pre_len, lbody, tail_delta);
                 self.cr.tails[q] = t & TAIL_YMM | nx as u64 << 32 | t & 0xFFFFFFFF;
             }
             for q in 0..self.cr.rels.len() {
-                let x = self.cr.rels[q].at;
-                self.cr.rels.index_mut(q).at = if x < hs {
-                    x
-                } else if x < ls {
-                    x + pre_len + lbody
-                } else if x < le {
-                    x - ls + hs + pre_len
-                } else {
-                    (x as i64 + tail_delta) as u32
-                };
+                self.cr.rels.index_mut(q).at = remap_rotated(self.cr.rels[q].at, hs, ls, le, pre_len, lbody, tail_delta);
             }
             for q in 0..self.c.in_at.len() {
-                let x = self.c.in_at[q];
-                self.c.in_at[q] = if x < hs {
-                    x
-                } else if x < ls {
-                    x + pre_len + lbody
-                } else if x < le {
-                    x - ls + hs + pre_len
-                } else {
-                    (x as i64 + tail_delta) as u32
-                };
+                self.c.in_at[q] = remap_rotated(self.c.in_at[q], hs, ls, le, pre_len, lbody, tail_delta);
             }
             for q in 0..self.jt.len() {
                 let (e, tat, x, tgt) = self.jt[q];
-                let nx = if x < hs {
-                    x
-                } else if x < ls {
-                    x + pre_len + lbody
-                } else if x < le {
-                    x - ls + hs + pre_len
-                } else {
-                    (x as i64 + tail_delta) as u32
-                };
-                self.jt[q] = (e, tat, nx, tgt);
+                self.jt[q] = (e, tat, remap_rotated(x, hs, ls, le, pre_len, lbody, tail_delta), tgt);
             }
             for ci in 0..self.cjt.len() {
                 let (jt_start, span, ro_off, x, l, rel_idx) = self.cjt[ci];
-                let nx = if x < hs {
-                    x
-                } else if x < ls {
-                    x + pre_len + lbody
-                } else if x < le {
-                    x - ls + hs + pre_len
-                } else {
-                    (x as i64 + tail_delta) as u32
-                };
-                let nl = if l < hs {
-                    l
-                } else if l < ls {
-                    l + pre_len + lbody
-                } else if l < le {
-                    l - ls + hs + pre_len
-                } else {
-                    (l as i64 + tail_delta) as u32
-                };
+                let nx = remap_rotated(x, hs, ls, le, pre_len, lbody, tail_delta);
+                let nl = remap_rotated(l, hs, ls, le, pre_len, lbody, tail_delta);
                 self.cjt[ci] = (jt_start, span, ro_off, nx, nl, rel_idx);
             }
             if self.stop != NONE && self.stop <= body_n {
-                let x = self.stop;
-                self.stop = if x < hs {
-                    x
-                } else if x < ls {
-                    x + pre_len + lbody
-                } else if x < le {
-                    x - ls + hs + pre_len
-                } else {
-                    (x as i64 + tail_delta) as u32
-                };
+                self.stop = remap_rotated(self.stop, hs, ls, le, pre_len, lbody, tail_delta);
             }
             self.c.b = nb;
+        }
+    }
+
+    fn collect_known_jumps(self: &Self, known_j: &mut Vector<u32>) {
+        known_j.truncate(0);
+        for q in 0..self.cr.fix.len() {
+            known_j.push((self.cr.fix[q] >> 32) as u32);
+        }
+        for q in 0..self.cr.epi.len() {
+            known_j.push(self.cr.epi[q]);
+        }
+        for q in 0..self.cr.tails.len() {
+            known_j.push((self.cr.tails[q] >> 32) as u32 & 0x7FFFFFFFu32);
+        }
+        known_j.sort();
+    }
+
+    fn strip_trailing_epi_jumps(self: &mut Self, clamp_blks: bool) {
+        let old_c_n = self.c.len();
+        while self.cr.epi.len() != 0 && self.cr.epi[self.cr.epi.len() - 1] + 4 == self.c.len() {
+            let _ = self.cr.epi.pop();
+            let _ = self.c.jumps.pop();
+            let nc = self.c.len();
+            self.cut(nc as usize - 5);
+            if clamp_blks {
+                let new_n = nc - 5;
+                for k in 0..self.cr.blk_at.len() {
+                    if self.cr.blk_at[k] != NONE && self.cr.blk_at[k] > new_n {
+                        self.cr.blk_at[k] = new_n;
+                    }
+                }
+            }
+        }
+        if self.c.len() < old_c_n {
+            let new_n = self.c.len();
+            for ji in 0..self.c.jumps.len() {
+                let j = self.c.jumps[ji];
+                if j + 4 <= new_n {
+                    let disp = x::read32(&self.c.b, j) as i32;
+                    let tgt = j as i64 + 4 + disp as i64;
+                    if tgt > new_n as i64 && tgt <= old_c_n as i64 {
+                        self.c.land(j, new_n);
+                    }
+                }
+            }
         }
     }
 
@@ -3206,26 +3114,7 @@ extend Gen {
         };
         // A last jump to the epilogue falls through instead, and so does the one before it when the block
         // between held only that jump: one step per jump.
-        let old_c_n = self.c.len();
-        while self.cr.epi.len() != 0 && self.cr.epi[self.cr.epi.len() - 1] + 4 == self.c.len() {
-            let _ = self.cr.epi.pop();
-            let _ = self.c.jumps.pop();
-            let nc = self.c.len();
-            self.cut(nc as usize - 5);
-        }
-        if self.c.len() < old_c_n {
-            let new_n = self.c.len();
-            for ji in 0..self.c.jumps.len() {
-                let j = self.c.jumps[ji];
-                if j + 4 <= new_n {
-                    let disp = x::read32(&self.c.b, j) as i32;
-                    let tgt = j as i64 + 4 + disp as i64;
-                    if tgt > new_n as i64 && tgt <= old_c_n as i64 {
-                        self.c.land(j, new_n);
-                    }
-                }
-            }
-        }
+        self.strip_trailing_epi_jumps(false);
         if self.cr.err.len() != 0 {
             return false;
         }
@@ -3254,32 +3143,7 @@ extend Gen {
         if !ends {
             self.postcfg_merge_tails();
             if self.postcfg_reorder() {
-                let old_c_n2 = self.c.len();
-                while self.cr.epi.len() != 0 && self.cr.epi[self.cr.epi.len() - 1] + 4 == self.c.len() {
-                    let _ = self.cr.epi.pop();
-                    let _ = self.c.jumps.pop();
-                    let nc = self.c.len();
-                    self.cut(nc as usize - 5);
-                    let new_n = nc - 5;
-                    for k in 0..self.cr.blk_at.len() {
-                        if self.cr.blk_at[k] != NONE && self.cr.blk_at[k] > new_n {
-                            self.cr.blk_at[k] = new_n;
-                        }
-                    }
-                }
-                if self.c.len() < old_c_n2 {
-                    let new_n = self.c.len();
-                    for ji in 0..self.c.jumps.len() {
-                        let j = self.c.jumps[ji];
-                        if j + 4 <= new_n {
-                            let disp = x::read32(&self.c.b, j) as i32;
-                            let tgt = j as i64 + 4 + disp as i64;
-                            if tgt > new_n as i64 && tgt <= old_c_n2 as i64 {
-                                self.c.land(j, new_n);
-                            }
-                        }
-                    }
-                }
+                self.strip_trailing_epi_jumps(true);
             }
             self.rotate_latches(&mut rotated_to);
             self.postcfg_cleanup_branches();

@@ -1612,12 +1612,6 @@ extend Pp {
         }
     }
 
-    const fn skip_group_if_skipping(self: &mut Pp) {
-        if self.skipping() {
-            self.skip_group();
-        }
-    }
-
     const fn at_directive(self: &Pp) bool {
         let t = self.toks[self.pos];
         return (t.flags & F_BOL) != 0 && is_hash(t);
@@ -2259,7 +2253,9 @@ extend Pp {
             let mut unused_out = String::new();
             self.directive(&mut unused_sink, &mut unused_out);
             self.give_vec(unused_sink);
-            self.skip_group_if_skipping();
+            if self.skipping() {
+                self.skip_group();
+            }
         }
         if !self.failed && self.file_ready() {
             let t = self.toks[self.pos];

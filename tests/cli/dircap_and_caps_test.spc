@@ -163,5 +163,8 @@ root = "main.spc"
 forbid-capabilities = ["*=all"]
 )");
     let r_star = cli::superc_in(root, "build");
-    assert(!r_star.ok(), "wildcard *=all blocks vendor std::platform::env");
+    assert(
+        !r_star.ok() && r_star.out_has("forbids capability 'env'"),
+        "wildcard *=all blocks vendor std::platform::env",
+    );
 }

@@ -367,11 +367,6 @@ pub(package) fn dump_escaped(s: str, out: &mut String) {
     out.push_byte(b'"');
 }
 
-// Parser (JSONParser's string_view path): one pass over the bytes, dispatching per token class and
-// attaching values through an explicit stack of raw slots: no recursion, so nesting depth is bounded by
-// MAX_NESTING_DEPTH instead of the C stack. Pointers are stored as usize (a raw *mut to a Free type is
-// move-tracked); slot pointers stay stable because a parent container never grows while a child is open.
-
 // SWAR helpers (findStringStop): scan 8 bytes at a time for a quote, backslash or control byte.
 const SWAR_LO: u64 = 0x0101010101010101;
 const SWAR_HI: u64 = 0x8080808080808080;
@@ -582,7 +577,6 @@ extend JSONParser {
             if p >= to {
                 break;
             }
-            // The backslash.
             p += 1;
             if p >= to {
                 self.fail("Unterminated escape sequence");
@@ -648,7 +642,6 @@ extend JSONParser {
                     self.fail_s(format("Unexpected low surrogate \\u{:04X} without preceding high surrogate", first));
                     return out;
                 }
-                // UTF-8 encode (String::push replaces the manual encoder).
                 out.push(code);
             } else {
                 self.fail("Invalid escape sequence");
@@ -737,9 +730,7 @@ extend JSONParser {
                 return i;
             }
             let c = self.src[i];
-            if is_ws(c) {
-                // Skip.
-            } else if c == b'{' {
+            if is_ws(c) {} else if c == b'{' {
                 // Each open container holds one stack slot (the root container holds the root slot), so
                 // the stack length is the nesting depth.
                 if self.stack.len() >= MAX_NESTING_DEPTH {
@@ -790,7 +781,6 @@ extend JSONParser {
                         return i;
                     }
                 } else if self.stack.len() == 1 {
-                    // Root arrays reserve by input size (max(16, n/512)) like the original.
                     let mut cap: usize = 16;
                     if n / 512 > cap {
                         cap = n / 512;
@@ -992,7 +982,7 @@ pub(package) fn parse(src: str) Result<JSON, String> {
         candidate_key: String::new(),
         candidate_key_set: false,
         pending_key_set: false,
-        comma_detected: true,
+        comma_detected: false,
         found_data: false,
         err: String::new(),
     };

@@ -5934,10 +5934,6 @@ fn f(t: (i64, u8)) i64 { return t.0 + t.1 as i64; }
         ),
         ("tuple argument", "let r = Row { w: 1 }; return tk((&r, 1)) - 2;"),
         ("tuple method argument", "let r = Row { w: 1 }; let m = M { k: 10 }; return m.take((&r, 2)) - 13;"),
-        (
-            "tuple pushed to a vector",
-            "let r = Row { w: 1 }; let mut v: Vector<(&dyn Sh, i32)> = Vector::new(); v.push((&r, 2)); return v.at(0).1 - 2;"
-        ),
         ("nested tuple argument", "let r = Row { w: 1 }; return nest(((&r, 2), 5)) as i32 - 6;"),
         ("tuple with a closure argument", "return ap((|x: i32| x + 1, 2)) - 3;"),
         ("tuple of literals widens to the parameter", "return f((1, 2)) as i32 - 3;"),

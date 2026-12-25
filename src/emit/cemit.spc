@@ -651,8 +651,6 @@ pub(package) struct Demand {
     pub(package) fs: cf::CpuFeatureSet,
 }
 
-// Does the body carry any loop-back-edge safepoint marker? Decides whether the function needs
-// its local preemption tick declared.
 extend CEmit {
     /// An emitter over `pkg` (which must outlive it) with empty buffers and gates.
     pub(package) fn new(pkg: *const loader::Package) CEmit {
@@ -860,39 +858,23 @@ extend CEmit {
     // per-type cache when the substitution env is empty. The spelling records no edge: a local
     // the output declares records its own (a zero-sized one is never declared).
     fn reserve_local_ty(self: &mut Self, m: ModuleId, t: TypeId) {
-        if self.mg.subs.len() != 0 {
-            let mut cs = self.sget();
-            self.mg.no_edges = true;
-            let okc = self.mg.ctype(m, t, "", &mut cs);
-            self.mg.no_edges = false;
-            if okc {
-                // The tail of the per-type pool serves as scratch: this env's spelling is not cached.
-                let h0 = self.tid_pool.len();
-                collect_ident_hashes(&cs, &mut self.tid_pool);
-                for k in h0..self.tid_pool.len() {
-                    self.sx_reserved.insert(*self.tid_pool.at(k), 1);
+        let cacheable = self.mg.subs.len() == 0;
+        let mut key: u64 = 0;
+        let mut ei: usize = 0;
+        if cacheable {
+            if self.tid_start.len() == 0 {
+                self.tid_start.push(0);
+            }
+            key = skey_mix(0, m as u64 << 32 | t as u64);
+            if let Some(v) = self.ti_memo2.get(&key) {
+                let hit = (*v) as usize;
+                for k in *self.tid_start.at(hit)..*self.tid_start.at(hit + 1) {
+                    self.sx_reserved.insert(*self.tid_pool.at(k as usize), 1);
                 }
-                self.tid_pool.truncate(h0);
+                return;
             }
-            self.sput(cs);
-            return;
+            ei = self.tid_start.len() - 1;
         }
-        if self.tid_start.len() == 0 {
-            self.tid_start.push(0);
-        }
-        let key = skey_mix(0, m as u64 << 32 | t as u64);
-        let hit = switch self.ti_memo2.get(&key) {
-            Some(v) => (*v) as i64,
-            None => (-1) as i64,
-        };
-        if hit >= 0 {
-            let ei = hit as usize;
-            for k in *self.tid_start.at(ei)..*self.tid_start.at(ei + 1) {
-                self.sx_reserved.insert(*self.tid_pool.at(k as usize), 1);
-            }
-            return;
-        }
-        let ei = self.tid_start.len() - 1;
         let mut cs = self.sget();
         self.mg.no_edges = true;
         let okc = self.mg.ctype(m, t, "", &mut cs);
@@ -903,10 +885,16 @@ extend CEmit {
             for k in h0..self.tid_pool.len() {
                 self.sx_reserved.insert(*self.tid_pool.at(k), 1);
             }
+            if !cacheable {
+                // The tail of the per-type pool serves as scratch: this env's spelling is not cached.
+                self.tid_pool.truncate(h0);
+            }
         }
         self.sput(cs);
-        self.tid_start.push(self.tid_pool.len() as u32);
-        self.ti_memo2.insert(key, ei as u64);
+        if cacheable {
+            self.tid_start.push(self.tid_pool.len() as u32);
+            self.ti_memo2.insert(key, ei as u64);
+        }
     }
 
     // 1-based line of byte offset `pos` in module `m`'s source (line ends strictly before `pos`: `\n`,
@@ -1872,6 +1860,7 @@ extend CEmit {
     pub(package) fn emit_fn(self: &mut Self, b: &ir::CoreBody, name: str) bool {
         self.err = "";
         if self.inst_depth() > INST_DEPTH_MAX {
+            self.noret = false;
             self.err = inst_depth_why();
             self.refuse(b);
             return false;
@@ -4854,7 +4843,7 @@ extend CEmit {
                         }
                         let pb = *cf.pred_list.at((*cf.pred_start.at(cb as usize)) as usize);
                         let tk = b.block(pb).term.kind;
-                        if tk != ir::TM_GOTO && tk != ir::TM_ASSERT && cfl::const_switch_edge(b, pb) == cfl::NONE {
+                        if tk != ir::TM_GOTO && tk != ir::TM_ASSERT && ir::const_switch_edge(b, pb) == ir::IR_NONE {
                             break;
                         }
                         cb = pb;
@@ -6615,7 +6604,7 @@ extend CEmit {
 
     // The live successor of a switch on a literal (succ follows only that edge); false otherwise.
     const fn const_switch_succ(self: &Self, b: &ir::CoreBody, cf: &cfl::CFlow, x: u32, out: &mut u32) bool {
-        if cfl::const_switch_edge(b, x) == cfl::NONE {
+        if ir::const_switch_edge(b, x) == ir::IR_NONE {
             return false;
         }
         *out = cf.succ(b, x, 0);
@@ -7734,19 +7723,148 @@ extend CEmit {
         return false;
     }
 
+    const fn place_uses_coal(self: &Self, b: &ir::CoreBody, p: u32, root: u32) bool {
+        let pl = b.place(p);
+        if *self.sx_coal.at(pl.base as usize) == root {
+            return true;
+        }
+        for i in 0..pl.proj_len {
+            let pj = b.proj(pl.proj_start + i);
+            if pj.kind == ir::PJ_INDEX_OP && self.op_uses_coal(b, pj.data, root) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const fn op_uses_coal(self: &Self, b: &ir::CoreBody, opid: u32, root: u32) bool {
+        if opid == ir::IR_NONE {
+            return false;
+        }
+        let op = b.operand(opid);
+        return op.kind != ir::OP_CONST && self.place_uses_coal(b, op.data, root);
+    }
+
+    const fn rvalue_uses_coal(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue, root: u32) bool {
+        if ir::has_op_range(rv) {
+            for i in 0..rv.b {
+                if self.op_uses_coal(b, b.oper_arg((rv.a + i) as usize), root) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if rv.kind == ir::RV_INTRINSIC {
+            return false;
+        }
+        if rv.kind == ir::RV_BINARY || rv.kind == ir::RV_REPEAT {
+            return self.op_uses_coal(b, rv.a, root) || self.op_uses_coal(b, rv.b, root);
+        }
+        if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_DYN {
+            return self.op_uses_coal(b, rv.a, root);
+        }
+        if rv.kind == ir::RV_SLICE {
+            return self.place_uses_coal(b, rv.a, root) || self.op_uses_coal(b, rv.b, root) || self.op_uses_coal(
+                b,
+                rv.item.node,
+                root,
+            );
+        }
+        return self.place_uses_coal(b, rv.a, root);
+    }
+
+    // Whether `index` (or any local coalesced with it) is read or written outside loop `h`,
+    // ignoring the single zero-initializer statement `init_si`.
+    const fn local_used_outside_loop(self: &Self, b: &ir::CoreBody, cf: &cfl::CFlow, h: u32, index: u32, init_si: u32) bool {
+        let root = *self.sx_coal.at(index as usize);
+        for oi in 0..cf.order.len() {
+            let bi = *cf.order.at(oi);
+            if CEmit::in_loop(cf, bi, h) {
+                continue;
+            }
+            let blk = b.block(bi);
+            for k in 0..blk.stmt_len {
+                let si = blk.stmt_start + k;
+                if si == init_si {
+                    continue;
+                }
+                let s = b.stmt(si);
+                if s.kind == ir::ST_ASSIGN {
+                    let rv = b.rvalue(s.rvalue);
+                    if self.place_uses_coal(b, s.place, root) || self.rvalue_uses_coal(b, &rv, root) {
+                        return true;
+                    }
+                }
+            }
+            let t = blk.term;
+            if t.kind == ir::TM_SWITCH {
+                if self.op_uses_coal(b, t.a, root) {
+                    return true;
+                }
+            } else if t.kind == ir::TM_ASSERT {
+                if self.op_uses_coal(b, t.a, root) {
+                    return true;
+                }
+                for i in 0..t.args_len {
+                    if self.op_uses_coal(b, b.oper_arg((t.args_start + i) as usize), root) {
+                        return true;
+                    }
+                }
+            } else if t.kind == ir::TM_CALL {
+                if t.callee.node == NODE_NONE && self.op_uses_coal(b, t.a, root) {
+                    return true;
+                }
+                for i in 0..t.args_len {
+                    if self.op_uses_coal(b, b.oper_arg((t.args_start + i) as usize), root) {
+                        return true;
+                    }
+                }
+                for i in 0..t.dests_len {
+                    if self.place_uses_coal(b, b.dest_arg((t.dests_start + i) as usize), root) {
+                        return true;
+                    }
+                }
+            } else if t.kind == ir::TM_DROP {
+                if self.place_uses_coal(b, t.a, root) {
+                    return true;
+                }
+                if t.args_len == 1 && *self.sx_coal.at(t.args_start as usize) == root {
+                    return true;
+                }
+            } else if t.kind == ir::TM_RETURN && t.args_len != ir::RET_CANCEL {
+                for r in 0..b.returns {
+                    if *self.sx_coal.at(r as usize) == root {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     // Move an immediately preceding fused zero-initializer into a counted `for` header.
-    fn take_loop_init(self: &mut Self, o: &mut String, b: &ir::CoreBody, index: u32, init: &mut String) bool {
+    fn take_loop_init(
+        self: &mut Self,
+        o: &mut String,
+        b: &ir::CoreBody,
+        cf: &cfl::CFlow,
+        h: u32,
+        index: u32,
+        init: &mut String,
+    ) bool {
         let local = b.local(index);
-        if local.dkind == ir::LK_LET {
+        if local.dkind != ir::LK_FOR && local.dkind != ir::LK_NONE {
             return false;
         }
         if !*self.sx_fuse.at(index as usize) || !*self.sx_declared.at(index as usize) {
             return false;
         }
         let mut rid = ir::IR_NONE;
+        let mut init_si = ir::IR_NONE;
         self.wx_build(b);
         for k in self.wx_woff[index as usize]..self.wx_woff[index as usize + 1] {
-            let s = b.stmt(self.wx_wst[k as usize]);
+            let si = self.wx_wst[k as usize];
+            let s = b.stmt(si);
             if b.place(s.place).proj_len != 0 {
                 continue;
             }
@@ -7759,8 +7877,9 @@ extend CEmit {
                 return false;
             }
             rid = s.rvalue;
+            init_si = si;
         }
-        if rid == ir::IR_NONE {
+        if rid == ir::IR_NONE || self.local_used_outside_loop(b, cf, h, index, init_si) {
             return false;
         }
         let mut name = self.sget();
@@ -7891,7 +8010,7 @@ extend CEmit {
                     &mut step,
                 );
                 let mut init = self.sget();
-                let took_init = counted && !dry && self.take_loop_init(o, b, loop_index, &mut init);
+                let took_init = counted && !dry && self.take_loop_init(o, b, cf, h, loop_index, &mut init);
                 if counted {
                     self.w(o, dry, "  for (");
                     if took_init {
@@ -12697,41 +12816,13 @@ extend CEmit {
                         self.mg.rec.push(ev);
                     }
                     if fresh {
-                        self.stat_seen.insert(h);
-                        let hdr_owned = self.header_owned(item);
-                        if hdr_owned && self.is_tls(item) {
-                            let mut symb = self.sget();
-                            symb.push_str(dst.as_str().slice(d0, dst.len()));
-                            let mut sd = String::new();
-                            if !self.tls_accessor(b.module, b.local(base).ty, &symb, &mut sd) {
-                                self.sput(symb);
-                                return self.fail("tls-accessor");
-                            }
-                            // Its accessor is the item's one declaration: the header declares the
-                            // object, and the definition pass skips a header-owned item.
-                            self.push_stat_item(&sd, b.module, item, &symb, b.local(base).ty);
-                            self.sput(symb);
-                        }
-                        if !hdr_owned {
-                            // A header's statics skip the stub: the header declares them (with qualifiers a
-                            // re-declaration here could contradict).
-                            let mut symb = self.sget();
-                            symb.push_str(dst.as_str().slice(d0, dst.len()));
-                            let mut sd = String::from_str("extern ");
-                            self.stat_specs(item, b.module, b.local(base).ty, &mut sd);
-                            if self.ty_c(b.module, b.local(base).ty, &symb, &mut sd) {
-                                sd.push_str(";\n");
-                                if self.is_tls(item) && !self.tls_accessor(b.module, b.local(base).ty, &symb, &mut sd) {
-                                    self.sput(symb);
-                                    return self.fail("tls-accessor");
-                                }
-                                self.push_stat_item(&sd, b.module, item, &symb, b.local(base).ty);
-                            }
-                            self.sput(symb);
-                        }
-                        if self.sh_on {
-                            self.sh_stat_k.push(h);
-                            self.sh_stat_v.push(self.stat_items.len() as u32);
+                        let mut symb = self.sget();
+                        symb.push_str(dst.as_str().slice(d0, dst.len()));
+                        let none = Vector::<mbe::MSub>::new();
+                        let ok = self.stat_demand(h, b.module, item, b.local(base).ty, &symb, &none);
+                        self.sput(symb);
+                        if !ok && self.is_tls(item) {
+                            return self.fail("tls-accessor");
                         }
                     }
                 }
@@ -13575,9 +13666,7 @@ extend CEmit {
             }
         }
         if spelled {
-            if c.kind == ir::CK_INT {
-                dst.push_str(self.int_suffix(self.int_builtin(b, c.ty)));
-            }
+            dst.push_str(self.int_suffix(self.int_builtin(b, c.ty)));
             return true;
         }
         if c.kind == ir::CK_BOOL {
@@ -14326,12 +14415,6 @@ extend CEmit {
         return self.stat_demand(self.stat_key(fnv(&sym), item), item.module, item, ty, &sym, &none);
     }
 
-    fn push_stat_item(self: &mut Self, sd: &String, em: ModuleId, def: DefId, sym: &String, ty: TypeId) {
-        self.stat_decls.push_string(sd);
-        self.stat_end.push(self.stat_decls.len() as u32);
-        self.stat_items.push(StatRef { em: em, def: def, sym: sym.clone(), ty: ty, args: Vector::<mbe::MSub>::new() });
-    }
-
     // Demand the generic-extend impl method `method_by_name` resolved last (its `last_method_def`).
     // These resolve by receiver spelling alone (interface dispatch, switch `eq`, drop `free`),
     // so an unplanned instance receiver reaches them with no demanding call edge.
@@ -14557,7 +14640,7 @@ extend CEmit {
             return none;
         }
         let mut rt = t.recv;
-        if rt == TYPE_NONE && t.args_len > 0 && self.self_param0(t.callee) {
+        if rt == TYPE_NONE && t.args_len > 0 && self.p().self_typed_param0(t.callee) {
             rt = b.operand(b.oper_arg(t.args_start as usize)).ty;
         }
         let mut g = TYPE_NONE;
@@ -14686,12 +14769,10 @@ extend CEmit {
         if b >= 0 {
             self.push_bind(snap, em, ea.list(ed.generics)[b as usize], rm, rt, l0);
         } else {
-            let y = *self.p().module_ast_const(rm).type_at(rt);
             let mut it = TyInstance {};
             if self.p().module_ast_const(rm).targs_of(rt, &mut it) {
                 self.bind_recv(snap, em, ext, rm, &it);
             }
-            let _ = y;
         }
         let dt = ea.type_of(ed.interface_type);
         if want != null && dt != TYPE_NONE && ea.type_at(dt).kind == TypeKind::TYPE_DYN {
@@ -17886,10 +17967,6 @@ extend CEmit {
     }
 
     // Whether interface member `f`'s first parameter has type `Self`, behind references or pointers.
-    fn self_param0(self: &Self, f: DefId) bool {
-        return self.p().self_typed_param0(f);
-    }
-
     // Whether function `f`'s first parameter is `self` (a method, not an associated function).
     const fn self_first(self: &Self, f: DefId) bool {
         let ca0 = self.p().module_ast_const(f.module);
@@ -17945,7 +18022,7 @@ extend CEmit {
             // The first argument names the implementor only when its parameter is `Self` (behind
             // references or pointers): an associated function's other first argument
             // (`T::from(x)`) is an unrelated value, and its `Self` result names the implementor.
-            if !got && recv_ty != TYPE_NONE && self.self_param0(callee) {
+            if !got && recv_ty != TYPE_NONE && self.p().self_typed_param0(callee) {
                 self.rty(b, recv_ty, &mut rm6, &mut rt6);
                 self.peel_refs(&mut rm6, &mut rt6);
                 let k6 = self.p().module_ast_const(rm6).type_at(rt6).kind;

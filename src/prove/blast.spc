@@ -416,8 +416,8 @@ extend Cnf {
     pub(package) fn shrink(self: &mut Self, tight: bool) {
         let keep_bytes: usize = pick(tight, 32768, 65536);
         let keep_u32 = keep_bytes / sizeof(u32);
-        let va_lits: usize = pick(tight, 64 * 1024 * 1024, 64 * 1024 * 1024);
-        let va_ends: usize = pick(tight, 32 * 1024 * 1024, 32 * 1024 * 1024);
+        let va_lits: usize = 64 * 1024 * 1024;
+        let va_ends: usize = 32 * 1024 * 1024;
         let va_units: usize = 8 * 1024 * 1024;
         if self.lits.capacity() * sizeof(u32) > va_lits {
             vec_decommit_keep(&mut self.lits, keep_bytes, va_lits);
@@ -995,7 +995,7 @@ extend Blaster {
         if l == NONE {
             return false;
         }
-        self.unit(l ^ (!pos) as u32);
+        self.cnf.push_unit(l ^ (!pos) as u32);
         return self.ok;
     }
 
@@ -1040,7 +1040,7 @@ extend Blaster {
                         st = self.fix_leaf(tm, b, &kv);
                     } else if tm.at(a).op == T_INT && tm.at(b).op == T_INT {
                         if tm.at(a).k_ix != tm.at(b).k_ix && tm.num_at(a) != tm.num_at(b) {
-                            self.unit(L_FALSE);
+                            self.cnf.push_unit(L_FALSE);
                             st = 2;
                         }
                     }
@@ -1132,35 +1132,39 @@ extend Blaster {
                                         m0 = free_k & ~cm & wm;
                                     }
                                     if bad_mask {
-                                        self.unit(L_FALSE);
+                                        self.cnf.push_unit(L_FALSE);
                                         self.blit_span.set(j, BLIT_FIXED);
-                                        self.s_bd_lo = bd_lo;
-                                        self.s_bd_hi = bd_hi;
-                                        self.s_bd_m0 = bd_m0;
-                                        self.s_bd_m1 = bd_m1;
-                                        self.put_v(bd_mj_j);
-                                        self.put_v(bd_mj_v);
-                                        self.put_v(bd_hi_j);
-                                        self.put_v(bd_lo_j);
-                                        self.put_v(bd_has_hi);
-                                        self.put_v(bd_has_lo);
-                                        self.put_v(bd_v);
+                                        self.put_bd_scratch(
+                                            bd_lo,
+                                            bd_hi,
+                                            bd_m0,
+                                            bd_m1,
+                                            bd_mj_j,
+                                            bd_mj_v,
+                                            bd_hi_j,
+                                            bd_lo_j,
+                                            bd_has_hi,
+                                            bd_has_lo,
+                                            bd_v,
+                                        );
                                         return self.ok;
                                     }
                                     if (m0 | m1) != 0 {
                                         let n = self.nat_of(tm, v);
                                         if !self.ok {
-                                            self.s_bd_lo = bd_lo;
-                                            self.s_bd_hi = bd_hi;
-                                            self.s_bd_m0 = bd_m0;
-                                            self.s_bd_m1 = bd_m1;
-                                            self.put_v(bd_mj_j);
-                                            self.put_v(bd_mj_v);
-                                            self.put_v(bd_hi_j);
-                                            self.put_v(bd_lo_j);
-                                            self.put_v(bd_has_hi);
-                                            self.put_v(bd_has_lo);
-                                            self.put_v(bd_v);
+                                            self.put_bd_scratch(
+                                                bd_lo,
+                                                bd_hi,
+                                                bd_m0,
+                                                bd_m1,
+                                                bd_mj_j,
+                                                bd_mj_v,
+                                                bd_hi_j,
+                                                bd_lo_j,
+                                                bd_has_hi,
+                                                bd_has_lo,
+                                                bd_v,
+                                            );
                                             return false;
                                         }
                                         if !self.vk.contains_key(&(v as u64 << 16 | n as u64)) {
@@ -1312,17 +1316,19 @@ extend Blaster {
                 }
                 let n = self.nat_of(tm, v);
                 if !self.ok {
-                    self.s_bd_lo = bd_lo;
-                    self.s_bd_hi = bd_hi;
-                    self.s_bd_m0 = bd_m0;
-                    self.s_bd_m1 = bd_m1;
-                    self.put_v(bd_mj_j);
-                    self.put_v(bd_mj_v);
-                    self.put_v(bd_hi_j);
-                    self.put_v(bd_lo_j);
-                    self.put_v(bd_has_hi);
-                    self.put_v(bd_has_lo);
-                    self.put_v(bd_v);
+                    self.put_bd_scratch(
+                        bd_lo,
+                        bd_hi,
+                        bd_m0,
+                        bd_m1,
+                        bd_mj_j,
+                        bd_mj_v,
+                        bd_hi_j,
+                        bd_lo_j,
+                        bd_has_hi,
+                        bd_has_lo,
+                        bd_v,
+                    );
                     return false;
                 }
                 if self.vk.contains_key(&(v as u64 << 16 | n as u64)) {
@@ -1391,20 +1397,22 @@ extend Blaster {
                     let lo_u = pick(hlo, bd_lo[u], 0u64);
                     let hi_u = pick(hhi, bd_hi[u], wm);
                     if hlo && hhi && lo_u > hi_u {
-                        self.unit(L_FALSE);
+                        self.cnf.push_unit(L_FALSE);
                         self.blit_span.set(bd_lo_j[u] as usize, BLIT_FIXED);
                         self.blit_span.set(bd_hi_j[u] as usize, BLIT_FIXED);
-                        self.s_bd_lo = bd_lo;
-                        self.s_bd_hi = bd_hi;
-                        self.s_bd_m0 = bd_m0;
-                        self.s_bd_m1 = bd_m1;
-                        self.put_v(bd_mj_j);
-                        self.put_v(bd_mj_v);
-                        self.put_v(bd_hi_j);
-                        self.put_v(bd_lo_j);
-                        self.put_v(bd_has_hi);
-                        self.put_v(bd_has_lo);
-                        self.put_v(bd_v);
+                        self.put_bd_scratch(
+                            bd_lo,
+                            bd_hi,
+                            bd_m0,
+                            bd_m1,
+                            bd_mj_j,
+                            bd_mj_v,
+                            bd_hi_j,
+                            bd_lo_j,
+                            bd_has_hi,
+                            bd_has_lo,
+                            bd_v,
+                        );
                         return self.ok;
                     }
                     let diff = lo_u ^ hi_u;
@@ -1432,20 +1440,22 @@ extend Blaster {
                     let lo_s = bd_lo[u] as i64;
                     let hi_s = bd_hi[u] as i64;
                     if hlo && hhi && lo_s > hi_s {
-                        self.unit(L_FALSE);
+                        self.cnf.push_unit(L_FALSE);
                         self.blit_span.set(bd_lo_j[u] as usize, BLIT_FIXED);
                         self.blit_span.set(bd_hi_j[u] as usize, BLIT_FIXED);
-                        self.s_bd_lo = bd_lo;
-                        self.s_bd_hi = bd_hi;
-                        self.s_bd_m0 = bd_m0;
-                        self.s_bd_m1 = bd_m1;
-                        self.put_v(bd_mj_j);
-                        self.put_v(bd_mj_v);
-                        self.put_v(bd_hi_j);
-                        self.put_v(bd_lo_j);
-                        self.put_v(bd_has_hi);
-                        self.put_v(bd_has_lo);
-                        self.put_v(bd_v);
+                        self.put_bd_scratch(
+                            bd_lo,
+                            bd_hi,
+                            bd_m0,
+                            bd_m1,
+                            bd_mj_j,
+                            bd_mj_v,
+                            bd_hi_j,
+                            bd_lo_j,
+                            bd_has_hi,
+                            bd_has_lo,
+                            bd_v,
+                        );
                         return self.ok;
                     }
                     let sbit = 1u64 << (w - 1) as u64;
@@ -1478,7 +1488,7 @@ extend Blaster {
                     }
                 }
                 if (m0 & m1) != 0 {
-                    self.unit(L_FALSE);
+                    self.cnf.push_unit(L_FALSE);
                     if use_lo {
                         self.blit_span.set(bd_lo_j[u] as usize, BLIT_FIXED);
                     }
@@ -1490,17 +1500,19 @@ extend Blaster {
                             self.blit_span.set(bd_mj_j[mi] as usize, BLIT_FIXED);
                         }
                     }
-                    self.s_bd_lo = bd_lo;
-                    self.s_bd_hi = bd_hi;
-                    self.s_bd_m0 = bd_m0;
-                    self.s_bd_m1 = bd_m1;
-                    self.put_v(bd_mj_j);
-                    self.put_v(bd_mj_v);
-                    self.put_v(bd_hi_j);
-                    self.put_v(bd_lo_j);
-                    self.put_v(bd_has_hi);
-                    self.put_v(bd_has_lo);
-                    self.put_v(bd_v);
+                    self.put_bd_scratch(
+                        bd_lo,
+                        bd_hi,
+                        bd_m0,
+                        bd_m1,
+                        bd_mj_j,
+                        bd_mj_v,
+                        bd_hi_j,
+                        bd_lo_j,
+                        bd_has_hi,
+                        bd_has_lo,
+                        bd_v,
+                    );
                     return self.ok;
                 }
                 if (m0 | m1) == 0 {
@@ -1508,17 +1520,19 @@ extend Blaster {
                 }
                 let n = self.nat_of(tm, v);
                 if !self.ok {
-                    self.s_bd_lo = bd_lo;
-                    self.s_bd_hi = bd_hi;
-                    self.s_bd_m0 = bd_m0;
-                    self.s_bd_m1 = bd_m1;
-                    self.put_v(bd_mj_j);
-                    self.put_v(bd_mj_v);
-                    self.put_v(bd_hi_j);
-                    self.put_v(bd_lo_j);
-                    self.put_v(bd_has_hi);
-                    self.put_v(bd_has_lo);
-                    self.put_v(bd_v);
+                    self.put_bd_scratch(
+                        bd_lo,
+                        bd_hi,
+                        bd_m0,
+                        bd_m1,
+                        bd_mj_j,
+                        bd_mj_v,
+                        bd_hi_j,
+                        bd_lo_j,
+                        bd_has_hi,
+                        bd_has_lo,
+                        bd_v,
+                    );
                     return false;
                 }
                 let mut rv = self.take_v();
@@ -1551,17 +1565,19 @@ extend Blaster {
                     }
                 }
             }
-            self.s_bd_lo = bd_lo;
-            self.s_bd_hi = bd_hi;
-            self.s_bd_m0 = bd_m0;
-            self.s_bd_m1 = bd_m1;
-            self.put_v(bd_mj_j);
-            self.put_v(bd_mj_v);
-            self.put_v(bd_hi_j);
-            self.put_v(bd_lo_j);
-            self.put_v(bd_has_hi);
-            self.put_v(bd_has_lo);
-            self.put_v(bd_v);
+            self.put_bd_scratch(
+                bd_lo,
+                bd_hi,
+                bd_m0,
+                bd_m1,
+                bd_mj_j,
+                bd_mj_v,
+                bd_hi_j,
+                bd_lo_j,
+                bd_has_hi,
+                bd_has_lo,
+                bd_v,
+            );
             // Alias unfixed fixed-width leaves equated at top level (same type, or a narrower leaf
             // whose range fits losslessly in the wider leaf, e.g. `u32` widened to `u64`) so both share
             // one set of bit variables with zero equality clauses.
@@ -1807,7 +1823,7 @@ extend Blaster {
                 return false;
             }
             let c0 = self.cnf.ends_len as u32 + 1;
-            self.unit(x);
+            self.cnf.push_unit(x);
             let c1 = self.cnf.ends_len as u32 + 1;
             if self.blit_span[j] != BLIT_FIXED {
                 self.blit_span.set(j, c0 as u64 << 32 | c1 as u64);
@@ -1937,7 +1953,7 @@ extend Blaster {
             }
         }
         if !fits {
-            self.unit(L_FALSE);
+            self.cnf.push_unit(L_FALSE);
             return 2;
         }
         let key = leaf as u64 << 16 | nl as u64;
@@ -1945,7 +1961,7 @@ extend Blaster {
             let s = *s0;
             for i in 0..nl {
                 if self.vecs[(s + i) as usize] != kv[i.min(nr - 1) as usize] {
-                    self.unit(L_FALSE);
+                    self.cnf.push_unit(L_FALSE);
                     return 2;
                 }
             }
@@ -1994,18 +2010,18 @@ extend Blaster {
                     let pi = vp[lane];
                     let qi = vq[lane];
                     if pi == (qi ^ 1) {
-                        self.unit(L_FALSE);
+                        self.cnf.push_unit(L_FALSE);
                         clash = true;
                         break;
                     }
                     if qi == L_TRUE {
-                        self.unit(pi);
+                        self.cnf.push_unit(pi);
                     } else if qi == L_FALSE {
-                        self.unit(pi ^ 1);
+                        self.cnf.push_unit(pi ^ 1);
                     } else if pi == L_TRUE {
-                        self.unit(qi);
+                        self.cnf.push_unit(qi);
                     } else if pi == L_FALSE {
-                        self.unit(qi ^ 1);
+                        self.cnf.push_unit(qi ^ 1);
                     } else {
                         self.cnf.push_binary(pi ^ 1, qi);
                         self.cnf.push_binary(pi, qi ^ 1);
@@ -2024,18 +2040,18 @@ extend Blaster {
                 continue;
             }
             if pi == (qi ^ 1) {
-                self.unit(L_FALSE);
+                self.cnf.push_unit(L_FALSE);
                 clash = true;
                 break;
             }
             if qi == L_TRUE {
-                self.unit(pi);
+                self.cnf.push_unit(pi);
             } else if qi == L_FALSE {
-                self.unit(pi ^ 1);
+                self.cnf.push_unit(pi ^ 1);
             } else if pi == L_TRUE {
-                self.unit(qi);
+                self.cnf.push_unit(qi);
             } else if pi == L_FALSE {
-                self.unit(qi ^ 1);
+                self.cnf.push_unit(qi ^ 1);
             } else {
                 self.cnf.push_binary(pi ^ 1, qi);
                 self.cnf.push_binary(pi, qi ^ 1);
@@ -2124,7 +2140,7 @@ extend Blaster {
         if !done {
             self.last_c0 = self.cnf.ends_len as u32 + 1;
             if c.len() == 0 {
-                self.unit(L_FALSE);
+                self.cnf.push_unit(L_FALSE);
             } else {
                 self.cnf.extend_clause(&c);
                 if self.cnf.lits_len > CNF_MAX {
@@ -2138,10 +2154,6 @@ extend Blaster {
         self.s_q = q;
         self.s_c = c;
         return res;
-    }
-
-    pub(package) fn unit(self: &mut Self, l: u32) {
-        self.cnf.push_unit(l);
     }
 
     // The clause of the negations of theory literals `lits`; false when one has no variable.
@@ -2308,48 +2320,8 @@ extend Blaster {
                 }
                 let sg = self.vecs[(start + n - 1) as usize] > L_FALSE;
                 let w = pick(sg, n, n - 1);
-                let w64 = w.min(64);
-                let umax = if w64 >= 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << w64 as u64) - 1
-                };
-                let smax = pick(sg, umax >> 1, umax);
-                let smin = pick(sg, 1u64 << (w64 - 1) as u64, 0u64);
-                let jj = j as u64;
-                let e12 = if w == 32 && !sg {
-                    SIM_F32_A[j & 3]
-                } else if w == 64 && !sg {
-                    SIM_F64_A[j & 3]
-                } else {
-                    jj.wrapping_mul(3).wrapping_add(2)
-                };
-                let e13 = if w == 32 && !sg {
-                    SIM_F32_B[j & 3]
-                } else if w == 64 && !sg {
-                    SIM_F64_B[j & 3]
-                } else {
-                    jj.wrapping_mul(7).wrapping_add(5)
-                };
-                let edges: [u64; 16] = [
-                    0,
-                    1,
-                    u64::MAX,
-                    jj,
-                    jj.wrapping_add(1),
-                    0u64.wrapping_sub(jj.wrapping_add(1)),
-                    1u64 << jj % w64 as u64,
-                    smax,
-                    smin,
-                    smax.wrapping_sub(jj),
-                    smin.wrapping_add(jj),
-                    pick((j & 1) == 0, 0x5555555555555555u64, 0xAAAAAAAAAAAAAAAAu64),
-                    e12,
-                    e13,
-                    jj.wrapping_mul(10).wrapping_add(3),
-                    pick((j & 1) == 0, smin, smax),
-                ];
-                let lh = (jj + 1).wrapping_mul(0x94D049BB133111EBu64);
+                let edges = sim_leaf_edges(j, w, sg);
+                let lh = (j as u64 + 1).wrapping_mul(0x94D049BB133111EBu64);
                 let lseed0 = bseed0 ^ lh;
                 let lseed1 = bseed1 ^ lh;
                 let mut sign4_0: u64 = 0;
@@ -2366,74 +2338,9 @@ extend Blaster {
                     let bh = (b as u64).wrapping_mul(0x517CC1B727220A95u64);
                     let r0 = smix64(lseed0 ^ bh);
                     let r1 = smix64(r0 ^ 0xA0761D6478BD642Fu64);
-                    let mut m16: u64 = 0;
-                    if b < 64 {
-                        for k in 0..16usize {
-                            m16 |= (edges[k] >> b as u64 & 1) << k as u64;
-                        }
-                    } else {
-                        for k in 0..16usize {
-                            let hi_bit = if sg {
-                                edges[k] >> 63 & 1
-                            } else if k == SIM_LANE_MAX || k == SIM_LANE_SMAX || k == SIM_LANE_SMAX_SUB || k == SIM_LANE_ALT_BOUND && (j & 1) != 0 {
-                                1u64
-                            } else {
-                                0u64
-                            };
-                            m16 |= hi_bit << k as u64;
-                        }
-                    }
-                    let m4 = if b < 4 {
-                        let bits = r0 & 0x00000000FFFF0000u64;
-                        if b == 3 {
-                            sign4_0 = bits;
-                        }
-                        bits
-                    } else if sg {
-                        sign4_0
-                    } else {
-                        0u64
-                    };
-                    let m8 = if b < 8 {
-                        let bits = r0 & 0x0000FFFF00000000u64;
-                        if b == 7 {
-                            sign8_0 = bits;
-                        }
-                        bits
-                    } else if sg {
-                        sign8_0
-                    } else {
-                        0u64
-                    };
-                    let mhi = if w == 32 && !sg {
-                        if b == 30 {
-                            0u64
-                        } else if b >= 26 && b <= 29 {
-                            0xFFFF000000000000u64
-                        } else {
-                            r0 & 0xFFFF000000000000u64
-                        }
-                    } else if w == 64 && !sg {
-                        if b == 62 {
-                            0u64
-                        } else if b >= 55 && b <= 61 {
-                            0xFFFF000000000000u64
-                        } else {
-                            r0 & 0xFFFF000000000000u64
-                        }
-                    } else if b < 12 {
-                        let bits = r0 & 0xFFFF000000000000u64;
-                        if b == 11 {
-                            sign12_0 = bits;
-                        }
-                        bits
-                    } else if sg {
-                        sign12_0
-                    } else {
-                        0u64
-                    };
+                    let lane0 = sim_leaf_lane0(&edges, j, b, w, sg, r0, &mut sign4_0, &mut sign8_0, &mut sign12_0);
                     let vi = v * 2;
-                    vp[vi] = u64x2::from_array([m16 | m4 | m8 | mhi, r1]);
+                    vp[vi] = u64x2::from_array([lane0, r1]);
                     let q0 = smix64(lseed1 ^ bh);
                     let q1 = smix64(q0 ^ 0xA0761D6478BD642Fu64);
                     let ml = if w == 32 && !sg {
@@ -2640,48 +2547,8 @@ extend Blaster {
             }
             let sg = self.vecs[(start + n - 1) as usize] > L_FALSE;
             let w = pick(sg, n, n - 1);
-            let w64 = w.min(64);
-            let umax = if w64 >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << w64 as u64) - 1
-            };
-            let smax = pick(sg, umax >> 1, umax);
-            let smin = pick(sg, 1u64 << (w64 - 1) as u64, 0u64);
-            let jj = j as u64;
-            let e12 = if w == 32 && !sg {
-                SIM_F32_A[j & 3]
-            } else if w == 64 && !sg {
-                SIM_F64_A[j & 3]
-            } else {
-                jj.wrapping_mul(3).wrapping_add(2)
-            };
-            let e13 = if w == 32 && !sg {
-                SIM_F32_B[j & 3]
-            } else if w == 64 && !sg {
-                SIM_F64_B[j & 3]
-            } else {
-                jj.wrapping_mul(7).wrapping_add(5)
-            };
-            let edges: [u64; 16] = [
-                0,
-                1,
-                u64::MAX,
-                jj,
-                jj.wrapping_add(1),
-                0u64.wrapping_sub(jj.wrapping_add(1)),
-                1u64 << jj % w64 as u64,
-                smax,
-                smin,
-                smax.wrapping_sub(jj),
-                smin.wrapping_add(jj),
-                pick((j & 1) == 0, 0x5555555555555555u64, 0xAAAAAAAAAAAAAAAAu64),
-                e12,
-                e13,
-                jj.wrapping_mul(10).wrapping_add(3),
-                pick((j & 1) == 0, smin, smax),
-            ];
-            let lseed = bseed0 ^ (jj + 1).wrapping_mul(0x94D049BB133111EBu64);
+            let edges = sim_leaf_edges(j, w, sg);
+            let lseed = bseed0 ^ (j as u64 + 1).wrapping_mul(0x94D049BB133111EBu64);
             let mut sign4: u64 = 0;
             let mut sign8: u64 = 0;
             let mut sign12: u64 = 0;
@@ -2693,73 +2560,8 @@ extend Blaster {
                 }
                 let r0 = smix64(lseed ^ (b as u64).wrapping_mul(0x517CC1B727220A95u64));
                 let r1 = smix64(r0 ^ 0xA0761D6478BD642Fu64);
-                let mut m16: u64 = 0;
-                if b < 64 {
-                    for k in 0..16usize {
-                        m16 |= (edges[k] >> b as u64 & 1) << k as u64;
-                    }
-                } else {
-                    for k in 0..16usize {
-                        let hi_bit = if sg {
-                            edges[k] >> 63 & 1
-                        } else if k == SIM_LANE_MAX || k == SIM_LANE_SMAX || k == SIM_LANE_SMAX_SUB || k == SIM_LANE_ALT_BOUND && (j & 1) != 0 {
-                            1u64
-                        } else {
-                            0u64
-                        };
-                        m16 |= hi_bit << k as u64;
-                    }
-                }
-                let m4 = if b < 4 {
-                    let bits = r0 & 0x00000000FFFF0000u64;
-                    if b == 3 {
-                        sign4 = bits;
-                    }
-                    bits
-                } else if sg {
-                    sign4
-                } else {
-                    0u64
-                };
-                let m8 = if b < 8 {
-                    let bits = r0 & 0x0000FFFF00000000u64;
-                    if b == 7 {
-                        sign8 = bits;
-                    }
-                    bits
-                } else if sg {
-                    sign8
-                } else {
-                    0u64
-                };
-                let mhi = if w == 32 && !sg {
-                    if b == 30 {
-                        0u64
-                    } else if b >= 26 && b <= 29 {
-                        0xFFFF000000000000u64
-                    } else {
-                        r0 & 0xFFFF000000000000u64
-                    }
-                } else if w == 64 && !sg {
-                    if b == 62 {
-                        0u64
-                    } else if b >= 55 && b <= 61 {
-                        0xFFFF000000000000u64
-                    } else {
-                        r0 & 0xFFFF000000000000u64
-                    }
-                } else if b < 12 {
-                    let bits = r0 & 0xFFFF000000000000u64;
-                    if b == 11 {
-                        sign12 = bits;
-                    }
-                    bits
-                } else if sg {
-                    sign12
-                } else {
-                    0u64
-                };
-                vp[v] = u64x2::from_array([m16 | m4 | m8 | mhi, r1]);
+                let lane0 = sim_leaf_lane0(&edges, j, b, w, sg, r0, &mut sign4, &mut sign8, &mut sign12);
+                vp[v] = u64x2::from_array([lane0, r1]);
             }
         }
         for ui in 0..units_len {
@@ -2972,7 +2774,34 @@ extend Blaster {
         return false;
     }
 
-    const fn is_sym_pow2_term(tm: &Terms, t0: u32) bool {
+    fn put_bd_scratch(
+        self: &mut Self,
+        bd_lo: Vector<u64>,
+        bd_hi: Vector<u64>,
+        bd_m0: Vector<u64>,
+        bd_m1: Vector<u64>,
+        bd_mj_j: Vector<u32>,
+        bd_mj_v: Vector<u32>,
+        bd_hi_j: Vector<u32>,
+        bd_lo_j: Vector<u32>,
+        bd_has_hi: Vector<u32>,
+        bd_has_lo: Vector<u32>,
+        bd_v: Vector<u32>,
+    ) {
+        self.s_bd_lo = bd_lo;
+        self.s_bd_hi = bd_hi;
+        self.s_bd_m0 = bd_m0;
+        self.s_bd_m1 = bd_m1;
+        self.put_v(bd_mj_j);
+        self.put_v(bd_mj_v);
+        self.put_v(bd_hi_j);
+        self.put_v(bd_lo_j);
+        self.put_v(bd_has_hi);
+        self.put_v(bd_has_lo);
+        self.put_v(bd_v);
+    }
+
+    const fn unwrap_sym_pow2(tm: &Terms, t0: u32) u32 {
         let mut t = t0;
         for _ in 0..4 {
             let x = tm.ref_at(t);
@@ -2987,10 +2816,14 @@ extend Blaster {
         }
         let x = tm.ref_at(t);
         if x.op != T_SHL || x.sg || exact_w(x.w) {
-            return false;
+            return NONE;
         }
         let base = tm.ref_at(x.a);
-        return base.op == T_INT && tm.num(base) == Num::one();
+        return pick(base.op == T_INT && tm.num(base) == Num::one(), t, NONE);
+    }
+
+    const fn is_sym_pow2_term(tm: &Terms, t0: u32) bool {
+        return Blaster::unwrap_sym_pow2(tm, t0) != NONE;
     }
 
     fn should_abstract(self: &Self, tm: &Terms, t: u32, x: &Term, kk: u32) bool {
@@ -3307,26 +3140,11 @@ extend Blaster {
     // already blasted and statically bounded in `[0, w_shl)` and `[0, lim)` by fixed constant high
     // bits, return `(k_term, nb)` so `a * t0 == a << k`, `ua / t0 == ua >> k`, `ua % t0 == ua & (t0 - 1)`.
     fn sym_pow2(self: &mut Self, tm: &Terms, t0: u32, lim: u32) (u32, u32) {
-        let mut t = t0;
-        for _ in 0..4 {
-            let x = tm.at(t);
-            if x.op == T_CAST && !tm.is_bool(x.a) {
-                let xa = tm.at(x.a);
-                if !xa.sg && !exact_w(xa.w) && (exact_w(x.w) || x.w > xa.w || !x.sg && x.w == xa.w) {
-                    t = x.a;
-                    continue;
-                }
-            }
-            break;
+        let t = Blaster::unwrap_sym_pow2(tm, t0);
+        if t == NONE {
+            return NONE, 0;
         }
         let x = tm.at(t);
-        if x.op != T_SHL || x.sg || exact_w(x.w) {
-            return NONE, 0;
-        }
-        let base = tm.ref_at(x.a);
-        if base.op != T_INT || tm.num(base) != Num::one() {
-            return NONE, 0;
-        }
         let w_shl = x.w as u32;
         let nb = self.nat_of(tm, x.b);
         if !self.ok {
@@ -6683,7 +6501,6 @@ extend Blaster {
         return v;
     }
 
-    // The encoding of `k` times 2^`p` (`k` of up to 2 bits) of width `w`, format `fd`: 0 or 1.
     fn fconst(w: u32, fd: u64, one: bool) Vector<u32> {
         let (e, m, _fo) = Blaster::fmt(w, fd);
         let mut v = Vector::<u32>::new();
@@ -7883,7 +7700,6 @@ const fn host_fma(a: u64, b: u64, c: u64, w: u16) u64 {
 // order); (NONE64, NONE64) where a NaN may lie inside (a corner's, an infinity against a zero factor or
 // another infinity, a divisor's zero).
 fn match_hull(tm: &Terms, x: &Term, la: u64, ha: u64, lb: u64, hb: u64, lc: u64, hc: u64, sw: u16) (u64, u64) {
-    let _ = tm;
     let w = x.w;
     let none = (NONE64, NONE64);
     let mut cs = Vector::<u64>::with_capacity(4);
@@ -8159,6 +7975,132 @@ lemma udiv_bounds_lemmas_sound(a: u64, b: u64)
             assert qi * bi >= 2 * bi by {};
         }
     }
+}
+
+@always_inline
+const fn sim_leaf_edges(j: usize, w: u32, sg: bool) [u64; 16] {
+    let w64 = w.min(64);
+    let umax = if w64 >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << w64 as u64) - 1
+    };
+    let smax = pick(sg, umax >> 1, umax);
+    let smin = pick(sg, 1u64 << (w64 - 1) as u64, 0u64);
+    let jj = j as u64;
+    let e12 = if w == 32 && !sg {
+        SIM_F32_A[j & 3]
+    } else if w == 64 && !sg {
+        SIM_F64_A[j & 3]
+    } else {
+        jj.wrapping_mul(3).wrapping_add(2)
+    };
+    let e13 = if w == 32 && !sg {
+        SIM_F32_B[j & 3]
+    } else if w == 64 && !sg {
+        SIM_F64_B[j & 3]
+    } else {
+        jj.wrapping_mul(7).wrapping_add(5)
+    };
+    return [
+        0,
+        1,
+        u64::MAX,
+        jj,
+        jj.wrapping_add(1),
+        0u64.wrapping_sub(jj.wrapping_add(1)),
+        1u64 << jj % w64 as u64,
+        smax,
+        smin,
+        smax.wrapping_sub(jj),
+        smin.wrapping_add(jj),
+        pick((j & 1) == 0, 0x5555555555555555u64, 0xAAAAAAAAAAAAAAAAu64),
+        e12,
+        e13,
+        jj.wrapping_mul(10).wrapping_add(3),
+        pick((j & 1) == 0, smin, smax),
+    ];
+}
+
+@always_inline
+const fn sim_leaf_lane0(
+    edges: &[u64; 16],
+    j: usize,
+    b: u32,
+    w: u32,
+    sg: bool,
+    r0: u64,
+    sign4: &mut u64,
+    sign8: &mut u64,
+    sign12: &mut u64,
+) u64 {
+    let mut m16: u64 = 0;
+    if b < 64 {
+        for k in 0..16usize {
+            m16 |= (edges[k] >> b as u64 & 1) << k as u64;
+        }
+    } else {
+        for k in 0..16usize {
+            let hi_bit = if sg {
+                edges[k] >> 63 & 1
+            } else if k == SIM_LANE_MAX || k == SIM_LANE_SMAX || k == SIM_LANE_SMAX_SUB || k == SIM_LANE_ALT_BOUND && (j & 1) != 0 {
+                1u64
+            } else {
+                0u64
+            };
+            m16 |= hi_bit << k as u64;
+        }
+    }
+    let m4 = if b < 4 {
+        let bits = r0 & 0x00000000FFFF0000u64;
+        if b == 3 {
+            *sign4 = bits;
+        }
+        bits
+    } else if sg {
+        *sign4
+    } else {
+        0u64
+    };
+    let m8 = if b < 8 {
+        let bits = r0 & 0x0000FFFF00000000u64;
+        if b == 7 {
+            *sign8 = bits;
+        }
+        bits
+    } else if sg {
+        *sign8
+    } else {
+        0u64
+    };
+    let mhi = if w == 32 && !sg {
+        if b == 30 {
+            0u64
+        } else if b >= 26 && b <= 29 {
+            0xFFFF000000000000u64
+        } else {
+            r0 & 0xFFFF000000000000u64
+        }
+    } else if w == 64 && !sg {
+        if b == 62 {
+            0u64
+        } else if b >= 55 && b <= 61 {
+            0xFFFF000000000000u64
+        } else {
+            r0 & 0xFFFF000000000000u64
+        }
+    } else if b < 12 {
+        let bits = r0 & 0xFFFF000000000000u64;
+        if b == 11 {
+            *sign12 = bits;
+        }
+        bits
+    } else if sg {
+        *sign12
+    } else {
+        0u64
+    };
+    return m16 | m4 | m8 | mhi;
 }
 
 lemma ushr_var_lemmas_sound(a: u64, b: u64)

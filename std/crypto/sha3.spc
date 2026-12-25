@@ -868,16 +868,6 @@ const fn pad_byte(m: []Secret<u8>, rate: usize, ds: u8, p: usize) Secret<u8>
     return Secret::new(0u8);
 }
 
-// Byte `p` of the padded message, inside the message: its byte, the padding past it.
-@constant_time
-const fn msg_byte(m: []Secret<u8>, rate: usize, ds: u8, p: usize) Secret<u8>
-    requires rate == 72 || rate == 136 || rate == 168
-    requires p < m.len()
-    ensures |r| r.value() == padded(m.view(), rate as int, ds, p as int)
-{
-    return m[p];
-}
-
 // The little-endian lane at byte `p` of the padded message: of the message's bytes alone where it lies
 // inside the message (a full block's), with no padding position computed.
 @constant_time
@@ -887,14 +877,14 @@ fn lane_ct(m: []Secret<u8>, rate: usize, ds: u8, p: usize) Secret<u64>
     ensures |r| r.value() == lane(m.view(), rate as int, ds, p as int)
 {
     if p + 8 <= m.len() {
-        let c0 = msg_byte(m, rate, ds, p).cast::<u64>();
-        let c1 = msg_byte(m, rate, ds, p + 1).cast::<u64>();
-        let c2 = msg_byte(m, rate, ds, p + 2).cast::<u64>();
-        let c3 = msg_byte(m, rate, ds, p + 3).cast::<u64>();
-        let c4 = msg_byte(m, rate, ds, p + 4).cast::<u64>();
-        let c5 = msg_byte(m, rate, ds, p + 5).cast::<u64>();
-        let c6 = msg_byte(m, rate, ds, p + 6).cast::<u64>();
-        let c7 = msg_byte(m, rate, ds, p + 7).cast::<u64>();
+        let c0 = m[p].cast::<u64>();
+        let c1 = m[p + 1].cast::<u64>();
+        let c2 = m[p + 2].cast::<u64>();
+        let c3 = m[p + 3].cast::<u64>();
+        let c4 = m[p + 4].cast::<u64>();
+        let c5 = m[p + 5].cast::<u64>();
+        let c6 = m[p + 6].cast::<u64>();
+        let c7 = m[p + 7].cast::<u64>();
         return c0 | c1 << 8 | c2 << 16 | c3 << 24 | c4 << 32 | c5 << 40 | c6 << 48 | c7 << 56;
     }
     let b0 = pad_byte(m, rate, ds, p).cast::<u64>();

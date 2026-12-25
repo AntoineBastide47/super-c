@@ -396,23 +396,12 @@ fn main() i32 {
 )",
 ];
 
-// Attach the repository's compiler under `<proj>/vendor/superc`: symlink `src` on POSIX, copy on Windows/Wasm.
-fn vendor_superc(proj: &cli::Proj, repo: str) {
-    assert(proj.copyfile("vendor/superc/build.toml", format("{}/build.toml", repo).as_str()), "the manifest copies");
-    let src = format("{}/src", repo);
-    let dst = format("{}/vendor/superc/src", proj.dir());
-    if !cli::on_windows() && !cli::on_wasm() && fs::symlink(&src, &dst).is_ok() {
-        return;
-    }
-    cli::copy_tree(&src, &dst);
-}
-
 @test(timeout = 300)
 fn serves_the_facade_of_a_vendored_compiler() {
     let repo = process::current_dir().unwrap();
     let std_dir = format("{}/std", repo.as_str());
     let proj = cli::proj_new();
-    vendor_superc(&proj, &repo);
+    cli::vendor_superc(&proj, &repo);
     proj.mkfile("main.spc", STALE_VIEW);
     let main = format("{}/main.spc", proj.dir());
     let mut s = Session::open_file(&main, Config::host(&std_dir)).unwrap();

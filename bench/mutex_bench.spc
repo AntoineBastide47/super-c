@@ -45,10 +45,6 @@ fn counter() arc::Arc<atomics::Atomic<i64>> {
     return arc::Arc::<atomics::Atomic<i64>>::new(atomics::Atomic::<i64>::new(0));
 }
 
-fn count(c: &arc::Arc<atomics::Atomic<i64>>) i64 {
-    return c.get().load(atomics::MemoryOrder::Acquire);
-}
-
 // A critical section of a chosen length, performed so the compiler cannot remove it: without the barrier
 // the "long section" lanes would measure the same thing as the short ones.
 fn section(v: &mut i64, work: i64) {
@@ -421,9 +417,9 @@ fn caller_classes(b: &mut bench::Bencher, tasks: i64, threads: i64) {
     lock_note(b, &s0, total, rounds);
     if tasks > 0 && threads > 0 {
         let mut note = String::from_str("share of one budget per caller: task ");
-        note.push_f64_prec(count(&by_task) as f64 / tasks as f64, 0);
+        note.push_f64_prec(by_task.get().load(atomics::MemoryOrder::Acquire) as f64 / tasks as f64, 0);
         note.push_str(", thread ");
-        note.push_f64_prec(count(&by_thread) as f64 / threads as f64, 0);
+        note.push_f64_prec(by_thread.get().load(atomics::MemoryOrder::Acquire) as f64 / threads as f64, 0);
         b.note_more(&note);
     }
 }
@@ -460,7 +456,7 @@ pub fn mutex_starvation(b: &mut bench::Bencher) {
     b.unit("round");
     b.set_rounds(5);
     let sink = arc::Arc::<sync::Mutex<Waits>>::new(
-        sync::Mutex::<Waits>::new(Waits { samples: Vector::<f64>::new(), fewest: 0, most: 0 }),
+        sync::Mutex::<Waits>::new(Waits { samples: Vector::<f64>::new(), fewest: -1, most: 0 }),
     );
     while b.running() {
         let m = shared();
@@ -507,7 +503,7 @@ pub fn mutex_starvation(b: &mut bench::Bencher) {
                 for i in 0..waits.len() {
                     v.samples.push(waits[i]);
                 }
-                if v.fewest == 0 || mine < v.fewest {
+                if v.fewest < 0 || mine < v.fewest {
                     v.fewest = mine;
                 }
                 if mine > v.most {
@@ -531,7 +527,7 @@ pub fn mutex_starvation(b: &mut bench::Bencher) {
     }
     let mut g = sink.get().lock();
     let v = g.get_mut();
-    if v.fewest == 0 {
+    if v.fewest <= 0 {
         bench::fail("mutex_starvation: a waiter never acquired the lock");
     }
     let t = bench::dist_text("waiter wait", "us", &mut v.samples);

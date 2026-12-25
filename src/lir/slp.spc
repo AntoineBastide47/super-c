@@ -620,7 +620,7 @@ extend Slp {
         let mut any_cand = false;
         for i in bk.start..bk.start + bk.len - 1 {
             let t = b.insts[i as usize];
-            if red_op_ok(t.op, t.ty, self.ptr, self.assoc, b.ct) {
+            if red_op_ok(t.op, t.ty, self.assoc, b.ct) {
                 let n = self.lane_count(t.ty);
                 if n == 0 {
                     continue;
@@ -652,7 +652,7 @@ extend Slp {
         fill(&mut self.opened, bk.len as usize, false);
         for i in bk.start..bk.start + bk.len - 1 {
             let t = b.insts[i as usize];
-            if red_op_ok(t.op, t.ty, self.ptr, self.assoc, b.ct) {
+            if red_op_ok(t.op, t.ty, self.assoc, b.ct) {
                 if self.lane_count(t.ty) == 0 || bk.len < VBYTES / type_bytes(t.ty, 8) {
                     continue;
                 }
@@ -678,7 +678,7 @@ extend Slp {
         for i in bk.start..bk.start + bk.len - 1 {
             let t = b.insts[i as usize];
             let mut rk = RK_OP;
-            if red_op_ok(t.op, t.ty, self.ptr, self.assoc, b.ct) {
+            if red_op_ok(t.op, t.ty, self.assoc, b.ct) {
                 // Arithmetic/bitwise reduction root.
             } else if t.op == O_SELECT && red_minmax_ok(t.ty, self.vb, b.ct) {
                 if bk.len < 2 * (VBYTES / type_bytes(t.ty, 8)) - 1 {
@@ -792,7 +792,7 @@ extend Slp {
                 let mut neg_cost: i64 = 0;
                 for q in 0..np {
                     let vp = self.build(b, at as u32 + q * per, per, t.ty, k, i, 0);
-                    keep = keep && vp != NONE && self.packs[vp as usize].kind != PK_SPLAT && self.packs[vp as usize].kind != PK_GATHER;
+                    keep = keep && self.packs[vp as usize].kind != PK_SPLAT && self.packs[vp as usize].kind != PK_GATHER;
                     if !keep {
                         break;
                     }
@@ -1266,7 +1266,7 @@ extend Slp {
                 let nl0 = self.lv.len();
                 let ne0 = self.eargs.len();
                 let vp = self.build(b, at as u32, m, t.ty, k, last, 0);
-                let mut keep = vp != NONE && self.packs[vp as usize].kind == PK_OP;
+                let mut keep = self.packs[vp as usize].kind == PK_OP;
                 if keep {
                     for q in 0..m {
                         let cq = self.tmp[at + q as usize];
@@ -2691,8 +2691,6 @@ extend Slp {
     }
 
     // Negate the subset of lanes selected by bitmask `nmask` in vector `v` (of `n` lanes of `ty`) in block
-    // `k` before `at`. Uses `(v ^ mask) - mask` for integers (`slp_cond_neg_i32`/`slp_cond_neg_i64`) and
-    // `v * [+-1.0]` for floats (`slp_fsub_eq_fadd_neg_one`), which is bit-exact in strict IEEE-754.
     fn neg_lanes(self: &mut Self, b: &mut Body, v: Value, ty: u8, n: u32, nmask: u64, k: u32, at: u32) Value {
         if nmask == 0 {
             return v;
@@ -2835,7 +2833,6 @@ const fn slp_inst_uses(b: &Body, t: Inst, v: Value) bool {
     return false;
 }
 
-// The lane count of a vector of scalar type `ty`: 0 when it packs none (lanes of 4 bytes and more).
 // The lanes a pack of `got` values of `size` bytes takes, at most `n`: the widest power of two of 16 bytes
 // or more it fills, 0 when none.
 const fn fit(got: u32, n: u32, size: u32) u32 {
@@ -2926,7 +2923,7 @@ const fn red_base_op(op: u8) u8 {
 }
 
 @always_inline
-const fn red_op_ok(op: u8, ty: u8, _ptr: u32, assoc: bool, ct: bool) bool {
+const fn red_op_ok(op: u8, ty: u8, assoc: bool, ct: bool) bool {
     if is_int(ty) {
         return op == O_ADD || op == O_SUB || !ct && (op == O_AND || op == O_OR || op == O_XOR || op == O_MUL && (ty == T_I16 || ty == T_I32));
     }

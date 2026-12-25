@@ -104,27 +104,29 @@ const fn relaxed(b: &ir::CoreBody, opid: u32) bool {
     return c.kind == ir::CK_INT && c.val == 0;
 }
 
+const fn prelude_single_arg_name<'a>(pkg: &'a loader::Package, b: &ir::CoreBody, t: &ir::Terminator) str<'a> {
+    if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || t.args_len != 1 || t.dests_len != 1 {
+        return "";
+    }
+    let md = pkg.modules.at(t.callee.module as usize);
+    if !md.prelude {
+        return "";
+    }
+    let da = pkg.module_ast_const(t.callee.module);
+    if da.at_const(t.callee.node).kind != NodeKind::NODE_FUNCTION {
+        return "";
+    }
+    if b.operand(b.oper_arg(t.args_start as usize)).kind == ir::OP_CONST {
+        return "";
+    }
+    let ns = da.at_const(da.ext_name(t.callee.node)).as_data.name.text;
+    return md.source.as_str().slice(ns.start as usize, ns.end as usize);
+}
+
 /// True when `t` calls the borrow-pure prelude length getter `fn len(&self)` on a place: its shared
 /// receiver cannot mutate the collection.
 pub(package) const fn is_prelude_len_call(pkg: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) bool {
-    if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || t.args_len != 1 || t.dests_len != 1 {
-        return false;
-    }
-    let pk = pkg;
-    if !pk.modules.at(t.callee.module as usize).prelude {
-        return false;
-    }
-    let da = pk.module_ast_const(t.callee.module);
-    let nd = da.at_const(t.callee.node);
-    if nd.kind != NodeKind::NODE_FUNCTION {
-        return false;
-    }
-    if b.operand(b.oper_arg(t.args_start as usize)).kind == ir::OP_CONST {
-        return false;
-    }
-    let ns = da.at_const(da.ext_name(t.callee.node)).as_data.name.text;
-    let src = pk.modules.at(t.callee.module as usize).source.as_str();
-    return src.slice(ns.start as usize, ns.end as usize) == "len";
+    return prelude_single_arg_name(pkg, b, t) == "len";
 }
 
 pub(package) const VIEW_NONE: u8 = 0;
@@ -135,26 +137,12 @@ pub(package) const VIEW_MUT: u8 = 2;
 /// `result.len() == self.len()` and writes no memory: `VIEW_SHARED` for `&self` getters, `VIEW_MUT`
 /// for `&mut self` getters, else `VIEW_NONE`.
 pub(package) const fn is_prelude_view_call(pkg: *const loader::Package, b: &ir::CoreBody, t: &ir::Terminator) u8 {
-    if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || t.args_len != 1 || t.dests_len != 1 {
-        return VIEW_NONE;
-    }
     let pk = unsafe &*pkg;
-    let md = pk.modules.at(t.callee.module as usize);
-    if !md.prelude {
+    let name = prelude_single_arg_name(pk, b, t);
+    if name.len() == 0 {
         return VIEW_NONE;
     }
-    let da = pk.module_ast_const(t.callee.module);
-    let nd = da.at_const(t.callee.node);
-    if nd.kind != NodeKind::NODE_FUNCTION {
-        return VIEW_NONE;
-    }
-    if b.operand(b.oper_arg(t.args_start as usize)).kind == ir::OP_CONST {
-        return VIEW_NONE;
-    }
-    let ns = da.at_const(da.ext_name(t.callee.node)).as_data.name.text;
-    let src = md.source.as_str();
-    let name = src.slice(ns.start as usize, ns.end as usize);
-    let mp = md.path.as_str();
+    let mp = pk.modules.at(t.callee.module as usize).path.as_str();
     if name == "as_slice" {
         if mp == "__std::vector" || mp == "std::vector" || mp == "__std::slice" || mp == "std::slice" || mp == "__std::array" || mp == "std::array" || mp == "__std::static_vector" || mp == "std::static_vector" {
             return VIEW_SHARED;
@@ -991,6 +979,7 @@ extend Facts {
             self.lver.clear();
             self.basegen.clear();
             self.copyof.clear();
+            self.constof.clear();
             self.lenval.clear();
             self.affof.clear();
             self.refof.clear();
@@ -2153,8 +2142,6 @@ extend Facts {
     /// left (another path's writes reach the walk's tables first), and at a loop header every
     /// local, base and the heap the loop can write. A block with one predecessor restores those
     /// locals' versions instead: every write since its predecessor was left is another path's.
-    // Entering block `blk` in the walk: the versions it starts with (a header then bumps its loop's
-    // writes: `loop_scan`, `loop_bump`).
     pub(package) const fn enter_block(self: &mut Self, blk: u32) {
         if self.rpo.len() != 0 && blk != self.rpo[0] {
             let d = self.idom[blk as usize];
@@ -2617,12 +2604,14 @@ extend Facts {
             return false;
         }
         let rv = b.rvalue(b.stmt(d).rvalue);
-        if rv.kind != ir::RV_REF || b.place_has_deref(rv.a) && !self.arg_deref(
-            b,
-            rv.a,
-            self.def_src(b, b.place(rv.a).base),
-        ) {
+        if rv.kind != ir::RV_REF {
             return false;
+        }
+        if b.place_has_deref(rv.a) {
+            let ds = self.def_src(b, b.place(rv.a).base);
+            if ds == ir::IR_NONE || !self.arg_deref(b, rv.a, ds) {
+                return false;
+            }
         }
         *base = b.place(rv.a).base;
         *path = rv.a;
@@ -3663,9 +3652,9 @@ extend Facts {
             if st.kind == ir::ST_STORAGE_DEAD {
                 r = self.iw[st.a as usize] != 0 || self.cmpt[st.a as usize];
             } else if st.kind == ir::ST_ASSIGN {
-                let rv = b.rvalue(st.rvalue);
+                let e = stmt_effect(b, &st);
                 let p = b.place(st.place);
-                if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_ASM {
+                if e.kind == EF_ASM || exp && e.kind == EF_PTR {
                     r = true;
                 } else if p.proj_len == 0 {
                     r = self.iw[p.base as usize] != 0 || self.cmpt[p.base as usize];

@@ -1180,10 +1180,11 @@ extend Sim {
                         if mi.sub == m::DIV_UMUL || mi.sub == m::DIV_SMUL {
                             let a = mask_sz(self.gp[x::RAX as usize], sz);
                             let b = mask_sz(self.get_gp(mi.src0), sz);
+                            let bits = sz as usize * 8;
                             if mi.sub == m::DIV_UMUL {
                                 let p: u128 = a as u128 * b;
                                 let lo = p as u64;
-                                let hi = (p >> 64) as u64;
+                                let hi = (p >> bits) as u64;
                                 let _ = self.set_gp_sz(x::RAX, lo, sz);
                                 let _ = self.set_gp_sz(x::RDX, hi, sz);
                                 self.cf = hi != 0;
@@ -1193,10 +1194,10 @@ extend Sim {
                                 let sb = sext_sz(b, sz) as i128;
                                 let p: i128 = sa * sb;
                                 let lo = p as u64;
-                                let hi = (p >> 64) as u64;
+                                let hi = (p >> bits) as u64;
                                 let _ = self.set_gp_sz(x::RAX, lo, sz);
                                 let _ = self.set_gp_sz(x::RDX, hi, sz);
-                                let ovf = p != lo as i64;
+                                let ovf = p != sext_sz(lo, sz);
                                 self.cf = ovf;
                                 self.of = ovf;
                             }
@@ -3523,6 +3524,17 @@ b0(v0: i64, v1: i64, v2: i64):
         // With IPRA, `caller` keeps `v1`/`v2` in caller-saved registers across `leaf` (no CSR saves).
         let cc = g.last_clob();
         assert(cc != ~0u64, "caller should also produce a narrow IPRA mask");
+        assert((cc & abi_csr_mask(win)) == 0, "caller with IPRA must not clobber CSRs");
+        let ipra_len = obj.secs[ob::S_TEXT as usize].bytes.len();
+        // Without IPRA (`~0u64` callee clobber), `caller` must spill/save CSRs, emitting more bytes.
+        let mut obj_no = ob::Obj::new();
+        let mut g_no = x64gen::Gen::new(&p, &mut obj_no, win);
+        assert(g_no.func(s_leaf, true), "leaf func (no ipra) failed");
+        assert(g_no.func(s_caller, false), "caller func (no ipra) failed");
+        assert(
+            ipra_len < obj_no.secs[ob::S_TEXT as usize].bytes.len(),
+            "IPRA caller should omit CSR saves and be smaller",
+        );
     }
 }
 
@@ -6255,7 +6267,6 @@ fn mir_post_ra_copy_prop_respects_simd_clob_and_early_clob() {
     emit::post_ra_opt(&mut mf, &cfg);
     let after = mf.insts[si_idx];
     assert(after.src0 == xmm5, "Pass 1c must not propagate SV0 (xmm3) into MI_SIMD.src0");
-    assert(after.src0 != xmm3 && after.src0 != xmm7, "MI_SIMD.src0 must not alias SV0 or early-clob dst");
 }
 
 @test

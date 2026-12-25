@@ -137,7 +137,6 @@ pub(package) const fn splat_of(b: &Body, v: Value) Option<u64> {
     return Some(x);
 }
 
-/// The size of type `t` in bytes, with pointers of `ptr` bytes.
 /// The alignment of type `t` in memory: its size, a vector's capped at 16 bytes (the C layout on every
 /// target).
 @inline
@@ -146,6 +145,7 @@ pub(package) const fn type_align(t: u8, ptr: u32) u32 {
     return ast::pick(is_vec(t) && n > 16, 16, n);
 }
 
+/// The size of type `t` in bytes, with pointers of `ptr` bytes.
 @always_inline
 pub(package) const fn type_bytes(t: u8, ptr: u32) u32 {
     if t < T_PTR {
@@ -1748,13 +1748,13 @@ pub(package) const fn pure_libm(name0: str) bool {
     return n == "fabs" || n == "floor" || n == "ceil" || n == "trunc" || n == "round" || n == "fmin" || n == "fmax" || n == "copysign";
 }
 
+/// Schema version of the LIR text format (`lir v1 ptr ...`).
+pub(package) const TEXT_VERSION: u32 = 1;
+
 /// `Sym.fx`: a call may read memory; a call may write memory; a call may write the memory its pointer
 /// arguments address (and no other); a call may not come back (a panic, a trap, a loop, a recursion, a
 /// call that may not); a call may preempt/migrate the coroutine to another thread (touches shared `CL_OTHER`
 /// memory and TLS, never exclusive/frozen/local slots).
-/// Schema version of the LIR text format (`lir v1 ptr ...`).
-pub(package) const TEXT_VERSION: u32 = 1;
-
 pub(package) const FX_READ: u8 = 1;
 pub(package) const FX_WRITE: u8 = 2;
 pub(package) const FX_ARG: u8 = 4;
@@ -1827,8 +1827,6 @@ pub(package) const FM_FINITE: u8 = 4;
 pub(package) const FM_NSZ: u8 = 8;
 pub(package) const FM_CONTRACT: u8 = 16;
 
-/// Initialized data: `size` bytes aligned to `1 << align_log2`, the first `nbytes` from `bytes`
-/// (`Package.bytes`), the rest zero, then `nrelocs` relocations from `relocs`.
 /// The key of word `w` of the dyn tables of layout `stem` (a hash of the table type's spelling): a dyn
 /// call that reads that word keeps it in every such table (`Package::trim_tables`).
 pub(package) const fn dyn_key(stem: u64, w: u32) u64 {
@@ -1858,6 +1856,8 @@ pub(package) const fn br_swap(aux: u16) u16 {
     };
 }
 
+/// Initialized data: `size` bytes aligned to `1 << align_log2`, the first `nbytes` from `bytes`
+/// (`Package.bytes`), the rest zero, then `nrelocs` relocations from `relocs`.
 pub(package) struct DataDef {
     pub(package) size: u32,
     pub(package) align_log2: u8,
@@ -2702,9 +2702,6 @@ extend Body {
 
 // ---- Packages -----------------------------------------------------------------------------------------
 
-/// What bodies share: the spellings, the files, the symbols, the panic messages, the data and the
-/// bodies themselves. A tool adds to it with the calls the lowering uses, so a function with no source
-/// is the same as a lowered one.
 /// The flags of `Cpu` in the text form's word (`Cpu::flags`).
 pub(package) const CPU_VROUND: u32 = 1;
 pub(package) const CPU_POPCNT: u32 = 2;
@@ -2910,6 +2907,9 @@ pub(package) const fn const_byte_vec(b: &Body, v: Value) (bool, u8) {
     return (true, k);
 }
 
+/// What bodies share: the spellings, the files, the symbols, the panic messages, the data and the
+/// bodies themselves. A tool adds to it with the calls the lowering uses, so a function with no source
+/// is the same as a lowered one.
 pub(package) struct Package {
     pub(package) ptr_bytes: u32, // the data model's pointer size
     /// The widest vector the C side passes in one vector register (16, 32 or 64), or 0 when C holds a
@@ -3206,7 +3206,7 @@ pub(package) const HELD_RARE_CALLEE: u16 = 512;
 pub(package) const HELD_HOT: u16 = 1024;
 pub(package) const HELD_NO_RETAIN: u16 = 2048;
 /// In `.tu_cache`, the inlinable body is stored in `.opt_cache/pack` under `(ka, kb)` rather than inline.
-pub(package) const HELD_OC_BODY: u16 = 2048;
+pub(package) const HELD_OC_BODY: u16 = 4096;
 
 extend Held {
     pub(package) const fn new() Held {

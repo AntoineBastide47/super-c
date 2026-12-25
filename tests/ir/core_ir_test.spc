@@ -20,38 +20,6 @@ import borrowck::facts as bfx;
 import lexer::token as tok;
 import tests::harness as h;
 
-fn t_resolve(p: &mut loader::Package, i: usize) bool {
-    let pkg = p as *const loader::Package;
-    let m = &mut p.modules[i];
-    let src = m.source.as_str().ptr() as *const char;
-    let len = m.source.len();
-    let mut r = res::Resolver::new(
-        unsafe &mut *(m.ast.get_mut() as *mut Ast),
-        unsafe str::from_raw(src as *const u8, len),
-        pkg,
-    );
-    r.resolve();
-    let had = r.has_errors();
-    if had {
-        r.log_errors();
-    }
-    return !had;
-}
-
-fn t_typecheck(p: &mut loader::Package, i: usize) bool {
-    let pkg = p as *mut loader::Package;
-    let m = &mut p.modules[i];
-    let src = m.source.as_str().ptr() as *const char;
-    let len = m.source.len();
-    let mut t = tc::TypeChecker::new(m.ast.get_mut(), unsafe str::from_raw(src as *const u8, len), pkg);
-    t.check();
-    let had = t.has_errors();
-    if had {
-        t.log_errors();
-    }
-    return !had;
-}
-
 // Borrow-check one module of the fully typed package (its own stage, like the driver: the Core IR
 // path reads callee facts that can live in any module).
 fn t_borrowck(p: &mut loader::Package, i: usize) bool {
@@ -78,11 +46,11 @@ fn typed_package(src: str) loader::Package {
     let n = p.modules.len();
     let mut ok = true;
     for i in 0..n {
-        ok = t_resolve(&mut p, i) && ok;
+        ok = h::t_resolve(&mut p, i) && ok;
     }
     assert(ok, "snippet resolves");
     for i in 0..n {
-        ok = t_typecheck(&mut p, i) && ok;
+        ok = h::t_typecheck(&mut p, i) && ok;
     }
     assert(ok, "snippet typechecks");
     demit::publish_checkpoint(&mut p, null);
@@ -94,28 +62,9 @@ fn typed_package(src: str) loader::Package {
     return p;
 }
 
-// The user module's top-level function named `name` (the snippet is always the last module).
-fn find_fn(p: &loader::Package, name: str) NodeId {
-    let u = p.modules.len() - 1;
-    let a = p.module_ast_const(u as ModuleId);
-    let src = p.modules.at(u).source.as_str();
-    let items = a.at_const(a.root).as_data.program.items;
-    for i in 0..items.len {
-        let nid = a.list(items)[i as usize];
-        if a.at_const(nid).kind != NodeKind::NODE_FUNCTION {
-            continue;
-        }
-        let sp = a.at_const(a.ext(nid).function.name).as_data.name.text;
-        if src.slice(sp.start as usize, sp.end as usize) == name {
-            return nid;
-        }
-    }
-    return NODE_NONE;
-}
-
 // Lower + verify `name`, returning the deterministic print form.
 fn lowered(p: &loader::Package, name: str) String {
-    let node = find_fn(p, name);
+    let node = h::find_fn(p, name);
     assert(node != NODE_NONE, "function found");
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(p, u, node);
@@ -124,10 +73,6 @@ fn lowered(p: &loader::Package, name: str) String {
     let tp = p.module_ast_const(u).type_bound();
     assert(irv::verify(&lw.body, tp, p).len() == 0, "body verifies");
     return irp::print_body(&lw.body);
-}
-
-const fn has(s: &String, needle: str) bool {
-    return s.contains(needle);
 }
 
 @test
@@ -149,14 +94,14 @@ fn main() i32 { let _ = g(3) + h() + m(E::A) + d(); return 0; }
     );
     // The constant evaluator runs this lowering: `g(0)` divides by zero unless `&&` skips its right side.
     let og = lowered(&p, "g");
-    assert(has(&og, "switch("), "conditions lower to switches");
-    assert(has(&og, "goto bb"), "join edges are explicit gotos");
+    assert(og.contains("switch("), "conditions lower to switches");
+    assert(og.contains("goto bb"), "join edges are explicit gotos");
     let oh = lowered(&p, "h");
-    assert(has(&oh, "switch("), "loop condition switch");
-    assert(has(&oh, "goto bb"), "back edge");
+    assert(oh.contains("switch("), "loop condition switch");
+    assert(oh.contains("goto bb"), "back edge");
     let om = lowered(&p, "m");
-    assert(has(&om, "discr "), "variant tests read the discriminant");
-    assert(has(&om, "unreachable"), "exhaustive fallthrough is unreachable");
+    assert(om.contains("discr "), "variant tests read the discriminant");
+    assert(om.contains("unreachable"), "exhaustive fallthrough is unreachable");
     let od = lowered(&p, "d");
     // The return value's call comes first, then the deferred call, then the return.
     let value = od.find("(const 2)");
@@ -235,16 +180,16 @@ fn dense(n: i32) i32 {
 fn main() i32 { let _ = dense(2); let _ = pick(E::A); return 0; })",
     );
     let out = lowered(&p, "dense");
-    assert(has(&out, "body"), "the body header prints");
-    assert(has(&out, "cast "), "a cast rvalue prints");
-    assert(has(&out, "agg"), "an aggregate rvalue prints");
-    assert(has(&out, "repeat("), "a repeat rvalue prints");
-    assert(has(&out, "len "), "a length rvalue prints");
-    assert(has(&out, "dyn "), "a dyn coercion prints");
-    assert(has(&out, "closure n"), "a closure rvalue prints");
+    assert(out.contains("body"), "the body header prints");
+    assert(out.contains("cast "), "a cast rvalue prints");
+    assert(out.contains("agg"), "an aggregate rvalue prints");
+    assert(out.contains("repeat("), "a repeat rvalue prints");
+    assert(out.contains("len "), "a length rvalue prints");
+    assert(out.contains("dyn "), "a dyn coercion prints");
+    assert(out.contains("closure n"), "a closure rvalue prints");
     // The discriminant read and switch terminator live in `pick`.
     let po = lowered(&p, "pick");
-    assert(has(&po, "discr ") && has(&po, "switch("), "both discriminant read and switch print");
+    assert(po.contains("discr ") && po.contains("switch("), "both discriminant read and switch print");
 }
 
 fn question_error_path_frees_owned_locals(b: &mut h::ExitBatch) {
@@ -423,19 +368,19 @@ const INTR_SRC: str = "extern \"C\" {\n    fn memcpy(dst: *mut void, src: *const
 fn intrinsic_calls_are_tagged_and_verified() {
     let p = typed_package(INTR_SRC);
     let out = lowered(&p, "f");
-    assert(has(&out, ") intrinsic memcpy -> bb"), "memcpy is tagged after the call");
-    assert(has(&out, "intrinsic memmove"), "memmove is tagged");
-    assert(has(&out, "intrinsic memset"), "memset is tagged");
-    assert(has(&out, "intrinsic fence"), "the fence is tagged");
-    assert(has(&out, "intrinsic atomic_rmw"), "the fetch-add is tagged");
-    assert(has(&out, "intrinsic atomic_load"), "the load is tagged");
-    assert(!has(&out, "intrinsic none"), "memcmp is no intrinsic");
+    assert(out.contains(") intrinsic memcpy -> bb"), "memcpy is tagged after the call");
+    assert(out.contains("intrinsic memmove"), "memmove is tagged");
+    assert(out.contains("intrinsic memset"), "memset is tagged");
+    assert(out.contains("intrinsic fence"), "the fence is tagged");
+    assert(out.contains("intrinsic atomic_rmw"), "the fetch-add is tagged");
+    assert(out.contains("intrinsic atomic_load"), "the load is tagged");
+    assert(!out.contains("intrinsic none"), "memcmp is no intrinsic");
     assert(ir::ci_of_name("__sc_atomic_cas_u64") == ir::CI_ATOMIC_CAS, "compare-exchange kind");
     assert(ir::ci_of_name("__sc_atomic_store_bool") == ir::CI_ATOMIC_STORE, "store kind");
     assert(ir::ci_of_name("memcmp") == ir::CI_NONE, "memcmp has no kind");
     assert(ir::ci_arity(ir::CI_ATOMIC_CAS) == 6, "compare-exchange arity");
 
-    let node = find_fn(&p, "f");
+    let node = h::find_fn(&p, "f");
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(&p, u, node);
     assert(lw.lower_fn(node), "body lowers");
@@ -691,7 +636,7 @@ fn printer_shows_omitted_aggregate_members() {
     bt.blocks[blk as usize].sealed = true;
     b.seal(bt);
     let out = irp::print_body(&b);
-    assert(has(&out, "[const 7, _]"), "an omitted member prints as `_`");
+    assert(out.contains("[const 7, _]"), "an omitted member prints as `_`");
 }
 
 fn memory_intrinsics_evaluate_at_compile_time(b: &mut h::ExitBatch) {
@@ -757,9 +702,9 @@ fn simd_stmts(b: &ir::CoreBody) Vector<usize> {
 fn vector_memory_codes_effects_and_verifier() {
     let p = typed_package(SIMD_SRC);
     let out = lowered(&p, "f");
-    assert(has(&out, "simd.load["), "the slice load prints");
-    assert(has(&out, "bounds.group("), "a group check comes first");
-    let node = find_fn(&p, "f");
+    assert(out.contains("simd.load["), "the slice load prints");
+    assert(out.contains("bounds.group("), "a group check comes first");
+    let node = h::find_fn(&p, "f");
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(&p, u, node);
     assert(lw.lower_fn(node), "body lowers");
@@ -864,17 +809,9 @@ fn find_in(p: &loader::Package, path: str, name: str) DefId {
         if !p.modules.at(u).path.as_str().ends_with(path) {
             continue;
         }
-        let a = p.module_ast_const(u as ModuleId);
-        let src = p.modules.at(u).source.as_str();
-        let items = a.at_const(a.root).as_data.program.items;
-        for i in 0..items.len {
-            let nid = a.list(items)[i as usize];
-            if a.at_const(nid).kind == NodeKind::NODE_FUNCTION {
-                let sp = a.at_const(a.ext(nid).function.name).as_data.name.text;
-                if src.slice(sp.start as usize, sp.end as usize) == name {
-                    return DefId { module: u as ModuleId, node: nid };
-                }
-            }
+        let nid = h::find_fn_in_module(p, u, name);
+        if nid != NODE_NONE {
+            return DefId { module: u as ModuleId, node: nid };
         }
     }
     return DefId { module: 0, node: NODE_NONE };
@@ -890,7 +827,10 @@ fn masked_memory_codes_effects_and_index_lists() {
     let mut cirv = iri::interp_new(&mut p);
     p.cir = &mut cirv;
     let out = lowered(&p, "f");
-    assert(has(&out, "simd.swizzle[") && has(&out, "][3, 1]") && has(&out, "][3, 0, 2, 1]"), "the index lists print");
+    assert(
+        out.contains("simd.swizzle[") && out.contains("][3, 1]") && out.contains("][3, 0, 2, 1]"),
+        "the index lists print",
+    );
     let mut seen: u32 = 0;
     let fs: [DefId; 3] = [
         find_in(&p, &p.modules.at(p.modules.len() - 1).path, "f"),
@@ -923,7 +863,7 @@ fn masked_memory_codes_effects_and_index_lists() {
     // store_masked_ptr; and the std wrappers' gather and scatter.
     assert_eq(seen, 10);
 
-    let node = find_fn(&p, "f");
+    let node = h::find_fn(&p, "f");
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(&p, u, node);
     assert(lw.lower_fn(node), "body lowers");
@@ -964,7 +904,7 @@ fn memory_annotations_reach_the_effect_query() {
     let p = typed_package(
         "extern \"C\" {\n    @reads(src, 16)\n    fn rd(src: *const void) i32;\n    @writes(dst, n * 4)\n    fn wr(n: usize, dst: *mut void);\n    @lane_access\n    fn ln(p: *mut void);\n    fn plain(p: *mut void);\n    @reads(src, 8)\n    @writes(dst, 8)\n    fn cp(dst: *mut void, src: *const void);\n}\nfn f(a: *mut i32) i32 {\n    let x = unsafe rd(a as *const void);\n    unsafe wr(3, a as *mut void);\n    unsafe ln(a as *mut void);\n    unsafe plain(a as *mut void);\n    unsafe cp(a as *mut void, a as *const void);\n    return x;\n}\n",
     );
-    let node = find_fn(&p, "f");
+    let node = h::find_fn(&p, "f");
     let u = (p.modules.len() - 1) as ModuleId;
     let mut lw = irl::Lowerer::new(&p, u, node);
     assert(lw.lower_fn(node), "body lowers");
@@ -1017,7 +957,7 @@ fn self_tail_calls_become_parameter_stores_and_a_jump() {
     let tp = p.module_ast_const(u).type_bound();
     let mut ow = bfx::Owner::new(&p);
     let mut misses = Vector::<irt::TailMiss>::new();
-    let node = find_fn(&p, "sw");
+    let node = h::find_fn(&p, "sw");
     let mut lw = irl::Lowerer::new(&p, u, node);
     assert(lw.lower_fn(node), "body lowers");
     let nl = lw.body.locals_len();
@@ -1029,7 +969,7 @@ fn self_tail_calls_become_parameter_stores_and_a_jump() {
     }
     // `a` is read for `b` after the store into `a`: one copy.
     assert_eq(lw.body.locals_len(), nl + 1);
-    let node2 = find_fn(&p, "add");
+    let node2 = h::find_fn(&p, "add");
     let mut lw2 = irl::Lowerer::new(&p, u, node2);
     assert(lw2.lower_fn(node2), "body lowers");
     assert_eq(irt::convert(&mut lw2.body, &mut ow, &mut misses), 0);

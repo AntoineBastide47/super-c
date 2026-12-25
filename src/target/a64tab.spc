@@ -293,10 +293,6 @@ extend K {
     pub(package) const COUNT: u8 = 218;
 }
 
-// Register kinds 1 to 64: a class (`(k - 1) / 4`) and a field (`(k - 1) % 4`: bits 0, 5, 10, 16).
-
-// Special kinds; the comment gives the values each consumes.
-
 // Alias conditions a row adds to its bits and operands.
 pub(package) const FL_SPMOV: u8 = 1; // `mov` to or from sp: Rd or Rn is 31
 

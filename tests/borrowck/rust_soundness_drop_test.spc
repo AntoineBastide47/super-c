@@ -641,10 +641,10 @@ fn main() i32 {
     );
 
     // Case 47: Panic-during-assignment-drop (Rust #52304): when old.free() panics during
-    // `x = fresh;`, unwinding drops `fresh` and does NOT double-drop `old`.
-    b.add_trap(
-        "panic in old.free() during assignment drops new value and never double-drops old",
-        M"(struct Boom { pub id: i32, pub arm: bool }
+    // `x = fresh;`, old is dropped once before aborting (never double-dropped).
+    {
+        let r = h::compile_and_run(
+            M"(struct Boom { pub id: i32, pub arm: bool }
 extend Boom as Free {
     fn free(self: &mut Boom) {
         eprintln("FREE:{}", self.id);
@@ -659,8 +659,14 @@ fn main() i32 {
     return x.id;
 }
 )",
-        "boom_in_drop",
-    );
+        );
+        assert(r.built && r.exit != 0, "Case 47 must build and trap on panic in old.free()");
+        let out = unsafe str::from_cstr(r.out);
+        let i1 = out.find("FREE:1");
+        let ib = out.find("boom_in_drop");
+        assert(i1 >= 0 && ib > i1, "Case 47 must drop old (FREE:1) before panic");
+        assert(out.slice(i1 as usize + 6, out.len()).find("FREE:1") < 0, "Case 47 must not double-drop old (FREE:1)");
+    }
 
     // Case 48: Panic inside a scope unwinds previously-initialized locals cleanly (zero leaks).
     b.add_trap(

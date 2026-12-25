@@ -5,6 +5,7 @@ import lir::parse as lparse;
 import lir::print as lprint;
 import lir::verify as verify;
 import lir::ct as lct;
+import tests::codegen::lir_harness as lh;
 
 // One body: for each rule an instruction that breaks it, and beside it one that would were its operand
 // not secret (a declassified value, a public load).
@@ -56,21 +57,6 @@ b0(v0: i64):
   ret v0
 )";
 
-fn parsed(text: str) Package {
-    let mut err = String::new();
-    let q = lparse::parse(text, &mut err);
-    assert(q.is_some(), err.as_str());
-    let p = q.unwrap();
-    let mut v = verify::Verifier::new();
-    for i in 0..p.syms.len() {
-        let s = p.syms[i];
-        if s.def != NONE && s.kind == SK_FUNC {
-            assert(v.check(&p, p.spell(s.name), &p.bodies[s.def as usize]), v.err.as_str());
-        }
-    }
-    return p;
-}
-
 // The rules each instruction of `@f` breaks: a secret select of a float, a load and a store at secret
 // addresses (the store's through `b1`'s parameter, which `b0` passes secret), a division and a conversion
 // of a secret, a call of a C function that takes a `Secret`, a secret passed to a function, a branch on a
@@ -78,7 +64,7 @@ fn parsed(text: str) Package {
 // through `b2`'s parameter, which both edges pass public.
 @test
 fn each_rule_has_its_instruction() {
-    let p = parsed(BODY);
+    let p = lh::parse_and_verify(BODY);
     let k = p.syms[p.find_symbol("f") as usize].def;
     let mut c = lct::Check::new();
     let mut found = Vector::<u64>::new();
@@ -108,7 +94,7 @@ fn each_rule_has_its_instruction() {
 // that takes a `Secret` (its address too); its other instructions, a public call and return, break none.
 @test
 fn a_body_that_is_not_constant_time_reads_no_secret() {
-    let p = parsed(BODY);
+    let p = lh::parse_and_verify(BODY);
     let k = p.syms[p.find_symbol("g") as usize].def;
     let mut c = lct::Check::new();
     let mut found = Vector::<u64>::new();
@@ -124,7 +110,7 @@ fn a_body_that_is_not_constant_time_reads_no_secret() {
 // The marks go: each use of a mark reads its operand, and no mark is left.
 @test
 fn marks_go_from_every_body() {
-    let mut p = parsed(BODY);
+    let mut p = lh::parse_and_verify(BODY);
     let k = p.syms[p.find_symbol("f") as usize].def;
     let mut c = lct::Check::new();
     for q in 0..p.bodies.len() {
@@ -144,10 +130,10 @@ fn marks_go_from_every_body() {
 // The text form keeps the marks and the flags: `secret`, `public`, a body's `ct`, a symbol's `sec`.
 @test
 fn marks_and_flags_read_back() {
-    let p = parsed(BODY);
+    let p = lh::parse_and_verify(BODY);
     let mut t1 = String::new();
     lprint::print_package(&p, &mut t1);
-    let q = parsed(&t1);
+    let q = lh::parse_and_verify(&t1);
     let mut t2 = String::new();
     lprint::print_package(&q, &mut t2);
     assert_eq(t1.as_str(), t2.as_str());
@@ -218,7 +204,7 @@ b0(v0: i64, v1: i64):
 
 // The rules each body of `HW` breaks with the instruction set `isa`: `op:rule ` per violation.
 fn hw_rules(isa: str<'static>) String {
-    let mut p = parsed(HW);
+    let mut p = lh::parse_and_verify(HW);
     p.isa = isa;
     let mut c = lct::Check::new();
     c.masks(&p);
@@ -311,7 +297,7 @@ b1:
 b2:
   ret
 )";
-    let p = parsed(src);
+    let p = lh::parse_and_verify(src);
     let k = p.syms[p.find_symbol("f") as usize].def;
     let mut c = lct::Check::new();
     let mut found = Vector::<u64>::new();
@@ -369,7 +355,7 @@ b1:
 b2:
   panic "lane fault" lane v5
 )";
-    let p = parsed(src);
+    let p = lh::parse_and_verify(src);
     let k = p.syms[p.find_symbol("f") as usize].def;
     let mut c = lct::Check::new();
     let mut found = Vector::<u64>::new();

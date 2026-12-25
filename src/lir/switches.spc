@@ -411,10 +411,6 @@ pub(package) const fn switch_span(b: &Body, t: Inst, bits: u32, min: &mut u64, s
     return true;
 }
 
-/// The entries of a table from 0 (`switch_span` gave `min` 0 and `span`) for switch `t` of `b` (its value
-/// `bits` wide, pointers `ptr` bytes) that hold every value the switched one takes (`top_of`): an entry
-/// past `span` is the default's. 0 when that would double the entries or pass TABLE_MAX, or the values are
-/// unknown: the table then needs its bound test.
 /// Whether edge `e` of `b` targets a block that immediately terminates with `O_UNREACHABLE`.
 pub(package) const fn edge_unreachable(b: &Body, e: u32) bool {
     let tgt = b.edge_target(e);
@@ -1234,11 +1230,7 @@ pub(package) fn select_ptradd_chains(b: &mut Body, ptr: u32, tables: bool) bool 
         let nb_now = b.blocks.len();
         for bi in 0..nb_now {
             let bb = b.blocks[bi];
-            let lo = if bi == k {
-                bb.start
-            } else {
-                bb.start
-            };
+            let lo = bb.start;
             let hi = if bi == k {
                 found
             } else {
@@ -1421,7 +1413,8 @@ fn linear_table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>
         let kb = konst(b, sw, sw.ty, base);
         d = emit(b, sw, Inst { op: O_SUB, ty: sw.ty, aux: 0, a: d, b: kb, c: 0 });
     }
-    if !covered && !d_same_const {
+    let branch_dflt = !covered && !d_same_const;
+    if branch_dflt {
         // Default targets another block (or non-constant): branch on `d <=u hi - base` into the
         // branchless affine computation block, else take `sw.dflt`.
         let ks = konst(b, sw, sw.ty, hi - base);
@@ -1431,41 +1424,6 @@ fn linear_table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>
         let el = b.edge(lin_b, []);
         let _ = emit(b, sw, Inst { op: O_BR, ty: T_NONE, aux: 0, a: inr, b: el, c: sw.dflt });
         b.begin(lin_b);
-        let sbits = type_bits(sw.ty, ptr);
-        let mut dr = d;
-        if sbits < rbits {
-            dr = emit(b, sw, Inst { op: O_ZEXT, ty: rt, aux: 0, a: d, b: VNONE, c: VNONE });
-        } else if sbits > rbits {
-            dr = emit(b, sw, Inst { op: O_TRUNC, ty: rt, aux: 0, a: d, b: VNONE, c: VNONE });
-        }
-        let r = if step == 1 {
-            if c0 == 0 {
-                dr
-            } else {
-                let kc = konst(b, sw, rt, c0);
-                emit(b, sw, Inst { op: O_ADD, ty: rt, aux: 0, a: dr, b: kc, c: 0 })
-            }
-        } else if step == rmask {
-            let kc = konst(b, sw, rt, c0);
-            emit(b, sw, Inst { op: O_SUB, ty: rt, aux: 0, a: kc, b: dr, c: 0 })
-        } else {
-            let scaled = if (step & step - 1) == 0 {
-                let ks2 = konst(b, sw, rt, step.trailing_zeros() as u64);
-                emit(b, sw, Inst { op: O_SHL, ty: rt, aux: 0, a: dr, b: ks2, c: 0 })
-            } else {
-                let ks2 = konst(b, sw, rt, step);
-                emit(b, sw, Inst { op: O_MUL, ty: rt, aux: 0, a: dr, b: ks2, c: 0 })
-            };
-            if c0 == 0 {
-                scaled
-            } else {
-                let kc = konst(b, sw, rt, c0);
-                emit(b, sw, Inst { op: O_ADD, ty: rt, aux: 0, a: scaled, b: kc, c: 0 })
-            }
-        };
-        let out = b.edge(j, [r]);
-        let _ = emit(b, sw, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: out, b: 0, c: 0 });
-        return b.edge(k, []);
     }
     let sbits = type_bits(sw.ty, ptr);
     let mut dr = d;
@@ -1499,7 +1457,7 @@ fn linear_table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>
             emit(b, sw, Inst { op: O_ADD, ty: rt, aux: 0, a: scaled, b: kc, c: 0 })
         }
     };
-    let s = if covered {
+    let s = if covered || branch_dflt {
         r
     } else {
         let ks = konst(b, sw, sw.ty, hi - base);

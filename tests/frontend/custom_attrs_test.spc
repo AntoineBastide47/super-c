@@ -286,56 +286,48 @@ fn m1_parser_and_typechecker_diagnostics() {
         "unknown '@attribute' target",
     );
 
-    // Non-Copy attribute struct rejected
     h::expect_err_msg(
         "non-Copy @attribute struct rejected",
         "@attribute\nstruct Owned { s: String }\nfn main() i32 { return 0; }\n",
         "Copy",
     );
 
-    // Using non-@attribute struct as custom attribute rejected
     h::expect_err_msg(
         "plain struct cannot be used as custom attribute",
         "struct Plain { x: i32 }\n@Plain(x = 1)\nstruct S { a: i32 }\nfn main() i32 { return 0; }\n",
         "@attribute",
     );
 
-    // Target mismatch rejected
     h::expect_err_msg(
         "target mismatch rejected",
         "@attribute(targets = [Struct])\nstruct OnlyStruct {}\nstruct S { @OnlyStruct a: i32 }\nfn main() i32 { return 0; }\n",
         "cannot be applied to a field",
     );
 
-    // Duplicate non-repeatable custom attribute rejected
     h::expect_err_msg(
         "duplicate non-repeatable custom attribute rejected",
         "@attribute(targets = [Struct])\nstruct Once { x: i32 }\n@Once(x = 1)\n@Once(x = 2)\nstruct S { a: i32 }\nfn main() i32 { return 0; }\n",
         "duplicate attribute '@Once'",
     );
 
-    // Non-const argument expression rejected (reading static mut)
     h::expect_err_msg(
         "non-const custom attribute argument rejected",
         "static mut G: i32 = 1;\nfn runtime_val() i32 { return unsafe G; }\n@attribute\nstruct Dyn { x: i32 }\n@Dyn(x = runtime_val())\nstruct S { a: i32 }\nfn main() i32 { return 0; }\n",
         "compile-time constant",
     );
 
-    // Trapping constant argument rejected cleanly
     h::expect_err_msg(
         "trapping custom attribute argument rejected",
         "@attribute\nstruct Div { x: i32 }\n@Div(x = 1 / 0)\nstruct S { a: i32 }\nfn main() i32 { return 0; }\n",
         "division by zero",
     );
 
-    // Reflect::has_attr with non-@attribute type rejected
     h::expect_err_msg(
         "Reflect::has_attr with non-@attribute rejected",
         "struct Plain { x: i32 }\nstruct S { a: i32 }\nfn main() i32 { let _ = Reflect::has_attr::<S, Plain>(); return 0; }\n",
         "@attribute",
     );
 
-    // Reflect::fn_has_attr with non-function rejected
     h::expect_err_msg(
         "Reflect::fn_has_attr with non-fn rejected",
         "@attribute\nstruct Tag {}\nfn main() i32 { let x: i32 = 1; let _ = Reflect::fn_has_attr::<Tag>(x); return 0; }\n",

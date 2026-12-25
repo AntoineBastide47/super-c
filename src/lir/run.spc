@@ -629,10 +629,8 @@ extend Run {
         } else {
             ""
         };
-        r.ready(p, j, &mut sc, true, false);
-        if !r.lower_syms_done(p, j, b) {
-            r.await_lower_syms(p, j, b);
-        }
+        r.ready(p, j, &mut sc);
+        r.await_lower_syms(p, j, b);
         r.load_sums(p, j, b, &rd, &mut sc.o);
         // The inliner reads the rare blocks, the loop transforms and the code generators too: marked before
         // the inlining (a copy takes its call's marks) and once the transforms made their blocks.
@@ -653,9 +651,7 @@ extend Run {
             drain_inline(p, fn_name, &mut sc.il.events, &mut rep_batch);
         }
         if inlined {
-            if !r.lower_syms_done(p, j, b) {
-                r.await_lower_syms(p, j, b);
-            }
+            r.await_lower_syms(p, j, b);
             r.load_sums(p, j, b, &rd, &mut sc.o);
         }
         let mut tv_before = Option::<Body>::None;
@@ -681,17 +677,8 @@ extend Run {
         // own did. Two runs: the first folds the copies' branches and merges their blocks, the second forwards
         // the memory across the merged blocks (an allocation's pointer stored in a slot, read back).
         let warm = r.inline && warm_copies(b, &mut sc.il.only);
-        if warm && !r.marked_done(p, j, b, &sc.il.only) {
-            r.await_marked(p, j, b, &sc.il.only);
-        }
         if warm {
-            sc.il.trace = rep_on;
-            sc.il.shape_why = if rep_on {
-                &r.shape_why
-            } else {
-                null
-            };
-            sc.il.events.truncate(0);
+            r.await_marked(p, j, b, &sc.il.only);
             let acyc2 = sc.o.known_acyclic();
             let more = sc.il.run(p, &rd, &r.level, &r.unit, j, r.sole[j as usize], c_always, acyc2, inl_bu, b);
             if rep_on {
@@ -699,9 +686,7 @@ extend Run {
             }
             sc.il.only.truncate(0);
             if more {
-                if !r.lower_syms_done(p, j, b) {
-                    r.await_lower_syms(p, j, b);
-                }
+                r.await_lower_syms(p, j, b);
                 r.load_sums(p, j, b, &rd, &mut sc.o);
                 sc.o.forget();
                 let _ = sc.o.run(p, b, true);
@@ -714,21 +699,12 @@ extend Run {
             // The memory facts the walk kept know those calls as indirect ones: also when none inlines.
             let known_acyc = sc.o.known_acyclic();
             sc.o.forget();
-            sc.il.trace = rep_on;
-            sc.il.shape_why = if rep_on {
-                &r.shape_why
-            } else {
-                null
-            };
-            sc.il.events.truncate(0);
             let more = sc.il.run(p, &rd, &r.level, &r.unit, j, r.sole[j as usize], c_always, known_acyc, inl_bu, b);
             if rep_on {
                 drain_inline(p, fn_name, &mut sc.il.events, &mut rep_batch);
             }
             sc.il.only.truncate(0);
-            if !r.lower_syms_done(p, j, b) {
-                r.await_lower_syms(p, j, b);
-            }
+            r.await_lower_syms(p, j, b);
             r.load_sums(p, j, b, &rd, &mut sc.o);
             if more {
                 let _ = sc.o.run(p, b, true);
@@ -1043,9 +1019,7 @@ extend Run {
             r.print_body(p, j, b);
         }
         if sc.o.has_csum.len() != b.syms.len() {
-            if !r.lower_syms_done(p, j, b) {
-                r.await_lower_syms(p, j, b);
-            }
+            r.await_lower_syms(p, j, b);
             r.load_sums(p, j, b, &rd, &mut sc.o);
         }
         let sum = sc.o.compute_summary(p, b, r.bsym[j as usize]);
@@ -1141,7 +1115,7 @@ extend Run {
         if pinned {
             unsafe *((*r.worker_sc.get()).as_mut_ptr() + wid) = Some(sc);
         } else {
-            r.give(sc);
+            r.pools.free.give(sc);
         }
         if let Some(c) = expect {
             r.check(p, j, &c, facts, sum);
@@ -1457,31 +1431,18 @@ extend Run {
         self.oc.put(p, j, key, h.key(), out, ok, sum, &rc.syms, &rc.calls, &rc.reads, main, fin, &mut rc.put);
     }
 
-    // Scratch `sc` set for body `j`: no analyses of another body, `param_slots` still to look at the body
-    // (`pslots`), a quotient kept for the loop vectorizer (`deferred`).
-    const fn ready(self: &Self, p: &Package, j: u32, sc: &mut Box<Scratch>, pslots: bool, deferred: bool) {
+    // Scratch `sc` set for body `j`: no analyses of another body, `param_slots` still to look at the body.
+    const fn ready(self: &Self, p: &Package, j: u32, sc: &mut Box<Scratch>) {
         sc.o.forget();
         sc.o.has_csum.truncate(0);
         sc.o.csums.truncate(0);
         sc.o.shared = &self.pools;
-        sc.o.pslots = pslots;
+        sc.o.pslots = true;
         sc.o.unit = self.bunit[j as usize];
         // Scalar quotients by a constant stay for the loop vectorizer until the loop transforms ran.
         sc.o.defer_div = self.cf.loops.vector != 0 && p.cpu.vector != 0;
-        sc.o.deferred = deferred;
+        sc.o.deferred = false;
         sc.il.pgo_hot = self.pgo_hot;
-    }
-
-    // Whether every defined function symbol in `b.syms` of strictly lower level than `j` has finished.
-    fn lower_syms_done(self: &Self, p: &Package, j: u32, b: &Body) bool {
-        let lj = self.level[j as usize];
-        for ls in 0..b.syms.len() {
-            let sy = p.syms[b.syms[ls] as usize];
-            if sy.kind == SK_FUNC && sy.def != NONE && self.level[sy.def as usize] < lj && !self.is_done(sy.def) {
-                return false;
-            }
-        }
-        return true;
     }
 
     // Wait until every defined function symbol in `b.syms` of strictly lower level than `j` has finished.
@@ -1546,17 +1507,6 @@ extend Run {
         return ast::pick(c == NONE || self.level[c as usize] >= self.level[j as usize], NONE, c);
     }
 
-    // Whether the job of each body `marked_callee` names has finished.
-    fn marked_done(self: &Self, p: &Package, j: u32, b: &Body, only: &Vector<bool>) bool {
-        for i in 0..only.len() {
-            let c = self.marked_callee(p, j, b, only, i);
-            if c != NONE && !self.is_done(c) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     // Wait until the job of each body `marked_callee` names has finished. Such a body waits for bodies of
     // lower levels alone, so the wait ends.
     fn await_marked(self: &Self, p: &Package, j: u32, b: &Body, only: &Vector<bool>) {
@@ -1603,10 +1553,6 @@ extend Run {
             None => {},
         }
         return Box::new(Scratch { il: il::Inliner::new(), o: Opt::new(), rec: RecScratch::new() });
-    }
-
-    fn give(self: &Self, sc: Box<Scratch>) {
-        self.pools.free.give(sc);
     }
 
     // Body `j` as its class's first body `d` left it (`duplicates`; `d`'s job is done: an edge makes `j`
@@ -1729,7 +1675,7 @@ extend Run {
             }
         }
         mark_rare_callees(pk, self.held);
-        self.give(sc);
+        self.pools.free.give(sc);
     }
 
     /// After `finish`, the form of body `k` its callers inlined, moved out: the one before the loop
@@ -2147,14 +2093,13 @@ fn sync_switch_counts(b: &mut Body, nb0: usize) {
     queued.resize_default(nb);
     let mut q = Vector::<u32>::new();
     let mut edges = Vector::<u32>::new();
-    // Seed BFS from original blocks that now branch into newly created switch-tree blocks.
-    for k in 0..nb0 {
+    let propagate = |k: usize, b: &mut Body, edges: &mut Vector<u32>, queued: &mut Vector<bool>, q: &mut Vector<u32>| {
         let bk = b.blocks[k];
         if bk.len == 0 {
-            continue;
+            return;
         }
         let ck = b.counts[k];
-        b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut edges);
+        b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], edges);
         let mut nnew: u32 = 0;
         for e in 0..edges.len() {
             if b.edge_target(edges[e]) as usize >= nb0 {
@@ -2162,7 +2107,7 @@ fn sync_switch_counts(b: &mut Body, nb0: usize) {
             }
         }
         if nnew == 0 {
-            continue;
+            return;
         }
         let share = if ck == 0 {
             0u64
@@ -2183,43 +2128,17 @@ fn sync_switch_counts(b: &mut Body, nb0: usize) {
                 }
             }
         }
+    };
+    // Seed BFS from original blocks that now branch into newly created switch-tree blocks.
+    for k in 0..nb0 {
+        propagate(k, b, &mut edges, &mut queued, &mut q);
     }
     let mut qi: usize = 0;
     // Each new switch-tree block enters the queue at most once (`<= nb - nb0`).
     while qi < q.len() {
         let k = q[qi] as usize;
         qi += 1;
-        let bk = b.blocks[k];
-        if bk.len == 0 {
-            continue;
-        }
-        let ck = b.counts[k];
-        b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut edges);
-        let mut nnew: u32 = 0;
-        for e in 0..edges.len() {
-            if b.edge_target(edges[e]) as usize >= nb0 {
-                nnew += 1;
-            }
-        }
-        let share = if ck == 0 {
-            0u64
-        } else if nnew > 1 {
-            (ck / nnew as u64).max(1u64)
-        } else {
-            ck
-        };
-        for e in 0..edges.len() {
-            let s = b.edge_target(edges[e]) as usize;
-            if s >= nb0 {
-                if (b.blocks[s].flags & (BLOCK_RARE | BLOCK_UNLIKELY)) == 0 {
-                    b.counts[s] = b.counts[s].saturating_add(share);
-                }
-                if !queued[s] {
-                    queued[s] = true;
-                    q.push(s as u32);
-                }
-            }
-        }
+        propagate(k, b, &mut edges, &mut queued, &mut q);
     }
 }
 
@@ -2380,7 +2299,7 @@ const fn entry_has_pred(b: &Body) bool {
 }
 
 // Conservative unsigned/signed interval of value `v` (machine type `ty`, width `w` bits) in caller `b`.
-const fn arg_int_interval(b: &Body, v: Value, ty: u8, w: u32) (u64, u64, i64, i64) {
+const fn arg_int_interval(b: &Body, v: Value, w: u32) (u64, u64, i64, i64) {
     let um = mask_of(w);
     let smin = if w >= 64 {
         i64::MIN
@@ -2457,22 +2376,13 @@ const fn arg_int_interval(b: &Body, v: Value, ty: u8, w: u32) (u64, u64, i64, i6
         }
     }
     if t.op == O_AND {
-        if let Some(kb) = int_bits(b, t.b) {
-            let m = kb & um;
-            let s_hi = if m <= smax as u64 {
-                m as i64
-            } else {
-                smax
-            };
-            let s_lo = if m <= smax as u64 {
-                0i64
-            } else {
-                smin
-            };
-            return (0, m, s_lo, s_hi);
-        }
-        if let Some(ka) = int_bits(b, t.a) {
-            let m = ka & um;
+        let km = if let Some(kb) = int_bits(b, t.b) {
+            Some(kb)
+        } else {
+            int_bits(b, t.a)
+        };
+        if let Some(kv) = km {
+            let m = kv & um;
             let s_hi = if m <= smax as u64 {
                 m as i64
             } else {
@@ -2486,7 +2396,6 @@ const fn arg_int_interval(b: &Body, v: Value, ty: u8, w: u32) (u64, u64, i64, i6
             return (0, m, s_lo, s_hi);
         }
     }
-    let _ = ty;
     return (0, um, smin, smax);
 }
 
@@ -2690,7 +2599,7 @@ fn prop_top_down(pk: &Package, bodies: &mut Vector<Body>, held: u32, bsym: &Vect
                     let slot = off + q as usize;
                     if ty == T_I8 || ty == T_I16 || ty == T_I32 || ty == T_I64 {
                         let w = type_bits(ty, pk.ptr_bytes);
-                        let (a_ulo, a_uhi, a_slo, a_shi) = arg_int_interval(b, av, ty, w);
+                        let (a_ulo, a_uhi, a_slo, a_shi) = arg_int_interval(b, av, w);
                         if first {
                             ulo[slot] = a_ulo;
                             uhi[slot] = a_uhi;
@@ -3304,6 +3213,24 @@ fn schedule_fp_chains(b: &mut Body, ptr: u32) bool {
             if fsched_pure_notrap(t.op) {
                 continue;
             }
+            let add_dep = |src: usize, dst: usize, seen: &mut Vector<u32>, p_to: &mut Vector<u32>, p_next: &mut Vector<
+                u32
+            >, p_head: &mut Vector<u32>, s_to: &mut Vector<u32>, s_next: &mut Vector<u32>, s_head: &mut Vector<u32>, npred: &mut Vector<
+                u32
+            >| {
+                if seen[src] != dst as u32 {
+                    seen[src] = dst as u32;
+                    let pe = p_to.len() as u32;
+                    p_to.push(src as u32);
+                    p_next.push(p_head[dst]);
+                    p_head[dst] = pe;
+                    let se = s_to.len() as u32;
+                    s_to.push(dst as u32);
+                    s_next.push(s_head[src]);
+                    s_head[src] = se;
+                    npred[dst] += 1;
+                }
+            };
             if (t.op == O_LOAD || t.op == O_STORE) && (t.aux & MEM_VOLATILE) == 0 {
                 let (mb, mo) = address(b, t);
                 let ms = if t.op == O_LOAD {
@@ -3314,49 +3241,55 @@ fn schedule_fp_chains(b: &mut Body, ptr: u32) bool {
                 mem_base[k] = mb;
                 mem_off[k] = mo;
                 mem_sz[k] = ms;
-                if last_bar != NONE as usize && seen[last_bar] != k as u32 {
-                    seen[last_bar] = k as u32;
-                    let pe = p_to.len() as u32;
-                    p_to.push(last_bar as u32);
-                    p_next.push(p_head[k]);
-                    p_head[k] = pe;
-                    let se = s_to.len() as u32;
-                    s_to.push(k as u32);
-                    s_next.push(s_head[last_bar]);
-                    s_head[last_bar] = se;
-                    npred[k] += 1;
+                if last_bar != NONE as usize {
+                    add_dep(
+                        last_bar,
+                        k,
+                        &mut seen,
+                        &mut p_to,
+                        &mut p_next,
+                        &mut p_head,
+                        &mut s_to,
+                        &mut s_next,
+                        &mut s_head,
+                        &mut npred,
+                    );
                 }
                 for si in 0..stores.len() {
                     let s = stores[si];
                     let alias = mb == VNONE || mem_base[s] == VNONE || mb != mem_base[s] || mo < mem_off[s] + mem_sz[s] && mem_off[s] < mo + ms;
-                    if alias && seen[s] != k as u32 {
-                        seen[s] = k as u32;
-                        let pe = p_to.len() as u32;
-                        p_to.push(s as u32);
-                        p_next.push(p_head[k]);
-                        p_head[k] = pe;
-                        let se = s_to.len() as u32;
-                        s_to.push(k as u32);
-                        s_next.push(s_head[s]);
-                        s_head[s] = se;
-                        npred[k] += 1;
+                    if alias {
+                        add_dep(
+                            s,
+                            k,
+                            &mut seen,
+                            &mut p_to,
+                            &mut p_next,
+                            &mut p_head,
+                            &mut s_to,
+                            &mut s_next,
+                            &mut s_head,
+                            &mut npred,
+                        );
                     }
                 }
                 if t.op == O_STORE {
                     for li in 0..loads.len() {
                         let l = loads[li];
                         let alias = mb == VNONE || mem_base[l] == VNONE || mb != mem_base[l] || mo < mem_off[l] + mem_sz[l] && mem_off[l] < mo + ms;
-                        if alias && seen[l] != k as u32 {
-                            seen[l] = k as u32;
-                            let pe = p_to.len() as u32;
-                            p_to.push(l as u32);
-                            p_next.push(p_head[k]);
-                            p_head[k] = pe;
-                            let se = s_to.len() as u32;
-                            s_to.push(k as u32);
-                            s_next.push(s_head[l]);
-                            s_head[l] = se;
-                            npred[k] += 1;
+                        if alias {
+                            add_dep(
+                                l,
+                                k,
+                                &mut seen,
+                                &mut p_to,
+                                &mut p_next,
+                                &mut p_head,
+                                &mut s_to,
+                                &mut s_next,
+                                &mut s_head,
+                                &mut npred,
+                            );
                         }
                     }
                     stores.push(k);
@@ -3365,47 +3298,47 @@ fn schedule_fp_chains(b: &mut Body, ptr: u32) bool {
                 }
             } else {
                 // Full barrier for calls, atomics, traps, volatile accesses, and unknown ops.
-                if last_bar != NONE as usize && seen[last_bar] != k as u32 {
-                    seen[last_bar] = k as u32;
-                    let pe = p_to.len() as u32;
-                    p_to.push(last_bar as u32);
-                    p_next.push(p_head[k]);
-                    p_head[k] = pe;
-                    let se = s_to.len() as u32;
-                    s_to.push(k as u32);
-                    s_next.push(s_head[last_bar]);
-                    s_head[last_bar] = se;
-                    npred[k] += 1;
+                if last_bar != NONE as usize {
+                    add_dep(
+                        last_bar,
+                        k,
+                        &mut seen,
+                        &mut p_to,
+                        &mut p_next,
+                        &mut p_head,
+                        &mut s_to,
+                        &mut s_next,
+                        &mut s_head,
+                        &mut npred,
+                    );
                 }
                 for si in 0..stores.len() {
-                    let s = stores[si];
-                    if seen[s] != k as u32 {
-                        seen[s] = k as u32;
-                        let pe = p_to.len() as u32;
-                        p_to.push(s as u32);
-                        p_next.push(p_head[k]);
-                        p_head[k] = pe;
-                        let se = s_to.len() as u32;
-                        s_to.push(k as u32);
-                        s_next.push(s_head[s]);
-                        s_head[s] = se;
-                        npred[k] += 1;
-                    }
+                    add_dep(
+                        stores[si],
+                        k,
+                        &mut seen,
+                        &mut p_to,
+                        &mut p_next,
+                        &mut p_head,
+                        &mut s_to,
+                        &mut s_next,
+                        &mut s_head,
+                        &mut npred,
+                    );
                 }
                 for li in 0..loads.len() {
-                    let l = loads[li];
-                    if seen[l] != k as u32 {
-                        seen[l] = k as u32;
-                        let pe = p_to.len() as u32;
-                        p_to.push(l as u32);
-                        p_next.push(p_head[k]);
-                        p_head[k] = pe;
-                        let se = s_to.len() as u32;
-                        s_to.push(k as u32);
-                        s_next.push(s_head[l]);
-                        s_head[l] = se;
-                        npred[k] += 1;
-                    }
+                    add_dep(
+                        loads[li],
+                        k,
+                        &mut seen,
+                        &mut p_to,
+                        &mut p_next,
+                        &mut p_head,
+                        &mut s_to,
+                        &mut s_next,
+                        &mut s_head,
+                        &mut npred,
+                    );
                 }
                 last_bar = k;
                 loads.truncate(0);

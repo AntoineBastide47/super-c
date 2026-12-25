@@ -2349,6 +2349,9 @@ extend Gen {
                 continue;
             }
             let tor = self.origin_of_place(oj.data);
+            if tor == BF_NONE {
+                continue;
+            }
             let owned = y.kind != TypeKind::TYPE_REFERENCE && !self.behind(oj.data);
             let through = self.type_through(pointee_ty);
             let mut behind = Vector::<u8>::new();
@@ -2661,7 +2664,7 @@ extend Gen {
             let tv = out[j];
             let mut own = false;
             for q in 0..bound.len {
-                own = own || self.lt_token(m, self.owner().ast_of(m).list(bound)[q as usize]) == tv;
+                own = own || self.owner().lt_tok(m, self.owner().ast_of(m).list(bound)[q as usize]) == tv;
             }
             if !own {
                 out.set(k, tv);
@@ -2833,7 +2836,7 @@ extend Gen {
         let n = *self.owner().ast_of(m).at_const(tyn);
         if n.has_lt_slot() {
             if own || param != 0 {
-                let tk = self.lt_token(m, n.as_data.indirect_type.lifetime);
+                let tk = self.owner().lt_tok(m, n.as_data.indirect_type.lifetime);
                 out.push(ast::pick(tk == 0, ELIDED_TOK, tk));
             }
             if !own || param != 0 {
@@ -2886,7 +2889,7 @@ extend Gen {
         for i in 0..args.len {
             let aid = self.owner().ast_of(m).list(args)[i as usize];
             if self.owner().ast_of(m).at_const(aid).kind == NodeKind::NODE_LIFETIME {
-                let tk = self.lt_token(m, aid);
+                let tk = self.owner().lt_tok(m, aid);
                 if tk != 0 {
                     named += 1;
                     out.push(tk);
@@ -2972,7 +2975,7 @@ extend Gen {
         if !pn.is_ref_type() {
             return true;
         }
-        let tk = self.lt_token(cm, pn.as_data.indirect_type.lifetime);
+        let tk = self.owner().lt_tok(cm, pn.as_data.indirect_type.lifetime);
         if tk == 0 {
             return self.range_has(rbeh, ELIDED_TOK);
         }
@@ -3232,7 +3235,7 @@ extend Gen {
         if yk == TypeKind::TYPE_POINTER || !pn.is_ref_type() {
             return e;
         }
-        let tk = self.lt_token(cm, pn.as_data.indirect_type.lifetime);
+        let tk = self.owner().lt_tok(cm, pn.as_data.indirect_type.lifetime);
         let r = if tk != 0 && jtok.contains(&tk) {
             SD_KEEP
         } else {
@@ -3260,15 +3263,10 @@ extend Gen {
     }
 
     fn lt_name_token(self: &mut Self, m: ModuleId, lt: NodeId, out: &mut Vector<u64>) {
-        let tk = self.lt_token(m, lt);
+        let tk = self.owner().lt_tok(m, lt);
         if tk != 0 {
             out.push(tk);
         }
-    }
-
-    // The token of a named lifetime (bit 63 set), or 0 for an elided one.
-    fn lt_token(self: &Self, m: ModuleId, lt: NodeId) u64 {
-        return self.owner().lt_tok(m, lt);
     }
 
     // The tokens under which argument `place`, passed as parameter type `ptn` in mode `kind`, can be
@@ -3316,7 +3314,7 @@ extend Gen {
         if !pn.is_ref_type() {
             return true;
         }
-        let tk = self.lt_token(cm, pn.as_data.indirect_type.lifetime);
+        let tk = self.owner().lt_tok(cm, pn.as_data.indirect_type.lifetime);
         if tk != 0 {
             return rtok.contains(&tk);
         }
@@ -3523,7 +3521,7 @@ extend Gen {
         }
         let n = self.owner().ast_of(m).at_const(ptn);
         if n.has_lt_slot() {
-            if stat.contains(&self.lt_token(m, n.as_data.indirect_type.lifetime)) {
+            if stat.contains(&self.owner().lt_tok(m, n.as_data.indirect_type.lifetime)) {
                 return 1;
             }
             if self.names_static(m, n.as_data.indirect_type.ty, stat, 1) {
@@ -3547,10 +3545,10 @@ extend Gen {
         let a = self.owner().ast_of(m);
         let n = a.at_const(tyn);
         if n.kind == NodeKind::NODE_LIFETIME {
-            return stat.contains(&self.lt_token(m, tyn));
+            return stat.contains(&self.owner().lt_tok(m, tyn));
         }
         if n.has_lt_slot() {
-            return stat.contains(&self.lt_token(m, n.as_data.indirect_type.lifetime)) || self.names_static(
+            return stat.contains(&self.owner().lt_tok(m, n.as_data.indirect_type.lifetime)) || self.names_static(
                 m,
                 n.as_data.indirect_type.ty,
                 stat,
@@ -5540,8 +5538,6 @@ extend Owner {
         return true;
     }
 
-    /// Does a value of `(mid, ty)` own memory (Free semantics: value uses are moves) in the body of
-    /// `at`? The body decides which `where` bounds apply to a type parameter.
     /// The captures of closure `node` (module `m`) its destruction may read (`cap_keep`); all when
     /// its body was not analyzed.
     pub(package) fn cap_keep_of(self: &Self, m: ModuleId, node: NodeId) u64 {
@@ -5841,9 +5837,6 @@ extend Owner {
         return true;
     }
 
-    /// Can a value of `(mid, ty)` hold a tracked borrow? References and borrowed dyn values do;
-    /// aggregates and closures do when a member/capture does. Raw pointers, `str`, and slice views
-    /// (pointer-field structs) do not: their fields are handles, not tracked borrows.
     /// Does destroying a value of `(mid, ty)` observe the borrows it carries? Only an explicit
     /// `Free` can read through them: derived destruction frees owned members and never reads a
     /// reference. So a carrying type observes when it has an explicit conformance or a member does
@@ -6010,16 +6003,31 @@ extend Owner {
             None => {},
         }
         let dn = *self.ast_of(m).at_const(decl);
-        if dn.kind != NodeKind::NODE_STRUCT {
+        if dn.kind != NodeKind::NODE_STRUCT && dn.kind != NodeKind::NODE_ENUM {
             return 0;
         }
         self.interior_memo.insert(key, INTERIOR_BUSY);
         let mut mask: u64 = 0;
         let ms = self.ast_of(m).ext(decl).aggregate.members;
+        let is_tuple = dn.kind == NodeKind::NODE_STRUCT && self.ast_of(m).ext_agg(decl).is_tuple;
         for j in 0..ms.len {
-            let fd = *self.ast_of(m).at_const(self.ast_of(m).list(ms)[j as usize]);
-            if fd.kind == NodeKind::NODE_FIELD {
-                mask = mask | self.interior_in(m, decl, fd.as_data.field.ty, depth);
+            let mn = self.ast_of(m).list(ms)[j as usize];
+            let mk = self.ast_of(m).at_const(mn).kind;
+            if mk == NodeKind::NODE_FIELD {
+                mask = mask | self.interior_in(m, decl, self.ast_of(m).at_const(mn).as_data.field.ty, depth);
+            } else if is_tuple {
+                mask = mask | self.interior_in(m, decl, mn, depth);
+            } else if mk == NodeKind::NODE_VARIANT {
+                let ps = self.ast_of(m).at_const(mn).as_data.variant.payload;
+                for k in 0..ps.len {
+                    let pn = self.ast_of(m).list(ps)[k as usize];
+                    let tn = if self.ast_of(m).at_const(pn).kind == NodeKind::NODE_FIELD {
+                        self.ast_of(m).at_const(pn).as_data.field.ty
+                    } else {
+                        pn
+                    };
+                    mask = mask | self.interior_in(m, decl, tn, depth);
+                }
             }
         }
         self.interior_memo.insert(key, mask);
@@ -6050,11 +6058,14 @@ extend Owner {
         self.cell_memo.insert(key, false);
         let mut r = false;
         let ms = self.ast_of(m).ext(decl).aggregate.members;
+        let is_tuple = dn.kind == NodeKind::NODE_STRUCT && self.ast_of(m).ext_agg(decl).is_tuple;
         for j in 0..ms.len {
             let mn = self.ast_of(m).list(ms)[j as usize];
             let mk = self.ast_of(m).at_const(mn).kind;
             if mk == NodeKind::NODE_FIELD {
                 r = r || self.node_has_cell(m, self.ast_of(m).at_const(mn).as_data.field.ty, depth);
+            } else if is_tuple {
+                r = r || self.node_has_cell(m, mn, depth);
             } else if mk == NodeKind::NODE_VARIANT {
                 let ps = self.ast_of(m).at_const(mn).as_data.variant.payload;
                 for k in 0..ps.len {
@@ -6243,11 +6254,14 @@ extend Owner {
         self.var_memo.insert(key, INTERIOR_BUSY);
         let mut mask: u64 = 0;
         let ms = self.ast_of(m).ext(decl).aggregate.members;
+        let is_tuple = dn.kind == NodeKind::NODE_STRUCT && self.ast_of(m).ext_agg(decl).is_tuple;
         for j in 0..ms.len {
             let mn = self.ast_of(m).list(ms)[j as usize];
             let mk = self.ast_of(m).at_const(mn).kind;
             if mk == NodeKind::NODE_FIELD {
                 mask = mask | self.var_in(m, decl, self.ast_of(m).at_const(mn).as_data.field.ty, 1, depth);
+            } else if is_tuple {
+                mask = mask | self.var_in(m, decl, mn, 1, depth);
             } else if mk == NodeKind::NODE_VARIANT {
                 let ps = self.ast_of(m).at_const(mn).as_data.variant.payload;
                 for k in 0..ps.len {
@@ -6443,16 +6457,9 @@ extend Owner {
 
     fn carries_go(self: &mut Self, mid: ModuleId, ty: TypeId, depth: u32) bool {
         let y = *self.ast_of(mid).type_at(ty);
-        if y.kind == TypeKind::TYPE_REFERENCE {
-            return true;
-        }
         if y.kind == TypeKind::TYPE_ARRAY {
             let e = y.as_data.arr.elem;
             return self.carries_f(mid, e, depth + 1);
-        }
-        if y.kind == TypeKind::TYPE_DYN {
-            // An erased value can hold captured borrows whatever its ownership.
-            return true;
         }
         if y.fn_sig() {
             // A function pointer whose type fixes a lifetime outside it holds that region: a call

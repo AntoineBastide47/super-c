@@ -168,7 +168,6 @@ const DIRS_A64: [str; 6] = [
 // An input file: its bytes in the blob, its sections (one per section header) and symbols.
 struct IFile {
     pub(package) path: u32,
-    pub(package) at: usize,
     pub(package) sec0: u32,
     pub(package) sym0: u32,
     pub(package) nsym: u32,
@@ -268,8 +267,6 @@ struct OSec {
     pub(package) size: u64,
     pub(package) addr: u64,
     pub(package) off: u64,
-    pub(package) link: u32,
-    pub(package) info: u32,
     pub(package) entsize: u64,
 }
 
@@ -563,7 +560,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
         }
         nsym = n as u32;
     }
-    l.files.push(IFile { path: (l.paths.len() - 1) as u32, at: at, sec0: sec0, sym0: sym0, nsym: nsym });
+    l.files.push(IFile { path: (l.paths.len() - 1) as u32, sec0: sec0, sym0: sym0, nsym: nsym });
     return true;
 }
 
@@ -1684,21 +1681,7 @@ fn out_section(l: &mut L, name: str, ty: u32, flags: u64, rank: u32) u32 {
             return i as u32;
         }
     }
-    l.osecs.push(
-        OSec {
-            name: id,
-            ty: ty,
-            flags: flags,
-            align: 1,
-            rank: rank,
-            size: 0,
-            addr: 0,
-            off: 0,
-            link: 0,
-            info: 0,
-            entsize: 0,
-        },
-    );
+    l.osecs.push(OSec { name: id, ty: ty, flags: flags, align: 1, rank: rank, size: 0, addr: 0, off: 0, entsize: 0 });
     return (l.osecs.len() - 1) as u32;
 }
 
@@ -2044,16 +2027,7 @@ fn code_order(l: &L, b: []u8) Vector<u32> {
             continue;
         }
         let k = skey[s];
-        let mut lo: usize = 0;
-        let mut hi = nb;
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if ukeys[mid] < k {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
+        let lo = lu::bsearch(0, nb, |m: usize| ukeys[m] < k);
         bucket.push(lo as u32);
     }
     let mut cb = lu::CallBuckets::new(ns, nb, bucket);

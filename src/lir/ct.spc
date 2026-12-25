@@ -14,7 +14,6 @@ import lir::verify as lv;
 import module::loader as loader;
 import utils::errors as diag;
 import utils::diag_codes as dc;
-import ast::ast as ast;
 import ir::core as core;
 import target::intrin as intrin;
 import target::table as tgt;

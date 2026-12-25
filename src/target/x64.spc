@@ -1210,6 +1210,15 @@ extend Code {
                 self.rr_raw(0, 0xF6, false, 0, a, true);
             }
             self.byte(k);
+        } else if sz == 2 {
+            self.osize(2);
+            if a == RAX {
+                self.byte(0xA9);
+            } else {
+                self.rr_raw(0, 0xF7, false, 0, a, false);
+            }
+            self.byte(k);
+            self.byte(k >> 8);
         } else {
             if a == RAX {
                 if sz == 8 {
@@ -1289,7 +1298,13 @@ extend Code {
         if self.rec_ops {
             let is_sp = m.base == RSP && m.index == NOREG;
             let fl = ast::pick(is_sp, XOP_SP_LD, 0u16);
-            let rd = mem_rd(m) | ast::pick(op == NOT || op == NEG, 0u64, gbit(RAX));
+            let rd = mem_rd(m) | if op == NOT || op == NEG {
+                0u64
+            } else if op == MUL || op == IMUL1 {
+                gbit(RAX)
+            } else {
+                gbit(RAX) | gbit(RDX)
+            };
             let wr = ast::pick(op == NOT || op == NEG, 0u64, gbit(RAX) | gbit(RDX));
             self.rec_push(at, rd, wr, 0, m.disp, fl, 0xFF, 0xFF, sz as u8);
         }

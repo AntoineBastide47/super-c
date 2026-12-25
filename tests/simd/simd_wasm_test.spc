@@ -10,35 +10,21 @@ fn have_sdk() bool {
     return sdk != null && unsafe *sdk != 0 as char;
 }
 
-// The emitted tree of `src` built with `flags`: its manifest (every output file's content hash)
-// and main.c.
-fn emitted(src: str, flags: str) String {
-    let p = cli::proj_new();
-    p.mkfile("main.spc", src);
-    let r = p.compile_flags(flags, "main.spc");
-    assert(r.ok(), flags);
-    let root = p.dir();
-    let mut m = String::new();
-    m.format_into("{}/build/debug/raw/__sc_manifest", root);
-    let mut c = String::new();
-    c.format_into("{}/build/debug/raw/main.c", root);
-    let mut t = cli::read_text(&m);
-    t.push_str(cli::read_text(&c).as_str());
-    return t;
-}
-
 @test
 fn a_program_without_vectors_emits_the_same_c() {
     let src = "fn main(args: Vector<str>) i32 {\n    let v = [1, 2, 3];\n    return unsafe v[args.len() % 3] - 2;\n}\n";
-    let a = emitted(src, "--target=wasm");
+    let a = cli::emitted(src, "--target=wasm");
     assert(a.len() != 0, "a tree");
-    assert(a.as_str() == emitted(src, "--target=wasm --target-feature=+simd128").as_str(), "simd128 changes nothing");
     assert(
-        a.as_str() == emitted(src, "--target=wasm --target-feature=+relaxed-simd").as_str(),
+        a.as_str() == cli::emitted(src, "--target=wasm --target-feature=+simd128").as_str(),
+        "simd128 changes nothing",
+    );
+    assert(
+        a.as_str() == cli::emitted(src, "--target=wasm --target-feature=+relaxed-simd").as_str(),
         "relaxed-simd changes nothing",
     );
     let vsrc = "fn main(args: Vector<str>) i32 {\n    let v = f32x4::splat(args.len() as f32);\n    return (v + v).get(0) as i32 - 2;\n}\n";
-    assert(emitted(vsrc, "--target=wasm").contains("__sc_si_"), "an entry: every build has simd128");
+    assert(cli::emitted(vsrc, "--target=wasm").contains("__sc_si_"), "an entry: every build has simd128");
 }
 
 // A call of a `std::simd::wasm` operation names the feature the build lacks.

@@ -182,11 +182,6 @@ fn lt_letter(out: &mut String, l: u8) {
     }
 }
 
-// The lifetime positions of `t` (`Package::lt_count`), 0 without a package.
-fn rt_lt_count(pkg: &loader::Package, a: &Ast, t: TypeId) u32 {
-    return pkg.lt_count(a, t);
-}
-
 // Append type `t` with the lifetime names `names` at its positions, from `*pos` on, and advance
 // `*pos` past them (`Package::lt_walk` order; `depth` its depth there). A function type in it names
 // its own lifetimes from `*next` on.
@@ -204,7 +199,7 @@ fn render_lt_type(
     let n = if depth > 16 {
         0
     } else {
-        rt_lt_count(pkg, a, t)
+        pkg.lt_count(a, t)
     };
     let mut named = false;
     for k in *pos..(*pos + n).min(names.len() as u32) {
@@ -799,6 +794,14 @@ const fn fnv_u64(h0: u64, v: u64) u64 {
     return h;
 }
 
+fn fnv_decl_name(pkg: &loader::Package, dm: ModuleId, dn: NodeId, h0: u64) u64 {
+    let h = fnv_str(h0, &pkg.modules[dm as usize].path);
+    let da = pkg.module_ast_const(dm);
+    let nsp = da.at_const(da.ext_name(dn)).as_data.name.text;
+    let dsrc = pkg.source_of(dm as usize);
+    return fnv_str(h, dsrc.slice(nsp.start as usize, nsp.end as usize));
+}
+
 fn canon_type_hash(pkg: &loader::Package, m: ModuleId, tid: TypeId, h0: u64, depth: u32) u64 {
     if tid == TYPE_NONE || depth > 32 {
         return fnv_byte(h0, 0);
@@ -812,21 +815,11 @@ fn canon_type_hash(pkg: &loader::Package, m: ModuleId, tid: TypeId, h0: u64, dep
             return fnv_u64(h, ty.builtin() as u64);
         },
         TypeKind::TYPE_STRUCT | TypeKind::TYPE_ENUM | TypeKind::TYPE_OPAQUE => {
-            let dm = ty.module;
-            let dn = ty.as_data.decl;
-            h = fnv_str(h, &pkg.modules[dm as usize].path);
-            let da = pkg.module_ast_const(dm);
-            let nsp = da.at_const(da.ext_name(dn)).as_data.name.text;
-            let dsrc = pkg.source_of(dm as usize);
-            return fnv_str(h, dsrc.slice(nsp.start as usize, nsp.end as usize));
+            return fnv_decl_name(pkg, ty.module, ty.as_data.decl, h);
         },
         TypeKind::TYPE_INSTANCE => {
             let it = *a.instance(ty.as_data.inst);
-            h = fnv_str(h, &pkg.modules[it.module as usize].path);
-            let da = pkg.module_ast_const(it.module);
-            let nsp = da.at_const(da.ext_name(it.decl)).as_data.name.text;
-            let dsrc = pkg.source_of(it.module as usize);
-            h = fnv_str(h, dsrc.slice(nsp.start as usize, nsp.end as usize));
+            h = fnv_decl_name(pkg, it.module, it.decl, h);
             h = fnv_u64(h, it.n);
             for i in 0..it.n {
                 h = canon_type_hash(pkg, m, it.args[i as usize], h, depth + 1);
@@ -846,14 +839,25 @@ fn canon_type_hash(pkg: &loader::Package, m: ModuleId, tid: TypeId, h0: u64, dep
             return fnv_u64(h, (v >> 64) as u64);
         },
         TypeKind::TYPE_DYN => {
+            let dsig = a.dyn_fn_sig(&ty);
+            if dsig != TYPE_NONE {
+                h = fnv_u64(h, 1);
+                return canon_type_hash(pkg, m, dsig, h, depth + 1);
+            }
+            h = fnv_u64(h, 2);
             let dm = ty.module;
-            let dn = ty.as_data.decl;
+            let dn = a.dyn_decl_of(&ty);
             h = fnv_str(h, &pkg.modules[dm as usize].path);
             if dn != NODE_NONE {
                 let da = pkg.module_ast_const(dm);
                 let nsp = da.at_const(da.ext_name(dn)).as_data.name.text;
                 let dsrc = pkg.source_of(dm as usize);
                 h = fnv_str(h, dsrc.slice(nsp.start as usize, nsp.end as usize));
+            }
+            let di = *a.instance(ty.as_data.inst);
+            h = fnv_u64(h, di.n);
+            for i in 0..di.n {
+                h = canon_type_hash(pkg, m, di.args[i as usize], h, depth + 1);
             }
             return h;
         },

@@ -507,7 +507,10 @@ fn cli_lir_subcommand_verifies_checks_optimizes_and_emits_object() {
     assert(r_ver.ok(), "super-c lir --verify-only ok.lir succeeds");
 
     let r_bad = cli::superc_in(proj.dir(), "lir --verify-only bad.lir");
-    assert(r_bad.exit != 0, "super-c lir --verify-only bad.lir fails");
+    assert(
+        r_bad.exit != 0 && r_bad.out_has("retseed nonnull requires a pointer return type"),
+        "super-c lir --verify-only bad.lir fails with expected verifier diagnostic",
+    );
 
     let r_opt = cli::superc_in(proj.dir(), "lir -O3 --emit-lir ok.lir -o opt.lir");
     assert(r_opt.ok(), "super-c lir -O3 --emit-lir succeeds");

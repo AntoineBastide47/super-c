@@ -12,6 +12,7 @@ import lir::inline as il;
 import lir::loops as lu;
 import tests::harness as h;
 import tests::cli_harness as cli;
+import tests::codegen::lir_harness as lh;
 import target::table as tgt;
 import target::native as nat;
 import codegen::place as place;
@@ -885,35 +886,6 @@ b0(v0: f32):
     }
 }
 
-// Assert that `src` gives the same output built for debug and for release, and return the release
-// build's `SC_LIR_PRINT=name` output: one release build serves both. The vector lane builds every
-// differential program for wasm32, so there the text comes from a host build of its own.
-fn same_and_printed(label: str, src: str, name: str) String {
-    let print = format("SC_LIR_PRINT={}", name);
-    let a = h::diff_build(src, ["--profile=debug"]);
-    let b = h::diff_build(src, ["--profile=release", print.as_str()]);
-    if !a.built || !b.built {
-        eprintln("{}: {}{}", label, a.diag.as_str(), b.diag.as_str());
-    }
-    assert(a.built && b.built, label);
-    let d = h::same_runs(&a, &b, [""]);
-    if d.len() != 0 {
-        eprintln("{}: {}", label, d.as_str());
-    }
-    assert(d.len() == 0, label);
-    if !h::simd_lane() {
-        return String::from_str(&b.diag);
-    }
-    let p = cli::proj_new();
-    p.mkfile("main.spc", src);
-    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", name, "build --profile=release main.spc -o app");
-    if !r.ok() {
-        r.show();
-    }
-    assert(r.ok(), label);
-    return String::from_str(r.text());
-}
-
 // The text of function `name` in `SC_LIR_PRINT` output `out`: to the next function.
 fn printed<'a>(out: str<'a>, name: str) str<'a> {
     let head = format("fn @{}\n", name);
@@ -932,7 +904,7 @@ fn printed<'a>(out: str<'a>, name: str) str<'a> {
 
 @test
 fn release_opt_pipeline_end_to_end() {
-    let text = same_and_printed("release opt batch", RELEASE_OPT_BATCH, "opt_");
+    let text = h::same_and_printed("release opt batch", RELEASE_OPT_BATCH, "opt_");
     let t = text.as_str();
     // Constant-argument specialization.
     let m = printed(t, "opt_cp_mode.cp2");
@@ -975,7 +947,7 @@ fn release_opt_pipeline_end_to_end() {
     // Per-statement temporaries take slots of their own.
     let scg = String::from_str(printed(t, "opt_sc_get"));
     assert(
-        occurrences(&scg, "store") == 4 && occurrences(&scg, "memcpy") == 0,
+        count_of(&scg, "store") == 4 && count_of(&scg, "memcpy") == 0,
         "the message's two stores and the result's two",
     );
     // `@associative_math` reassociates its function alone.
@@ -2226,6 +2198,33 @@ b0(v0: i32, v1: i32, v2: i16):
 // Tail recursion elimination (`Package.tail`): a call of the body's own function whose result its block
 // returns becomes a jump back to the body's start; not when a slot's address escapes to another call,
 // since each call had a frame of its own.
+fn optimized_tail(text: str) (Package, Package) {
+    let mut err = String::new();
+    let before = lparse::parse(text, &mut err).unwrap();
+    let mut after = lparse::parse(text, &mut err).unwrap();
+    after.tail = true;
+    let none = Vector::<bool>::new();
+    lrun::optimize(
+        &mut after,
+        &none,
+        lopt::Config {
+            inline: il::SPEED,
+            loops: lu::Budgets {
+                peel: 0,
+                partial: 0,
+                version: 0,
+                version_checks: u32::MAX,
+                unswitch: 0,
+                rotate: 0,
+                vector: 0,
+                interleave: 0,
+                fin: 0,
+            },
+        },
+    );
+    return (before, after);
+}
+
 @test
 fn a_call_of_itself_returned_at_once_is_a_loop() {
     let text = M"(lir ptr 8
@@ -2272,29 +2271,7 @@ b2:
   ret v6
 data @kept_ptr size 8 align 3
 )";
-    let mut err = String::new();
-    let before = lparse::parse(text, &mut err).unwrap();
-    let mut after = lparse::parse(text, &mut err).unwrap();
-    after.tail = true;
-    let none = Vector::<bool>::new();
-    lrun::optimize(
-        &mut after,
-        &none,
-        lopt::Config {
-            inline: il::SPEED,
-            loops: lu::Budgets {
-                peel: 0,
-                partial: 0,
-                version: 0,
-                version_checks: u32::MAX,
-                unswitch: 0,
-                rotate: 0,
-                vector: 0,
-                interleave: 0,
-                fin: 0,
-            },
-        },
-    );
+    let (before, after) = optimized_tail(text);
     let s = text_of(&after, "sum");
     assert(!s.contains("call"), s.as_str());
     let e = text_of(&after, "esc");
@@ -2429,29 +2406,7 @@ b4:
   v10 = mul.i64 v9, v1
   ret v10
 )";
-    let mut err = String::new();
-    let before = lparse::parse(text, &mut err).unwrap();
-    let mut after = lparse::parse(text, &mut err).unwrap();
-    after.tail = true;
-    let none = Vector::<bool>::new();
-    lrun::optimize(
-        &mut after,
-        &none,
-        lopt::Config {
-            inline: il::SPEED,
-            loops: lu::Budgets {
-                peel: 0,
-                partial: 0,
-                version: 0,
-                version_checks: u32::MAX,
-                unswitch: 0,
-                rotate: 0,
-                vector: 0,
-                interleave: 0,
-                fin: 0,
-            },
-        },
-    );
+    let (before, after) = optimized_tail(text);
     let names: []str = ["fact", "ipow", "even", "band", "mix"];
     for k in 0..names.len() {
         let s = text_of(&after, names[k]);
@@ -3837,7 +3792,7 @@ b2:
 )",
     );
     let t = text_of(&a, "inc");
-    assert_eq(occurrences(&t, "addo"), 2);
+    assert_eq(count_of(&t, "addo"), 2);
     let p: []u64 = [u64::MAX, 0];
     same_result(&b, &a, "inc", p, 1);
 }
@@ -4330,17 +4285,7 @@ b4:
         s.as_str(),
     );
     // One store per return.
-    let mut stores: u32 = 0;
-    let mut at = s.as_str();
-    for _ in 0..16 {
-        let k = at.find("store ");
-        if k < 0 {
-            break;
-        }
-        stores += 1;
-        at = at.slice(k as usize + 6, at.len());
-    }
-    assert_eq(stores, 3);
+    assert_eq(count_of(&s, "store "), 3);
     let l = text_of(&a, "last");
     assert(l.contains("load.i64") && !l.contains("load.i32"), l.as_str());
     let x: []u64 = [0x35];
@@ -16058,7 +16003,7 @@ b7:
     let before = q.unwrap();
     let mut after = lparse::parse(text, &mut err).unwrap();
     for k in 0..after.bodies.len() {
-        share_edges(after.bodies.index_mut(k));
+        lh::share_edges(after.bodies.index_mut(k));
     }
     let none = Vector::<bool>::new();
     lrun::optimize(
@@ -16087,42 +16032,6 @@ b7:
     same_result(&before, &after, "f", c06[0..2], 20);
     same_result(&before, &after, "f", c07[0..2], 10);
     same_result(&before, &after, "f", c17[0..2], 40);
-}
-
-// Each branch edge of `b` equal to an earlier one (target and arguments) becomes that edge.
-fn share_edges(b: &mut Body) {
-    let mut seen = Vector::<u32>::new();
-    for k in 0..b.blocks.len() {
-        let bk = b.blocks[k];
-        if bk.len == 0 {
-            continue;
-        }
-        let at = (bk.start + bk.len - 1) as usize;
-        let mut t = b.insts[at];
-        if t.op == O_JMP {
-            t.a = shared_edge(b, &mut seen, t.a);
-        } else if t.op == O_BR {
-            t.b = shared_edge(b, &mut seen, t.b);
-            t.c = shared_edge(b, &mut seen, t.c);
-        }
-        b.insts[at] = t;
-    }
-}
-
-// The edge of `seen` equal to edge `e` of `b`, else `e`, which `seen` takes.
-fn shared_edge(b: &Body, seen: &mut Vector<u32>, e: u32) u32 {
-    for j in 0..seen.len() {
-        let s = seen[j];
-        let mut same = b.edge_target(s) == b.edge_target(e) && b.edge_nargs(s) == b.edge_nargs(e);
-        for q in 0..b.edge_nargs(e) {
-            same = same && b.edge_arg(s, q) == b.edge_arg(e, q);
-        }
-        if same {
-            return s;
-        }
-    }
-    seen.push(e);
-    return e;
 }
 
 // A load of a read-only referent (`ref ... readonly`) after a call reads the value the load before it
@@ -18836,9 +18745,6 @@ b0(v0: i64):
     assert(!r.contains("memcpy") && !r.contains("slot s2"), r.as_str());
 }
 
-// Seventy-two owned buffers before the three the loops reach; pushes through `&mut self.work`, whose growth
-// stays a cold call, at several sites before the loops (copies that share one root) and, through an
-// inlined helper, in them; a load of the read vector's first element in the loop.
 // The loads of the first loop of printed body `m`: the blocks from the latest one a branch goes back to
 // through that branch's block, in the text's order.
 fn loop_loads(m: str) u32 {
@@ -19225,7 +19131,6 @@ b0(v0: i64):
   ret v3
 )",
     );
-    let _ = text_of(&a, "g");
     // n = 4: 5 + 4.
     let x: []u64 = [4];
     same_result(&b, &a, "top", x, 9);
@@ -19283,7 +19188,6 @@ b0(v0: i64):
   ret v3
 )",
     );
-    let _ = text_of(&a, "g");
     // n = 3: 5 + 6 + 7.
     let x: []u64 = [3];
     same_result(&b, &a, "top", x, 18);
@@ -19674,22 +19578,6 @@ b2:
     assert(p.contains("* 8"), p.as_str());
 }
 
-// The occurrences of `pat` in `text`.
-const fn occurrences(text: &String, pat: str) u32 {
-    let mut n: u32 = 0;
-    let mut rest = text.as_str();
-    // Each step leaves one occurrence behind: at most the text's bytes.
-    for _ in 0..text.len() {
-        let at = rest.find(pat);
-        if at < 0 {
-            break;
-        }
-        n += 1;
-        rest = rest.slice(at as usize + pat.len(), rest.len());
-    }
-    return n;
-}
-
 // Two blocks that end the program the same way (the failure paths of two copies of one checked access:
 // each fills a slot of its own and calls the same function with it) are one block, which both branches
 // enter. The second block's slot address comes from a block that does not reach the first branch: the
@@ -19757,10 +19645,10 @@ b4: unlikely
     );
     verified(&a);
     let f = text_of(&a, "f");
-    assert_eq(occurrences(&f, "call @fail"), 1);
-    assert_eq(occurrences(&f, "slot s"), 1);
+    assert_eq(count_of(&f, "call @fail"), 1);
+    assert_eq(count_of(&f, "slot s"), 1);
     let o = text_of(&a, "other");
-    assert_eq(occurrences(&o, "call @fail"), 2);
+    assert_eq(count_of(&o, "call @fail"), 2);
 }
 
 // A slot a call takes by value, as an aggregate the target passes in registers, is values all the same:
@@ -19852,12 +19740,12 @@ b0(v0: i64):
     let read = text_of(&a, "read");
     // No copy, and every load reads the element (`v0`), none the slot.
     assert(read.as_str().find("memcpy") < 0, read.as_str());
-    assert_eq(occurrences(&read, "= load."), occurrences(&read, " v0 align") + occurrences(&read, " v0+"));
+    assert_eq(count_of(&read, "= load."), count_of(&read, " v0 align") + count_of(&read, " v0+"));
     assert(read.as_str().find("load.i64 v0 ") >= 0 && read.as_str().find("or.i64") >= 0, read.as_str());
-    assert_eq(occurrences(&read, "store "), 2);
+    assert_eq(count_of(&read, "store "), 2);
     let made = text_of(&a, "made");
     assert(made.as_str().find("or.i64") >= 0, made.as_str());
-    assert_eq(occurrences(&made, "store "), 2);
+    assert_eq(count_of(&made, "store "), 2);
     // read: 5 + (5 + 3 + 2); made: 11 + 6 + 300.
     let args: [u64; 1] = [5];
     same_result(&b, &a, "drive", args[0..1], 15 * 1000 + 317);
@@ -19952,10 +19840,10 @@ b0(v0: i64):
 )";
     let (b, a) = optimized(src);
     let deref = text_of(&a, "deref");
-    assert_eq(occurrences(&deref, "= load."), 2);
+    assert_eq(count_of(&deref, "= load."), 2);
     assert(deref.as_str().find("load.ptr v0 ") >= 0 && deref.as_str().find("ptrtoint.i64") >= 0, deref.as_str());
     let fered = text_of(&a, "fered");
-    assert_eq(occurrences(&fered, "= load."), 2);
+    assert_eq(count_of(&fered, "= load."), 2);
     assert(fered.as_str().find("load.i64 v0 ") >= 0 && fered.as_str().find("inttoptr") >= 0, fered.as_str());
     let apart = text_of(&a, "apart");
     assert(apart.as_str().find("load.ptr v0 ") >= 0 && apart.as_str().find("load.i64 v0+8 ") >= 0, apart.as_str());
@@ -28272,7 +28160,7 @@ b2:
 b3:
   ret v7
 )";
-    let (before, after) = optimized(lir);
+    let after = optimized_only(lir);
     verified(&after);
     // In `min_chain`, the independent loads `v11` and `v13` must be compared/min'd before combining
     // with `left + 1`, and in `or_chain` the two loads must be OR'd before OR'ing with the carried param.
@@ -28364,7 +28252,7 @@ b0(v0: v4i32, v1: v4i32, v2: v4i32):
   v28 = add.v4i32 v27, v23
   ret v28
 )";
-    let (before, after) = optimized(lir);
+    let after = optimized_only(lir);
     verified(&after);
     let tf = text_of(&after, "masks");
     assert(!tf.contains("vsel."), tf.as_str());
@@ -28414,7 +28302,7 @@ b7: unlikely
 b8(v18: i64):
   ret v18
 )";
-    let (before, after) = optimized(lir);
+    let after = optimized_only(lir);
     verified(&after);
     let tf = text_of(&after, "hoist_and_fold");
     assert(!tf.contains("@trap"), tf.as_str());
@@ -30001,7 +29889,7 @@ b2:
   v5 = call.i64 @warm_loop(v1) : (ptr) -> i64
   ret v5
 )";
-    let (before, after) = optimized_loops(
+    let (_, after) = optimized_loops(
         lir,
         0,
         false,
@@ -30023,7 +29911,6 @@ b2:
     // Cold-only callee skips full peeling/unrolling (keeps its loop back-edge); warm callee peels completely.
     assert(tc.contains("icmp.ult"), tc.as_str());
     assert(!tw.contains("icmp.ult"), tw.as_str());
-    let _ = before;
 }
 
 @test
@@ -30061,7 +29948,7 @@ b0(v0: ptr, v1: i64):
   v2 = call.i32 @sum_u8(v0, v1) : (ptr, i64) -> i32
   ret v2
 )";
-    let (before, after) = optimized_loops(
+    let (_, after) = optimized_loops(
         lir,
         0,
         false,
@@ -30083,7 +29970,6 @@ b0(v0: ptr, v1: i64):
     // eliminating `addo.u.i32` and the overflow panic inside the inlined loop.
     assert(!td.contains("addo"), td.as_str());
     assert(!td.contains("panic"), td.as_str());
-    let _ = before;
 }
 
 @test
@@ -31153,7 +31039,7 @@ b0(v0: ptr):
   v3 = add.i16 v2, v2
   ret v3
 )";
-    let (before, after) = optimized(src);
+    let after = optimized_only(src);
     let t_le = text_of(&after, "cl_dyn_le4");
     assert(t_le.contains("load.i32") && !t_le.contains("load.i8") && !t_le.contains("or.i32"), t_le.as_str());
     let t_be = text_of(&after, "cl_dyn_be4_add");
@@ -31166,7 +31052,6 @@ b0(v0: ptr):
     // Duplicate lane `b0 + b0` overlaps and carries; must not combine.
     let t_dup = text_of(&after, "cl_neg_dup_lane");
     assert(t_dup.contains("load.i8") && !t_dup.contains("load.i16"), t_dup.as_str());
-    let _ = before;
 }
 
 // `fold_mask_bitscans` packs `vop.eq` masks feeding `while m != 0 { ctz(m); m &= m - 1; }` loops into

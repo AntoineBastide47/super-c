@@ -2,7 +2,6 @@
 // with a real C compiler under -Werror, RUNS, and returns the same values the language semantics
 // require: the behavioral half of the exit gate on the current subset. Determinism: two serial
 // emissions must be byte-identical.
-import driver_shim as shim;
 import module::loader as loader;
 import ast::ast as *;
 import resolver::resolver as res;
@@ -13,76 +12,7 @@ import ir::verify as irv;
 import emit::cemit as cb;
 import driver::util as dutil;
 import tests::cli_harness as cli;
-
-fn t_resolve(p: &mut loader::Package, i: usize) bool {
-    let pkg = p as *const loader::Package;
-    let m = &mut p.modules[i];
-    let src = m.source.as_str().ptr() as *const char;
-    let len = m.source.len();
-    let mut r = res::Resolver::new(
-        unsafe &mut *(m.ast.get_mut() as *mut Ast),
-        unsafe str::from_raw(src as *const u8, len),
-        pkg,
-    );
-    r.resolve();
-    let had = r.has_errors();
-    if had {
-        r.log_errors();
-    }
-    return !had;
-}
-
-fn t_typecheck(p: &mut loader::Package, i: usize) bool {
-    let pkg = p as *mut loader::Package;
-    let m = &mut p.modules[i];
-    let src = m.source.as_str().ptr() as *const char;
-    let len = m.source.len();
-    let mut t = tc::TypeChecker::new(m.ast.get_mut(), unsafe str::from_raw(src as *const u8, len), pkg);
-    t.check();
-    let had = t.has_errors();
-    if had {
-        t.log_errors();
-    }
-    return !had;
-}
-
-fn typed_package(src: str) loader::Package {
-    let mut p = loader::package_from_source(src, "std", unsafe shim::sc_host_platform());
-    assert(p.ok, "snippet parses");
-    let pkg = (&mut p) as *mut loader::Package;
-    let mut cirv = iri::interp_new(pkg);
-    p.cir = &mut cirv;
-    let n = p.modules.len();
-    let mut ok = true;
-    for i in 0..n {
-        ok = t_resolve(&mut p, i) && ok;
-    }
-    assert(ok, "snippet resolves");
-    for i in 0..n {
-        ok = t_typecheck(&mut p, i) && ok;
-    }
-    assert(ok, "snippet typechecks");
-    p.cir = null;
-    return p;
-}
-
-fn find_fn(p: &loader::Package, name: str) NodeId {
-    let u = p.modules.len() - 1;
-    let a = p.module_ast_const(u as ModuleId);
-    let src = p.modules.at(u).source.as_str();
-    let items = a.at_const(a.root).as_data.program.items;
-    for i in 0..items.len {
-        let nid = a.list(items)[i as usize];
-        if a.at_const(nid).kind != NodeKind::NODE_FUNCTION {
-            continue;
-        }
-        let sp = a.at_const(a.ext(nid).function.name).as_data.name.text;
-        if src.slice(sp.start as usize, sp.end as usize) == name {
-            return nid;
-        }
-    }
-    return NODE_NONE;
-}
+import tests::harness as h;
 
 // Emit `names` as one TU; assert every body lowers, verifies, and emits.
 fn emit_tu(p: &loader::Package, names: *const str, n: usize, em: &mut cb::CEmit) {
@@ -92,7 +22,7 @@ fn emit_tu(p: &loader::Package, names: *const str, n: usize, em: &mut cb::CEmit)
     // Prototypes first so call order never matters.
     let mut bodies = Vector::<irl::Lowerer>::new();
     for i in 0..n {
-        let node = find_fn(p, unsafe names[i]);
+        let node = h::find_fn(p, unsafe names[i]);
         assert(node != NODE_NONE, "function found");
         let mut lw = irl::Lowerer::new(p, u, node);
         assert(lw.lower_fn(node), "body lowers");
@@ -137,7 +67,7 @@ fn far_read_stays_declared() {
         src.push_str(", ");
     }
     src.push_str("}; return w.f0 + w.f299; }\nfn main() i32 { return 0; }");
-    let p = typed_package(&src);
+    let p = h::typed_package(&src);
     let mut em = cb::CEmit::new(&p);
     let names: [str; 1] = ["wide"];
     emit_tu(&p, &names[0], 1, &mut em);
@@ -148,7 +78,7 @@ fn far_read_stays_declared() {
 // The emitted assert location counts the line ends the diagnostics count: `\n`, `\r\n`, and a lone `\r`.
 @test
 fn assert_line_counts_every_line_end() {
-    let p = typed_package(
+    let p = h::typed_package(
         "pub fn f(a: i32) i32 {\r\n    let b = a + 1;\r    let c = b * 2;\n    assert(c > 0, \"pos\");\r    return c;\r}\rfn main() i32 { return 0; }",
     );
     let mut em = cb::CEmit::new(&p);

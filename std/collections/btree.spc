@@ -2279,7 +2279,7 @@ extend<E, K, V> Model<E, K, V> {
 
     // Whether leaf `i`'s keys are the `gk` keys from its offset, one by one.
     spec fn leaf_keys(self: &Model<E, K, V>, i: int) bool {
-        return 0 <= i && i < self.nodes.len() && i < self.nodes.len() && i < self.nodes.len() && forall j in 0..self.nodes[i].len {
+        return 0 <= i && i < self.nodes.len() && forall j in 0..self.nodes[i].len {
             0 <= self.nodes[i].off + j && self.nodes[i].off + j < self.gk.len() && j < self.nodes[i].keys.len() && self.gk[self.nodes[i].off + j] == self.nodes[i].keys[j]
         };
     }
@@ -6872,7 +6872,7 @@ extend<E, K, V> Model<E, K, V> {
 
     // `pch` and `ped` by their definitions.
     lemma pch_def(self: &Model<E, K, V>, l: int, r: int)
-        requires 0 <= l && l < self.nodes.len() && 0 <= r && r < self.nodes.len() && 0 <= l && l < self.nodes.len() && 0 <= r && r < self.nodes.len()
+        requires 0 <= l && l < self.nodes.len() && 0 <= r && r < self.nodes.len()
         ensures self.pch(l, r) == self.nodes[l].ch.concat(self.nodes[r].ch) && self.ped(l, r) == self.nodes[l].edge.concat(
             self.nodes[r].edge,
         )
@@ -8542,7 +8542,7 @@ extend<E, K, V> Model<E, K, V> {
     // The position in `gk` of key `s` of node `c`: a leaf's slot `s`, else the end of the range of its
     // child before that key.
     spec fn split_mid(self: &Model<E, K, V>, c: int, s: int) int {
-        if c < 0 || c >= self.nodes.len() || c >= self.nodes.len() || c >= self.nodes.len() {
+        if c < 0 || c >= self.nodes.len() {
             return 0;
         }
         if self.nodes[c].h == 0 {
@@ -8552,7 +8552,7 @@ extend<E, K, V> Model<E, K, V> {
             return 0;
         }
         let x = self.nodes[c].ch[s];
-        if x < 0 || x >= self.nodes.len() || x >= self.nodes.len() {
+        if x < 0 || x >= self.nodes.len() {
             return 0;
         }
         return self.nodes[x].off + self.nodes[x].sz;
@@ -8561,7 +8561,6 @@ extend<E, K, V> Model<E, K, V> {
     // Whether `m1` is `self` after a split of over-full node `c` at key `s` into `c` (the keys below `s`,
     // and for an internal node the edges up to `s`) and a new node `rp` at index `nodes.len()` (the keys
     // and edges above, the children re-parented), the key at `s` moving up into `c`'s parent before the
-    // new edge `rb`.
     // Per-field helpers for `nodes_split`: splitting over-full node `c` at `s` with new right sibling `rp`/`rb`.
     spec fn split_len_at(self: &Model<E, K, V>, c: int, s: int, q: int, i: int) int
         requires 0 <= c && c < self.nodes.len() && 0 <= q && q < self.nodes.len() && 0 <= i && i < self.nodes.len()
@@ -11925,7 +11924,7 @@ lemma dict_ins_kv<K: Ord, V>(s: Seq<(K, V)>, p: int, x: (K, V))
 }
 
 // The dict of no pairs, and of one.
-lemma dict_one<K: Ord, V>(_s: Seq<(K, V)>, x: (K, V))
+lemma dict_one<K: Ord, V>(x: (K, V))
     ensures dict_of::<K, V>(Seq::<(K, V)>::empty()) == Dict::<K, V>::empty()
     ensures dict_of::<K, V>(Seq::<(K, V)>::empty().push(x)) == Dict::<K, V>::empty().insert(x.0, x.1)
 {
@@ -12771,7 +12770,6 @@ lemma set_keys<K: Ord, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g:
     dict_set::<K, V>(m0.gk, p, v);
 }
 
-// Held node `g` before value `v` goes in its slot `j`: its pairs with `v` there are the new model's.
 // Held leaf `g` before its pair `j` leaves: its block, slots and pairs as in the model.
 lemma take_pre<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, g: int, j: int)
     requires m0.model_wf() && 0 <= g && g < m0.nodes.len() && m0.nodes[g].h == 0 && held_m::<K, V, A>(m0, g) && 0 <= j && j < m0.nodes[g].len
@@ -13342,7 +13340,9 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
                 assert self.node_held(q) by {};
                 assert raw_gi(n) == q by {};
                 let h = self.node_height(n);
-                g = self.remove_at(n, i, h, g);
+                pos_ok::<K, V>(&self.m, q, i as int);
+                let (_kv, r) = self.remove_kv_gap(n, i, h, g, true);
+                g = r;
                 if self.len == 0 {
                     return;
                 }
@@ -13861,7 +13861,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
     {
         assert self.m.gk.len() == 0 by {};
         dict_def::<K, V>(self.m.gk);
-        dict_one::<K, V>(self.m.gk, (key, value));
+        dict_one::<K, V>((key, value));
         let e = root_leaf::<K, V, A>(&mut self.alloc, key, value);
         let root = edge_node::<K, V>(e.bits);
         self.root = e;
@@ -14377,20 +14377,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
     }
 
     // Remove the pair at slot `i` of node `n` (height `h`), updating leaf walk `g` at its rank (`retain`).
-    fn remove_at(self: &mut BTreeMap<K, V, A>, n: *mut Leaf<K, V>, i: usize, h: usize, g: Gaps<K, V>) Gaps<K, V>
-        requires 0 <= raw_gi(n) && raw_gi(n) < self.m.nodes.len() && self.m.nodes[raw_gi(n)].ptr == n
-        requires self.m.nodes[raw_gi(n)].h == h as int && i as int < self.m.nodes[raw_gi(n)].len
-        requires self.walk_at(&g) && g.frank == key_pos::<K, V>(&self.m, raw_gi(n), i as int)
-        requires h == 0 ==> g.fleaf == raw_gi(n) && g.front_idx == i
-        ensures self.len as int == old(self.len) as int - 1
-        ensures |r| self.len == 0 || self.walk_at(&r) && r.frank == old(key_pos::<K, V>(&self.m, raw_gi(n), i as int))
-    {
-        ghost let q = raw_gi(n);
-        pos_ok::<K, V>(&self.m, q, i as int);
-        let (_kv, r) = self.remove_kv_gap(n, i, h, g, true);
-        return r;
-    }
-
     // The leaf position before the first key that `b` admits as a lower bound (`lower`), or after the
     // last key it admits as an upper bound.
     fn gap_of(self: &BTreeMap<K, V, A>, b: &Bound<&K>, lower: bool) (*mut Leaf<K, V>, usize) {
@@ -16084,7 +16070,7 @@ lemma all_full<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>)
 // Whether node `i` of model `m` holds a key where it is at most `d` levels deep, and is on border `rbn` or
 // full deeper (`bd_full`).
 spec fn fin_at<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int, i: int) bool {
-    if i < 0 || i >= m.nodes.len() || i >= m.nodes.len() || m.nodes.len() == 0 {
+    if i < 0 || i >= m.nodes.len() {
         return false;
     }
     return if m.nodes[0].h - m.nodes[i].h <= d {
@@ -18215,8 +18201,6 @@ extend<'a, K, V> BTreeRange<'a, K, V> as DoubleEndedIterator<(&K, &V)> {
     }
 }
 
-// Drop every key and value, then free every node.
-
 extend<K, V> Leaf<K, V> {
     // The leftmost leaf below this node of height `h`.
     const fn first_leaf(self: *mut Leaf<K, V>, h: usize) *mut Leaf<K, V>
@@ -18485,7 +18469,6 @@ extend<K, V> Leaf<K, V> {
         ensures raw_parent(self) == old(raw_parent(self)) && raw_pidx(self) == old(raw_pidx(self)) && raw_gi(self) == old(raw_gi(
             self,
         ))
-        panics if false
         panics if false
     {
         let n = self.len();
@@ -19897,36 +19880,25 @@ fn fit_at_leaf<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, at: usize,
     all_body::<K, V, A>(w, w.ci);
 }
 
-// Put key `key` and edge `e` after it into internal node `c` (index `ci`) with room, where its model has them at `at`: every node's memory is its model then.
 // Put key `key` into internal node `c` with room, where its model has it at `at`: its own memory becomes its
 // model (`fit_inner`), its children's links aside.
-fn refit_inner<K, V, A: Allocator>(
-    w: Work<K, V>,
-    c: *mut Leaf<K, V>,
-    internal: bool,
-    at: usize,
-    key: K,
-    value: V,
-    e: Edge<K, V, A>,
-) usize
+fn refit_inner<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, at: usize, key: K, value: V, e: Edge<K, V, A>) usize
     requires 0 <= w.ci && w.slo <= at as int + 1
-    requires internal
-    requires w.ci < w.m.nodes.len() && w.m.nodes[w.ci].ptr == c && w.m.nodes[w.ci].h >= 0
-    requires w.m.nodes[w.ci].h == 0 == !internal
+    requires w.ci < w.m.nodes.len() && w.m.nodes[w.ci].ptr == c && w.m.nodes[w.ci].h > 0
     requires w.m.nodes[w.ci].len <= CAPACITY as int && at as int < w.m.nodes[w.ci].len && w.m.nodes[w.ci].keys.len() == w.m.nodes[w.ci].len
     requires w.m.nodes[w.ci].keys[at as int] == (key, value)
-    requires !internal || w.m.nodes[w.ci].edge.len() == w.m.nodes[w.ci].len + 1 && w.m.nodes[w.ci].edge[at as int + 1] == e.bits
+    requires w.m.nodes[w.ci].edge.len() == w.m.nodes[w.ci].len + 1 && w.m.nodes[w.ci].edge[at as int + 1] == e.bits
     requires w.ex == w.ci && w.exat == at as int && w.ex2 != w.ci && pend_ok::<K, V, A>(&w)
     requires forall i in 0..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
     requires forall i in 0..w.m.nodes.len() {
-        mem_link::<K, V>(&w.m, i) || up_stale::<K, V>(&w, i) || internal && w.m.nodes[i].par == w.ci && w.slo <= w.m.nodes[i].pidx && w.m.nodes[i].pidx < w.m.nodes[w.ci].len + 1
+        mem_link::<K, V>(&w.m, i) || up_stale::<K, V>(&w, i) || w.m.nodes[i].par == w.ci && w.slo <= w.m.nodes[i].pidx && w.m.nodes[i].pidx < w.m.nodes[w.ci].len + 1
     }
     ensures |r| r as int == w.m.nodes[w.ci].len - 1
     ensures w.ex2 < 0 || pend_body::<K, V, A>(&w.m, w.ex2, w.exat2)
     ensures forall i in 0..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
     ensures mem_body::<K, V, A>(&w.m, w.ci)
     ensures forall i in 0..w.m.nodes.len() {
-        mem_link::<K, V>(&w.m, i) || up_stale::<K, V>(&w, i) || internal && w.m.nodes[i].par == w.ci && w.slo <= w.m.nodes[i].pidx && w.m.nodes[i].pidx < w.m.nodes[w.ci].len + 1
+        mem_link::<K, V>(&w.m, i) || up_stale::<K, V>(&w, i) || w.m.nodes[i].par == w.ci && w.slo <= w.m.nodes[i].pidx && w.m.nodes[i].pidx < w.m.nodes[w.ci].len + 1
     }
     panics if false
 {
@@ -19938,35 +19910,25 @@ fn refit_inner<K, V, A: Allocator>(
     let n = c.len();
     ghost let o = slot_edges::<K, V>(c);
     undel_kv::<K, V>(ks, at as int, key, value);
-    fit_node::<K, V, A>(w, c, internal, at, key, value, e, n + 2);
+    fit_node::<K, V, A>(w, c, true, at, key, value, e, n + 2);
     edges_in::<K, V>(o, slot_edges::<K, V>(c), es, at as int, n as int, Edge::<K, V, Global> { bits: e.bits });
     assert mem_ok::<K, V, A>(&w, g) && mem_held::<K, V, A>(&w.m, g) by {};
     body_of::<K, V, A>(&w.m, g);
     return n;
 }
 
-fn fit_at_inner<K, V, A: Allocator>(
-    w: Work<K, V>,
-    c: *mut Leaf<K, V>,
-    internal: bool,
-    at: usize,
-    key: K,
-    value: V,
-    e: Edge<K, V, A>,
-)
+fn fit_at_inner<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, at: usize, key: K, value: V, e: Edge<K, V, A>)
     requires 0 <= w.ci && w.slo == at as int + 1
-    requires internal
-    requires w.ci < w.m.nodes.len() && w.m.nodes[w.ci].ptr == c && w.m.nodes[w.ci].h >= 0
-    requires w.m.nodes[w.ci].h == 0 == !internal
+    requires w.ci < w.m.nodes.len() && w.m.nodes[w.ci].ptr == c && w.m.nodes[w.ci].h > 0
     requires w.m.nodes[w.ci].len <= CAPACITY as int && at as int < w.m.nodes[w.ci].len && w.m.nodes[w.ci].keys.len() == w.m.nodes[w.ci].len
     requires w.m.nodes[w.ci].keys[at as int] == (key, value)
-    requires !internal || w.m.nodes[w.ci].edge.len() == w.m.nodes[w.ci].len + 1 && w.m.nodes[w.ci].edge[at as int + 1] == e.bits
+    requires w.m.nodes[w.ci].edge.len() == w.m.nodes[w.ci].len + 1 && w.m.nodes[w.ci].edge[at as int + 1] == e.bits
     requires w.ex == w.ci && w.exat == at as int && w.ex2 == -1 && pend_ok::<K, V, A>(&w)
     requires forall i in 0..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
     requires forall i in 0..w.m.nodes.len() {
-        mem_link::<K, V>(&w.m, i) || up_stale::<K, V>(&w, i) || internal && w.m.nodes[i].par == w.ci && w.slo <= w.m.nodes[i].pidx && w.m.nodes[i].pidx < w.m.nodes[w.ci].len + 1
+        mem_link::<K, V>(&w.m, i) || up_stale::<K, V>(&w, i) || w.m.nodes[i].par == w.ci && w.slo <= w.m.nodes[i].pidx && w.m.nodes[i].pidx < w.m.nodes[w.ci].len + 1
     }
-    requires internal ==> forall j in at as int + 1..w.m.nodes[w.ci].len + 1 { kid_at::<K, V>(&w.m, w.ci, j) }
+    requires forall j in at as int + 1..w.m.nodes[w.ci].len + 1 { kid_at::<K, V>(&w.m, w.ci, j) }
     requires forall i in 0..w.m.nodes.len() {
         w.m.nodes[i].par != w.ci || w.m.nodes[i].pidx < 0 || w.m.nodes[i].pidx >= w.m.nodes[w.ci].ch.len() || w.m.nodes[w.ci].ch[w.m.nodes[i].pidx] == i
     }
@@ -19975,13 +19937,11 @@ fn fit_at_inner<K, V, A: Allocator>(
     panics if false
 {
     ghost let g = w.ci;
-    let n = refit_inner::<K, V, A>(w, c, internal, at, key, value, e);
+    let n = refit_inner::<K, V, A>(w, c, at, key, value, e);
     let mut w2 = w;
     ghost w2.ex = -1;
     all_ok::<K, V, A>(w, w2, g);
-    if internal {
-        adopt_kids::<K, V, A>(w2, c, at + 1, n + 2);
-    }
+    adopt_kids::<K, V, A>(w2, c, at + 1, n + 2);
 
     assert forall i in 0..w.m.nodes.len() {
         mem_ok::<K, V, A>(&w2, i) && mem_held::<K, V, A>(&w.m, i) && mem_body::<K, V, A>(&w.m, i)
@@ -21285,7 +21245,7 @@ fn fit_in<K, V, A: Allocator>(
     }
     panics if false
 {
-    let n2 = refit_inner::<K, V, A>(w2, t, true, at, key, value, e);
+    let n2 = refit_inner::<K, V, A>(w2, t, at, key, value, e);
     kids_bound::<K, V>(&w2.m, w2.ex2);
     settle_in::<K, V, A>(w2, w1);
     kids_of::<K, V>(&w1.m, w2.ci);
@@ -22779,7 +22739,7 @@ fn fit_up<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, at: usize, key:
     assert forall i in 0..w.m.nodes.len() {
         mem_link::<K, V>(&w2.m, i) || up_stale::<K, V>(&w2, i) || w2.m.nodes[i].par == w2.ci && w2.slo <= w2.m.nodes[i].pidx && w2.m.nodes[i].pidx < w2.m.nodes[w2.ci].len + 1
     } by {};
-    fit_at_inner::<K, V, A>(w2, c, true, at, key, value, e);
+    fit_at_inner::<K, V, A>(w2, c, at, key, value, e);
     assert forall i in 0..w.m.nodes.len() { mem_link::<K, V>(&w.m, i) } by {};
     work_map::<K, V, A>(&w.m);
     thin_def::<K, V>(&w.m, w.ci);
@@ -24501,7 +24461,6 @@ lemma edges_link<K, V>(m: &Model<(K, V), K, V>, q: int)
     assert link_mem::<K, V>(m, q) by {};
 }
 
-// Node `q`'s live pairs: its model's keys.
 // Node `q`'s length, pairs and, above the leaves, its edge bits are those of `m`.
 lemma node_link<K, V>(m: &Model<(K, V), K, V>, q: int)
     requires links_ok::<K, V>(m) && m.model_wf() && 0 <= q && q < m.nodes.len()
@@ -27267,12 +27226,12 @@ lemma chain_rbn_at(rbn: Seq<int>, d: int, n: int, h: int, k: int, t: int)
 
 // Whether level `k` of border `rbn` of model `m` is a node at the root's height less `k`.
 spec fn bd_at<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, k: int) bool {
-    return 0 <= k && k < rbn.len() && 0 <= rbn[k] && rbn[k] < m.nodes.len() && rbn[k] < m.nodes.len() && 0 < m.nodes.len() && m.nodes[rbn[k]].h == m.nodes[0].h - k;
+    return 0 <= k && k < rbn.len() && 0 <= rbn[k] && rbn[k] < m.nodes.len() && m.nodes[rbn[k]].h == m.nodes[0].h - k;
 }
 
 // Whether level `k + 1` of border `rbn` of model `m` is the last child of level `k`.
 spec fn bd_next<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, k: int) bool {
-    if k < 0 || k + 1 >= rbn.len() || rbn[k] < 0 || rbn[k] >= m.nodes.len() || rbn[k] >= m.nodes.len() {
+    if k < 0 || k + 1 >= rbn.len() || rbn[k] < 0 || rbn[k] >= m.nodes.len() {
         return false;
     }
     let x = rbn[k];
@@ -27281,7 +27240,7 @@ spec fn bd_next<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, k: int) bool {
 
 // Whether node `i` of model `m` is on border `rbn` at its level, or full.
 spec fn bd_full<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, i: int) bool {
-    if i < 0 || i >= m.nodes.len() || i >= m.nodes.len() || m.nodes.len() == 0 {
+    if i < 0 || i >= m.nodes.len() {
         return false;
     }
     let d = m.nodes[0].h - m.nodes[i].h;

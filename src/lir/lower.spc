@@ -800,8 +800,6 @@ extend Lower {
         ).name == "sysv";
     }
 
-    // The layout record of memory type `ti` of `(m, t)` in the body's pool: its size, alignment and,
-    // up to 64 bytes, its scalar leaves.
     // The signature type of a parameter of memory class `ti` of `(m, t)`: an array (and SysV AMD64
     // `va_list`) passes as a pointer to its elements, any other aggregate as itself.
     fn param_sig(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, t: TypeId, ti: TyI) u32 {
@@ -2814,7 +2812,7 @@ extend Lower {
         if self.prof.len() != 0 {
             self.profile_blocks(name);
         }
-        return self.finish(name);
+        return self.finish();
     }
 
     // The blocks the training runs entered at most once per PROF_COLD entries of function `name` (never,
@@ -3247,9 +3245,6 @@ extend Lower {
     // Bitmask of pointer-sized offsets (`0..16`) holding `@owned` pointer fields of local type `(m, t)`.
     fn owned_slot_mask(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, t: TypeId) u16 {
         let pb = self.pkg.ptr_bytes;
-        if pb == 0 {
-            return 0;
-        }
         let (gm, gt) = self.grounded(c, m, t);
         let key = Lower::tkey(c, gm, gt);
         let mut mask: u16 = 0;
@@ -3287,7 +3282,6 @@ extend Lower {
         self.owned_of_type(c, rm, y.as_data.elem, k, shared);
     }
 
-    // Whether expression `e` of module `dm`'s struct invariant asserts `owns_array::<...>(self.<fname>, ...)`
     // Whether AST expr `e` is `self.<fname> == null` (or a conjunction containing it).
     const fn is_self_field_null(c: &cbe::CEmit, dm: ModuleId, e: NodeId, fname: str, depth: u32) bool {
         if e == NODE_NONE || (e & ast::NODE_BODY) != 0 || depth == 0 {
@@ -3898,19 +3892,7 @@ extend Lower {
             }
             let _ = Lower::resolved(c, rm, rt, &mut rm, &mut rt);
             let mut fa = FieldAt { m: rm, t: TYPE_NONE, off: 0, mty: T_NONE, variant: NODE_NONE, node: NODE_NONE };
-            let (gm, gt) = self.grounded(c, rm, rt);
-            let mut hit = false;
-            if let Some(v) = self.cc.fcache.get(&Lower::tkey(c, gm, gt)) {
-                let at = (*v >> 32) as usize;
-                hit = member_in(self.cc.fpool[at..at + (*v & 0xFFFFFFFF) as usize], pj, NODE_NONE, &mut fa);
-            } else {
-                let mut fl = self.take_fields();
-                if self.fields_of(c, rm, rt, &mut fl) {
-                    hit = member_in(&fl, pj, NODE_NONE, &mut fa);
-                }
-                self.give_fields(fl);
-            }
-            if !hit || fa.t == TYPE_NONE {
+            if !self.member(c, rm, rt, pj, NODE_NONE, &mut fa) || fa.t == TYPE_NONE {
                 self.err = err0;
                 return (NONE, 0, T_NONE);
             }
@@ -6320,7 +6302,7 @@ extend Lower {
             x = self.load(ei.mty, x, 0, false);
         }
         let ty = self.vty(x);
-        let mut tyy = Lower::resolved(c, b.module, rv.target, &mut rm, &mut rt);
+        let tyy = Lower::resolved(c, b.module, rv.target, &mut rm, &mut rt);
         if tyy.kind == TypeKind::TYPE_MASK {
             // A mask's `!`: its lane bits flipped, the bits above them kept 0.
             let n = c.mg.arr_len(rm, &tyy) as u64;
@@ -6370,9 +6352,6 @@ extend Lower {
         if t == tt::TokenType::Bang || t == tt::TokenType::Tilde {
             return self.inst(O_NOT, ty, 0, x, VNONE, VNONE);
         }
-        let _ = tyy;
-        tyy = y;
-        let _ = tyy;
         let _ = ti;
         return self.fail_v("unary");
     }
@@ -6786,6 +6765,22 @@ extend Lower {
     // (`SIMD_GATHER_UNCHECKED`), and the optimizer loads the lanes of a constant mask (`lir::opt`
     // `gather_lanes`).
     fn gather_checked(self: &mut Self, args: []Value, code: u16, rt: u8) Value {
+        self.simd_lane_bounds(args);
+        let unchecked = (irc::OP_SIMD + irc::SIMD_GATHER_UNCHECKED as u32) as u16 | code & ~VOP_CODE;
+        return self.vop(unchecked, rt, args, VNONE);
+    }
+
+    // Vectorized once-per-scatter bounds check mirroring `gather_checked`, then unchecked `SIMD_SCATTER`.
+    fn scatter_checked(self: &mut Self, args: []Value, code: u16) Value {
+        if (code & VOP_UNCHECKED) != 0 {
+            return self.vop(code, T_NONE, args, VNONE);
+        }
+        self.simd_lane_bounds(args);
+        return self.vop(code | VOP_UNCHECKED, T_NONE, args, VNONE);
+    }
+
+    // Vectorized once-per-gather/scatter lane bounds check on `args[0..3]` (slice, indices, mask).
+    fn simd_lane_bounds(self: &mut Self, args: []Value) {
         let xt = self.vty(args[1]);
         let il = lane_type(xt);
         let pt = int_type(self.pkg.ptr_bytes);
@@ -6816,45 +6811,6 @@ extend Lower {
         let _ = self.call_sym("__sc_lane_bounds", ta[0..4], tys[0..4], T_NONE);
         let _ = self.inst(O_UNREACHABLE, T_NONE, 0, VNONE, VNONE, VNONE);
         self.b.begin(next);
-        let unchecked = (irc::OP_SIMD + irc::SIMD_GATHER_UNCHECKED as u32) as u16 | code & ~VOP_CODE;
-        return self.vop(unchecked, rt, args, VNONE);
-    }
-
-    // Vectorized once-per-scatter bounds check mirroring `gather_checked`, then unchecked `SIMD_SCATTER`.
-    fn scatter_checked(self: &mut Self, args: []Value, code: u16) Value {
-        if (code & VOP_UNCHECKED) != 0 {
-            return self.vop(code, T_NONE, args, VNONE);
-        }
-        let xt = self.vty(args[1]);
-        let il = lane_type(xt);
-        let pt = int_type(self.pkg.ptr_bytes);
-        let mt = mask_int(lanes(xt));
-        let len = self.load(pt, args[0], self.pkg.ptr_bytes, false);
-        let mut lim = len;
-        let mut m = self.int_to(args[2], mt, false);
-        if type_bits(il, 8) < type_bits(pt, 8) {
-            let top = self.iconst(pt, ~0u64 >> (64 - type_bits(il, 8)) as u64);
-            let over = self.icmp(C_UGT, len, top);
-            lim = self.inst(O_SELECT, pt, 0, over, top, len);
-            m = self.inst(O_SELECT, mt, 0, over, self.zero(mt), m);
-        }
-        let lanes_lim = self.inst(O_SPLAT, xt, 0, self.int_to(lim, il, false), VNONE, VNONE);
-        let past = self.vop((irc::OP_SIMD + irc::SIMD_CMP_GE as u32) as u16, mt, [args[1], lanes_lim], VNONE);
-        let active = self.arith(O_AND, past, m);
-        let fail = self.icmp(C_NE, active, self.zero(mt));
-        let next = self.br_cold(fail);
-        let lane = self.inst(O_CTZ, T_I64, 0, self.int_to(active, T_I64, false), VNONE, VNONE);
-        let s = self.b.slot(type_bytes(xt, self.pkg.ptr_bytes), log2(type_align(xt, self.pkg.ptr_bytes)) as u8);
-        let sa = self.inst(O_SLOTADDR, T_PTR, 0, s, VNONE, VNONE);
-        self.store(args[1], sa, 0, false);
-        let at = self.ptradd(sa, self.int_to(lane, pt, false), type_bytes(il, 8), 0);
-        let x = self.load(il, at, 0, false);
-        let tys: [u32; 4] = [T_I64 as u32, T_I64 as u32, T_I64 as u32, T_I8 as u32];
-        let ta: [Value; 4] = [lane, self.int_to(x, T_I64, false), self.int_to(len, T_I64, false), self.iconst(T_I8, 0)];
-        let _ = self.call_sym("__sc_lane_bounds", ta[0..4], tys[0..4], T_NONE);
-        let _ = self.inst(O_UNREACHABLE, T_NONE, 0, VNONE, VNONE, VNONE);
-        self.b.begin(next);
-        return self.vop(code | VOP_UNCHECKED, T_NONE, args, VNONE);
     }
 
     // The IEEE 754-2019 minimumNumber or maximumNumber (`code`: SIMD_MIN, SIMD_MAX) of float vectors `x` and
@@ -9508,8 +9464,6 @@ extend Lower {
             if am == AM_ZST_REF {
                 v = self.sentinel(c, b.module, aty);
             } else if op.kind == irc::OP_CONST || ti.cls != VC_MEM {
-                let p = PlaceRef { kind: 0 };
-                let _ = p;
                 v = self.operand_addr(c, b, opid, ti);
             } else {
                 v = self.place_addr(c, b, op.data);
@@ -9568,21 +9522,23 @@ extend Lower {
                 self.hint = ti;
                 v = self.operand(c, b, opid);
                 t = ti.mty;
-                if am == AM_VAL && self.pmty != T_NONE && self.pmty != t && v != VNONE {
-                    v = self.fit(v, self.pmty, aty != TYPE_NONE && Lower::signed(c, b.module, aty));
-                    t = self.pmty;
-                }
-                if am == AM_F64 {
-                    v = self.inst(O_FPEXT, T_F64, 0, v, VNONE, VNONE);
-                    t = T_F64;
-                } else if am == AM_VARARG && (ti.mty == T_F32 || ti.mty == T_I8 || ti.mty == T_I16) {
-                    // C's default argument promotions.
-                    if ti.mty == T_F32 {
+                if v != VNONE {
+                    if am == AM_VAL && self.pmty != T_NONE && self.pmty != t {
+                        v = self.fit(v, self.pmty, aty != TYPE_NONE && Lower::signed(c, b.module, aty));
+                        t = self.pmty;
+                    }
+                    if am == AM_F64 {
                         v = self.inst(O_FPEXT, T_F64, 0, v, VNONE, VNONE);
                         t = T_F64;
-                    } else {
-                        v = self.int_to(v, T_I32, Lower::signed(c, b.module, aty));
-                        t = T_I32;
+                    } else if am == AM_VARARG && (ti.mty == T_F32 || ti.mty == T_I8 || ti.mty == T_I16) {
+                        // C's default argument promotions.
+                        if ti.mty == T_F32 {
+                            v = self.inst(O_FPEXT, T_F64, 0, v, VNONE, VNONE);
+                            t = T_F64;
+                        } else {
+                            v = self.int_to(v, T_I32, Lower::signed(c, b.module, aty));
+                            t = T_I32;
+                        }
                     }
                 }
             } else {
@@ -12045,47 +12001,37 @@ extend Lower {
             };
             let etag = self.tag_of_type(c, eti.mty, em, et, false);
             let need_drop = c.is_destructible(em, et);
-            if need_drop {
-                if eti.cls == VC_ZST {
-                    if !self.drop_at(c, em, et, ep, 0) {
-                        return 2;
-                    }
-                } else {
-                    let tmp = self.new_slot(eti);
+            if need_drop && eti.cls == VC_ZST {
+                if !self.drop_at(c, em, et, ep, 0) {
+                    return 2;
+                }
+            } else {
+                let mut tmp = VNONE;
+                if need_drop {
+                    tmp = self.new_slot(eti);
                     if eti.cls == VC_SCALAR {
                         let old = self.load_tagged(eti.mty, ep, 0, false, etag);
                         self.store_tagged(old, tmp, 0, false, etag);
-                        self.hint = eti;
-                        let mut nv = self.operand(c, b, op2);
-                        if nv == VNONE {
-                            return 2;
-                        }
-                        if aty2 != TYPE_NONE && vti.mty != eti.mty {
-                            nv = self.fit(nv, eti.mty, Lower::signed(c, b.module, aty2));
-                        }
-                        self.store_tagged(nv, ep, 0, false, etag);
                     } else {
                         self.memcpy(tmp, ep, eti.size);
-                        if !self.operand_into(c, b, op2, ep, eti) {
-                            return 2;
-                        }
                     }
-                    if !self.drop_at(c, em, et, tmp, 0) {
+                }
+                if eti.cls == VC_SCALAR {
+                    self.hint = eti;
+                    let mut nv = self.operand(c, b, op2);
+                    if nv == VNONE {
+                        return 2;
+                    }
+                    if aty2 != TYPE_NONE && vti.mty != eti.mty {
+                        nv = self.fit(nv, eti.mty, Lower::signed(c, b.module, aty2));
+                    }
+                    self.store_tagged(nv, ep, 0, false, etag);
+                } else if eti.cls == VC_MEM || need_drop {
+                    if !self.operand_into(c, b, op2, ep, eti) {
                         return 2;
                     }
                 }
-            } else if eti.cls == VC_SCALAR {
-                self.hint = eti;
-                let mut nv = self.operand(c, b, op2);
-                if nv == VNONE {
-                    return 2;
-                }
-                if aty2 != TYPE_NONE && vti.mty != eti.mty {
-                    nv = self.fit(nv, eti.mty, Lower::signed(c, b.module, aty2));
-                }
-                self.store_tagged(nv, ep, 0, false, etag);
-            } else if eti.cls == VC_MEM {
-                if !self.operand_into(c, b, op2, ep, eti) {
+                if tmp != VNONE && !self.drop_at(c, em, et, tmp, 0) {
                     return 2;
                 }
             }
@@ -12253,7 +12199,6 @@ extend Lower {
             // The runtime traps an order the operation cannot take.
             let one = self.iconst(T_I8, 1);
             self.check(one, "invalid memory order");
-            let _ = c;
             return true;
         }
         let o = so as u16;
@@ -12314,8 +12259,7 @@ extend Lower {
 
     // The phis' operands, the trivial phis replaced, the panic blocks, the block parameters and the
     // edges with their arguments: the draft becomes the body.
-    fn finish(self: &mut Self, name: str) bool {
-        let _ = name;
+    fn finish(self: &mut Self) bool {
         // Each phi's operand per predecessor, read at that predecessor's end; a read may add phis.
         let mut k: usize = 0;
         while k < self.phis.len() {
@@ -13991,7 +13935,7 @@ extend Lower {
         let mut view = false;
         let erm = rm;
         let mut ert = TYPE_NONE;
-        if y.kind == TypeKind::TYPE_INSTANCE && Lower::ast(c, rm).instance(y.as_data.inst).n > 0 && y.kind != TypeKind::TYPE_SIMD {
+        if y.kind == TypeKind::TYPE_INSTANCE && Lower::ast(c, rm).instance(y.as_data.inst).n > 0 {
             view = true;
             ert = Lower::ast(c, rm).instance(y.as_data.inst).args[0];
         } else if y.kind == TypeKind::TYPE_ARRAY {
@@ -15052,7 +14996,7 @@ extend Lower {
 
     // End the body `synth_begin` began: when `ok`, finished as function `sym`; else a refusal.
     fn synth_end(self: &mut Self, c: &mut cbe::CEmit, cd: bool, ro: bool, sym: str, ok: bool) bool {
-        let done = ok && self.finish(sym);
+        let done = ok && self.finish();
         c.collect_demand = cd;
         c.mg.rec_on = ro;
         if !done {
@@ -16088,7 +16032,7 @@ extend Lower {
             self.iconst(pi, n)
         };
         let _ = self.inst(O_RET, T_NONE, 0, v, VNONE, VNONE);
-        let _ = self.finish(name);
+        let _ = self.finish();
         self.tidy();
         let s = self.pkg.symbol(name, SK_FUNC);
         let _ = self.pkg.define(s, &self.b);
@@ -16114,7 +16058,7 @@ extend Lower {
         let td = self.symaddr("__sc_bc_delta", SK_TLS);
         self.store(d, td, 0, false);
         let _ = self.inst(O_RET, T_NONE, 0, VNONE, VNONE, VNONE);
-        let _ = self.finish("__sc_bc_set_delta");
+        let _ = self.finish();
         self.tidy();
         let s = self.pkg.symbol("__sc_bc_set_delta", SK_FUNC);
         let _ = self.pkg.define(s, &self.b);
@@ -16136,7 +16080,7 @@ extend Lower {
         let b0 = self.b.add_block(pt);
         self.b.begin(b0);
         let _ = self.inst(O_RET, T_NONE, 0, VNONE, VNONE, VNONE);
-        let _ = self.finish("__sc_rt_bc_hooks");
+        let _ = self.finish();
         self.tidy();
         let s = self.pkg.symbol("__sc_rt_bc_hooks", SK_FUNC);
         let _ = self.pkg.define(s, &self.b);

@@ -2182,7 +2182,6 @@ extend Mangler {
 
     // Suffix one `_` to the unprefixed file-scope symbol `out[st..]` when a header the emitted C
     // includes declares that name: the symbol would redeclare it.
-    /// Whether a header the emitted C always includes declares `name` (`C_LIB_NAMES`, `c_lib_family`).
     /// Whether a header the emitted C includes declares `name` at the build's POSIX level.
     pub(package) fn c_lib_declared(self: &Self, name: str) bool {
         return c_lib_family(name) || self.lib_names.get().contains(&name) && !word_in(C_EXT_NAMES, name);
@@ -2822,8 +2821,6 @@ extend Mangler {
         return true;
     }
 
-    /// 1 for std's `Int<128>` and 2 for its `UInt<128>` (`abi::int128`'s aggregates), which every C
-    /// signature spells as C's `__int128` and `unsigned __int128` where the C compiler has them
     /// Whether `(m, t)` is std's `Int<N>` (1) or `UInt<N>` (2) with concrete bit width `N` (> 0),
     /// else `(0, 0)`.
     pub(package) fn wide_int_info(self: &Self, m: ModuleId, t: TypeId) (u8, u32) {
@@ -3285,24 +3282,11 @@ extend Mangler {
         out: &mut String,
     ) bool {
         let ea = self.p().module_ast_const(em);
-        let esrc = self.p().modules.at(em as usize).source.as_str();
-        let ms = ea.ext(ext).extend_def.items;
-        let mut md = DefId { module: 0, node: NODE_NONE };
-        for j in 0..ms.len {
-            let mid = ea.list(ms)[j as usize];
-            let mn = ea.at_const(mid);
-            if mn.kind != NodeKind::NODE_FUNCTION {
-                continue;
-            }
-            let s2 = ea.at_const(ea.ext_name(mid)).as_data.name.text;
-            if esrc.slice(s2.start as usize, s2.end as usize) == mname {
-                md = DefId { module: em, node: mid };
-                break;
-            }
-        }
-        if md.node == NODE_NONE {
+        let mid = self.ext_method(em, ext, mname);
+        if mid == NODE_NONE {
             return false;
         }
+        let md = DefId { module: em, node: mid };
         self.last_method_def = md;
         let mut it = TyInstance {};
         // A generic extend's method emits per receiver instance; a concrete extend's has its own symbol.
@@ -3613,15 +3597,10 @@ extend Mangler {
             },
             None => {},
         }
-        let mid = self.free_method_scan(dm, dd, ext);
-        self.free_memo.insert(key, (*ext) as u64 << 32 | mid as u64);
-        return mid;
-    }
-
-    fn free_method_scan(self: &Self, dm: ModuleId, dd: NodeId, ext: &mut NodeId) NodeId {
         *ext = NODE_NONE;
         let mut mid = NODE_NONE;
         let _ = self.scan_extend_methods(dm, dm, dd, "free", true, ext, &mut mid);
+        self.free_memo.insert(key, (*ext) as u64 << 32 | mid as u64);
         return mid;
     }
 
@@ -3848,7 +3827,7 @@ extend Mangler {
             return false;
         }
         let mut seen = Set::<u64>::new();
-        return self.reaches_secret(m, t, &mut seen, 0);
+        return self.reaches_kind(m, t, &mut seen, 0, 1);
     }
 
     /// Whether a parameter of function `node` of module `m` holds a `Secret` (`holds_secret`): a C function
@@ -3883,14 +3862,14 @@ extend Mangler {
             }
             let mut seen = replace(&mut self.dyn_seen, Set::<u64>::new());
             seen.clear();
-            let r = self.dyn_in(m, t, &mut seen, 0);
+            let r = self.reaches_kind(m, t, &mut seen, 0, 0);
             self.dyn_seen = seen;
             self.dyn_memo.insert(key, r);
             return r;
         }
         let mut seen = replace(&mut self.dyn_seen, Set::<u64>::new());
         seen.clear();
-        let r = self.dyn_in(m, t, &mut seen, 0);
+        let r = self.reaches_kind(m, t, &mut seen, 0, 0);
         self.dyn_seen = seen;
         return r;
     }
@@ -4047,14 +4026,6 @@ extend Mangler {
         }
         self.pop_subs(nb);
         return hit;
-    }
-
-    fn dyn_in(self: &mut Self, m: ModuleId, t: TypeId, seen: &mut Set<u64>, depth: u32) bool {
-        return self.reaches_kind(m, t, seen, depth, 0);
-    }
-
-    fn reaches_secret(self: &mut Self, m: ModuleId, t: TypeId, seen: &mut Set<u64>, depth: u32) bool {
-        return self.reaches_kind(m, t, seen, depth, 1);
     }
 
     /// Whether a value of `t` (pool `m`) holds a std `Box` in its own bytes under the substitution
@@ -5140,7 +5111,6 @@ fn sig_ty(fa: &Ast, y: &Ty, cf: Option<&ClosureFact>, ret: bool, i: u32) TypeId 
     return fa.type_of(id);
 }
 
-/// `a` when `c` holds, else `b`.
 /// The C value of niche `k`'s word that is `none` (`lay::Niche.none`): a view's length `(size_t)-1`.
 pub(package) fn niche_none(k: lay::Niche, out: &mut String) {
     if k.kind == lay::NK_VIEW {

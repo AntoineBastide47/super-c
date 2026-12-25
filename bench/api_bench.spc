@@ -19,7 +19,6 @@ import std::parallel::thread;
 import std::platform::clock;
 import std::testing::bench;
 
-// The limit, in nanoseconds.
 const CANCEL_LIMIT_NS: u64 = 50000000;
 
 // One check per cancel point; false when a check runs past the limit after its cancel or fails otherwise.

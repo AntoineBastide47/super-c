@@ -282,23 +282,29 @@ b0(v0: i64):
 
 // `IL_SOLE` with a caller slot argument (`sole_slot`) must still respect `BLOCK_RARE` (`unlikely`)
 // and never pull a large sole callee into a rare block.
+fn push_alt_chain(lir: &mut String, start_v: u32, init_acc: u32, rhs: u32, count: u32) (u32, u32) {
+    let mut nxt = start_v;
+    let mut acc = init_acc;
+    for k in 0..count {
+        let op = if (k & 1) == 0 {
+            "add.i64"
+        } else {
+            "xor.i64"
+        };
+        lir.push_str(format("  v{} = {} v{}, v{}\n", nxt, op, acc, rhs).as_str());
+        acc = nxt;
+        nxt += 1;
+    }
+    return (nxt, acc);
+}
+
 @test
 fn sole_slot_respects_rare_block() {
     let mut lir = String::new();
     lir.push_str(
         "lir ptr 8\nsym @rare_slow fn local\nsym @wrap fn global noinline\nfn @rare_slow\n  sig (ptr, i64) -> i64\nb0(v0: ptr, v1: i64):\n  v2 = load.i64 v0 align 3\n",
     );
-    let mut prev: u32 = 2;
-    for k in 0..45u32 {
-        let cur = prev + 1;
-        let op = if (k & 1) == 0 {
-            "add.i64"
-        } else {
-            "xor.i64"
-        };
-        lir.push_str(format("  v{} = {} v{}, v1\n", cur, op, prev).as_str());
-        prev = cur;
-    }
+    let (_, prev) = push_alt_chain(&mut lir, 3, 2, 1, 45);
     lir.push_str(format("  store v{}, v0 align 3\n  ret v{}\n", prev, prev).as_str());
     lir.push_str(
         "fn @wrap\n  sig (i64, i64) -> i64\n  slot s0 size 8 align 3\nb0(v0: i64, v1: i64):\n  v2 = slotaddr s0\n  store v0, v2 align 3\n  v3 = iconst.i64 0\n  v4 = icmp.ne v1, v3\n  br v4, b1, b2\nb1: unlikely\n  v5 = call.i64 @rare_slow(v2, v1) : (ptr, i64) -> i64\n  jmp b2\nb2:\n  v6 = load.i64 v2 align 3\n  ret v6\n",
@@ -320,32 +326,12 @@ fn sole_medium_helper_inlines_into_large_caller_at_fast() {
     lir.push_str(
         "lir ptr 8\nsym @med_sole fn local\nsym @big_caller fn global noinline\nfn @med_sole\n  sig (ptr, i64) -> i64\nb0(v0: ptr, v1: i64):\n  v2 = load.i64 v0 align 3\n",
     );
-    let mut prev: u32 = 2;
     // ~200 insts (> FAST.warm = 60, <= FAST.all = 240).
-    for k in 0..200u32 {
-        let cur = prev + 1;
-        let op = if (k & 1) == 0 {
-            "add.i64"
-        } else {
-            "xor.i64"
-        };
-        lir.push_str(format("  v{} = {} v{}, v1\n", cur, op, prev).as_str());
-        prev = cur;
-    }
+    let (_, prev) = push_alt_chain(&mut lir, 3, 2, 1, 200);
     lir.push_str(format("  store v{}, v0 align 3\n  ret v{}\n", prev, prev).as_str());
     lir.push_str("fn @big_caller\n  sig (ptr, i64) -> i64\nb0(v0: ptr, v1: i64):\n  v2 = load.i64 v0 align 3\n");
-    let mut cp: u32 = 2;
     // > FAST.warm (60) so caller is `!c_small`.
-    for k in 0..70u32 {
-        let cur = cp + 1;
-        let op = if (k & 1) == 0 {
-            "add.i64"
-        } else {
-            "xor.i64"
-        };
-        lir.push_str(format("  v{} = {} v{}, v1\n", cur, op, cp).as_str());
-        cp = cur;
-    }
+    let (_, cp) = push_alt_chain(&mut lir, 3, 2, 1, 70);
     let c1 = cp + 1;
     let c2 = cp + 2;
     lir.push_str(format("  v{} = call.i64 @med_sole(v0, v{}) : (ptr, i64) -> i64\n", c1, cp).as_str());
@@ -401,18 +387,7 @@ fn compact_warm_leaf_inlines_into_large_caller_at_fast() {
     lir.push_str(
         "fn @huge_caller\n  sig (i64, i64) -> i64\nb0(v0: i64, v1: i64):\n  v2 = iconst.i64 0\n  v3 = icmp.ne v0, v2\n  br v3, b1, b2\nb1:\n",
     );
-    let mut hc: u32 = 4;
-    let mut hacc: u32 = 1;
-    for k in 0..720u32 {
-        let op = if (k & 1) == 0 {
-            "add.i64"
-        } else {
-            "xor.i64"
-        };
-        lir.push_str(format("  v{} = {} v{}, v0\n", hc, op, hacc).as_str());
-        hacc = hc;
-        hc += 1;
-    }
+    let (hc, hacc) = push_alt_chain(&mut lir, 4, 1, 0, 720);
     lir.push_str(format("  v{} = call.i64 @compact_leaf(v{}, v1) : (i64, i64) -> i64\n", hc, hacc).as_str());
     lir.push_str(format("  ret v{}\nb2:\n  ret v1\n", hc).as_str());
     let (before, after) = opt_with_budget(&lir, il::FAST);
@@ -431,50 +406,17 @@ fn sole_loop_helper_inlines_into_large_caller() {
     lir.push_str("lir ptr 8\nsym @loop_sole fn local\nsym @big_sole fn local\nsym @large_loop fn global noinline\n");
     // `@loop_sole`: ~260 insts (<= 300 at SPEED, <= 400 at FAST).
     lir.push_str("fn @loop_sole\n  sig (i64, i64) -> i64\nb0(v0: i64, v1: i64):\n");
-    let mut p1: u32 = 0;
-    let mut nxt: u32 = 2;
-    for k in 0..255u32 {
-        let op = if (k & 1) == 0 {
-            "add.i64"
-        } else {
-            "xor.i64"
-        };
-        lir.push_str(format("  v{} = {} v{}, v1\n", nxt, op, p1).as_str());
-        p1 = nxt;
-        nxt += 1;
-    }
+    let (_, p1) = push_alt_chain(&mut lir, 2, 0, 1, 255);
     lir.push_str(format("  ret v{}\n", p1).as_str());
     // `@big_sole`: ~430 insts (> 400 cap for callers > 3000 insts).
     lir.push_str("fn @big_sole\n  sig (i64, i64) -> i64\nb0(v0: i64, v1: i64):\n");
-    let mut p2: u32 = 0;
-    let mut nxt2: u32 = 2;
-    for k in 0..430u32 {
-        let op = if (k & 1) == 0 {
-            "add.i64"
-        } else {
-            "xor.i64"
-        };
-        lir.push_str(format("  v{} = {} v{}, v1\n", nxt2, op, p2).as_str());
-        p2 = nxt2;
-        nxt2 += 1;
-    }
+    let (_, p2) = push_alt_chain(&mut lir, 2, 0, 1, 430);
     lir.push_str(format("  ret v{}\n", p2).as_str());
     // `@large_loop`: ~3200 insts before the loop, calling both `@loop_sole` and `@big_sole` inside the loop.
     lir.push_str(
         "fn @large_loop\n  sig (i64, i64) -> i64\nb0(v0: i64, v1: i64):\n  v2 = iconst.i64 0\n  v3 = iconst.i64 1\n",
     );
-    let mut acc: u32 = 1;
-    let mut lc: u32 = 4;
-    for k in 0..3200u32 {
-        let op = if (k & 1) == 0 {
-            "add.i64"
-        } else {
-            "xor.i64"
-        };
-        lir.push_str(format("  v{} = {} v{}, v0\n", lc, op, acc).as_str());
-        acc = lc;
-        lc += 1;
-    }
+    let (lc, acc) = push_alt_chain(&mut lir, 4, 1, 0, 3200);
     let iv = lc;
     let av = lc + 1;
     let c1 = lc + 2;
@@ -496,7 +438,6 @@ fn sole_loop_helper_inlines_into_large_caller() {
     let _ = same_eval(&before, &after, "large_loop", args[0..2]);
 }
 
-// F1: Bounded recursive self-inlining (`Inliner::peel_self`) peels one level of a tiny slot-free
 // self-recursive function after `tail_self` under `SPEED`, while respecting `SIZE` and `@noinline`.
 @test
 fn peel_self_recursive_bounded() {

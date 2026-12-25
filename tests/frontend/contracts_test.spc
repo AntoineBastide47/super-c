@@ -9540,7 +9540,7 @@ fn bad(a: u32x4, b: u32x4) u32x4
         "SIMD load past slice length fails",
         M"(import std::simd;
 fn bad(xs: []i16, j: usize) i16x8
-    requires j + 4 <= xs.len()
+    requires j <= xs.len() && xs.len() - j >= 4
 {
     return simd::load::<i16, 8>(xs, j);
 })",
@@ -10765,8 +10765,8 @@ fn main() i32 {
     );
     b.add(
         "by unfold on a non-spec function is rejected",
-        "fn rt_f(x: int) int { return x; }\nlemma bad_unfold(x: int) { calc { x == x by unfold(rt_f); } }\nfn main() i32 { return 0; }\n",
-        "spec",
+        "fn rt_f(x: i64) i64 { return x; }\nlemma bad_unfold(x: int) { calc { x == x by unfold(rt_f); } }\nfn main() i32 { return 0; }\n",
+        "'unfold' in a 'calc' step requires a 'spec fn'",
     );
     b.add(
         "by unfold on an opaque spec fn does not reveal its body in a regular fn",
@@ -10897,37 +10897,37 @@ fn main() i32 {
     b.add(
         "wrapping u64 add is not equated to exact int sum by calc_poly_check",
         "lemma bad_wrap(a: u64) ensures a.wrapping_add(1) as int == a as int + 1 { calc { a.wrapping_add(1) as int == a as int + 1; } }\nfn main() i32 { return 0; }\n",
-        "cannot prove",
+        "cannot prove this 'calc' step",
     );
     b.add(
         "signed unit shift cancellation (1i8 << 7) >> 7 == 1i8 is rejected",
         "lemma bad_signed_unit() ensures (1i8 << 7) >> 7 == 1i8 { calc { (1i8 << 7) >> 7 == 1i8; } }\nfn main() i32 { return 0; }\n",
-        "cannot prove",
+        "cannot prove this 'calc' step",
     );
     b.add(
         "disjoint-bit OR without (a & b) == 0 is rejected",
         "lemma bad_or(u: u64, v: u64) ensures (u | v) as int == u as int + v as int { calc { (u | v) as int == u as int + v as int; } }\nfn main() i32 { return 0; }\n",
-        "cannot prove",
+        "cannot prove this 'calc' step",
     );
     b.add(
         "strict poly inequality fails when factor may be zero",
         "lemma bad_strict(q: int, d: int) requires d >= 0 ensures q * d < (q + 1) * d { calc { q * d < (q + 1) * d; } }\nfn main() i32 { return 0; }\n",
-        "cannot prove",
+        "cannot prove this 'calc' step",
     );
     b.add(
         "non-negative poly inequality fails when factor may be negative",
         "lemma bad_sign(a: int, b: int, c: int) requires c >= 0 ensures a * b <= a * (b + c) { calc { a * b <= a * (b + c); } }\nfn main() i32 { return 0; }\n",
-        "cannot prove",
+        "cannot prove this 'calc' step",
     );
     b.add(
         "shift composition fails when sum of shift counts can reach bit width",
         "lemma bad_shift(x: u64, a: u64, b: u64) requires a <= 32 && b <= 32 ensures x << a << b == x << a + b { calc { x << a << b == x << a + b; } }\nfn main() i32 { return 0; }\n",
-        "cannot prove",
+        "cannot prove that this check of ghost code holds",
     );
     b.add(
         "shift composition fails when combined shift count does not equal a + b",
         "lemma bad_shift_sum(x: u64, a: u64, b: u64) requires a < 30 && b < 30 ensures x << a << b == x << a + b + 1 { calc { x << a << b == x << a + b + 1; } }\nfn main() i32 { return 0; }\n",
-        "cannot prove",
+        "cannot prove this 'calc' step",
     );
     h::expect_build_errs(b);
 }

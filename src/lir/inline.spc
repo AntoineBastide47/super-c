@@ -683,17 +683,23 @@ pub(package) fn dispatch_of(p: &Package, b: &Body, exact: bool, out: &mut Vector
             break;
         }
         // The body's own signature and parameters, in order (the result's address with them).
-        let mut same = b.pool[call.b as usize] + 3 == b.pool[b.sig as usize] + 3;
-        for q in 0..b.pool[b.sig as usize] + 3 {
-            same = same && b.pool[(call.b + q) as usize] == b.pool[(b.sig + q) as usize];
-        }
-        let nops = b.pool[call.b as usize] + ((b.pool[call.b as usize + 2] & AGG) != 0) as u32;
-        same = same && nops == np;
-        for q in 0..np {
-            same = same && b.pool[(call.c + q) as usize] == (VPARAM | b0.param_start + q);
-        }
-        if exact && !same {
-            break;
+        if exact {
+            let mut same = b.pool[call.b as usize] == b.pool[b.sig as usize];
+            if same {
+                for q in 0..b.pool[b.sig as usize] + 3 {
+                    same = same && b.pool[(call.b + q) as usize] == b.pool[(b.sig + q) as usize];
+                }
+                let nops = b.pool[call.b as usize] + ((b.pool[call.b as usize + 2] & AGG) != 0) as u32;
+                same = same && nops == np;
+                if same {
+                    for q in 0..np {
+                        same = same && b.pool[(call.c + q) as usize] == (VPARAM | b0.param_start + q);
+                    }
+                }
+            }
+            if !same {
+                break;
+            }
         }
         out.push(lev << 32 | call.a as u64);
         k = b.edge_target(tm.c);
@@ -946,9 +952,6 @@ extend Inliner {
         self.ni = ni;
         self.nb = nb;
         self.np = np;
-        if self.sites.len() == 0 {
-            return false;
-        }
         let mut o = replace(&mut self.spare, Body::empty());
         o.clear();
         let pool_est = c.pool.len() + self.sites.len() * (c.pool.len() + 2 + arity as usize + 3 * c.blocks.len());
@@ -967,35 +970,7 @@ extend Inliner {
         o.lines.reserve(c.lines.len() * (self.sites.len() + 1));
         o.syms.reserve(c.syms.len());
         o.msgs.reserve(c.msgs.len());
-        o.pool.extend_copy(&c.pool);
-        o.words.extend_copy(&c.words);
-        o.syms.extend_copy(&c.syms);
-        o.msgs.extend_copy(&c.msgs);
-        o.lines.truncate(0);
-        o.lines.extend_copy(&c.lines);
-        o.params.extend_copy(&c.params);
-        o.sig = c.sig;
-        o.refs.extend_copy(&c.refs);
-        o.owned.extend_copy(&c.owned);
-        o.bools = c.bools;
-        o.ranges.extend_copy(&c.ranges);
-        o.rels.extend_copy(&c.rels);
-        o.field_ranges.extend_copy(&c.field_ranges);
-        o.field_rels.extend_copy(&c.field_rels);
-        o.fmath = c.fmath;
-        o.ct = c.ct;
-        o.sec_params = c.sec_params;
-        o.tail_call = c.tail_call;
-        o.cpu = c.cpu;
-        o.pflags = c.pflags;
-        o.seed_ret_flags = c.seed_ret_flags;
-        o.seed_ret_rel = c.seed_ret_rel;
-        o.seed_ret_lo = c.seed_ret_lo;
-        o.seed_ret_hi = c.seed_ret_hi;
-        for x in 0..c.scopes.len() {
-            let sc = c.scopes[x];
-            o.scopes.push(Scope { site: sc.site, group: sc.group, root: self.cval(sc.root) });
-        }
+        self.copy_caller_header(c, &mut o);
         self.smap.clear_keeping(KEEP_SLOTS);
         for k in 0..c.syms.len() {
             self.smap.insert(c.syms[k], k as u32);
@@ -1470,7 +1445,7 @@ extend Inliner {
                         },
                     );
                 }
-                let extra = Inliner::site_assume_insts(c, e, k, i, t);
+                let extra = Inliner::site_assumes(c, e, k, i, t, [], Option::<&mut Body>::None);
                 size += e.insts.len() as u32 + extra;
                 ni += extra + 1; // emitted entry-contract assumes + the jump to the copy
                 let s = Site {
@@ -1504,10 +1479,7 @@ extend Inliner {
         return self.sites.len() != 0;
     }
 
-    // The new body into `o`, in the numbering `plan` chose.
-    fn build(self: &mut Self, rd: &oc::Reads, c: &Body, o: &mut Body) {
-        o.clear();
-        self.reserve(rd, c, o);
+    fn copy_caller_header(self: &Self, c: &Body, o: &mut Body) {
         o.pool.extend_copy(&c.pool);
         o.words.extend_copy(&c.words);
         o.slots.extend_copy(&c.slots);
@@ -1538,6 +1510,13 @@ extend Inliner {
             let sc = c.scopes[x];
             o.scopes.push(Scope { site: sc.site, group: sc.group, root: self.cval(sc.root) });
         }
+    }
+
+    // The new body into `o`, in the numbering `plan` chose.
+    fn build(self: &mut Self, rd: &oc::Reads, c: &Body, o: &mut Body) {
+        o.clear();
+        self.reserve(rd, c, o);
+        self.copy_caller_header(c, o);
         let mut need_sym = false;
         let mut need_msg = false;
         for x in 0..self.sites.len() {
@@ -1940,10 +1919,6 @@ extend Inliner {
             }
         }
         return ninsts;
-    }
-
-    fn site_assume_insts(c: &Body, e: &Body, k: usize, i: u32, t: Inst) u32 {
-        return Inliner::site_assumes(c, e, k, i, t, [], Option::<&mut Body>::None);
     }
 
     @noinline

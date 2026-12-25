@@ -4468,41 +4468,6 @@ pub const fn log2f(x: f32) f32 {
     return y as f32;
 }
 
-// The data of powf's logarithm: POWF_TAB holds (invc, logc) pairs, 16 of them.
-const POWF_TAB: [f64; 32] = [
-    0x1.661ec79f8f3bep+0,
-    -0x1.efec65b963019p-2,
-    0x1.571ed4aaf883dp+0,
-    -0x1.b0b6832d4fca4p-2,
-    0x1.49539f0f010b0p+0,
-    -0x1.7418b0a1fb77bp-2,
-    0x1.3c995b0b80385p+0,
-    -0x1.39de91a6dcf7bp-2,
-    0x1.30d190c8864a5p+0,
-    -0x1.01d9bf3f2b631p-2,
-    0x1.25e227b0b8ea0p+0,
-    -0x1.97c1d1b3b7af0p-3,
-    0x1.1bb4a4a1a343fp+0,
-    -0x1.2f9e393af3c9fp-3,
-    0x1.12358f08ae5bap+0,
-    -0x1.960cbbf788d5cp-4,
-    0x1.0953f419900a7p+0,
-    -0x1.a6f9db6475fcep-5,
-    0x1.0000000000000p+0,
-    0.0,
-    0x1.e608cfd9a47acp-1,
-    0x1.338ca9f24f53dp-4,
-    0x1.ca4b31f026aa0p-1,
-    0x1.476a9543891bap-3,
-    0x1.b2036576afce6p-1,
-    0x1.e840b4ac4e4d2p-3,
-    0x1.9c2d163a1aa2dp-1,
-    0x1.40645f0c6651cp-2,
-    0x1.886e6037841edp-1,
-    0x1.88e9c2c1b9ff8p-2,
-    0x1.767dcf5534862p-1,
-    0x1.ce0a44eb17bccp-2,
-];
 const POWF_POLY: [f64; 5] = [
     0x1.27616c9496e0bp-2,
     -0x1.71969a075c67ap-2,
@@ -4521,8 +4486,8 @@ const fn powf_log2(ix: u32) f64 {
     let top = tmp & 0xff800000;
     let iz = ix.wrapping_sub(top);
     let k = top as i32 >> 23; // arithmetic shift
-    let invc = POWF_TAB[2 * i];
-    let logc = POWF_TAB[2 * i + 1];
+    let invc = LOG2F_TAB[2 * i];
+    let logc = LOG2F_TAB[2 * i + 1];
     let z = flt(iz) as f64;
     // log2(x) = log1p(z/c-1)/ln2 + log2(c) + k
     let r = z * invc - 1.0;
@@ -6501,6 +6466,7 @@ pub fn frexp(x: f64, e: *mut i32) f64 {
         return x;
     }
     if ee == 0x7ff {
+        unsafe *e = 0;
         return x;
     }
     unsafe *e = ee - 0x3fe;
@@ -6523,6 +6489,7 @@ pub fn frexpf(x: f32, e: *mut i32) f32 {
         return x;
     }
     if ee == 0xff {
+        unsafe *e = 0;
         return x;
     }
     unsafe *e = ee - 0x7e;

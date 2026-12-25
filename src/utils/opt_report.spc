@@ -3,6 +3,7 @@
 // decisions the optimizer already computes and never mutates IR, LIR, or emitted bytes.
 import std::platform::fs as fs;
 import std::parallel::sync as psync;
+import utils::errors as diag;
 
 pub(package) const PASS_VECTORIZE: u8 = 0;
 pub(package) const PASS_INLINE: u8 = 1;
@@ -191,30 +192,21 @@ const fn entry_cmp(a: &Entry, b: &Entry) i32 {
     return cmp_str(&a.reason, &b.reason);
 }
 
-fn push_json_str(out: &mut String, s: str) {
-    out.push_byte(b'"');
-    for i in 0..s.len() {
-        let ch = s[i];
-        if ch == b'"' {
-            out.push_str("\\\"");
-        } else if ch == b'\\' {
-            out.push_str("\\\\");
-        } else if ch == b'\n' {
-            out.push_str("\\n");
-        } else if ch == b'\r' {
-            out.push_str("\\r");
-        } else if ch == b'\t' {
-            out.push_str("\\t");
-        } else if ch < 0x20 {
-            const HEX: str = "0123456789abcdef";
-            out.push_str("\\u00");
-            out.push_byte(HEX[(ch >> 4) as usize]);
-            out.push_byte(HEX[(ch & 0xF) as usize]);
-        } else {
-            out.push_byte(ch);
-        }
+pub(package) fn write_report_file(path: str, out: &String, label: str) bool {
+    if path == "-" || path.len() == 0 {
+        eprint("{}", out.as_str());
+        return true;
     }
-    out.push_byte(b'"');
+    let bytes = unsafe Slice::<u8> { ptr: out.as_str().ptr(), len: out.len() };
+    let ok = switch fs::open(path, fs::OpenOptions { write: true, create: true, truncate: true, mode: 0o644 }) {
+        Ok(mut f) => f.write_all(bytes).is_ok() && f.close().is_ok(),
+        Err(_) => false,
+    };
+    if !ok {
+        eprintln("error: cannot write {} '{}'", label, path);
+        return false;
+    }
+    return true;
 }
 
 fn sort_order(es: &Vector<Entry>, ord: &mut Vector<usize>, tmp: &mut Vector<usize>, lo: usize, hi: usize) {
@@ -310,21 +302,21 @@ extend Report {
                 continue;
             }
             out.push_str("{\"pass\":");
-            push_json_str(&mut out, pass_name(e.pass));
+            diag::push_json_str(&mut out, pass_name(e.pass));
             out.push_str(",\"status\":");
-            push_json_str(&mut out, status_name(e.status));
+            diag::push_json_str(&mut out, status_name(e.status));
             out.push_str(",\"function\":");
-            push_json_str(&mut out, &e.function);
+            diag::push_json_str(&mut out, &e.function);
             if e.callee.len() != 0 {
                 out.push_str(",\"callee\":");
-                push_json_str(&mut out, &e.callee);
+                diag::push_json_str(&mut out, &e.callee);
             }
             out.push_str(",\"file\":");
-            push_json_str(&mut out, &e.file);
+            diag::push_json_str(&mut out, &e.file);
             out.format_into(",\"line\":{},\"col\":{}", e.line, e.col);
             if e.kind.len() != 0 {
                 out.push_str(",\"kind\":");
-                push_json_str(&mut out, &e.kind);
+                diag::push_json_str(&mut out, &e.kind);
             }
             if e.lanes != 0 {
                 out.format_into(",\"lanes\":{}", e.lanes);
@@ -334,23 +326,10 @@ extend Report {
             }
             if e.reason.len() != 0 {
                 out.push_str(",\"reason\":");
-                push_json_str(&mut out, &e.reason);
+                diag::push_json_str(&mut out, &e.reason);
             }
             out.push_str("}\n");
         }
-        if path == "-" || path.len() == 0 {
-            eprint("{}", out.as_str());
-            return true;
-        }
-        let bytes = unsafe Slice::<u8> { ptr: out.as_str().ptr(), len: out.len() };
-        let ok = switch fs::open(path, fs::OpenOptions { write: true, create: true, truncate: true, mode: 0o644 }) {
-            Ok(mut f) => f.write_all(bytes).is_ok() && f.close().is_ok(),
-            Err(_) => false,
-        };
-        if !ok {
-            eprintln("error: cannot write optimization report '{}'", path);
-            return false;
-        }
-        return true;
+        return write_report_file(path, &out, "optimization report");
     }
 }

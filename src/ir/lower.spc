@@ -1506,8 +1506,6 @@ extend Lowerer {
         self.run_start = 0;
     }
 
-    // Seal the open block with the fall-off return, drop the unsealed trailing block, and report
-    // success.
     // Is `fnode` the `free` of a `Free` conformance that can reach a cancellation acceptance?
     fn free_can_accept(self: &mut Self, fnode: NodeId) bool {
         let fd = self.f.ext(fnode).function;
@@ -2243,8 +2241,23 @@ extend Lowerer {
                 if bound == TYPE_NONE {
                     continue;
                 }
-                let bop = self.kop(ir::CK_INT, base, self.f.ty(bound).as_data.value, sp);
-                let rel = pick(k == 0, tt::TokenType::GreaterThanEqual, tt::TokenType::LessThanEqual);
+                let by = *self.f.ty(bound);
+                let bop = if by.kind == TypeKind::TYPE_CONST {
+                    self.kop(ir::CK_INT, base, by.as_data.value, sp)
+                } else {
+                    self.copy_op(
+                        self.place_of_local(
+                            self.item_local(DefId { module: by.module, node: by.as_data.decl }, base, sp),
+                        ),
+                    )
+                };
+                let rel = if k == 0 {
+                    tt::TokenType::GreaterThanEqual
+                } else if (p.qualifier & PK_HI_EXCL) != 0 {
+                    tt::TokenType::LessThan
+                } else {
+                    tt::TokenType::LessThanEqual
+                };
                 let cond = self.cmp_test(pl, bop, rel, sp);
                 self.require(cond, none_b, sp);
             }
@@ -2352,30 +2365,23 @@ extend Lowerer {
                 let rv = self.rv_use(self.copy_op(mpl), ty);
                 self.assign(pl, rv, sp);
             }
-            self.tp(ir::TP_RET_POST, 0, id);
-            self.emit_defers_for_return(sp);
-            self.lower_ensures(sp);
-            self.emit_deads_down_to(0);
-            let t = ir::term0(ir::TM_RETURN, sp);
-            let next = self.open_block();
-            self.seal(t, next);
-            return;
-        }
-        for i in 0..rd.values.len {
-            let v = self.f.list(rd.values)[i as usize];
-            // A later value would evaluate with this one pending: only a lone value is a root.
-            let mut root = NODE_NONE;
-            if rd.values.len == 1 {
-                root = v;
+        } else {
+            for i in 0..rd.values.len {
+                let v = self.f.list(rd.values)[i as usize];
+                // A later value would evaluate with this one pending: only a lone value is a root.
+                let mut root = NODE_NONE;
+                if rd.values.len == 1 {
+                    root = v;
+                }
+                let cb = self.chk_open(root, false);
+                let pl = self.place_of_local(i);
+                let ok = self.lower_into(v, pl, true, sp);
+                self.chk_close(cb);
+                if !ok {
+                    return;
+                }
+                self.tp(ir::TP_RET_VAL, i, v);
             }
-            let cb = self.chk_open(root, false);
-            let pl = self.place_of_local(i);
-            let ok = self.lower_into(v, pl, true, sp);
-            self.chk_close(cb);
-            if !ok {
-                return;
-            }
-            self.tp(ir::TP_RET_VAL, i, v);
         }
         self.tp(ir::TP_RET_POST, 0, id);
         self.emit_defers_for_return(sp);
@@ -2930,7 +2936,6 @@ extend Lowerer {
         return NODE_NONE;
     }
 
-    // The k-th VARIANT node of the (enum) owner; NODE_NONE past the end.
     // The declaration node the active copy of frame `fr` names (a field, a variant or a payload
     // entry), with its module in `out_m`; NONE when out of range.
     fn frame_node(self: &Self, fr: ProjFrame, out_m: &mut ModuleId) NodeId {
@@ -3788,28 +3793,9 @@ extend Lowerer {
         }
         if gen {
             self.body.has_reflect = true;
-            if ck == 0 {
-                let cty = if ty != TYPE_NONE {
-                    ty
-                } else {
-                    Ast::builtin(BuiltinType::BT_BOOL)
-                };
-                return self.kop(ir::CK_INT, cty, 0, sp);
-            }
-            let ik = if ck == 1 {
-                ir::IN_CUSTOM_ATTR
-            } else if ck == 2 {
-                ir::IN_CUSTOM_ATTRS
-            } else if ck == 3 {
-                ir::IN_ANNOTATED
-            } else {
-                ir::IN_ANNOTATED_FNS
-            };
-            let rv = ir::rv(ir::RV_INTRINSIC, 0, at, ik, ty);
-            return self.rv_out(dest, rv, sp);
         }
         if ck == 0 {
-            let has = def.node != NODE_NONE && rnd::decl_has_custom_attr(
+            let has = !gen && def.node != NODE_NONE && rnd::decl_has_custom_attr(
                 self.p(),
                 def.module,
                 def.node,
@@ -3821,16 +3807,7 @@ extend Lowerer {
             } else {
                 Ast::builtin(BuiltinType::BT_BOOL)
             };
-            return self.kop(
-                ir::CK_INT,
-                cty,
-                if has {
-                    1
-                } else {
-                    0
-                },
-                sp,
-            );
+            return self.kop(ir::CK_INT, cty, pick(has, 1i64, 0i64), sp);
         }
         let ik = if ck == 1 {
             ir::IN_CUSTOM_ATTR
@@ -3842,7 +3819,9 @@ extend Lowerer {
             ir::IN_ANNOTATED_FNS
         };
         let mut rv = ir::rv(ir::RV_INTRINSIC, 0, at, ik, ty);
-        rv.item = def;
+        if !gen {
+            rv.item = def;
+        }
         return self.rv_out(dest, rv, sp);
     }
 
@@ -7839,40 +7818,9 @@ extend Lowerer {
             self.avput(av0);
             let used = self.emit_call(ad_def, ir::IR_NONE, astart, 1, 0, 0, TYPE_NONE, TYPE_NONE, u64_ty, sp);
             let cond = self.bool_bin(used, max_op, tt::TokenType::LessThanEqual, sp);
-            let no9 = DefId { module: 0, node: NODE_NONE };
-            let bt9 = Ast::builtin(BuiltinType::BT_BOOL);
-            let lsc = self.const_op(
-                ir::Constant {
-                    kind: ir::CK_STR,
-                    ty: bt9,
-                    val: tt::TokenType::RawStringLiteral as i64,
-                    raw: self.f.node(expr_node).span,
-                    item: no9,
-                },
-            );
-            let rsc = self.const_op(
-                ir::Constant {
-                    kind: ir::CK_STR,
-                    ty: bt9,
-                    val: tt::TokenType::RawStringLiteral as i64,
-                    raw: max_span,
-                    item: no9,
-                },
-            );
-            self.t.operands.push(*self.t.operands.at(used as usize));
-            self.t.operands.push(*self.t.operands.at(max_op as usize));
-            let nops = self.t.operands.len() as u32;
-            let mut av = self.avget();
-            av.push(nops - 2);
-            av.push(nops - 1);
-            av.push(lsc);
-            av.push(rsc);
             let mut tm = ir::term0(ir::TM_ASSERT, sp);
             tm.a = cond;
-            tm.args_start = self.pool_ops(&av);
-            tm.args_len = 4;
-            tm.sw_len = ak;
-            self.avput(av);
+            self.pack_assert_cmp_args(&mut tm, used, max_op, self.f.node(expr_node).span, max_span, ak);
             let cont = self.open_block();
             tm.t0 = cont;
             self.seal(tm, cont);
@@ -7931,45 +7879,57 @@ extend Lowerer {
             // assert_eq/ne diagnostics: [left value, right value, left spelling, right spelling];
             // sw_len records the flavor so the failure prints ` == ` vs ` != `
             let a1n = self.f.list(d.args)[1];
-            let no9 = DefId { module: 0, node: NODE_NONE };
-            let bt9 = Ast::builtin(BuiltinType::BT_BOOL);
-            let lsc = self.const_op(
-                ir::Constant {
-                    kind: ir::CK_STR,
-                    ty: bt9,
-                    val: tt::TokenType::RawStringLiteral as i64,
-                    raw: self.f.node(a0).span,
-                    item: no9,
-                },
-            );
-            let rsc = self.const_op(
-                ir::Constant {
-                    kind: ir::CK_STR,
-                    ty: bt9,
-                    val: tt::TokenType::RawStringLiteral as i64,
-                    raw: self.f.node(a1n).span,
-                    item: no9,
-                },
-            );
-            // The report reads the values through operands of its own: the emitter counts a local's
-            // reads by operand, and the comparison already holds `lsave` and `rsave`.
-            self.t.operands.push(*self.t.operands.at(lsave as usize));
-            self.t.operands.push(*self.t.operands.at(rsave as usize));
-            let nops = self.t.operands.len() as u32;
-            let mut av = self.avget();
-            av.push(nops - 2);
-            av.push(nops - 1);
-            av.push(lsc);
-            av.push(rsc);
-            tm.args_start = self.pool_ops(&av);
-            tm.args_len = 4;
-            tm.sw_len = ak;
-            self.avput(av);
+            self.pack_assert_cmp_args(&mut tm, lsave, rsave, self.f.node(a0).span, self.f.node(a1n).span, ak);
         }
         let cont = self.open_block();
         tm.t0 = cont;
         self.seal(tm, cont);
         return self.unit_op(ty, sp);
+    }
+
+    fn pack_assert_cmp_args(
+        self: &mut Self,
+        tm: &mut ir::Terminator,
+        lhs: ir::OperandId,
+        rhs: ir::OperandId,
+        lspan: tok::Span,
+        rspan: tok::Span,
+        ak: u32,
+    ) {
+        let no9 = DefId { module: 0, node: NODE_NONE };
+        let bt9 = Ast::builtin(BuiltinType::BT_BOOL);
+        let lsc = self.const_op(
+            ir::Constant {
+                kind: ir::CK_STR,
+                ty: bt9,
+                val: tt::TokenType::RawStringLiteral as i64,
+                raw: lspan,
+                item: no9,
+            },
+        );
+        let rsc = self.const_op(
+            ir::Constant {
+                kind: ir::CK_STR,
+                ty: bt9,
+                val: tt::TokenType::RawStringLiteral as i64,
+                raw: rspan,
+                item: no9,
+            },
+        );
+        // The report reads the values through operands of its own: the emitter counts a local's
+        // reads by operand, and the comparison already holds `lhs` and `rhs`.
+        self.t.operands.push(*self.t.operands.at(lhs as usize));
+        self.t.operands.push(*self.t.operands.at(rhs as usize));
+        let nops = self.t.operands.len() as u32;
+        let mut av = self.avget();
+        av.push(nops - 2);
+        av.push(nops - 1);
+        av.push(lsc);
+        av.push(rsc);
+        tm.args_start = self.pool_ops(&av);
+        tm.args_len = 4;
+        tm.sw_len = ak;
+        self.avput(av);
     }
 
     // When integer operand `op` becomes enum `ty` (not a C enum): an assertion that it is one of the
@@ -7990,42 +7950,60 @@ extend Lowerer {
         }
         let cev = unsafe &mut *(pk.cir as *mut iri::Interp);
         let ms = a.ext(y.as_data.decl).aggregate.members;
+        let bits = bt_int_width(self.f.ty(src).builtin(), false);
+        let signed = !bt_is_unsigned(self.f.ty(src).builtin());
+        let smin: i64 = if !signed {
+            0
+        } else if bits >= 64 {
+            i64::MIN
+        } else {
+            -(1i64 << bits - 1)
+        };
+        let smax: i64 = if bits >= 64 {
+            i64::MAX
+        } else if signed {
+            (1i64 << bits - 1) - 1
+        } else {
+            (1i64 << bits) - 1
+        };
         let mut vals = Vector::<i64>::with_capacity(ms.len as usize);
         let mut cur: i64 = -1;
         for k in 0..ms.len {
             if !cev.discr(y.module, a.list(ms)[k as usize], cur, &mut cur) {
                 return;
             }
-            vals.push(cur);
-        }
-        if vals.len() == 0 {
-            return;
-        }
-        let mut lo = vals[0];
-        let mut hi = vals[0];
-        for v in vals.iter() {
-            lo = lo.min(*v);
-            hi = hi.max(*v);
-        }
-        let signed = !bt_is_unsigned(self.f.ty(src).builtin());
-        let mut cond = ir::IR_NONE;
-        if hi - lo + 1 == vals.len() as i64 {
-            let kh = self.kop(ir::CK_INT, src, hi, sp);
-            cond = self.bool_bin(op, kh, tt::TokenType::LessThanEqual, sp);
-            if lo != 0 || signed {
-                let kl = self.kop(ir::CK_INT, src, lo, sp);
-                let ge = self.bool_bin(op, kl, tt::TokenType::GreaterThanEqual, sp);
-                cond = self.bool_bin(cond, ge, tt::TokenType::Ampersand, sp);
+            if cur >= smin && cur <= smax {
+                vals.push(cur);
             }
+        }
+        let mut cond = ir::IR_NONE;
+        if vals.len() == 0 {
+            cond = self.kop(ir::CK_BOOL, Ast::builtin(BuiltinType::BT_BOOL), 0, sp);
         } else {
+            let mut lo = vals[0];
+            let mut hi = vals[0];
             for v in vals.iter() {
-                let kv = self.kop(ir::CK_INT, src, *v, sp);
-                let eq = self.bool_bin(op, kv, tt::TokenType::EqualEqual, sp);
-                cond = if cond == ir::IR_NONE {
-                    eq
-                } else {
-                    self.bool_bin(cond, eq, tt::TokenType::Pipe, sp)
-                };
+                lo = lo.min(*v);
+                hi = hi.max(*v);
+            }
+            if hi.wrapping_sub(lo) as u64 == (vals.len() - 1) as u64 {
+                let kh = self.kop(ir::CK_INT, src, hi, sp);
+                cond = self.bool_bin(op, kh, tt::TokenType::LessThanEqual, sp);
+                if lo != 0 || signed {
+                    let kl = self.kop(ir::CK_INT, src, lo, sp);
+                    let ge = self.bool_bin(op, kl, tt::TokenType::GreaterThanEqual, sp);
+                    cond = self.bool_bin(cond, ge, tt::TokenType::Ampersand, sp);
+                }
+            } else {
+                for v in vals.iter() {
+                    let kv = self.kop(ir::CK_INT, src, *v, sp);
+                    let eq = self.bool_bin(op, kv, tt::TokenType::EqualEqual, sp);
+                    cond = if cond == ir::IR_NONE {
+                        eq
+                    } else {
+                        self.bool_bin(cond, eq, tt::TokenType::Pipe, sp)
+                    };
+                }
             }
         }
         let mut tm = ir::term0(ir::TM_ASSERT, sp);
@@ -11277,7 +11255,6 @@ extend Lowerer {
                     if cond == ir::IR_NONE {
                         cond = c2;
                     } else {
-                        // both bounds: fold with a boolean and
                         cond = self.bool_and(cond, c2, sp);
                     }
                 }
@@ -11634,10 +11611,7 @@ extend Lowerer {
                 return;
             }
             self.seal(ir::goto_term(join, sp), join);
-            if i != d.arms.len - 1 {
-                // the next arm block writes next; seal moved the cursor to join already
-                self.cur = join;
-            }
+            if i != d.arms.len - 1 {}
         }
         self.avput(armb);
         self.cur = join;
@@ -11861,7 +11835,6 @@ extend Lowerer {
     }
 }
 
-// Does an enum with members `ms` carry a payload variant (its C tag is then the ordinal)?
 // The base arithmetic op a compound assignment applies (PlusEqual -> Plus, ...).
 const fn compound_base_op(op: tt::TokenType) u32 {
     if op == tt::TokenType::PlusEqual {

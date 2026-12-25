@@ -432,13 +432,11 @@ extern "C" "windows.h" {
     fn WaitForSingleObject(h: *mut void, ms: u32) u32;
     fn GetStdHandle(which: u32) *mut void;
     fn GetLastError() u32;
-    fn Sleep(ms: u32);
 
     const INVALID_HANDLE_VALUE: *mut void;
     const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
     const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
@@ -1253,16 +1251,17 @@ fn reparse_text(b: []u8) Result<String, IoError> {
     };
     let mut off = le16(b, 12) as usize; // the print name
     let mut len = le16(b, 14) as usize;
-    let mut strip: usize = 0;
-    if len == 0 {
+    let use_sub = len == 0;
+    if use_sub {
         off = le16(b, 8) as usize; // the substitute name
         len = le16(b, 10) as usize;
-        if len >= 8 && le16(b, names + off) == b'\\' as u16 && le16(b, names + off + 2) == b'?' as u16 {
-            strip = 8;
-        }
     }
-    if names + off + len > b.len() || len % 2 != 0 {
+    if names > b.len() || off > b.len() - names || len > b.len() - names - off || len % 2 != 0 {
         return bad;
+    }
+    let mut strip: usize = 0;
+    if use_sub && len >= 8 && le16(b, names + off) == b'\\' as u16 && le16(b, names + off + 2) == b'?' as u16 {
+        strip = 8;
     }
     let mut units = Vector::<u16>::with_capacity(len / 2);
     let mut i = strip;

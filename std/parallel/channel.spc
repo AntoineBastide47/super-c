@@ -350,11 +350,11 @@ unsafe extend<T: Send> Receiver<T> as Send {}
 
 unsafe extend<T: Send> Receiver<T> as Sync {}
 
-// Where the inline ring starts for an unbounded channel (`T` slots): the header rounded up to the payload's alignment.
-const fn ring_offset<T>() usize
-    ensures |r| r >= sizeof(ChannelInner<T>) && r as int % alignof(T) as int == 0
+// `ChannelInner<T>` size rounded up to `alignof(S)`.
+const fn slot_ring_offset<T, S>() usize
+    ensures |r| r >= sizeof(ChannelInner<T>) && r as int % alignof(S) as int == 0
 {
-    let a = alignof(T);
+    let a = alignof(S);
     let h = sizeof(ChannelInner<T>);
     let rem = h % a;
     let r = if rem == 0 {
@@ -382,36 +382,18 @@ const fn ring_offset<T>() usize
     return r;
 }
 
+// Where the inline ring starts for an unbounded channel (`T` slots): the header rounded up to the payload's alignment.
+const fn ring_offset<T>() usize
+    ensures |r| r >= sizeof(ChannelInner<T>) && r as int % alignof(T) as int == 0
+{
+    return slot_ring_offset::<T, T>();
+}
+
 // Where the inline Vyukov ring starts for a bounded channel (`ChanSlot<T>` slots).
 const fn lf_ring_offset<T>() usize
     ensures |r| r >= sizeof(ChannelInner<T>) && r as int % alignof(ChanSlot<T>) as int == 0
 {
-    let a = alignof(ChanSlot<T>);
-    let h = sizeof(ChannelInner<T>);
-    let rem = h % a;
-    let r = if rem == 0 {
-        h
-    } else {
-        h + (a - rem)
-    };
-    assert r >= h && r as int % a as int == 0 by {
-        arith::div_mod(h as int, a as int);
-        if rem != 0 {
-            let q = h as int / a as int;
-            assert (q + 1) * a as int == q * a as int + a as int && r as int == (q + 1) * a as int by {};
-            arith::div_mod(r as int, a as int);
-            let q2 = r as int / a as int;
-            if q2 > q + 1 {
-                assert (q + 2) * a as int == (q + 1) * a as int + a as int by {};
-                arith::mul_le(q + 2, q2, a as int);
-            }
-            if q2 < q + 1 {
-                assert (q2 + 1) * a as int == q2 * a as int + a as int by {};
-                arith::mul_le(q2 + 1, q + 1, a as int);
-            }
-        }
-    };
-    return r;
+    return slot_ring_offset::<T, ChanSlot<T>>();
 }
 
 // The block's alignment: the largest of header, payload, and Vyukov slot alignments.
@@ -1483,13 +1465,8 @@ extend<T> Sender<T> {
                 {
                     switch items.pop() {
                         Some(v) => {
-                            if sm.count < sm.cap || sm.unbounded {
-                                sm.push(v);
-                                n = n + 1;
-                            } else {
-                                items.push(v);
-                                break;
-                            }
+                            sm.push(v);
+                            n = n + 1;
                         },
                         None => {},
                     }

@@ -198,7 +198,9 @@ pub fn run_socket(cfg: pr::Launch, path: str) i32 {
     while cut > 0 && path.byte_at(cut - 1) != b'/' {
         cut -= 1;
     }
-    let dir = if cut <= 1 {
+    let dir = if cut == 0 {
+        "."
+    } else if cut == 1 {
         "/"
     } else {
         path.slice(0, cut - 1)

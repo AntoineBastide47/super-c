@@ -1134,10 +1134,7 @@ pub fn aligned_alloc(align: usize, n: usize) *mut void {
         return null;
     }
     let b = raw as usize - HDR;
-    let mut p = raw as usize + align - 1 & ~(align - 1);
-    if p - raw as usize < MIN_BLOCK && p != raw as usize {
-        p += align;
-    }
+    let p = raw as usize + align - 1 & ~(align - 1);
     if p == raw as usize {
         return raw;
     }
@@ -2349,10 +2346,6 @@ pub fn gmtime(t: *const i64) *mut tm {
 @export("localtime")
 pub fn localtime(t: *const i64) *mut tm {
     let s = unsafe *t;
-    if s < INT_MIN as i64 * 31622400 || s > INT_MAX as i64 * 31622400 {
-        set_errno(EOVERFLOW);
-        return null;
-    }
     let out = unsafe &mut LOCAL_TM;
     out.tm_isdst = 0;
     out.gmtoff = 0;
@@ -5134,6 +5127,7 @@ pub fn setlocale(cat: i32, name: *const char) *mut char {
         for i in 0..6usize {
             let z = chrnul(p, 59);
             let len = z as usize - p as usize;
+            // Match musl/wasi-libc: an overlong segment leaves `part` and `p` unchanged for the rest.
             if len <= LOCALE_NAME_MAX {
                 copy(&mut part[0], p, len);
                 part[len] = 0;
@@ -7421,6 +7415,9 @@ fn vscan(f: &mut Scan, fmt: *const char, ap0: va_list) i32 {
             } else {
                 store_int(dest, size, x);
             }
+        } else {
+            failed = 1;
+            break;
         }
         pos += scnt(f);
         if dest != null {

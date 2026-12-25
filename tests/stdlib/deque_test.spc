@@ -314,7 +314,6 @@ fn range_past_the_end_panics() {
     let _ = d[0..2];
 }
 
-// Every head slot of every small capacity: fill to the capacity without growth (the parts split where the ring
 // Grow while wrapped across every head slot of an 8-slot ring to exercise both `as_slices` split
 // branches (tail shorter vs head shorter); general ring growth preservation is proved in std/collections/deque.spc.
 @test

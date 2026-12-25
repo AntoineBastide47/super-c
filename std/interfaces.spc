@@ -544,7 +544,6 @@ extern "C" {
     fn realloc(ptr: *mut void, size: usize) *mut void
         requires size != 0
         ensures |r| r == null || (r as usize & MALLOC_ALIGN - 1) == 0;
-    fn free(ptr: *mut void) void;
     @noreturn
     fn abort() void;
     fn memcpy(dst: *mut void, src: *const void, n: usize) *mut void;

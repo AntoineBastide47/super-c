@@ -4,7 +4,6 @@
 // mid-cleanup cancellation edges across ring operations and park hand-offs.
 
 import atomic;
-import sc_io;
 import sc_runtime;
 import stdlib;
 import std::mem::ptr;
@@ -151,7 +150,6 @@ const CLOSE_FD_CAP: usize = 64;
 @no_const
 struct WorkerRing {
     pub ring: sc_uring::Uring,
-    pub idx: usize,
     pub inflight: usize,
     pub active_head: *mut UringOp,
     pub cancel_head: usize, // atomic lock-free MPSC stack of `*mut UringOp`
@@ -652,7 +650,6 @@ fn ensure_worker_ring(me: usize) *mut WorkerRing {
     if wr == null {
         return null;
     }
-    unsafe (*wr).idx = me;
     if unsafe sc_uring::sc_uring_init(&mut (*wr).ring, RING_SQ_ENTRIES, RING_CQ_ENTRIES, caps) != 0 {
         unsafe stdlib::free(ptr::from_addr_mut::<void>(wr as usize));
         return null;
@@ -908,27 +905,45 @@ pub unsafe fn uring_submit_batch(sqes: *const sc_uring::IoUringSqe, results: *mu
 // High-level Linux `io_uring` operations used by `std::parallel::io` and `std::net`.
 
 @platform(linux)
-pub unsafe fn uring_read(fd: i32, buf: *mut u8, len: usize, offset: i64, deadline: u64) isize {
+unsafe fn uring_rw_loop(
+    opcode: u8,
+    fd: i32,
+    addr: u64,
+    len: usize,
+    off: u64,
+    op_flags: u32,
+    poll_write: bool,
+    zc: bool,
+    deadline: u64,
+) isize {
     loop {
         let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
-        sqe.opcode = sc_uring::IORING_OP_READ;
+        sqe.opcode = opcode;
         sqe.fd = fd;
-        sqe.addr = (buf as usize) as u64;
+        sqe.addr = addr;
         sqe.len = if len > 0x7FFFFFFFusize {
             0x7FFFFFFFu32
         } else {
             len as u32
         };
-        sqe.off = offset as u64;
-        let (ok, res, _) = uring_submit_sqe(sqe, fd, deadline, false);
+        sqe.off = off;
+        sqe.op_flags = op_flags;
+        let (ok, res, _) = uring_submit_sqe(sqe, fd, deadline, zc);
         if !ok {
+            errno::set_errno(
+                if res < 0 {
+                    -res
+                } else {
+                    125
+                },
+            );
             return -1;
         }
         if res == -4 {
             continue;
         }
         if res == -11 {
-            if !uring_poll(fd, false, deadline) {
+            if !uring_poll(fd, poll_write, deadline) {
                 return -1;
             }
             continue;
@@ -939,108 +954,56 @@ pub unsafe fn uring_read(fd: i32, buf: *mut u8, len: usize, offset: i64, deadlin
         }
         return res as isize;
     }
+}
+
+@platform(linux)
+pub unsafe fn uring_read(fd: i32, buf: *mut u8, len: usize, offset: i64, deadline: u64) isize {
+    return uring_rw_loop(
+        sc_uring::IORING_OP_READ,
+        fd,
+        (buf as usize) as u64,
+        len,
+        offset as u64,
+        0,
+        false,
+        false,
+        deadline,
+    );
 }
 
 @platform(linux)
 pub unsafe fn uring_write(fd: i32, buf: *const u8, len: usize, offset: i64, deadline: u64) isize {
-    loop {
-        let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
-        sqe.opcode = sc_uring::IORING_OP_WRITE;
-        sqe.fd = fd;
-        sqe.addr = (buf as usize) as u64;
-        sqe.len = if len > 0x7FFFFFFFusize {
-            0x7FFFFFFFu32
-        } else {
-            len as u32
-        };
-        sqe.off = offset as u64;
-        let (ok, res, _) = uring_submit_sqe(sqe, fd, deadline, false);
-        if !ok {
-            return -1;
-        }
-        if res == -4 {
-            continue;
-        }
-        if res == -11 {
-            if !uring_poll(fd, true, deadline) {
-                return -1;
-            }
-            continue;
-        }
-        if res < 0 {
-            errno::set_errno(-res);
-            return -1;
-        }
-        return res as isize;
-    }
+    return uring_rw_loop(
+        sc_uring::IORING_OP_WRITE,
+        fd,
+        (buf as usize) as u64,
+        len,
+        offset as u64,
+        0,
+        true,
+        false,
+        deadline,
+    );
 }
 
 @platform(linux)
 pub unsafe fn uring_recv(fd: i32, buf: *mut u8, len: usize, flags: u32, deadline: u64) isize {
-    loop {
-        let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
-        sqe.opcode = sc_uring::IORING_OP_RECV;
-        sqe.fd = fd;
-        sqe.addr = (buf as usize) as u64;
-        sqe.len = if len > 0x7FFFFFFFusize {
-            0x7FFFFFFFu32
-        } else {
-            len as u32
-        };
-        sqe.op_flags = flags;
-        let (ok, res, _) = uring_submit_sqe(sqe, fd, deadline, false);
-        if !ok {
-            return -1;
-        }
-        if res == -4 {
-            continue;
-        }
-        if res == -11 {
-            if !uring_poll(fd, false, deadline) {
-                return -1;
-            }
-            continue;
-        }
-        if res < 0 {
-            errno::set_errno(-res);
-            return -1;
-        }
-        return res as isize;
-    }
+    return uring_rw_loop(sc_uring::IORING_OP_RECV, fd, (buf as usize) as u64, len, 0, flags, false, false, deadline);
 }
 
 @platform(linux)
 pub unsafe fn uring_send(fd: i32, buf: *const u8, len: usize, flags: u32, deadline: u64) isize {
-    loop {
-        let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
-        sqe.opcode = sc_uring::IORING_OP_SEND;
-        sqe.fd = fd;
-        sqe.addr = (buf as usize) as u64;
-        sqe.len = if len > 0x7FFFFFFFusize {
-            0x7FFFFFFFu32
-        } else {
-            len as u32
-        };
-        sqe.op_flags = flags | sc_uring::MSG_NOSIGNAL;
-        let (ok, res, _) = uring_submit_sqe(sqe, fd, deadline, false);
-        if !ok {
-            return -1;
-        }
-        if res == -4 {
-            continue;
-        }
-        if res == -11 {
-            if !uring_poll(fd, true, deadline) {
-                return -1;
-            }
-            continue;
-        }
-        if res < 0 {
-            errno::set_errno(-res);
-            return -1;
-        }
-        return res as isize;
-    }
+    return uring_rw_loop(
+        sc_uring::IORING_OP_SEND,
+        fd,
+        (buf as usize) as u64,
+        len,
+        0,
+        flags | sc_uring::MSG_NOSIGNAL,
+        true,
+        false,
+        deadline,
+    );
 }
 
 @platform(linux)
@@ -1048,36 +1011,17 @@ pub unsafe fn uring_send_zc(fd: i32, buf: *const u8, len: usize, flags: u32, dea
     if (probe_uring_once() & sc_uring::CAP_SEND_ZC) == 0 {
         return uring_send(fd, buf, len, flags, deadline);
     }
-    loop {
-        let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
-        sqe.opcode = sc_uring::IORING_OP_SEND_ZC;
-        sqe.fd = fd;
-        sqe.addr = (buf as usize) as u64;
-        sqe.len = if len > 0x7FFFFFFFusize {
-            0x7FFFFFFFu32
-        } else {
-            len as u32
-        };
-        sqe.op_flags = flags | sc_uring::MSG_NOSIGNAL;
-        let (ok, res, _) = uring_submit_sqe(sqe, fd, deadline, true);
-        if !ok {
-            return -1;
-        }
-        if res == -4 {
-            continue;
-        }
-        if res == -11 {
-            if !uring_poll(fd, true, deadline) {
-                return -1;
-            }
-            continue;
-        }
-        if res < 0 {
-            errno::set_errno(-res);
-            return -1;
-        }
-        return res as isize;
-    }
+    return uring_rw_loop(
+        sc_uring::IORING_OP_SEND_ZC,
+        fd,
+        (buf as usize) as u64,
+        len,
+        0,
+        flags | sc_uring::MSG_NOSIGNAL,
+        true,
+        true,
+        deadline,
+    );
 }
 
 @platform(linux)
@@ -1125,12 +1069,23 @@ pub unsafe fn uring_poll(fd: i32, write: bool, deadline: u64) bool {
         };
         let (ok, res, _) = uring_submit_sqe(sqe, fd, deadline, false);
         if !ok {
+            errno::set_errno(
+                if res < 0 {
+                    -res
+                } else {
+                    125
+                },
+            );
             return false;
         }
         if res == -4 || res == -11 {
             continue;
         }
-        return res >= 0;
+        if res < 0 {
+            errno::set_errno(-res);
+            return false;
+        }
+        return true;
     }
 }
 
@@ -1144,6 +1099,13 @@ pub unsafe fn uring_readv(fd: i32, iovs: *const sc_uring::Iovec, iovcnt: u32, of
     sqe.off = offset as u64;
     let (ok, res, _) = uring_submit_sqe(sqe, fd, 0, false);
     if !ok {
+        errno::set_errno(
+            if res < 0 {
+                -res
+            } else {
+                125
+            },
+        );
         return -1;
     }
     if res < 0 {
@@ -1163,6 +1125,13 @@ pub unsafe fn uring_writev(fd: i32, iovs: *const sc_uring::Iovec, iovcnt: u32, o
     sqe.off = offset as u64;
     let (ok, res, _) = uring_submit_sqe(sqe, fd, 0, false);
     if !ok {
+        errno::set_errno(
+            if res < 0 {
+                -res
+            } else {
+                125
+            },
+        );
         return -1;
     }
     if res < 0 {
@@ -1268,6 +1237,13 @@ pub unsafe fn uring_splice(fd_in: i32, off_in: i64, fd_out: i32, off_out: i64, l
     sqe.splice_fd_in = fd_in;
     let (ok, res, _) = uring_submit_sqe(sqe, fd_out, 0, false);
     if !ok {
+        errno::set_errno(
+            if res < 0 {
+                -res
+            } else {
+                125
+            },
+        );
         return -1;
     }
     if res < 0 {

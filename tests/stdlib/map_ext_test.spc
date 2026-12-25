@@ -225,14 +225,11 @@ fn one_cluster_survives_removal_retain_and_drain() {
             assert(m.get(w).unwrap().as_str() == e.as_str());
         }
     }
-    let mut drained = 0;
     {
         let mut d = m.drain();
-        let _ = d.next();
-        drained += 1;
+        assert(d.next().is_some());
     }
     assert_eq(m.len(), 0);
-    assert(drained == 1);
     m.insert(1, s(1));
     assert_eq(m.len(), 1);
 }

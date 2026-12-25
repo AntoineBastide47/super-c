@@ -22,7 +22,6 @@ pub(package) struct Verifier {
     order: Vector<u32>, // per block, its position in `rpo`; NONE when unreachable
     idom: Vector<u32>,
     stack: Vector<u64>, // block << 32 | next successor index
-    on_stack: Vector<bool>,
     succ: Vector<u32>,
     def_block: Vector<u32>, // per instruction, its block
     param_block: Vector<u32>, // per block parameter, its block
@@ -38,7 +37,6 @@ extend Verifier {
             order: Vector::<u32>::new(),
             idom: Vector::<u32>::new(),
             stack: Vector::<u64>::new(),
-            on_stack: Vector::<bool>::new(),
             succ: Vector::<u32>::new(),
             def_block: Vector::<u32>::new(),
             param_block: Vector::<u32>::new(),
@@ -526,7 +524,7 @@ extend Verifier {
                 name,
                 b,
                 i,
-                !is_vec(mt) && !is_float(mt) && type_bits(mt, 8) <= 64 && mt != T_PTR,
+                mt != T_NONE && !is_vec(mt) && !is_float(mt) && type_bits(mt, 8) <= 64 && mt != T_PTR,
                 "an integer lane mask",
             );
         }
@@ -678,7 +676,7 @@ extend Verifier {
             ),
             ir::O_FENCE => (t.ty == T_NONE && t.aux <= MO_SEQ_CST, "an order"),
             ir::O_SELECT => (
-                ta == T_I8 && tb == t.ty && tc == t.ty,
+                t.ty != T_NONE && ta == T_I8 && tb == t.ty && tc == t.ty,
                 "an i8 condition and two values of the result's type"
             ),
             ir::O_FMA => (is_float(t.ty) && ta == t.ty && tb == t.ty && tc == t.ty, "three floats of the result's type"),
@@ -959,53 +957,9 @@ extend Verifier {
     // Number the blocks in reverse postorder of a depth-first walk from the entry; every block must be
     // reached.
     fn order_blocks(self: &mut Self, name: str, b: &Body) bool {
-        let nb = b.blocks.len();
-        self.order.truncate(0);
-        self.order.resize_default(nb);
-        self.on_stack.truncate(0);
-        self.on_stack.resize_default(nb);
-        for k in 0..nb {
-            self.order[k] = NONE;
-        }
-        self.rpo.truncate(0);
-        self.stack.truncate(0);
-        let mut seen = Vector::<bool>::new();
-        seen.resize_default(nb);
-        seen[0] = true;
-        self.stack.push(0);
-        // Each block enters the stack once and each edge is taken once: at most nb + edges steps.
-        while self.stack.len() != 0 {
-            let top = self.stack.len() - 1;
-            let blk = (self.stack[top] >> 32) as u32;
-            let next = self.stack[top] as u32;
-            let tm = b.insts[(b.blocks[blk as usize].start + b.blocks[blk as usize].len - 1) as usize];
-            b.succ_edges(tm, &mut self.succ);
-            if next < self.succ.len() as u32 {
-                self.stack[top] = blk as u64 << 32 | (next + 1) as u64;
-                let s = b.edge_target(self.succ[next as usize]);
-                if !seen[s as usize] {
-                    seen[s as usize] = true;
-                    self.stack.push(s as u64 << 32);
-                }
-                continue;
-            }
-            self.rpo.push(blk);
-            self.stack.truncate(top);
-        }
-        for k in 0..nb {
-            if !seen[k] {
-                return self.fail_body(name, "a block is unreachable from the entry");
-            }
-        }
-        // Postorder to reverse postorder.
-        let n = self.rpo.len();
-        for k in 0..n / 2 {
-            let x = self.rpo[k];
-            self.rpo[k] = self.rpo[n - 1 - k];
-            self.rpo[n - 1 - k] = x;
-        }
-        for k in 0..n {
-            self.order[self.rpo[k] as usize] = k as u32;
+        rpo_with(b, &mut self.order, &mut self.rpo, &mut self.stack, &mut self.succ);
+        if self.rpo.len() != b.blocks.len() {
+            return self.fail_body(name, "a block is unreachable from the entry");
         }
         return true;
     }
@@ -1292,20 +1246,8 @@ pub(package) fn uses(b: &Body, t: Inst, out: &mut Vector<Value>) {
 @always_inline
 pub(package) fn uses_edges(b: &Body, t: Inst, out: &mut Vector<Value>) {
     out.truncate(0);
-    let m = op_use_mask(t.op);
-    if (m & U_A) != 0 && t.a != VNONE {
-        out.push(t.a);
-    }
-    if (m & U_B) != 0 && t.b != VNONE {
-        out.push(t.b);
-    }
-    if (m & U_C) != 0 && t.c != VNONE {
-        out.push(t.c);
-    }
-    if (m & U_POOL) != 0 {
-        pool_uses(b, t, out);
-    }
-    if (m & U_EDGE) != 0 {
+    uses_into(b, t, out);
+    if (op_use_mask(t.op) & U_EDGE) != 0 {
         edge_uses(b, t, out);
     }
 }
@@ -1869,7 +1811,7 @@ const fn conv_ok_check(op: u8, from: u8, to: u8, ptr: u32) bool {
 
 /// Compute reverse postorder of reachable blocks of `b`: `order` lists blocks in RPO, and `pos[k]` is
 /// block `k`'s index in `order` (or `NONE` if unreachable).
-pub(package) fn rpo(b: &Body, pos: &mut Vector<u32>, order: &mut Vector<u32>) {
+fn rpo_with(b: &Body, pos: &mut Vector<u32>, order: &mut Vector<u32>, stack: &mut Vector<u64>, succ: &mut Vector<u32>) {
     let nb = b.blocks.len();
     pos.truncate(0);
     pos.resize_default(nb);
@@ -1877,13 +1819,12 @@ pub(package) fn rpo(b: &Body, pos: &mut Vector<u32>, order: &mut Vector<u32>) {
         pos[k] = NONE;
     }
     order.truncate(0);
+    stack.truncate(0);
     if nb == 0 {
         return;
     }
     let mut seen = Vector::<bool>::new();
     seen.resize_default(nb);
-    let mut stack = Vector::<u64>::new();
-    let mut succ = Vector::<u32>::new();
     seen[0] = true;
     stack.push(0);
     while stack.len() != 0 {
@@ -1891,7 +1832,7 @@ pub(package) fn rpo(b: &Body, pos: &mut Vector<u32>, order: &mut Vector<u32>) {
         let blk = (stack[top] >> 32) as u32;
         let next = stack[top] as u32;
         let tm = b.insts[(b.blocks[blk as usize].start + b.blocks[blk as usize].len - 1) as usize];
-        b.succ_edges(tm, &mut succ);
+        b.succ_edges(tm, succ);
         if next < succ.len() as u32 {
             stack[top] = blk as u64 << 32 | (next + 1) as u64;
             let s = b.edge_target(succ[next as usize]);
@@ -1913,4 +1854,10 @@ pub(package) fn rpo(b: &Body, pos: &mut Vector<u32>, order: &mut Vector<u32>) {
     for k in 0..n {
         pos[order[k] as usize] = k as u32;
     }
+}
+
+pub(package) fn rpo(b: &Body, pos: &mut Vector<u32>, order: &mut Vector<u32>) {
+    let mut stack = Vector::<u64>::new();
+    let mut succ = Vector::<u32>::new();
+    rpo_with(b, pos, order, &mut stack, &mut succ);
 }

@@ -628,39 +628,27 @@ extend PathFacts {
             self.reg_log.push(t);
             if pooled(x.op) {
                 for j in x.a..x.a + x.b {
-                    let c = tm.args[j as usize];
-                    if c != NONE && c as usize < self.use_head.len() {
-                        let idx = self.use_term.len() as u32;
-                        self.use_term.push(t);
-                        self.use_next.push(self.use_head[c as usize]);
-                        self.use_head.set(c as usize, idx);
-                        self.use_log.push(c);
-                        self.ops_a.push(c);
-                    }
+                    self.push_use(t, tm.args[j as usize]);
                 }
             } else if unary_op(x.op) {
-                let c = x.a;
-                if c != NONE && c as usize < self.use_head.len() {
-                    let idx = self.use_term.len() as u32;
-                    self.use_term.push(t);
-                    self.use_next.push(self.use_head[c as usize]);
-                    self.use_head.set(c as usize, idx);
-                    self.use_log.push(c);
-                    self.ops_a.push(c);
-                }
+                self.push_use(t, x.a);
             } else {
-                for c in [x.a, x.b] {
-                    if c != NONE && c as usize < self.use_head.len() {
-                        let idx = self.use_term.len() as u32;
-                        self.use_term.push(t);
-                        self.use_next.push(self.use_head[c as usize]);
-                        self.use_head.set(c as usize, idx);
-                        self.use_log.push(c);
-                        self.ops_a.push(c);
-                    }
-                }
+                self.push_use(t, x.a);
+                self.push_use(t, x.b);
             }
             self.insert_sig(tm, t);
+        }
+    }
+
+    @inline
+    fn push_use(self: &mut Self, t: u32, c: u32) {
+        if c != NONE && c as usize < self.use_head.len() {
+            let idx = self.use_term.len() as u32;
+            self.use_term.push(t);
+            self.use_next.push(self.use_head[c as usize]);
+            self.use_head.set(c as usize, idx);
+            self.use_log.push(c);
+            self.ops_a.push(c);
         }
     }
 

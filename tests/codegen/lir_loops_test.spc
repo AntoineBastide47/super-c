@@ -1998,9 +1998,7 @@ b3:
     for s in starts {
         for n in ends {
             let args: [u64; 2] = [s, n];
-            let mut e = leval::Eval::new(&before);
-            let want = e.run(before.find_symbol("mix"), args).value;
-            same_outcome(&before, &after, "mix", args, want, false);
+            same_as(&before, &after, "mix", args);
         }
     }
     let (_, small) = optimized(
@@ -2055,9 +2053,7 @@ b3(v14: i32):
     for n in ns {
         for m in ns {
             let args: [u64; 2] = [n, m];
-            let mut e = leval::Eval::new(&before);
-            let want = e.run(before.find_symbol("scan"), args).value;
-            same_outcome(&before, &after, "scan", args, want, false);
+            same_as(&before, &after, "scan", args);
         }
     }
 }
@@ -3787,20 +3783,7 @@ b6:
             body,
             drive,
         );
-        let mut err = String::new();
-        let q = lparse::parse(&src, &mut err);
-        assert(q.is_some(), err.as_str());
-        let b = q.unwrap();
-        let mut a = lparse::parse(&src, &mut err).unwrap();
-        let none = Vector::<bool>::new();
-        lrun::optimize(&mut a, &none, lopt::Config { inline: il::SPEED, loops: jam });
-        let mut v = verify::Verifier::new();
-        for i in 0..a.syms.len() {
-            let s = a.syms[i];
-            if s.def != NONE && s.kind == SK_FUNC {
-                assert(v.check(&a, a.spell(s.name), &a.bodies[s.def as usize]), v.err.as_str());
-            }
-        }
+        let (b, a) = optimized(&src, jam);
         let m = text_of(&a, "mv");
         assert(excl == 1 == (m.contains("mul.v4i32") && m.contains("add.v4i32") && m.contains("store v")), m.as_str());
         let ns: [u64; 5] = [0, 3, 4, 13, 64];
@@ -4066,14 +4049,11 @@ b0(v0: i64, v1: i64):
     // `axpy` over the words as 128 i32 halves: apart (offset 64 halves), overlapping (offset 2), in
     // place (offset 0).
     let apart: []u64 = [40, 64];
-    let r1 = run_value(&b, "drive2", apart);
-    same_outcome(&b, &a, "drive2", apart, r1, false);
+    same_as(&b, &a, "drive2", apart);
     let close: []u64 = [40, 2];
-    let r2 = run_value(&b, "drive2", close);
-    same_outcome(&b, &a, "drive2", close, r2, false);
+    same_as(&b, &a, "drive2", close);
     let same: []u64 = [37, 0];
-    let r3 = run_value(&b, "drive2", same);
-    same_outcome(&b, &a, "drive2", same, r3, false);
+    same_as(&b, &a, "drive2", same);
     let (b2, a2) = optimized(src, NO_LOOPS);
     let _ = b2;
     assert(!text_of(&a2, "sum").contains("v2i64"), "no vectors without the budget");
@@ -6316,7 +6296,8 @@ b3:
 @test
 fn a_loop_with_effects_leaves_its_sums_to_its_exit() {
     let src = M"(lir ptr 8
-sym @f fn global
+sym @f fn global noinline
+sym @run fn global
 fn @f
   sig (ptr, i64, i64) -> i64
 b0(v0: ptr, v1: i64, v2: i64):
@@ -6335,11 +6316,24 @@ b2:
   jmp b1(v11, v10)
 b3:
   ret v6
+fn @run
+  sig (i64, i64) -> i64
+  slot s0 size 80 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  v3 = call.i64 @f(v2, v0, v1) : (ptr, i64, i64) -> i64
+  v4 = load.i64 v2+0 align 3
+  v5 = add.i64 v3, v4
+  ret v5
 )";
     let (b, a) = optimized(src, FIN);
+    let tb = text_of(&b, "f");
     let t = text_of(&a, "f");
-    assert(count(&t, "mul.i64") == 1 && t.contains("store"), t.as_str());
-    let _ = b;
+    assert(t.contains("store") && count(&t, "add.i64") < count(&tb, "add.i64"), t.as_str());
+    let a1: []u64 = [5, 7];
+    same_outcome(&b, &a, "run", a1, 70, false);
+    let a2: []u64 = [10, 3];
+    same_outcome(&b, &a, "run", a2, 135, false);
 }
 
 // A body with a 64-bit product of two values, which no vector unit of the targets multiplies, runs `vector`
@@ -16397,7 +16391,6 @@ b6:
     for k in 0..8usize {
         let cs = unsafe cases[k];
         let (n, m, j) = (cs[0], cs[1], cs[2]);
-        let args: []u64 = [n, m, j];
         let mut fails = false;
         for i in 0..n {
             let x = (i + m).wrapping_sub(j);
@@ -16409,7 +16402,6 @@ b6:
         } else {
             same_as(&b, &a, "drive", args4);
         }
-        let _ = args;
     }
 }
 
@@ -18604,162 +18596,18 @@ b4: cold
   panic "index out of bounds"
 b5:
   ret
-fn @drive_st
-  sig (i64, i64) -> i64
-  slot s0 size 256 align 3
-b0(v0: i64, v1: i64):
-  v2 = slotaddr s0
-  v3 = iconst.i64 0
-  v4 = iconst.i64 1
-  v5 = iconst.i64 64
-  jmp b1(v3)
-b1(v6: i64):
-  v7 = icmp.ult v6, v5
-  br v7, b2, b3
-b2:
-  v8 = trunc.i32 v6
-  v9 = ptradd v2, v6 * 4
-  store v8, v9 align 2
-  v10 = add.i64 v6, v4
-  jmp b1(v10)
-b3:
-  call @st(v2, v0, v1) : (ptr, i64, i64) -> void
-  v11 = load.i32 v2+12 align 2
-  v12 = load.i32 v2+28 align 2
-  v13 = load.i32 v2+44 align 2
-  v14 = load.i32 v2+172 align 2
-  v15 = sext.i64 v11
-  v16 = sext.i64 v12
-  v17 = sext.i64 v13
-  v18 = sext.i64 v14
-  v19 = iconst.i64 8
-  v20 = shl.i64 v16, v19
-  v21 = iconst.i64 16
-  v22 = shl.i64 v17, v21
-  v23 = iconst.i64 24
-  v24 = shl.i64 v18, v23
-  v25 = xor.i64 v15, v20
-  v26 = xor.i64 v25, v22
-  v27 = xor.i64 v26, v24
-  ret v27
-fn @drive_near
-  sig (i64, i64) -> i64
-  slot s0 size 256 align 3
-b0(v0: i64, v1: i64):
-  v2 = slotaddr s0
-  v3 = iconst.i64 0
-  v4 = iconst.i64 1
-  v5 = iconst.i64 64
-  jmp b1(v3)
-b1(v6: i64):
-  v7 = icmp.ult v6, v5
-  br v7, b2, b3
-b2:
-  v8 = trunc.i32 v6
-  v9 = ptradd v2, v6 * 4
-  store v8, v9 align 2
-  v10 = add.i64 v6, v4
-  jmp b1(v10)
-b3:
-  call @near(v2, v0, v1) : (ptr, i64, i64) -> void
-  v11 = load.i32 v2+12 align 2
-  v12 = load.i32 v2+28 align 2
-  v13 = load.i32 v2+44 align 2
-  v14 = load.i32 v2+172 align 2
-  v15 = sext.i64 v11
-  v16 = sext.i64 v12
-  v17 = sext.i64 v13
-  v18 = sext.i64 v14
-  v19 = iconst.i64 8
-  v20 = shl.i64 v16, v19
-  v21 = iconst.i64 16
-  v22 = shl.i64 v17, v21
-  v23 = iconst.i64 24
-  v24 = shl.i64 v18, v23
-  v25 = xor.i64 v15, v20
-  v26 = xor.i64 v25, v22
-  v27 = xor.i64 v26, v24
-  ret v27
-fn @drive_far
-  sig (i64, i64) -> i64
-  slot s0 size 256 align 3
-b0(v0: i64, v1: i64):
-  v2 = slotaddr s0
-  v3 = iconst.i64 0
-  v4 = iconst.i64 1
-  v5 = iconst.i64 64
-  jmp b1(v3)
-b1(v6: i64):
-  v7 = icmp.ult v6, v5
-  br v7, b2, b3
-b2:
-  v8 = trunc.i32 v6
-  v9 = ptradd v2, v6 * 4
-  store v8, v9 align 2
-  v10 = add.i64 v6, v4
-  jmp b1(v10)
-b3:
-  call @far(v2, v0, v1) : (ptr, i64, i64) -> void
-  v11 = load.i32 v2+12 align 2
-  v12 = load.i32 v2+28 align 2
-  v13 = load.i32 v2+44 align 2
-  v14 = load.i32 v2+172 align 2
-  v15 = sext.i64 v11
-  v16 = sext.i64 v12
-  v17 = sext.i64 v13
-  v18 = sext.i64 v14
-  v19 = iconst.i64 8
-  v20 = shl.i64 v16, v19
-  v21 = iconst.i64 16
-  v22 = shl.i64 v17, v21
-  v23 = iconst.i64 24
-  v24 = shl.i64 v18, v23
-  v25 = xor.i64 v15, v20
-  v26 = xor.i64 v25, v22
-  v27 = xor.i64 v26, v24
-  ret v27
-fn @drive_ahead
-  sig (i64, i64) -> i64
-  slot s0 size 256 align 3
-b0(v0: i64, v1: i64):
-  v2 = slotaddr s0
-  v3 = iconst.i64 0
-  v4 = iconst.i64 1
-  v5 = iconst.i64 64
-  jmp b1(v3)
-b1(v6: i64):
-  v7 = icmp.ult v6, v5
-  br v7, b2, b3
-b2:
-  v8 = trunc.i32 v6
-  v9 = ptradd v2, v6 * 4
-  store v8, v9 align 2
-  v10 = add.i64 v6, v4
-  jmp b1(v10)
-b3:
-  call @ahead(v2, v0, v1) : (ptr, i64, i64) -> void
-  v11 = load.i32 v2+12 align 2
-  v12 = load.i32 v2+28 align 2
-  v13 = load.i32 v2+44 align 2
-  v14 = load.i32 v2+172 align 2
-  v15 = sext.i64 v11
-  v16 = sext.i64 v12
-  v17 = sext.i64 v13
-  v18 = sext.i64 v14
-  v19 = iconst.i64 8
-  v20 = shl.i64 v16, v19
-  v21 = iconst.i64 16
-  v22 = shl.i64 v17, v21
-  v23 = iconst.i64 24
-  v24 = shl.i64 v18, v23
-  v25 = xor.i64 v15, v20
-  v26 = xor.i64 v25, v22
-  v27 = xor.i64 v26, v24
-  ret v27
 )";
-    let (b, a) = optimized_for(src, VERSION, 16, VOPS_ALL);
     let names: [str; 4] = ["st", "near", "far", "ahead"];
     let drives: [str; 4] = ["drive_st", "drive_near", "drive_far", "drive_ahead"];
+    let mut full = String::from_str(src);
+    for k in 0..4usize {
+        full.format_into(
+            "fn @{}\n  sig (i64, i64) -> i64\n  slot s0 size 256 align 3\nb0(v0: i64, v1: i64):\n  v2 = slotaddr s0\n  v3 = iconst.i64 0\n  v4 = iconst.i64 1\n  v5 = iconst.i64 64\n  jmp b1(v3)\nb1(v6: i64):\n  v7 = icmp.ult v6, v5\n  br v7, b2, b3\nb2:\n  v8 = trunc.i32 v6\n  v9 = ptradd v2, v6 * 4\n  store v8, v9 align 2\n  v10 = add.i64 v6, v4\n  jmp b1(v10)\nb3:\n  call @{}(v2, v0, v1) : (ptr, i64, i64) -> void\n  v11 = load.i32 v2+12 align 2\n  v12 = load.i32 v2+28 align 2\n  v13 = load.i32 v2+44 align 2\n  v14 = load.i32 v2+172 align 2\n  v15 = sext.i64 v11\n  v16 = sext.i64 v12\n  v17 = sext.i64 v13\n  v18 = sext.i64 v14\n  v19 = iconst.i64 8\n  v20 = shl.i64 v16, v19\n  v21 = iconst.i64 16\n  v22 = shl.i64 v17, v21\n  v23 = iconst.i64 24\n  v24 = shl.i64 v18, v23\n  v25 = xor.i64 v15, v20\n  v26 = xor.i64 v25, v22\n  v27 = xor.i64 v26, v24\n  ret v27\n",
+            drives[k],
+            names[k],
+        );
+    }
+    let (b, a) = optimized_for(&full, VERSION, 16, VOPS_ALL);
     for k in 0..4usize {
         // What the guard takes off `len` (`v2`): nothing (`st`), the test's offset (`near`: not the
         // check's, `v5`), the check's offset (`far`), the check's less the test's (`ahead`: 4, `v4`).
@@ -22834,9 +22682,7 @@ b3:
 
 // Scalar Levenshtein inner loop (`diag = up` first-order recurrence + `left = min(min(up + 1, diag + cost), left + 1)`
 // with `nuw` + `curr[j + 1] = left`) auto-vectorizes via Hillis-Steele affine prefix scan.
-@test
-fn prefix_scan_levenshtein_row_shape() {
-    let src = M"(lir ptr 8
+const LEV_SCAN_LIR: str = M"(lir ptr 8
 sym @lev_row fn global
 sym @drive fn global
 fn @lev_row
@@ -22912,6 +22758,10 @@ b5:
   v24 = call.i32 @lev_row(v1, v2, v3, v0, v8, v10, v23) : (ptr, ptr, ptr, i64, i8, i32, i32) -> i32
   ret v24
 )";
+
+@test
+fn prefix_scan_levenshtein_row_shape() {
+    let src = LEV_SCAN_LIR;
     let (b, a) = optimized_with(src, VECTOR, 16, VOPS_ALL, 1, false);
     let tf = text_of(&a, "lev_row");
     assert(count(&tf, "v4i32") > 0, tf.as_str());
@@ -23068,82 +22918,7 @@ b5(v11: i32):
 // even when the loop interleave budget allows 4 copies.
 @test
 fn gap9_prefix_scan_copies_capped() {
-    let src = M"(lir ptr 8
-sym @scan_row fn global
-sym @drive fn global
-fn @scan_row
-  sig (ptr, ptr, ptr, i64, i8, i32, i32) -> i32
-b0(v0: ptr, v1: ptr, v2: ptr, v3: i64, v4: i8, v5: i32, v6: i32):
-  v7 = iconst.i64 0
-  v8 = iconst.i64 1
-  v9 = iconst.i32 0
-  v10 = iconst.i32 1
-  jmp b1(v7, v5, v6)
-b1(v11: i64, v12: i32, v13: i32):
-  v14 = icmp.ult v11, v3
-  br v14, b2, b3(v12)
-b2:
-  v15 = add.i64 v11, v8
-  v16 = ptradd v0, v15 * 4
-  v17 = load.i32 v16 align 2
-  v18 = ptradd v2, v11 * 1
-  v19 = load.i8 v18 align 0
-  v20 = icmp.ne v19, v4
-  v21 = select.i32 v20, v10, v9
-  v22 = add.nuw.i32 v17, v10
-  v23 = add.nuw.i32 v12, v10
-  v24 = add.nuw.i32 v13, v21
-  v25 = icmp.ult v22, v23
-  v26 = select.i32 v25, v22, v23
-  v27 = icmp.ult v26, v24
-  v28 = select.i32 v27, v26, v24
-  v29 = ptradd v1, v15 * 4
-  store v28, v29 align 2
-  jmp b1(v15, v28, v17)
-b3(v30: i32):
-  ret v30
-fn @drive
-  sig (i64) -> i32
-  slot s0 size 260 align 2
-  slot s1 size 260 align 2
-  slot s2 size 64 align 0
-b0(v0: i64):
-  v1 = slotaddr s0
-  v2 = slotaddr s1
-  v3 = slotaddr s2
-  v4 = iconst.i64 0
-  v5 = iconst.i64 1
-  v6 = iconst.i64 65
-  v7 = iconst.i64 64
-  v8 = iconst.i8 97
-  v9 = iconst.i8 3
-  v10 = iconst.i32 5
-  jmp b1(v4)
-b1(v11: i64):
-  v12 = icmp.ult v11, v6
-  br v12, b2, b3(v4)
-b2:
-  v13 = trunc.i32 v11
-  v14 = ptradd v1, v11 * 4
-  store v13, v14 align 2
-  v15 = add.i64 v11, v5
-  jmp b1(v15)
-b3(v16: i64):
-  v17 = icmp.ult v16, v7
-  br v17, b4, b5
-b4:
-  v18 = trunc.i8 v16
-  v19 = and.i8 v18, v9
-  v20 = add.i8 v19, v8
-  v21 = ptradd v3, v16 * 1
-  store v20, v21 align 0
-  v22 = add.i64 v16, v5
-  jmp b3(v22)
-b5:
-  v23 = iconst.i32 0
-  v24 = call.i32 @scan_row(v1, v2, v3, v0, v8, v10, v23) : (ptr, ptr, ptr, i64, i8, i32, i32) -> i32
-  ret v24
-)";
+    let src = LEV_SCAN_LIR;
     let bu = lu::Budgets {
         peel: 0,
         partial: 0,
@@ -23156,7 +22931,7 @@ b5:
         fin: 0,
     };
     let (b, a) = optimized_with(src, bu, 16, VOPS_ALL, 4, false);
-    let tf = text_of(&a, "scan_row");
+    let tf = text_of(&a, "lev_row");
     assert(count(&tf, "v4i32") > 0, tf.as_str());
     // Capped at <= 2 copies: at most 2 vector loads of the input row in the vector loop (never 4x).
     assert(count(&tf, "load.v4i32") <= 2, tf.as_str());
@@ -24694,7 +24469,6 @@ b3:
     same_outcome(&b, &a, "drive", bad, 0, true);
 }
 
-// Loop vectorizer Milestone 5: AVX2/AVX-512 unchecked hardware gather/scatter, DAG predicated conditional
 // loads (`SIMD_LOAD_MASKED_PTR`), stride-3 on `vmax > 16`, mixed lane widths (`hi > 2*lo`) on `vmax = 64`,
 // and exact `i64 -> f32` conversion on `vmax = 64`.
 @test
@@ -24910,26 +24684,38 @@ b2:
   store v17, v22+8 align 2
   v23 = ptradd v5, v13 * 8
   store v13, v23 align 3
-  v24 = add.i64 v13, v8
-  jmp b1(v24)
+  v24 = ptradd v6, v13 * 4
+  store v15, v24 align 2
+  v25 = add.i64 v13, v8
+  jmp b1(v25)
 b3:
   call @gath(v3, v1, v6, v0) : (ptr, ptr, ptr, i64) -> void
   call @scat(v6, v1, v3, v0) : (ptr, ptr, ptr, i64) -> void
-  v25 = call.i32 @cond_ld(v2, v3, v0) : (ptr, ptr, i64) -> i32
+  v26 = call.i32 @cond_ld(v2, v3, v0) : (ptr, ptr, i64) -> i32
   call @rgb3(v4, v5, v0) : (ptr, ptr, i64) -> void
   call @mixed(v1, v6, v0) : (ptr, ptr, i64) -> void
   call @i64f32(v5, v3, v0) : (ptr, ptr, i64) -> void
-  v26 = sext.i64 v25
-  v27 = load.i32 v6 align 2
-  v28 = sext.i64 v27
-  v29 = load.i32 v3 align 2
-  v30 = sext.i64 v29
-  v31 = load.i32 v5 align 2
-  v32 = sext.i64 v31
-  v33 = xor.i64 v26, v28
-  v34 = xor.i64 v33, v30
-  v35 = xor.i64 v34, v32
-  ret v35
+  v27 = sext.i64 v26
+  jmp b4(v7, v27)
+b4(v28: i64, v29: i64):
+  v30 = icmp.ult v28, v0
+  br v30, b5, b6
+b5:
+  v31 = ptradd v6, v28 * 4
+  v32 = load.i32 v31 align 2
+  v33 = sext.i64 v32
+  v34 = ptradd v3, v28 * 4
+  v35 = load.i32 v34 align 2
+  v36 = sext.i64 v35
+  v37 = ptradd v5, v28 * 8
+  v38 = load.i64 v37 align 3
+  v39 = xor.i64 v29, v33
+  v40 = xor.i64 v39, v36
+  v41 = xor.i64 v40, v38
+  v42 = add.i64 v28, v8
+  jmp b4(v42, v41)
+b6:
+  ret v29
 )";
     let (b, a32) = optimized_for(src, VECTOR, 32, VOPS_ALL);
     let (_, a64) = optimized_for(src, VECTOR, 64, VOPS_ALL);
@@ -24952,7 +24738,6 @@ b3:
     }
 }
 
-// SLP vectorizer Milestone 6: 8/16-bit lanes, register `PK_GATHER` (`splat` + `vinsert`, no stack slot),
 // conversion op packing (`sitofp`), integer `min`/`max` reduction seeds, and 32B `perm_ok`.
 @test
 fn slp_narrow_ints_reg_gather_conversions_minmax_red_and_wide_perm() {

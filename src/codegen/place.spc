@@ -1973,17 +1973,7 @@ extend Core {
     }
 
     pub(package) fn clear_non_fixed(self: &mut Self, q: u32, k: u32) {
-        let mut m = self.held;
-        while m != 0 {
-            let r = m.trailing_zeros() as u8;
-            m &= m - 1;
-            let x = self.owner[r as usize];
-            if self.va[x as usize].home != H_FIXED {
-                self.va.index_mut(x as usize).reg = NOREG;
-                self.va.index_mut(x as usize).dirty = false;
-                self.set_owner(r, NONE);
-            }
-        }
+        self.forget_regs(self.held);
         self.join_in(q, k);
     }
 

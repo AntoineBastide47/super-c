@@ -178,12 +178,6 @@ const GOMORY_CUTS: u32 = 4;
 
 // ---- exact rationals -----------------------------------------------------------------------------
 
-// Whether `a + b` is 0.
-@always_inline
-fn opposite(a: Num, b: Num) bool {
-    return a.is_opposite(&b);
-}
-
 // `n / d`, reduced, `d > 0`. An operation whose result leaves B bits sets the overflow flag and
 // gives 0: the caller then answers "not proved".
 struct Q {
@@ -238,9 +232,6 @@ fn q_make64(n: i64, d: i64) Option<Q> {
     let ua = pick(n < 0, 0 - n, n) as u64;
     let ub = pick(d < 0, 0 - d, d) as u64;
     let a = gcd_u64(ua, ub) as i64;
-    if a == 0 {
-        return None;
-    }
     let (nn, dd) = if a == 1 {
         (n, d)
     } else {
@@ -652,9 +643,6 @@ fn big_mul_checked(a: &BigInt, b: &BigInt) Option<BigInt> {
     let a1_raw = unsafe pa[1];
     let b1_raw = unsafe pb[1];
     if a_hi2 == 0 && b_hi2 == 0 && (a_ext == 0 || (a0_raw | a1_raw) != 0) && (b_ext == 0 || (b0_raw | b1_raw) != 0) {
-        if a_ext == 0 && (a0_raw | a1_raw) == 0 || b_ext == 0 && (b0_raw | b1_raw) == 0 {
-            return Some(BigInt::zero());
-        }
         let ma0 = if a_ext != 0 {
             0u64.wrapping_sub(a0_raw)
         } else {
@@ -783,51 +771,6 @@ fn big_mul_checked_wide(a: &BigInt, b: &BigInt, a_ext: u64, b_ext: u64) Option<B
     }
     let mut out = BigInt::zero();
     let pr = ((&mut out) as *mut BigInt) as *mut u64;
-    if na <= 2 && nb <= 2 {
-        // <= 128-bit x <= 128-bit -> <= 256-bit: 4 widening products, cannot overflow 576 bits.
-        let (r0, p00h) = mul64_wide(ma[0], mb[0]);
-        let (p01l, p01h) = mul64_wide(ma[0], mb[1]);
-        let (p10l, p10h) = mul64_wide(ma[1], mb[0]);
-        let (p11l, p11h) = mul64_wide(ma[1], mb[1]);
-        let s1a = p00h.wrapping_add(p01l);
-        let c1a = (s1a < p00h) as u64;
-        let r1 = s1a.wrapping_add(p10l);
-        let c1 = c1a.wrapping_add((r1 < s1a) as u64);
-        let s2a = p01h.wrapping_add(p10h);
-        let c2a = (s2a < p01h) as u64;
-        let s2b = s2a.wrapping_add(p11l);
-        let c2b = (s2b < s2a) as u64;
-        let r2 = s2b.wrapping_add(c1);
-        let c2 = c2a.wrapping_add(c2b).wrapping_add((r2 < s2b) as u64);
-        let r3 = p11h.wrapping_add(c2);
-        if neg {
-            let mut borrow: u64 = 0;
-            let n0 = 0u64.wrapping_sub(r0);
-            borrow = (r0 != 0) as u64;
-            let n1 = 0u64.wrapping_sub(r1).wrapping_sub(borrow);
-            borrow = (r1 != 0 || borrow != 0) as u64;
-            let n2 = 0u64.wrapping_sub(r2).wrapping_sub(borrow);
-            borrow = (r2 != 0 || borrow != 0) as u64;
-            let n3 = 0u64.wrapping_sub(r3).wrapping_sub(borrow);
-            borrow = (r3 != 0 || borrow != 0) as u64;
-            let ext = 0u64.wrapping_sub(borrow);
-            unsafe pr[0] = n0;
-            unsafe pr[1] = n1;
-            unsafe pr[2] = n2;
-            unsafe pr[3] = n3;
-            unsafe pr[4] = ext;
-            unsafe pr[5] = ext;
-            unsafe pr[6] = ext;
-            unsafe pr[7] = ext;
-            unsafe pr[8] = ext;
-        } else {
-            unsafe pr[0] = r0;
-            unsafe pr[1] = r1;
-            unsafe pr[2] = r2;
-            unsafe pr[3] = r3;
-        }
-        return Some(out);
-    }
     if na + nb > 10 {
         return None;
     }
@@ -2133,8 +2076,8 @@ extend Lp {
             self.diff_dist.resize_default(nv);
         }
         self.diff_dist.set(na, 0);
-        vec_simd_fill_u8(&mut self.diff_has_lo, na, 0);
-        vec_simd_fill_u8(&mut self.diff_has_hi, na, 0);
+        self.diff_has_lo.assign_fill(na, 0);
+        self.diff_has_hi.assign_fill(na, 0);
         if self.diff_lo.len() < na {
             self.diff_lo.resize_default(na);
             self.diff_hi.resize_default(na);
@@ -2319,7 +2262,7 @@ extend Lp {
         vec_simd_fill_u32(&mut self.diff_pred_v, nv, NONE);
         vec_simd_fill_u32(&mut self.diff_pred_e, nv, NONE);
         vec_simd_fill_u32(&mut self.diff_cnt, nv, 0);
-        vec_simd_fill_u8(&mut self.diff_inq, nv, 0);
+        self.diff_inq.assign_fill(nv, 0);
         if self.diff_q.len() < qcap {
             vec_grow_zero_u32(&mut self.diff_q, qcap);
         }
@@ -3879,18 +3822,6 @@ extend Solver {
         self.lp.ovf_seen = true;
     }
 
-    // Whether the hypotheses `hyps` imply `goal`: the hypotheses and the negated goal have no integer
-    // model. The SAT solver finds a model of the skeleton of the hypotheses, the negated goal and the
-    // lemmas' negations; the theory literals the model needs (`model_lits`) go to the theories
-    // (`lemma_with`): the theory solvers refute them (`refute`), or, with `bits`, a SAT refutation of
-    // their bits does when they hold a bit operation. The refutation gives a lemma, its literals the
-    // core of the proof, which the next skeleton excludes. No model: the kernel checks that the skeleton
-    // Prove `hyps => goal` in one monolithic bit-blasted CDCL SAT call, LRAT-verified by the kernel.
-    // On `SAT_ABORT`, splits recursively on preferred bit hints `splits` (`term << 16 | bit`, skipping
-    // bits already fixed at root level) or the highest-activity unassigned bit of a fixed-width leaf,
-    // pushing unit assumptions directly onto the blasted CNF (zero re-blasting, each leaf LRAT-verified).
-    // Returns 1 if proved, 2 if SAT found a counterexample model, 3 if SAT/step budget ran out,
-    // or 0 if `blast_all` declined to encode the formula.
     fn swap_bits_slot(self: &mut Self, slot: &mut BitsSlot) {
         let tmp_bl = replace(&mut self.kn.bl, Blaster::empty());
         self.kn.bl = replace(&mut slot.bl, tmp_bl);
@@ -4117,7 +4048,6 @@ extend Solver {
         return r1;
     }
 
-    // and the lemmas have none (LRAT, `Kernel::covered`).
     pub(package) fn implies(self: &mut Self, tm: &Terms, hyps: &Vector<u32>, goal: u32, bits: bool) bool {
         self.dirty = true;
         self.bits_aborted = false;
@@ -4535,9 +4465,6 @@ extend Solver {
         return 0;
     }
 
-    // Whether the SAT model fixes the case of split formula `t` at decision level 0: the order of an
-    // integer disequality, the side of a disjunction that holds (of a conjunction that fails), both
-    // sides of an equality of booleans (`model_lits`).
     // Whether the SAT model fixes the value of formula `t` at or below `rl` (root_level):
     // of a conjunction that fails (a disjunction that holds), any part with that value is forced;
     // else both parts must be forced.
@@ -5465,7 +5392,7 @@ extend Solver {
         guess: bool,
         strict: bool,
     ) bool {
-        if sub.len() != 0 && Solver::has_bits(tm, sub) && self.kn.blast_cegar(tm, sub) {
+        if self.kn.blast_cegar(tm, sub) {
             if self.bits_pool == null {
                 self.kn.reset_inc();
                 self.sat.inc_reset();
@@ -6794,13 +6721,13 @@ extend Solver {
     fn row_eq_opp(st: &Stated, i: usize, j: usize) bool {
         let x = st.rows[i];
         let y = st.rows[j];
-        if x.len != y.len || x.len == 0 || !opposite(x.k, y.k) {
+        if x.len != y.len || x.len == 0 || !x.k.is_opposite(&y.k) {
             return false;
         }
         for q in 0..x.len {
             let a = st.pool[(x.start + q) as usize];
             let b = st.pool[(y.start + q) as usize];
-            if a.atom != b.atom || !opposite(a.c, b.c) {
+            if a.atom != b.atom || !a.c.is_opposite(&b.c) {
                 return false;
             }
         }
@@ -7072,7 +6999,7 @@ extend Solver {
 
     // Whether `p + q` is `a - b` (or `b - a`) for two atoms `a` and `b` the closure merged.
     fn same_class(self: &Self, p: &LinTerm, q: &LinTerm) bool {
-        if !opposite(p.c, q.c) || !(p.c == Num::one() || q.c == Num::one()) {
+        if !p.c.is_opposite(&q.c) || !(p.c == Num::one() || q.c == Num::one()) {
             return false;
         }
         let (u, v) = (self.cc_ix.get(&p.atom), self.cc_ix.get(&q.atom));
@@ -7480,7 +7407,6 @@ extend Solver {
         return true;
     }
 
-    // Whether the simplex rows name a product of two atoms.
     // Whether the rows' terms (`lpool`) have a product of two atoms that are not constants.
     const fn pool_products(self: &Self, tm: &Terms) bool {
         for j in 0..self.lpool.len() {
@@ -7589,12 +7515,12 @@ extend Solver {
             let mut matched_j: usize = n;
             if i + 1 < n && rtag[i + 1] == opp_ti {
                 let y = lrp[i + 1];
-                if y.len == x.len && lpp[y.start as usize].atom == x0 && opposite(x.k, y.k) {
+                if y.len == x.len && lpp[y.start as usize].atom == x0 && x.k.is_opposite(&y.k) {
                     let mut opp = true;
                     for q in 0..x.len {
                         let a = lpp[(x.start + q) as usize];
                         let b = lpp[(y.start + q) as usize];
-                        if a.atom != b.atom || !opposite(a.c, b.c) {
+                        if a.atom != b.atom || !a.c.is_opposite(&b.c) {
                             opp = false;
                             break;
                         }
@@ -7621,7 +7547,7 @@ extend Solver {
                         continue;
                     }
                     let y = lrp[j];
-                    if y.len != x.len || lpp[y.start as usize].atom != x0 || !opposite(x.k, y.k) {
+                    if y.len != x.len || lpp[y.start as usize].atom != x0 || !x.k.is_opposite(&y.k) {
                         j += 1;
                         continue;
                     }
@@ -7629,7 +7555,7 @@ extend Solver {
                     for q in 0..x.len {
                         let a = lpp[(x.start + q) as usize];
                         let b = lpp[(y.start + q) as usize];
-                        if a.atom != b.atom || !opposite(a.c, b.c) {
+                        if a.atom != b.atom || !a.c.is_opposite(&b.c) {
                             opp = false;
                             break;
                         }
@@ -9876,8 +9802,8 @@ extend Solver {
         vec_simd_fill_num_zero(&mut self.br_hi, na);
         vec_simd_fill_u32(&mut self.br_lo_id, na, NONE);
         vec_simd_fill_u32(&mut self.br_hi_id, na, NONE);
-        vec_simd_fill_u8(&mut self.br_lo_d, na, 0);
-        vec_simd_fill_u8(&mut self.br_hi_d, na, 0);
+        self.br_lo_d.assign_fill(na, 0);
+        self.br_hi_d.assign_fill(na, 0);
         self.br_log_prev.clear_copy();
         self.br_log_r.clear_copy();
         {
@@ -10702,7 +10628,7 @@ extend Solver {
         if ed.kind == E_ARITH {
             return self.add_fact(Fact { a: a, b: b, p: ed.p, q: ed.q, kind: F_ARITH });
         }
-        if ed.kind == E_SEL {
+        if ed.kind == E_SEL || ed.kind == E_SEQ {
             let g = if ed.p == ed.q {
                 NONE
             } else {
@@ -10712,19 +10638,9 @@ extend Solver {
                 }
                 f
             };
-            return self.add_fact(Fact { a: a, b: b, p: g, q: self.cc_term[ed.q as usize], kind: F_SEL });
-        }
-        if ed.kind == E_SEQ {
-            let g = if ed.p == ed.q {
-                NONE
-            } else {
-                let f = self.explain(ed.p, ed.q, depth + 1);
-                if f == NONE {
-                    return NONE;
-                }
-                f
-            };
-            return self.add_fact(Fact { a: a, b: b, p: g, q: self.cc_term[ed.q as usize], kind: F_SEQ });
+            return self.add_fact(
+                Fact { a: a, b: b, p: g, q: self.cc_term[ed.q as usize], kind: pick(ed.kind == E_SEL, F_SEL, F_SEQ) },
+            );
         }
         let n = self.ostart[ed.u as usize + 1] - self.ostart[ed.u as usize];
         let swap = !self.paired(ed.u, ed.v, false);

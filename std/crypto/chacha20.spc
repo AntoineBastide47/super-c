@@ -270,13 +270,6 @@ lemma rounds_next(s: [u32; 16], a: [u32; 16], i: u32)
     rounds_step(s, i);
 }
 
-@constant_time
-fn two_ct(x: [Secret<u32>; 16]) [Secret<u32>; 16]
-    ensures |r| values(r) == diagonal_round(column_round(values(x)))
-{
-    return diagonal_ct(column_ct(x));
-}
-
 // Double round `i` on the state after rounds `0..i`.
 @constant_time
 fn next_rounds(s: [Secret<u32>; 16], i: u32, x: [Secret<u32>; 16]) [Secret<u32>; 16]
@@ -285,7 +278,7 @@ fn next_rounds(s: [Secret<u32>; 16], i: u32, x: [Secret<u32>; 16]) [Secret<u32>;
     ensures |r| values(r) == rounds(values(s), i + 1)
 {
     rounds_next(values(s), values(x), i);
-    return two_ct(x);
+    return diagonal_ct(column_ct(x));
 }
 
 @constant_time

@@ -120,22 +120,26 @@ const fn is_tied_op(op: u8, sub: u8) bool {
 // 1. Apply RA edits & rewrite virtual registers to physical registers
 // ============================================================================
 
+fn emit_spill_store(mf: &m::MirFn, ra_res: &gra::RaResult, e: gra::RaEdit, line_idx: u16, out: &mut Vector<m::MInst>) bool {
+    if e.phys >= m::VREG_BASE as u8 || e.slot as usize >= mf.slot_off.len() {
+        return false;
+    }
+    let mut st = m::minit(m::MI_SPILL_ST, slot_width(ra_res, e.slot, e.is_fp));
+    st.src0 = e.phys;
+    st.disp = e.slot as i32;
+    st.fl = if e.is_fp {
+        m::MIF_FP
+    } else {
+        0
+    };
+    st.line_idx = line_idx;
+    out.push(st);
+    return true;
+}
+
 fn emit_before_edit(mf: &m::MirFn, ra_res: &gra::RaResult, e: gra::RaEdit, line_idx: u16, out: &mut Vector<m::MInst>) bool {
     if e.kind == gra::EDIT_STORE_BEFORE {
-        if e.phys >= m::VREG_BASE as u8 || e.slot as usize >= mf.slot_off.len() {
-            return false;
-        }
-        let mut st = m::minit(m::MI_SPILL_ST, slot_width(ra_res, e.slot, e.is_fp));
-        st.src0 = e.phys;
-        st.disp = e.slot as i32;
-        st.fl = if e.is_fp {
-            m::MIF_FP
-        } else {
-            0
-        };
-        st.line_idx = line_idx;
-        out.push(st);
-        return true;
+        return emit_spill_store(mf, ra_res, e, line_idx, out);
     }
     if e.kind == gra::EDIT_RELOAD {
         if e.phys >= m::VREG_BASE as u8 || e.slot as usize >= mf.slot_off.len() {
@@ -209,25 +213,6 @@ fn emit_before_edit(mf: &m::MirFn, ra_res: &gra::RaResult, e: gra::RaEdit, line_
             out.push(cp);
         }
         return true;
-    }
-    return true;
-}
-
-fn emit_after_edit(mf: &m::MirFn, ra_res: &gra::RaResult, e: gra::RaEdit, line_idx: u16, out: &mut Vector<m::MInst>) bool {
-    if e.kind == gra::EDIT_STORE {
-        if e.phys >= m::VREG_BASE as u8 || e.slot as usize >= mf.slot_off.len() {
-            return false;
-        }
-        let mut st = m::minit(m::MI_SPILL_ST, slot_width(ra_res, e.slot, e.is_fp));
-        st.src0 = e.phys;
-        st.disp = e.slot as i32;
-        st.fl = if e.is_fp {
-            m::MIF_FP
-        } else {
-            0
-        };
-        st.line_idx = line_idx;
-        out.push(st);
     }
     return true;
 }
@@ -611,7 +596,6 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
         }
         let new_lo = new_insts.len() as u32;
         for i in lo..hi {
-            // Locate all edits attached to instruction `i`.
             let e_lo = ep;
             while ep < ned {
                 let ei = if sorted {
@@ -703,9 +687,6 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
 
                 let mut rp: usize = 0;
                 if is_reg_op(ins.src0) {
-                    if rp >= 4 {
-                        return false;
-                    }
                     let pr = rd_map[rp];
                     if !(has_fold && rp == fold_op as usize) {
                         if pr < m::VREG_BASE as u8 {
@@ -717,9 +698,6 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
                     rp += 1;
                 }
                 if is_reg_op(ins.src1) {
-                    if rp >= 4 {
-                        return false;
-                    }
                     let pr = rd_map[rp];
                     if !(has_fold && rp == fold_op as usize) {
                         if pr < m::VREG_BASE as u8 {
@@ -731,9 +709,6 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
                     rp += 1;
                 }
                 if is_reg_op(ins.base) {
-                    if rp >= 4 {
-                        return false;
-                    }
                     let pr = rd_map[rp];
                     if pr < m::VREG_BASE as u8 {
                         ins.base = pr;
@@ -743,9 +718,6 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
                     rp += 1;
                 }
                 if is_reg_op(ins.idx) {
-                    if rp >= 4 {
-                        return false;
-                    }
                     let pr = rd_map[rp];
                     if pr < m::VREG_BASE as u8 {
                         ins.idx = pr;
@@ -857,7 +829,7 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
                     if any_remat_lea && e.vreg as usize < remat_lea_p.len() && remat_lea_p[e.vreg as usize] != 0xFF {
                         continue;
                     }
-                    if !emit_after_edit(mf, ra_res, e, line_idx, &mut new_insts) {
+                    if !emit_spill_store(mf, ra_res, e, line_idx, &mut new_insts) {
                         return false;
                     }
                 }
@@ -2105,78 +2077,8 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                         break;
                     }
                 }
-                if hit < 4 {
-                    let r = rsp_reg[hit];
-                    let ss = rsp_sz[hit];
-                    if ins.op == m::MI_LOAD && is_gp(ins.dst) && ins.sz >= 4 && ss >= ins.sz {
-                        if ins.dst == r {
-                            if ins.sz >= 8 || (z32 & 1u32 << r) != 0 {
-                                mf.insts.index_mut(i).fl |= m::MIF_DEAD;
-                                continue;
-                            }
-                            ins.op = m::MI_MOVZX;
-                            ins.src0 = r;
-                            ins.sub = 4;
-                            ins.sz = 8;
-                            ins.base = m::NO_REG;
-                            ins.idx = m::NO_REG;
-                            ins.disp = 0;
-                            mf.insts[i] = ins;
-                        } else {
-                            ins.op = m::MI_COPY;
-                            ins.src0 = r;
-                            ins.base = m::NO_REG;
-                            ins.idx = m::NO_REG;
-                            ins.disp = 0;
-                            mf.insts[i] = ins;
-                        }
-                    } else if ins.op == m::MI_CMP_RM && ss >= ins.sz {
-                        if is_gp(ins.src0) {
-                            ins.op = m::MI_CMP_RR;
-                            ins.src1 = r;
-                            ins.base = m::NO_REG;
-                            ins.idx = m::NO_REG;
-                            ins.disp = 0;
-                            mf.insts[i] = ins;
-                        } else if ins.src0 == m::NO_REG && ins.imm_idx != m::NO_REG {
-                            ins.op = m::MI_CMP_RI;
-                            ins.src0 = r;
-                            ins.base = m::NO_REG;
-                            ins.idx = m::NO_REG;
-                            ins.disp = imm_of(mf, &ins) as i32;
-                            mf.insts[i] = ins;
-                        }
-                    } else if ins.op == m::MI_TEST_RM && ss >= ins.sz {
-                        if is_gp(ins.src0) {
-                            ins.op = m::MI_TEST_RR;
-                            ins.src1 = r;
-                            ins.base = m::NO_REG;
-                            ins.idx = m::NO_REG;
-                            ins.disp = 0;
-                            mf.insts[i] = ins;
-                        } else if ins.src0 == m::NO_REG && ins.imm_idx != m::NO_REG {
-                            ins.op = m::MI_TEST_RI;
-                            ins.src0 = r;
-                            ins.base = m::NO_REG;
-                            ins.idx = m::NO_REG;
-                            ins.disp = imm_of(mf, &ins) as i32;
-                            mf.insts[i] = ins;
-                        }
-                    } else if ins.op == m::MI_MOVZX_M && is_gp(ins.dst) && ss >= ins.sub {
-                        ins.op = m::MI_MOVZX;
-                        ins.src0 = r;
-                        ins.base = m::NO_REG;
-                        ins.idx = m::NO_REG;
-                        ins.disp = 0;
-                        mf.insts[i] = ins;
-                    } else if ins.op == m::MI_MOVSX_M && is_gp(ins.dst) && ss >= ins.sub {
-                        ins.op = m::MI_MOVSX;
-                        ins.src0 = r;
-                        ins.base = m::NO_REG;
-                        ins.idx = m::NO_REG;
-                        ins.disp = 0;
-                        mf.insts[i] = ins;
-                    }
+                if hit < 4 && forward_mem_gp(mf, i, &mut ins, rsp_reg[hit], rsp_sz[hit], z32, false) {
+                    continue;
                 }
             }
 
@@ -2189,85 +2091,8 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                         break;
                     }
                 }
-                if fhit < 4 {
-                    let r = fb_reg[fhit];
-                    let ss = fb_sz[fhit];
-                    if ins.op == m::MI_LOAD && is_gp(ins.dst) && ins.sz >= 4 && ss >= ins.sz {
-                        if ins.dst == r {
-                            if ins.sz >= 8 || (z32 & 1u32 << r) != 0 {
-                                mf.insts.index_mut(i).fl |= m::MIF_DEAD;
-                                continue;
-                            }
-                            ins.op = m::MI_MOVZX;
-                            ins.src0 = r;
-                            ins.sub = 4;
-                            ins.sz = 8;
-                            ins.base = m::NO_REG;
-                            ins.idx = m::NO_REG;
-                            ins.disp = 0;
-                            mf.insts[i] = ins;
-                        } else {
-                            ins.op = m::MI_COPY;
-                            ins.src0 = r;
-                            ins.base = m::NO_REG;
-                            ins.idx = m::NO_REG;
-                            ins.disp = 0;
-                            mf.insts[i] = ins;
-                        }
-                    } else if ins.op == m::MI_CMP_RM && ss >= ins.sz {
-                        if is_gp(ins.src0) {
-                            ins.op = m::MI_CMP_RR;
-                            ins.src1 = r;
-                            ins.base = m::NO_REG;
-                            ins.idx = m::NO_REG;
-                            ins.disp = 0;
-                            mf.insts[i] = ins;
-                        } else if ins.src0 == m::NO_REG && ins.imm_idx != m::NO_REG {
-                            ins.op = m::MI_CMP_RI;
-                            ins.src0 = r;
-                            ins.base = m::NO_REG;
-                            ins.idx = m::NO_REG;
-                            ins.disp = imm_of(mf, &ins) as i32;
-                            mf.insts[i] = ins;
-                        }
-                    } else if ins.op == m::MI_TEST_RM && ss >= ins.sz {
-                        if is_gp(ins.src0) {
-                            ins.op = m::MI_TEST_RR;
-                            ins.src1 = r;
-                            ins.base = m::NO_REG;
-                            ins.idx = m::NO_REG;
-                            ins.disp = 0;
-                            mf.insts[i] = ins;
-                        } else if ins.src0 == m::NO_REG && ins.imm_idx != m::NO_REG {
-                            ins.op = m::MI_TEST_RI;
-                            ins.src0 = r;
-                            ins.base = m::NO_REG;
-                            ins.idx = m::NO_REG;
-                            ins.disp = imm_of(mf, &ins) as i32;
-                            mf.insts[i] = ins;
-                        }
-                    } else if ins.op == m::MI_MOVZX_M && is_gp(ins.dst) && ss >= ins.sub {
-                        ins.op = m::MI_MOVZX;
-                        ins.src0 = r;
-                        ins.base = m::NO_REG;
-                        ins.idx = m::NO_REG;
-                        ins.disp = 0;
-                        mf.insts[i] = ins;
-                    } else if ins.op == m::MI_MOVSX_M && is_gp(ins.dst) && ss >= ins.sub {
-                        ins.op = m::MI_MOVSX;
-                        ins.src0 = r;
-                        ins.base = m::NO_REG;
-                        ins.idx = m::NO_REG;
-                        ins.disp = 0;
-                        mf.insts[i] = ins;
-                    } else if ins.op == m::MI_ALU_RM && ss >= ins.sz && is_gp(ins.dst) {
-                        ins.op = m::MI_ALU_RR;
-                        ins.src1 = r;
-                        ins.base = m::NO_REG;
-                        ins.idx = m::NO_REG;
-                        ins.disp = 0;
-                        mf.insts[i] = ins;
-                    }
+                if fhit < 4 && forward_mem_gp(mf, i, &mut ins, fb_reg[fhit], fb_sz[fhit], z32, true) {
+                    continue;
                 }
             }
 
@@ -2643,44 +2468,8 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                         slot_reg[s] = repl;
                     }
                 }
-                for rk in 0..rsp_n {
-                    let rr = rsp_reg[rk];
-                    if rr < 16 && (wr & 1u64 << rr as u64) != 0 {
-                        let need_full = rsp_sz[rk] > 4;
-                        let mut repl = m::NO_REG;
-                        let c0 = copy_of[rr as usize];
-                        if c0 < 16 && (wr & 1u64 << c0 as u64) == 0 && (!need_full || copy_full[rr as usize]) {
-                            repl = c0;
-                        } else {
-                            for r in 0..16usize {
-                                if copy_of[r] == rr && (wr & 1u64 << r as u64) == 0 && (!need_full || copy_full[r]) {
-                                    repl = r as u32;
-                                    break;
-                                }
-                            }
-                        }
-                        rsp_reg[rk] = repl;
-                    }
-                }
-                for fk in 0..fb_n {
-                    let fr = fb_reg[fk];
-                    if fr < 16 && (wr & 1u64 << fr as u64) != 0 {
-                        let need_full = fb_sz[fk] > 4;
-                        let mut repl = m::NO_REG;
-                        let c0 = copy_of[fr as usize];
-                        if c0 < 16 && (wr & 1u64 << c0 as u64) == 0 && (!need_full || copy_full[fr as usize]) {
-                            repl = c0;
-                        } else {
-                            for r in 0..16usize {
-                                if copy_of[r] == fr && (wr & 1u64 << r as u64) == 0 && (!need_full || copy_full[r]) {
-                                    repl = r as u32;
-                                    break;
-                                }
-                            }
-                        }
-                        fb_reg[fk] = repl;
-                    }
-                }
+                transfer_gp_aliases(&mut rsp_reg, &rsp_sz, rsp_n, wr, &copy_of, &copy_full);
+                transfer_gp_aliases(&mut fb_reg, &fb_sz, fb_n, wr, &copy_of, &copy_full);
                 for r in 0..48usize {
                     if (wr & 1u64 << r as u64) != 0 {
                         copy_of[r] = m::NO_REG;
@@ -2737,9 +2526,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 fb_sz[w] = rsz;
                 fb_n = w + 1;
             }
-            if ins.op == m::MI_STORE && ins.base == m::MEM_RSP && ins.idx == m::NO_REG && (ins.fl & m::MIF_VOLATILE) == 0 && is_gp(
-                ins.src0,
-            ) && ins.sz > 0 {
+            if (ins.op == m::MI_STORE && is_gp(ins.src0) || ins.op == m::MI_STOREI) && ins.base == m::MEM_RSP && ins.idx == m::NO_REG && (ins.fl & m::MIF_VOLATILE) == 0 && ins.sz > 0 {
                 let s0 = ins.disp as i64;
                 let s1 = s0 + ins.sz as i64;
                 let mut w: usize = 0;
@@ -2757,34 +2544,18 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     rsp_sz[w] = rsp_sz[rk];
                     w += 1;
                 }
-                if w == 4 {
-                    for rk in 0..3usize {
-                        rsp_off[rk] = rsp_off[rk + 1];
-                        rsp_reg[rk] = rsp_reg[rk + 1];
-                        rsp_sz[rk] = rsp_sz[rk + 1];
+                if ins.op == m::MI_STORE {
+                    if w == 4 {
+                        for rk in 0..3usize {
+                            rsp_off[rk] = rsp_off[rk + 1];
+                            rsp_reg[rk] = rsp_reg[rk + 1];
+                            rsp_sz[rk] = rsp_sz[rk + 1];
+                        }
+                        w = 3;
                     }
-                    w = 3;
-                }
-                rsp_off[w] = ins.disp;
-                rsp_reg[w] = ins.src0;
-                rsp_sz[w] = ins.sz;
-                rsp_n = w + 1;
-            } else if ins.op == m::MI_STOREI && ins.base == m::MEM_RSP && ins.idx == m::NO_REG && (ins.fl & m::MIF_VOLATILE) == 0 && ins.sz > 0 {
-                let s0 = ins.disp as i64;
-                let s1 = s0 + ins.sz as i64;
-                let mut w: usize = 0;
-                for rk in 0..rsp_n {
-                    if rsp_reg[rk] == m::NO_REG {
-                        continue;
-                    }
-                    let o0 = rsp_off[rk] as i64;
-                    let o1 = o0 + rsp_sz[rk] as i64;
-                    if o0 < s1 && s0 < o1 {
-                        continue;
-                    }
-                    rsp_off[w] = rsp_off[rk];
-                    rsp_reg[w] = rsp_reg[rk];
-                    rsp_sz[w] = rsp_sz[rk];
+                    rsp_off[w] = ins.disp;
+                    rsp_reg[w] = ins.src0;
+                    rsp_sz[w] = ins.sz;
                     w += 1;
                 }
                 rsp_n = w;
@@ -2801,7 +2572,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 const_disp[ins.dst as usize] = ins.disp;
             }
 
-            // Record new `MI_SPILL_LD` slot-to-reg binding.
             if ins.op == m::MI_SPILL_LD && ins.disp >= 0 && ins.disp as usize < nslots && is_phys(ins.dst) {
                 let s = ins.disp as usize;
                 slot_st[s] = m::NO_REG;
@@ -2809,7 +2579,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 slot_sz[s] = ins.sz;
             }
 
-            // Record new `MI_COPY` or `MI_MOVZX(sub=4)` equivalence.
             if ins.op == m::MI_COPY && is_phys(ins.dst) && is_phys(ins.src0) && ins.dst != ins.src0 {
                 let full = if is_fp(ins.dst) {
                     ins.sz == 64 || !mf.uses_zmm && ins.sz == 32 || !mf.uses_ymm && !mf.uses_zmm
@@ -3250,7 +3019,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 }
             }
 
-            // Update `flag_reg` tracking.
             let is_gp_alu = (ins.op == m::MI_ALU_RR || ins.op == m::MI_ALU_RI || ins.op == m::MI_ALU_RM) && is_gp(
                 ins.dst,
             ) && ins.sub != x::CMP as u8 && ins.sub != x::ADC as u8 && ins.sub != x::SBB as u8;
@@ -5955,6 +5723,19 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     mf.blocks.index_mut(b).succ1 = m::NONE_BLK;
                 }
             }
+            for b in 0..nblk {
+                if merge_to[b] != b as u32 {
+                    direct_jmp[b] = b as u32;
+                    fwd[b] = b as u32;
+                } else {
+                    if direct_jmp[b] as usize < nblk {
+                        direct_jmp[b] = merge_to[direct_jmp[b] as usize];
+                    }
+                    if fwd[b] as usize < nblk {
+                        fwd[b] = merge_to[fwd[b] as usize];
+                    }
+                }
+            }
         }
     }
     // Compute next live block after `b` (skipping completely dead empty blocks) for fallthrough inversion.
@@ -6638,13 +6419,122 @@ fn refptr(cr: &mut place::Core, os: u32) u32 {
     return k;
 }
 
-fn panic_thunk_sym(cr: &mut place::Core, cfg: &m::MirCfg, msg_idx: u32) u32 {
+fn forward_mem_gp(mf: &mut m::MirFn, i: usize, ins: &mut m::MInst, r: u32, ss: u8, z32: u32, allow_alu: bool) bool {
+    if ins.op == m::MI_LOAD && is_gp(ins.dst) && ins.sz >= 4 && ss >= ins.sz {
+        if ins.dst == r {
+            if ins.sz >= 8 || (z32 & 1u32 << r) != 0 {
+                mf.insts.index_mut(i).fl |= m::MIF_DEAD;
+                return true;
+            }
+            ins.op = m::MI_MOVZX;
+            ins.src0 = r;
+            ins.sub = 4;
+            ins.sz = 8;
+            ins.base = m::NO_REG;
+            ins.idx = m::NO_REG;
+            ins.disp = 0;
+            mf.insts[i] = *ins;
+        } else {
+            ins.op = m::MI_COPY;
+            ins.src0 = r;
+            ins.base = m::NO_REG;
+            ins.idx = m::NO_REG;
+            ins.disp = 0;
+            mf.insts[i] = *ins;
+        }
+    } else if ins.op == m::MI_CMP_RM && ss >= ins.sz {
+        if is_gp(ins.src0) {
+            ins.op = m::MI_CMP_RR;
+            ins.src1 = r;
+            ins.base = m::NO_REG;
+            ins.idx = m::NO_REG;
+            ins.disp = 0;
+            mf.insts[i] = *ins;
+        } else if ins.src0 == m::NO_REG && ins.imm_idx != m::NO_REG {
+            ins.op = m::MI_CMP_RI;
+            ins.src0 = r;
+            ins.base = m::NO_REG;
+            ins.idx = m::NO_REG;
+            ins.disp = imm_of(mf, ins) as i32;
+            mf.insts[i] = *ins;
+        }
+    } else if ins.op == m::MI_TEST_RM && ss >= ins.sz {
+        if is_gp(ins.src0) {
+            ins.op = m::MI_TEST_RR;
+            ins.src1 = r;
+            ins.base = m::NO_REG;
+            ins.idx = m::NO_REG;
+            ins.disp = 0;
+            mf.insts[i] = *ins;
+        } else if ins.src0 == m::NO_REG && ins.imm_idx != m::NO_REG {
+            ins.op = m::MI_TEST_RI;
+            ins.src0 = r;
+            ins.base = m::NO_REG;
+            ins.idx = m::NO_REG;
+            ins.disp = imm_of(mf, ins) as i32;
+            mf.insts[i] = *ins;
+        }
+    } else if ins.op == m::MI_MOVZX_M && is_gp(ins.dst) && ss >= ins.sub {
+        ins.op = m::MI_MOVZX;
+        ins.src0 = r;
+        ins.base = m::NO_REG;
+        ins.idx = m::NO_REG;
+        ins.disp = 0;
+        mf.insts[i] = *ins;
+    } else if ins.op == m::MI_MOVSX_M && is_gp(ins.dst) && ss >= ins.sub {
+        ins.op = m::MI_MOVSX;
+        ins.src0 = r;
+        ins.base = m::NO_REG;
+        ins.idx = m::NO_REG;
+        ins.disp = 0;
+        mf.insts[i] = *ins;
+    } else if allow_alu && ins.op == m::MI_ALU_RM && ss >= ins.sz && is_gp(ins.dst) {
+        ins.op = m::MI_ALU_RR;
+        ins.src1 = r;
+        ins.base = m::NO_REG;
+        ins.idx = m::NO_REG;
+        ins.disp = 0;
+        mf.insts[i] = *ins;
+    }
+    return false;
+}
+
+const fn transfer_gp_aliases(
+    regs: &mut [u32; 4],
+    szs: &[u8; 4],
+    n: usize,
+    wr: u64,
+    copy_of: &[u32; 48],
+    copy_full: &[bool; 48],
+) {
+    for k in 0..n {
+        let rr = regs[k];
+        if rr < 16 && (wr & 1u64 << rr as u64) != 0 {
+            let need_full = szs[k] > 4;
+            let mut repl = m::NO_REG;
+            let c0 = copy_of[rr as usize];
+            if c0 < 16 && (wr & 1u64 << c0 as u64) == 0 && (!need_full || copy_full[rr as usize]) {
+                repl = c0;
+            } else {
+                for r in 0..16usize {
+                    if copy_of[r] == rr && (wr & 1u64 << r as u64) == 0 && (!need_full || copy_full[r]) {
+                        repl = r as u32;
+                        break;
+                    }
+                }
+            }
+            regs[k] = repl;
+        }
+    }
+}
+
+fn emit_panic_thunk(cr: &mut place::Core, cfg: &m::MirCfg, msg_idx: u32, prefix: str, target: str, r: u8) u32 {
     if cr.bp == null || msg_idx as usize >= cr.b().msgs.len() {
-        return cr.obj().sym("__sc_panic");
+        return cr.obj().sym(target);
     }
     let text = String::from_str(cr.p().spell(cr.p().msgs[cr.b().msgs[msg_idx as usize] as usize]));
     let os = cr.cstr(&text);
-    let nm = format("__sc_pk.{}", os);
+    let nm = format("{}{}", prefix, os);
     let k = cr.obj().sym(&nm);
     if cr.obj().syms[k as usize].sec != ob::NOSEC {
         return k;
@@ -6657,12 +6547,7 @@ fn panic_thunk_sym(cr: &mut place::Core, cfg: &m::MirCfg, msg_idx: u32) u32 {
     let sec = cr.cold_sec(cold);
     let o = cr.obj();
     let at = o.define(k, sec, 4, 12, ob::SF_FUNC);
-    let ps = o.sym("__sc_panic");
-    let r: u8 = if cfg.win {
-        x::RCX
-    } else {
-        x::RDI
-    };
+    let ps = o.sym(target);
     // lea r, [rip + disp32]; jmp rel32.
     let bs: [u8; 12] = [0x48 | (r >> 3 & 1) << 2, 0x8D, (r & 7) << 3 | 5, 0, 0, 0, 0, 0xE9, 0, 0, 0, 0];
     o.put(sec, bs);
@@ -6671,36 +6556,34 @@ fn panic_thunk_sym(cr: &mut place::Core, cfg: &m::MirCfg, msg_idx: u32) u32 {
     return k;
 }
 
+fn panic_thunk_sym(cr: &mut place::Core, cfg: &m::MirCfg, msg_idx: u32) u32 {
+    return emit_panic_thunk(
+        cr,
+        cfg,
+        msg_idx,
+        "__sc_pk.",
+        "__sc_panic",
+        if cfg.win {
+            x::RCX
+        } else {
+            x::RDI
+        },
+    );
+}
+
 fn lane_panic_thunk_sym(cr: &mut place::Core, cfg: &m::MirCfg, msg_idx: u32) u32 {
-    if cr.bp == null || msg_idx as usize >= cr.b().msgs.len() {
-        return cr.obj().sym("__sc_lane_panic");
-    }
-    let text = String::from_str(cr.p().spell(cr.p().msgs[cr.b().msgs[msg_idx as usize] as usize]));
-    let os = cr.cstr(&text);
-    let nm = format("__sc_lpk.{}", os);
-    let k = cr.obj().sym(&nm);
-    if cr.obj().syms[k as usize].sec != ob::NOSEC {
-        return k;
-    }
-    let cold = if cfg.win {
-        ".text$u"
-    } else {
-        ".text.unlikely"
-    };
-    let sec = cr.cold_sec(cold);
-    let o = cr.obj();
-    let at = o.define(k, sec, 4, 12, ob::SF_FUNC);
-    let ps = o.sym("__sc_lane_panic");
-    let r: u8 = if cfg.win {
-        x::RDX
-    } else {
-        x::RSI
-    };
-    let bs: [u8; 12] = [0x48 | (r >> 3 & 1) << 2, 0x8D, (r & 7) << 3 | 5, 0, 0, 0, 0, 0xE9, 0, 0, 0, 0];
-    o.put(sec, bs);
-    o.reloc(sec, x::R_PC32, at as u32 + 3, os, -4);
-    o.reloc(sec, x::R_PLT32, at as u32 + 8, ps, -4);
-    return k;
+    return emit_panic_thunk(
+        cr,
+        cfg,
+        msg_idx,
+        "__sc_lpk.",
+        "__sc_lane_panic",
+        if cfg.win {
+            x::RDX
+        } else {
+            x::RSI
+        },
+    );
 }
 
 fn const_call_thunk_sym(cr: &mut place::Core, cfg: &m::MirCfg, inst_i: u32) u32 {

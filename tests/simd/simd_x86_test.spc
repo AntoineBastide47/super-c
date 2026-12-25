@@ -131,29 +131,17 @@ fn immintrin_memory_bindings_state_their_range() {
     assert(n > 40, "the bindings were read");
 }
 
-// The emitted tree of `src` built with `flags`: its manifest and main.c.
-fn emitted(src: str, flags: str) String {
-    let p = cli::proj_new();
-    p.mkfile("main.spc", src);
-    let r = p.compile_flags(flags, "main.spc");
-    assert(r.ok(), flags);
-    let root = p.dir();
-    let mut t = cli::read_text(format("{}/build/debug/raw/__sc_manifest", root).as_str());
-    t.push_str(cli::read_text(format("{}/build/debug/raw/main.c", root).as_str()).as_str());
-    return t;
-}
-
 @test
 fn a_program_without_vectors_emits_the_same_c() {
     let x86 = "--arch=x86_64 --target=linux";
     let src = "fn main(args: Vector<str>) i32 {\n    let v = [1, 2, 3];\n    return unsafe v[args.len() % 3] - 2;\n}\n";
-    let a = emitted(src, x86);
+    let a = cli::emitted(src, x86);
     assert(
-        a.len() != 0 && a.as_str() == emitted(src, "--arch=x86_64 --target=linux --target-cpu=x86-64-v3").as_str(),
+        a.len() != 0 && a.as_str() == cli::emitted(src, "--arch=x86_64 --target=linux --target-cpu=x86-64-v3").as_str(),
         "the level changes nothing",
     );
     let vsrc = "fn main(args: Vector<str>) i32 {\n    let v = f32x4::splat(args.len() as f32);\n    return (v + v).get(0) as i32 - 2;\n}\n";
-    assert(emitted(vsrc, x86).contains("__sc_si_x86_64__add_f32x4"), "a vector operation calls its entry");
+    assert(cli::emitted(vsrc, x86).contains("__sc_si_x86_64__add_f32x4"), "a vector operation calls its entry");
 }
 
 // The project of a build of `src` with `flags`.

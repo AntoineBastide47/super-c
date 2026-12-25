@@ -777,7 +777,24 @@ fn mat_diagonal_every_shape() {
     assert(diagonal4x2(v2) == mat4x2::new(2.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0));
     assert(diagonal4x3(v3) == mat4x3::new(2.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0));
     assert(
-        diagonal4x4(vec4::new(2.0, 3.0, 4.0, 5.0)) == mat4::diagonal(1.0) * diagonal4x4(vec4::new(2.0, 3.0, 4.0, 5.0)),
+        diagonal4x4(vec4::new(2.0, 3.0, 4.0, 5.0)) == mat4::new(
+            2.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            3.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            4.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            5.0,
+        ),
     );
     assert(diagonal4x4(vec4::new(2.0, 3.0, 4.0, 5.0))[3][3] == 5.0);
     // The rest of the diagonal past the vector stays 1: the builders start from the identity.

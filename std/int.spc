@@ -1615,18 +1615,6 @@ lemma shl1_or(a: u64, b: u64)
     ensures (a | b) << 1 == (a << 1 | b << 1)
 {}
 
-lemma u64_shl0(a: u64)
-    ensures a << 0u64 == a
-{}
-
-lemma u64_shr0(a: u64)
-    ensures a >> 0u64 == a
-{}
-
-lemma u64_or0(a: u64)
-    ensures (a | 0u64) == a
-{}
-
 lemma u64_as_i64_split(u: u64)
     ensures u as i64 < 0 ==> u as int >= 9223372036854775808 && u as int == (u as i64) as int + b64()
     ensures u as i64 >= 0 ==> u as int <= 9223372036854775807 && u as int == (u as i64) as int
@@ -5307,7 +5295,7 @@ extend<const BITS: usize> IntBits<BITS> {
         let prev_c = self.shl_carry(i, ls, bs);
         let next_c = self.shl_carry(i + 1, ls, bs);
         if bs == 0 {
-            u64_shl0(a);
+            shl_zero(a);
             assert pow_int(2, 0) == 1 && r.limbs[i] == a && prev_c == 0 && next_c == 0 by {};
         } else {
             let s = bs as u64;
@@ -5327,7 +5315,7 @@ extend<const BITS: usize> IntBits<BITS> {
             if src > 0 {
                 assert r.limbs[i] == (a << s | prev_u) by {};
             } else {
-                u64_or0(a << s);
+                u64_bor_zero(a << s);
                 assert r.limbs[i] == (a << s | prev_u) by {};
             }
         }
@@ -5471,9 +5459,9 @@ extend<const BITS: usize> IntBits<BITS> {
         assert pow_int(2, BITS as int) == b128() by {};
         shr_wrap_not(lo, s);
         if s == 0 {
-            u64_shl0(lo);
-            u64_shl0(hi);
-            u64_or0(hi);
+            shl_zero(lo);
+            shl_zero(hi);
+            u64_bor_zero(hi);
             assert pow_int(2, 0) == 1 && r.uval() == self.uval() by {};
             div_mod_unique(self.uval(), b128(), 0, r.uval());
         } else {
@@ -6241,9 +6229,9 @@ extend<const BITS: usize> IntBits<BITS> {
         base64_small();
         shl_wrap_not(hi, s);
         if s == 0 {
-            u64_shr0(lo);
-            u64_shr0(hi);
-            u64_or0(lo);
+            shr_zero(lo);
+            shr_zero(hi);
+            u64_bor_zero(lo);
             assert pow_int(2, 0) == 1 && pow_int(2, amount as int) == 1 by {};
             assert r.uval() == self.uval() by {};
             div_mod_unique(self.uval(), 1, r.uval(), 0);
@@ -11812,22 +11800,26 @@ extend<const BITS: usize> Int<BITS> {
     pub const fn in_i64(self: &Int<BITS>) bool
         ensures |_| true
     {
-        let fill = (self.bits.limbs[0] as i64 >> 63) as u64;
         let n = Int::<BITS>::limbs();
+        if n <= 1 {
+            return true;
+        }
+        let fill = (self.bits.limbs[0] as i64 >> 63) as u64;
+        let top_fill = fill & IntBits::<BITS>::top_mask();
         if n == 4 {
-            return (self.bits.get(1) ^ fill | self.bits.get(2) ^ fill | self.bits.get(3) ^ fill) == 0;
+            return (self.bits.get(1) ^ fill | self.bits.get(2) ^ fill | self.bits.get(3) ^ top_fill) == 0;
         }
         if n == 9 {
             return (self.bits.get(1) ^ fill | self.bits.get(2) ^ fill | self.bits.get(3) ^ fill | self.bits.get(4) ^ fill | self.bits.get(
                 5,
-            ) ^ fill | self.bits.get(6) ^ fill | self.bits.get(7) ^ fill | self.bits.get(8) ^ fill) == 0;
+            ) ^ fill | self.bits.get(6) ^ fill | self.bits.get(7) ^ fill | self.bits.get(8) ^ top_fill) == 0;
         }
-        for i in 1..n {
+        for i in 1..n - 1 {
             if self.bits.limbs[i] != fill {
                 return false;
             }
         }
-        return true;
+        return self.bits.limbs[n - 1] == top_fill;
     }
 
     /// Limb `i` (little-endian); 0 past the top.
@@ -11956,23 +11948,7 @@ extend<const BITS: usize> Int<BITS> {
     /// it, so a negative value stays the same number. Applied implicitly, as the built-in signed types are.
     pub const fn widen<const M: usize>(v: &Int<M>) Int<BITS> {
         static_assert(M <= BITS, "widen: the target must be at least as wide as the source");
-        let mut r = Int::<BITS>::zero();
-        let fill = if v.is_negative() {
-            0xFFFFFFFFFFFFFFFFu64
-        } else {
-            0u64
-        };
-        for i in 0..Int::<BITS>::limbs() {
-            if i < Int::<M>::limbs() {
-                r.set_limb(i, v.limb(i));
-            } else {
-                r.set_limb(i, fill);
-            }
-        }
-        if fill != 0 && M % 64 != 0 && M < BITS {
-            r.set_limb(M / 64, v.limb(M / 64) | fill << (M % 64) as u64);
-        }
-        return r;
+        return Int::<BITS>::cast_signed(v);
     }
 
     /// The value as a double, through the magnitude: MIN needs no special case, because negating it
@@ -12548,36 +12524,7 @@ extend<const BITS: usize> Int<BITS> {
 
     /// Parse an optionally signed decimal. `None` on anything else, or on a value out of range.
     pub fn from_str(s: str) Option<Int<BITS>> {
-        if s.len() == 0 {
-            return None;
-        }
-        let neg = s.byte_at(0) == b'-';
-        let body = if neg || s.byte_at(0) == b'+' {
-            s.slice(1, s.len())
-        } else {
-            s
-        };
-        switch UInt::<BITS>::from_str(body) {
-            Some(u) => {
-                let v = Int::<BITS>::from_unsigned(&u);
-                if neg {
-                    // A magnitude of exactly MIN's is the one negative value with no positive form.
-                    let mn = Int::<BITS>::min();
-                    if v.is_negative() && !v.eq(&mn) {
-                        return None;
-                    }
-                    return Some(v.wrapping_neg());
-                }
-                if v.is_negative() {
-                    // The magnitude overflowed into the sign bit.
-                    return None;
-                }
-                return Some(v);
-            },
-            None => {
-                return Option::<Int<BITS>>::None;
-            },
-        }
+        return Int::<BITS>::from_str_radix(s, 10);
     }
 
     /// The magnitude's digits in any radix from 2 to 36, `-`-prefixed when negative.

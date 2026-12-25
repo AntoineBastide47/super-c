@@ -23,10 +23,8 @@ fn fmt_check_reports_unformatted() {
     args.push_str(root);
     args.push_str("/a.spc\"");
     let r = p.run_raw(&args);
-    // --check writes nothing, prints the offending path, and exits 1.
     assert_eq(r.exit, 1);
     assert(r.out_has("a.spc"), "the unformatted path is named");
-    // The file is untouched by --check.
     assert(read(root, "a.spc").as_str() == UGLY, "check does not rewrite");
 }
 
@@ -40,7 +38,6 @@ fn fmt_rewrites_in_place() {
     args.push_str("/a.spc\"");
     let r = p.run_raw(&args);
     assert(r.ok(), "fmt rewrites and exits 0");
-    // The rewrite is canonical, and a second --check now passes.
     assert(read(root, "a.spc").as_str() == CLEAN, "the file is now canonical");
     let mut cargs = String::from_str("fmt --check \"");
     cargs.push_str(root);
@@ -76,7 +73,6 @@ fn fmt_stdin_to_stdout() {
     cmd.push_str("\" fmt -");
     let rc = cli::run_io(cmd.cstr(), inp.cstr(), outp.cstr(), null);
     assert_eq(rc, 0);
-    // `-` reads stdin and writes the canonical form to stdout.
     assert(read(root, "out.txt").as_str() == CLEAN, "stdin formats to stdout");
 }
 
@@ -102,7 +98,6 @@ fn fmt_unparseable_file_is_not_rewritten() {
     args.push_str(root);
     args.push_str("/bad.spc\"");
     let r = p.run_raw(&args);
-    // A file the compiler cannot parse: diagnostics, exit 1, and the bytes are left as they were.
     assert_eq(r.exit, 1);
     assert(r.out_shows("error: expected ')'") && r.out_shows("bad.spc:1:10"), "the parse error is reported");
     assert(read(root, "bad.spc").as_str() == BAD, "an unparseable file is never rewritten");

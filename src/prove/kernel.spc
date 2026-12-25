@@ -251,8 +251,6 @@ extend Stated {
         self.has_app_at = NONE;
         self.has_mul = false;
         self.has_app = false;
-        self.has_mul_at = NONE;
-        self.has_app_at = NONE;
     }
 
     pub(package) fn shrink(self: &mut Self) {
@@ -657,8 +655,8 @@ extend Lrat {
 
     pub(package) fn shrink(self: &mut Self, tight: bool) {
         let keep: usize = pick(tight, 16384, 65536);
-        let va_cap: usize = pick(tight, 32 * 1024 * 1024, 32 * 1024 * 1024);
-        let va_lits: usize = pick(tight, 64 * 1024 * 1024, 64 * 1024 * 1024);
+        let va_cap: usize = 32 * 1024 * 1024;
+        let va_lits: usize = 64 * 1024 * 1024;
         vec_decommit_keep(&mut self.spans, keep, va_cap);
         vec_decommit_keep(&mut self.cl_lits, keep, va_lits);
         vec_decommit_keep(&mut self.val, keep, va_cap);
@@ -1833,22 +1831,44 @@ extend Kernel {
                     break;
                 }
             }
-            if all {
-                let idu = id as u32;
-                if idu >= self.call0 {
-                    return true;
-                }
-                if self.lused_stamp.len() <= id {
-                    vec_grow_zero_u16(&mut self.lused_stamp, nlem);
-                }
-                if self.lused_stamp[id] != self.lused_now {
-                    self.lused_stamp[id] = self.lused_now;
-                    self.lused.push(idu);
-                }
-                found = true;
+            if all && Kernel::note_subsumed_lemma(
+                self.call0,
+                &mut self.lused_stamp,
+                self.lused_now,
+                &mut self.lused,
+                id,
+                nlem,
+                &mut found,
+            ) {
+                return true;
             }
         }
         return found;
+    }
+
+    @inline
+    fn note_subsumed_lemma(
+        call0: u32,
+        lused_stamp: &mut Vector<u16>,
+        lused_now: u16,
+        lused: &mut Vector<u32>,
+        id: usize,
+        nlem: usize,
+        found: &mut bool,
+    ) bool {
+        let idu = id as u32;
+        if idu >= call0 {
+            return true;
+        }
+        if lused_stamp.len() <= id {
+            vec_grow_zero_u16(lused_stamp, nlem);
+        }
+        if lused_stamp[id] != lused_now {
+            lused_stamp[id] = lused_now;
+            lused.push(idu);
+        }
+        *found = true;
+        return false;
     }
 
     @noinline
@@ -1943,19 +1963,16 @@ extend Kernel {
                         }
                     }
                 }
-                if all {
-                    let idu = id as u32;
-                    if idu >= self.call0 {
-                        return true;
-                    }
-                    if self.lused_stamp.len() <= id {
-                        vec_grow_zero_u16(&mut self.lused_stamp, nlem);
-                    }
-                    if self.lused_stamp[id] != self.lused_now {
-                        self.lused_stamp[id] = self.lused_now;
-                        self.lused.push(idu);
-                    }
-                    found = true;
+                if all && Kernel::note_subsumed_lemma(
+                    self.call0,
+                    &mut self.lused_stamp,
+                    self.lused_now,
+                    &mut self.lused,
+                    id,
+                    nlem,
+                    &mut found,
+                ) {
+                    return true;
                 }
             }
         }
@@ -2071,6 +2088,7 @@ extend Kernel {
             return false;
         }
         if !self.sk_on {
+            self.reset_inc();
             self.sk_hyps.clear_copy();
             self.sk_hyps.extend_copy(hyps);
             self.sk_goal = goal;
@@ -2087,6 +2105,14 @@ extend Kernel {
             self.sk_lems = self.call0;
             self.sk_used = 0;
         }
+        if !self.seal_pending_lemmas(tm) {
+            self.sk_on = false;
+            return false;
+        }
+        return true;
+    }
+
+    fn seal_pending_lemmas(self: &mut Self, tm: &Terms) bool {
         let n = self.lwatch.len() as u32 - self.sk_lems;
         for j in 0..n + self.lused.len() as u32 - self.sk_used {
             let id = if j < n {
@@ -2100,7 +2126,6 @@ extend Kernel {
                 self.seal_c.push(self.lems[q]);
             }
             if !self.sk.negation(tm, &self.seal_c) {
-                self.sk_on = false;
                 return false;
             }
         }
@@ -2162,25 +2187,10 @@ extend Kernel {
             self.sk_lems = self.call0;
             self.sk_used = 0;
         }
-        let n = self.lwatch.len() as u32 - self.sk_lems;
-        for j in 0..n + self.lused.len() as u32 - self.sk_used {
-            let id = if j < n {
-                (self.sk_lems + j) as usize
-            } else {
-                self.lused[(self.sk_used + j - n) as usize] as usize
-            };
-            self.seal_c.clear_copy();
-            let lw = self.lwatch[id];
-            for q in lw.start as usize..lw.end as usize {
-                self.seal_c.push(self.lems[q]);
-            }
-            if !self.sk.negation(tm, &self.seal_c) {
-                self.reset_inc();
-                return false;
-            }
+        if !self.seal_pending_lemmas(tm) {
+            self.reset_inc();
+            return false;
         }
-        self.sk_lems = self.lwatch.len() as u32;
-        self.sk_used = self.lused.len() as u32;
         return true;
     }
 
@@ -2192,9 +2202,11 @@ extend Kernel {
         return self.lr.check_inc(&self.sk.cnf, self.sk_assump, pf);
     }
 
-    // The bits of the theory literals `lits`, as clauses (`bits`), for a SAT refutation.
-    pub(package) fn blast(self: &mut Self, tm: &Terms, lits: &Vector<u64>) bool {
+    fn blast_with(self: &mut Self, tm: &Terms, lits: &Vector<u64>, abst_on: bool) bool {
         self.bl.reset(true);
+        if abst_on {
+            self.bl.abst_on = true;
+        }
         self.blits.clear_copy();
         self.last_blast_exact = false;
         self.last_blast_fixed.clear_copy();
@@ -2202,15 +2214,14 @@ extend Kernel {
         return self.bl.assert_tlits(tm, lits);
     }
 
+    // The bits of the theory literals `lits`, as clauses (`bits`), for a SAT refutation.
+    pub(package) fn blast(self: &mut Self, tm: &Terms, lits: &Vector<u64>) bool {
+        return self.blast_with(tm, lits, false);
+    }
+
     // Like `blast`, enabling in-place CEGAR abstraction for heavy nonlinear ops (`div`/`rem`).
     pub(package) fn blast_cegar(self: &mut Self, tm: &Terms, lits: &Vector<u64>) bool {
-        self.bl.reset(true);
-        self.bl.abst_on = true;
-        self.blits.clear_copy();
-        self.last_blast_exact = false;
-        self.last_blast_fixed.clear_copy();
-        self.blits.extend_copy(lits);
-        return self.bl.assert_tlits(tm, lits);
+        return self.blast_with(tm, lits, true);
     }
 
     // Encode all hypotheses `hyps` and negated `goal` into one bit-blasted CNF with in-place CEGAR
@@ -3071,6 +3082,24 @@ fn dump_cnf_clauses(out: &mut String, cnf: &Cnf) {
     }
 }
 
+fn dump_lrat_step(out: &mut String, id: u32, pf: []u32, ls: usize, n: usize, hs: usize, nh: usize) {
+    out.push_str("S ");
+    push_u32(out, id);
+    out.push_byte(b' ');
+    push_u32(out, n as u32);
+    for j in ls..ls + n {
+        out.push_byte(b' ');
+        push_u32(out, pf[j]);
+    }
+    out.push_str(" | ");
+    push_u32(out, nh as u32);
+    for j in hs..hs + nh {
+        out.push_byte(b' ');
+        push_u32(out, pf[j]);
+    }
+    out.push_byte(b'\n');
+}
+
 fn dump_lrat(cnf: &Cnf, pf: []u32, pf_len: usize) {
     let mut out = String::new();
     out.push_str(format("LRAT {} {}\n", cnf.nv, cnf.ends_len).as_str());
@@ -3088,21 +3117,7 @@ fn dump_lrat(cnf: &Cnf, pf: []u32, pf_len: usize) {
         if hs + nh > pf_len {
             break;
         }
-        out.push_str("S ");
-        push_u32(&mut out, id);
-        out.push_byte(b' ');
-        push_u32(&mut out, n as u32);
-        for j in ls..ls + n {
-            out.push_byte(b' ');
-            push_u32(&mut out, pf[j]);
-        }
-        out.push_str(" | ");
-        push_u32(&mut out, nh as u32);
-        for j in hs..hs + nh {
-            out.push_byte(b' ');
-            push_u32(&mut out, pf[j]);
-        }
-        out.push_byte(b'\n');
+        dump_lrat_step(&mut out, id, pf, ls, n, hs, nh);
         p = hs + nh;
     }
     out.push_str("END\n");
@@ -3136,21 +3151,7 @@ fn dump_lrat_inc(cnf: &Cnf, pf: []u32, pf_len: usize, want_unit: u32) {
         if hs + nh > pf_len {
             break;
         }
-        out.push_str("S ");
-        push_u32(&mut out, id);
-        out.push_byte(b' ');
-        push_u32(&mut out, n as u32);
-        for j in ls..ls + n {
-            out.push_byte(b' ');
-            push_u32(&mut out, pf[j]);
-        }
-        out.push_str(" | ");
-        push_u32(&mut out, nh as u32);
-        for j in hs..hs + nh {
-            out.push_byte(b' ');
-            push_u32(&mut out, pf[j]);
-        }
-        out.push_byte(b'\n');
+        dump_lrat_step(&mut out, id, pf, ls, n, hs, nh);
         p = hs + nh;
     }
     out.push_str("END\n");

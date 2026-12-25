@@ -948,6 +948,10 @@ extend FieldBits {
     const fn set(self: &mut Self, idx: usize) {
         self.w[idx >> 6] |= 1u64 << (idx & 63) as u64;
     }
+
+    const fn clear(self: &mut Self, idx: usize) {
+        self.w[idx >> 6] &= ~(1u64 << (idx & 63) as u64);
+    }
 }
 
 fn drop_marked_fields<T>(u: &mut Uninit<T>, bits: &FieldBits) {
@@ -1170,6 +1174,7 @@ pub fn reflect_decode_json<'a, T>(r: &mut JsonReader<'a>) Result<T, WireError> {
                         matched = true;
                         if bits.get(f.index) {
                             drop_in_place(&mut f.value);
+                            bits.clear(f.index);
                         }
                         switch decode_json_into(&mut f.value, r) {
                             Ok(_) => bits.set(f.index),
@@ -1806,21 +1811,11 @@ extend<T: Encode> Slice<T> as Encode {
 
 extend<T: Encode> Vector<T> as Encode {
     fn encode_json(self: &Self, w: &mut JsonWriter) {
-        w.write_byte(b'[');
-        for i in 0..self.len() {
-            if i > 0 {
-                w.write_byte(b',');
-            }
-            self[i].encode_json(w);
-        }
-        w.write_byte(b']');
+        self.as_slice().encode_json(w);
     }
 
     fn encode_bin(self: &Self, w: &mut BinWriter) {
-        w.write_u64(self.len() as u64);
-        for i in 0..self.len() {
-            self[i].encode_bin(w);
-        }
+        self.as_slice().encode_bin(w);
     }
 }
 
@@ -1871,11 +1866,6 @@ extend<T: Decode> Vector<T> as Decode {
                 return Err(e);
             },
         };
-        // Reject impossible counts before reserving memory (for non-ZST types every element takes >= 1 byte).
-        if sizeof(T) > 0 && count_u64 > r.remaining() as u64 {
-            r.leave();
-            return Err(WireError::new(WireErrorKind::UnexpectedEof, start));
-        }
         if count_u64 > usize::MAX as u64 {
             r.leave();
             return Err(WireError::new(WireErrorKind::IntegerOverflow, start));

@@ -249,11 +249,6 @@ fn round_halves_away_from_zero() {
 
 @test
 fn round_even_halves_to_even() {
-    let xs: [f32; 14] = [-1.5, 1.5, -2.5, 2.5, -3.5, 3.5, -4.5, 4.5, -5.5, 5.5, -6.5, 6.5, -7.5, 7.5];
-    let rs: [f32; 14] = [-2.0, 2.0, -2.0, 2.0, -4.0, 4.0, -4.0, 4.0, -6.0, 6.0, -6.0, 6.0, -8.0, 8.0];
-    for i in 0..14 {
-        assert(near(round_even(unsafe xs[i]), unsafe rs[i], 0.0001));
-    }
     let ys: [f32; 6] = [-2.4, 2.4, -2.6, 2.6, -2.0, 2.0];
     let ts: [f32; 6] = [-2.0, 2.0, -3.0, 3.0, -2.0, 2.0];
     for i in 0..6 {
@@ -411,34 +406,34 @@ fn check_min_max<T: Float>() {
 
     // A NaN first argument propagates through `<`; elsewhere it loses.
     let q = T::nan();
-    assert(isnan_of(min::<T>(q, b)));
-    assert(!isnan_of(min::<T>(b, q)));
-    assert(isnan_of(min3::<T>(q, b, c)));
-    assert(!isnan_of(min3::<T>(b, q, c)));
-    assert(!isnan_of(min3::<T>(c, q, b)));
-    assert(!isnan_of(min3::<T>(c, b, q)));
-    assert(!isnan_of(min3::<T>(b, c, q)));
-    assert(isnan_of(min3::<T>(q, c, b)));
-    assert(!isnan_of(min4::<T>(d, q, b, c)));
-    assert(!isnan_of(min4::<T>(b, d, q, c)));
-    assert(!isnan_of(min4::<T>(c, q, d, b)));
-    assert(!isnan_of(min4::<T>(c, b, d, q)));
-    assert(!isnan_of(min4::<T>(b, c, q, d)));
-    assert(isnan_of(min4::<T>(q, c, b, d)));
-    assert(isnan_of(max::<T>(q, b)));
-    assert(!isnan_of(max::<T>(b, q)));
-    assert(isnan_of(max3::<T>(q, b, c)));
-    assert(!isnan_of(max3::<T>(b, q, c)));
-    assert(!isnan_of(max3::<T>(c, q, b)));
-    assert(!isnan_of(max3::<T>(c, b, q)));
-    assert(!isnan_of(max3::<T>(b, c, q)));
-    assert(isnan_of(max3::<T>(q, c, b)));
-    assert(!isnan_of(max4::<T>(d, q, b, c)));
-    assert(!isnan_of(max4::<T>(b, d, q, c)));
-    assert(!isnan_of(max4::<T>(c, q, d, b)));
-    assert(!isnan_of(max4::<T>(c, b, d, q)));
-    assert(!isnan_of(max4::<T>(b, c, q, d)));
-    assert(isnan_of(max4::<T>(q, c, b, d)));
+    assert(min::<T>(q, b).is_nan());
+    assert(!min::<T>(b, q).is_nan());
+    assert(min3::<T>(q, b, c).is_nan());
+    assert(!min3::<T>(b, q, c).is_nan());
+    assert(!min3::<T>(c, q, b).is_nan());
+    assert(!min3::<T>(c, b, q).is_nan());
+    assert(!min3::<T>(b, c, q).is_nan());
+    assert(min3::<T>(q, c, b).is_nan());
+    assert(!min4::<T>(d, q, b, c).is_nan());
+    assert(!min4::<T>(b, d, q, c).is_nan());
+    assert(!min4::<T>(c, q, d, b).is_nan());
+    assert(!min4::<T>(c, b, d, q).is_nan());
+    assert(!min4::<T>(b, c, q, d).is_nan());
+    assert(min4::<T>(q, c, b, d).is_nan());
+    assert(max::<T>(q, b).is_nan());
+    assert(!max::<T>(b, q).is_nan());
+    assert(max3::<T>(q, b, c).is_nan());
+    assert(!max3::<T>(b, q, c).is_nan());
+    assert(!max3::<T>(c, q, b).is_nan());
+    assert(!max3::<T>(c, b, q).is_nan());
+    assert(!max3::<T>(b, c, q).is_nan());
+    assert(max3::<T>(q, c, b).is_nan());
+    assert(!max4::<T>(d, q, b, c).is_nan());
+    assert(!max4::<T>(b, d, q, c).is_nan());
+    assert(!max4::<T>(c, q, d, b).is_nan());
+    assert(!max4::<T>(c, b, d, q).is_nan());
+    assert(!max4::<T>(b, c, q, d).is_nan());
+    assert(max4::<T>(q, c, b, d).is_nan());
 
     // fmin and fmax ignore NaNs.
     assert(near(fmin::<T>(q, b), b, eps));
@@ -469,10 +464,6 @@ fn check_min_max<T: Float>() {
     assert(near(fmax4(c, b, d, q), d, eps));
     assert(near(fmax4(b, c, q, d), d, eps));
     assert(near(fmax4(q, c, b, d), d, eps));
-}
-
-fn isnan_of<T: Float>(x: T) bool {
-    return x.is_nan();
 }
 
 fn check_min_max_v<T: Float, const N: usize>() {

@@ -317,7 +317,6 @@ fn long_string_constants_emit_valid_c() {
     assert(r.ok() && r.out_shows(&out));
 }
 
-// Append `unit` to `dst` `n` times.
 fn rep(dst: &mut String, unit: str, n: usize) {
     for _ in 0..n {
         dst.push_str(unit);
@@ -2638,6 +2637,22 @@ fn test_timeout_dumps_child_processes() {
     }
 }
 
+// Poll `ps` up to 10 s for `pid` to exit (or become a zombie when `allow_zombie` holds).
+fn wait_pid_gone(root: str, pid: str, allow_zombie: bool) bool {
+    let mut ps = format("ps -p {} -o stat=", pid);
+    let mut out = format("{}/ps", root);
+    for _ in 0..200 {
+        let _ = cli::run_io(ps.cstr(), null, out.cstr(), null);
+        let st = loader::read_file(&out).unwrap();
+        let s = st.as_str().trim();
+        if s.is_empty() || allow_zombie && s.starts_with("Z") {
+            return true;
+        }
+        ptime::sleep(ptime::Duration::from_millis(50));
+    }
+    return false;
+}
+
 // A process a test leaves running ends with the test: the test leads a process group, which the runner kills
 // when the test ends. On Linux the runner also adopts the orphan (a subreaper) and reaps it, so no init that
 // never reaps keeps it as a zombie; macOS's launchd reaps orphans. POSIX only.
@@ -2658,23 +2673,7 @@ fn the_runner_ends_the_processes_its_tests_leave() {
     assert(p.test_file("--quiet", "main.spc", "").ok(), "the test passes");
     let pidf = loader::read_file(format("{}/pid", root).as_str()).unwrap();
     let pid = pidf.as_str().trim();
-    // `ps` prints the state of a listed process: Z for a zombie, which its new parent may not have reaped
-    // yet (on Linux the runner reaps it). The killed process may still be ending when the runner returns:
-    // up to 10 s, far below its 60.
-    let mut ps = format("ps -p {} -o stat=", pid);
-    let mut out = format("{}/ps", root);
-    let mut gone = false;
-    for _ in 0..200 {
-        let _ = cli::run_io(ps.cstr(), null, out.cstr(), null);
-        let st = loader::read_file(&out).unwrap();
-        let s = st.as_str().trim();
-        gone = s.is_empty() || s.starts_with("Z") && PLATFORM != Platform::Linux;
-        if gone {
-            break;
-        }
-        ptime::sleep(ptime::Duration::from_millis(50));
-    }
-    assert(gone, "the left process is killed");
+    assert(wait_pid_gone(root, pid, PLATFORM != Platform::Linux), "the left process is killed");
     if PLATFORM == Platform::Linux {
         assert(loader::read_file(format("/proc/{}/stat", pid).as_str()).is_none(), "and reaped");
     }
@@ -2700,20 +2699,7 @@ fn a_stopped_runner_ends_the_running_tests() {
     let stopped = p.test_file("--quiet", "main.spc", "");
     assert(stopped.exit != 0 && !stopped.out_has("error:"), "the stopped run fails by signal, not a build failure");
     let pidf = loader::read_file(format("{}/pid", root).as_str()).unwrap();
-    let mut ps = format("ps -p {} -o stat=", pidf.as_str().trim());
-    let mut out = format("{}/ps", root);
-    // The orphaned process may still be ending when the runner returns: up to 10 s, far below its 60.
-    let mut gone = false;
-    for _ in 0..200 {
-        let _ = cli::run_io(ps.cstr(), null, out.cstr(), null);
-        let st = loader::read_file(&out).unwrap();
-        gone = st.as_str().trim().is_empty() || st.as_str().trim().starts_with("Z");
-        if gone {
-            break;
-        }
-        ptime::sleep(ptime::Duration::from_millis(50));
-    }
-    assert(gone, "the test's process is killed");
+    assert(wait_pid_gone(root, pidf.as_str().trim(), true), "the test's process is killed");
 }
 
 // The --test pipeline end to end: @test collection across modules, per-module and global fixtures, method
@@ -11535,7 +11521,7 @@ fn test_no_run_and_no_build() {
     let miss = cli::superc_in(root, "test --no-build --quiet");
     assert(miss.exit != 0 && miss.out_shows("--no-build"), "no-build fails before any test build");
     let both = cli::superc_in(root, "test --no-run --no-build");
-    assert(both.exit != 0, "--no-run and --no-build together are rejected");
+    assert(both.exit != 0 && both.out_shows("USAGE:"), "--no-run and --no-build together are rejected");
     let nr = cli::superc_in(root, "test --no-run");
     assert(nr.ok(), "test --no-run builds both binaries without running");
     assert(!nr.out_has("passed"), "test --no-run does not execute the runner");
@@ -11779,10 +11765,6 @@ fn main() i32 {
 
 // Build-engine hardening gates: shell-free process spawning (paths pass through verbatim), no-change
 // builds rewriting nothing.
-fn p13_mtime(path: str) i64 {
-    return bsys::file_mtime_ns(path);
-}
-
 // The link reaches the files without a shell, so a project living under a
 // directory with spaces (and non-ASCII bytes off Windows, where the engine's *A APIs are
 // codepage-bound) builds, links a binary whose own name carries a space, and runs.
@@ -11807,7 +11789,7 @@ fn build_paths_with_spaces() {
     assert(r.ok(), "a project under a directory with spaces builds without shell escaping errors");
     let mut bin = String::new();
     bin.format_into("{}/my app{}", dir.as_str(), unsafe str::from_cstr(cli::binext()));
-    assert(p13_mtime(&bin) != 0, "the space-named binary linked");
+    assert(bsys::file_mtime_ns(&bin) != 0, "the space-named binary linked");
     let mut run = String::new();
     run.format_into("\"{}\"", bin.as_str());
     let mut rc = String::from_str(&run);
@@ -11836,26 +11818,26 @@ fn build_staleness_gates() {
     objo.format_into("{}/build/debug/raw/main.o", root);
     let mut bin = String::new();
     bin.format_into("{}/app{}", root, unsafe str::from_cstr(cli::binext()));
-    let o1 = p13_mtime(&objo);
-    let b1 = p13_mtime(&bin);
+    let o1 = bsys::file_mtime_ns(&objo);
+    let b1 = bsys::file_mtime_ns(&bin);
     assert(o1 != 0 && b1 != 0, "the build produced an object and a binary");
     assert(cli::superc_in(root, "build").ok(), "no-change build");
-    assert(p13_mtime(&objo) == o1, "a no-change build does not rewrite objects");
-    assert(p13_mtime(&bin) == b1, "a no-change build does not relink");
+    assert(bsys::file_mtime_ns(&objo) == o1, "a no-change build does not rewrite objects");
+    assert(bsys::file_mtime_ns(&bin) == b1, "a no-change build does not relink");
     // Rename the struct field: main spells no util type, so main.o stays.
     p.mkfile(
         "src/util.spc",
         "pub struct S {\n    pub b: i32,\n}\n\n@noinline\npub fn v(x: i32) i32 {\n    let s = S { b: x };\n    return s.b;\n}\n",
     );
     assert(cli::superc_in(root, "build").ok(), "layout-change build");
-    assert(p13_mtime(&objo) == o1, "a layout edit main never embeds rebuilds no dependent object");
+    assert(bsys::file_mtime_ns(&objo) == o1, "a layout edit main never embeds rebuilds no dependent object");
     // Add a public function: main, which calls only `v`, does not change.
     p.mkfile(
         "src/util.spc",
         "pub struct S {\n    pub b: i32,\n}\n\n@noinline\npub fn v(x: i32) i32 {\n    let s = S { b: x };\n    return s.b;\n}\n\npub fn w() i32 {\n    return 1;\n}\n",
     );
     assert(cli::superc_in(root, "build").ok(), "header-change build");
-    assert(p13_mtime(&objo) == o1, "a function main does not call rebuilds nothing of it");
+    assert(bsys::file_mtime_ns(&objo) == o1, "a function main does not call rebuilds nothing of it");
 }
 
 // Forward declarations follow use: adding a struct, an enum or renaming a type in one module
@@ -11890,7 +11872,7 @@ fn build_type_edit_stays_local() {
     }
     let mut t0 = Vector::<i64>::new();
     for i in 0..paths.len() {
-        t0.push(p13_mtime(&paths[i]));
+        t0.push(bsys::file_mtime_ns(&paths[i]));
         assert(t0[i] != 0, "the build wrote every recorded file");
     }
     let mut edits = Vector::<str>::new();
@@ -11904,7 +11886,10 @@ fn build_type_edit_stays_local() {
         p.mkfile("src/util.spc", &src);
         assert(cli::superc_in(root, "build --emit-c").ok(), "type-edit build");
         for i in 0..paths.len() {
-            assert(p13_mtime(&paths[i]) == t0[i], "a type edit in util leaves units without util types untouched");
+            assert(
+                bsys::file_mtime_ns(&paths[i]) == t0[i],
+                "a type edit in util leaves units without util types untouched",
+            );
         }
     }
 }
@@ -11934,7 +11919,7 @@ fn build_new_type_rewrites_no_user() {
     }
     let mut t0 = Vector::<i64>::new();
     for i in 0..paths.len() {
-        t0.push(p13_mtime(&paths[i]));
+        t0.push(bsys::file_mtime_ns(&paths[i]));
         assert(t0[i] != 0, "the build wrote every recorded file");
     }
     let mut hdr = String::new();
@@ -11946,16 +11931,16 @@ fn build_new_type_rewrites_no_user() {
     p.mkfile("src/util.spc", &src);
     assert(cli::superc_in(root, "build --emit-c").ok(), "added-type build");
     for i in 0..paths.len() {
-        assert(p13_mtime(&paths[i]) == t0[i], "a new type leaves every unit untouched");
+        assert(bsys::file_mtime_ns(&paths[i]) == t0[i], "a new type leaves every unit untouched");
     }
-    assert(p13_mtime(&hdr) != 0, "the new type has its own definition header");
+    assert(bsys::file_mtime_ns(&hdr) != 0, "the new type has its own definition header");
     assert(
         loader::read_file(&man).unwrap().as_str().find("__sc_t/util__Added.h") >= 0,
         "the manifest lists the new definition header",
     );
     p.mkfile("src/util.spc", util0);
     assert(cli::superc_in(root, "build --emit-c").ok(), "removed-type build");
-    assert(p13_mtime(&hdr) == 0, "the definition header of a removed type is pruned");
+    assert(bsys::file_mtime_ns(&hdr) == 0, "the definition header of a removed type is pruned");
     assert(loader::read_file(&man).unwrap().as_str().find("util__Added") < 0, "the manifest no longer lists it");
 }
 
@@ -12009,13 +11994,13 @@ fn build_symbol_segment_includes_no_type() {
     let text = loader::read_file(&genc).unwrap();
     assert(text.as_str().find("gen__size__util__K") >= 0, "main.c spells the type in the instance symbol");
     assert(text.as_str().find("__sc_t/util__K.h") < 0, "main.c does not include the type's header");
-    let g0 = p13_mtime(&genc);
+    let g0 = bsys::file_mtime_ns(&genc);
     assert(g0 != 0, "the build wrote main.c");
     let mut src = String::from_str(util0);
     src.push_str("\npub struct Added {}\n");
     p.mkfile("src/util.spc", &src);
     assert(cli::superc_in(root, "build --emit-c").ok(), "type-edit build");
-    assert(p13_mtime(&genc) == g0, "main.c is byte-identical");
+    assert(bsys::file_mtime_ns(&genc) == g0, "main.c is byte-identical");
 }
 
 // The build record carries the instance re-lowering counts by reason: a zero-size element type re-lowers
@@ -12056,7 +12041,7 @@ fn build_link_failure_keeps_artifact() {
         format("build/debug/app{}", unsafe str::from_cstr(cli::binext())).as_str(),
     );
     cmdp.push_str(".cmd");
-    let b1 = p13_mtime(&bin);
+    let b1 = bsys::file_mtime_ns(&bin);
     let l1 = switch loader::read_file(&cmdp) {
         Some(v) => v,
         None => {
@@ -12069,7 +12054,7 @@ fn build_link_failure_keeps_artifact() {
     p.mkfile("src/main.spc", "fn main() i32 {\n    let x = 1;\n    return x - 1;\n}\n");
     let r = cli::superc_in(root, "build");
     assert(!r.ok() && r.out_has("link failed"), "the link fails");
-    assert(p13_mtime(&bin) == b1, "the previous binary stays in place");
+    assert(bsys::file_mtime_ns(&bin) == b1, "the previous binary stays in place");
     let l2 = switch loader::read_file(&cmdp) {
         Some(v) => v,
         None => {
@@ -12080,7 +12065,7 @@ fn build_link_failure_keeps_artifact() {
     assert(l2.as_str() == l1.as_str(), "the previous link record stays");
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
     assert(cli::superc_in(root, "build").ok(), "the next build succeeds");
-    assert(p13_mtime(&bin) > b1, "and links the newer object over the stale binary");
+    assert(bsys::file_mtime_ns(&bin) > b1, "and links the newer object over the stale binary");
 }
 
 // The own linker is the compiler: the link record names the compiler that linked, and a build finds the
@@ -12130,10 +12115,10 @@ fn build_relinks_after_failed_link_in_same_second() {
     assert_eq(cli::run_quiet(same.cstr()), 0);
     let mut bin = String::new();
     bin.format_into("{}/build/debug/app", root);
-    let b1 = p13_mtime(&bin);
+    let b1 = bsys::file_mtime_ns(&bin);
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
     assert(cli::superc_in(root, "build").ok(), "the next build succeeds");
-    assert(p13_mtime(&bin) != b1, "and relinks over the binary the failed link left");
+    assert(bsys::file_mtime_ns(&bin) != b1, "and relinks over the binary the failed link left");
 }
 
 // A generated file that cannot be published fails the build at the publication boundary: the previous
@@ -12148,7 +12133,7 @@ fn build_publication_failure_keeps_artifact() {
     assert_eq(cli::superc_in(root, "run").exit, 3);
     let mut bin = String::new();
     bin.format_into("{}/build/debug/app{}", root, unsafe str::from_cstr(cli::binext()));
-    let b1 = p13_mtime(&bin);
+    let b1 = bsys::file_mtime_ns(&bin);
     // A directory where the generated file goes refuses the write for every user (root ignores a
     // read-only mode).
     let mut gen = String::new();
@@ -12157,7 +12142,7 @@ fn build_publication_failure_keeps_artifact() {
     p.mkfile("src/main.spc", "fn main() i32 {\n    return 4;\n}\n");
     let r = cli::superc_in(root, "build");
     assert(!r.ok() && r.out_has("raw/main.o: "), "the publication failure fails the build and names the file");
-    assert(p13_mtime(&bin) == b1, "the previous binary stays in place");
+    assert(bsys::file_mtime_ns(&bin) == b1, "the previous binary stays in place");
     assert(fs::remove_all(&gen).is_ok(), "the lock is gone");
     assert_eq(cli::superc_in(root, "run").exit, 4);
 }

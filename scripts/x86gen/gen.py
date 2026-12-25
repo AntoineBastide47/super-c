@@ -61,65 +61,6 @@ W512 = W(512, '_mm512', 'z', 'si512', 'Avx512f', 'Avx512f')
 WS = [W128, W256, W512]
 
 # ---------------------------------------------------------------------------------------------
-# Intrinsic signatures: name -> (ret, [(type, name)], [features], mem). `sig` records one.
-# ---------------------------------------------------------------------------------------------
-SIGS = {}
-
-
-def sig(name, ret, params, fs, mem=''):
-    ps = []
-    for p in params.split(',') if params else []:
-        t, n = p.strip().rsplit(' ', 1)
-        ps.append((t, n))
-    if name in SIGS:
-        return
-    SIGS[name] = (ret, ps, fs, mem)
-
-
-def wsigs(w):
-    """The signatures every width has, under its own prefix and feature names."""
-    P, I, F, D = w.p, w.I, w.F, w.D
-    b, fb = w.bits, w.bits // 8
-    vi = w.fi
-    vf = w.ff
-    bw = 'Avx512bw' if b == 512 else vi
-    s = sig
-    s(f'{P}_loadu_{w.si}', I, 'p *const void', [vf if b == 256 else vi], f'reads p {fb}')
-    s(f'{P}_storeu_{w.si}', 'void', f'p *mut void, a {I}', [vf if b == 256 else vi], f'writes p {fb}')
-    for k, R in (('ps', F), ('pd', D)):
-        s(f'{P}_loadu_{k}', R, 'p *const void', [vf], f'reads p {fb}')
-        s(f'{P}_storeu_{k}', 'void', f'p *mut void, a {R}', [vf], f'writes p {fb}')
-        for op in ('add', 'sub', 'mul', 'div', 'min', 'max'):
-            s(f'{P}_{op}_{k}', R, f'a {R}, b {R}', [vf])
-        s(f'{P}_sqrt_{k}', R, f'a {R}', [vf])
-        s(f'{P}_set1_{k}', R, f'a {"f32" if k == "ps" else "f64"}', [vf])
-        s(f'{P}_setzero_{k}', R, '', [vf])
-        s(f'{P}_fmadd_{k}', R, f'a {R}, b {R}, c {R}', ['Fma' if b < 512 else vf])
-        if b < 512:
-            for op in ('and', 'andnot', 'or', 'xor'):
-                s(f'{P}_{op}_{k}', R, f'a {R}, b {R}', [vf])
-            s(f'{P}_movemask_{k}', 'i32', f'a {R}', [vf])
-            s(f'{P}_blendv_{k}', R, f'a {R}, b {R}, m {R}', ['Sse41' if b == 128 else vf])
-            s(f'{P}_round_{k}', R, f'a {R}, imm i32', ['Sse41' if b == 128 else vf])
-        else:
-            s(f'{P}_roundscale_{k}', R, f'a {R}, imm i32', [vf])
-            s(f'{P}_cmp_{k}_mask', 'u16' if k == 'ps' else 'u8', f'a {R}, b {R}, imm i32', [vf])
-            s(f'{P}_mask_blend_{k}', R, f'k {"u16" if k == "ps" else "u8"}, a {R}, b {R}', [vf])
-        s(f'{P}_cast{k}_{w.si}', I, f'a {R}', [vf])
-        s(f'{P}_cast{w.si}_{k}', R, f'a {I}', [vf])
-    for op in ('and', 'or', 'xor', 'andnot'):
-        s(f'{P}_{op}_{w.si}', I, f'a {I}, b {I}', [vi])
-    s(f'{P}_setzero_{w.si}', I, '', [vf if b == 256 else vi])
-    for e, sc in ((8, 'i8'), (16, 'i16'), (32, 'i32'), (64, 'i64')):
-        ex = 'epi64x' if e == 64 and b < 512 else EPI[e]
-        s(f'{P}_set1_{ex}', I, f'a {sc}', [vf if b == 256 else vi])
-        ff = bw if e <= 16 else vi
-        s(f'{P}_add_{EPI[e]}', I, f'a {I}, b {I}', [ff])
-        s(f'{P}_sub_{EPI[e]}', I, f'a {I}, b {I}', [ff])
-    return
-
-
-# ---------------------------------------------------------------------------------------------
 # Entries
 # ---------------------------------------------------------------------------------------------
 OUT = []
@@ -218,10 +159,6 @@ def fam_int_basic():
             entry('Or', [g], f'or_{V}', f'a: {V}, b: {V}', V, f'return {st}({P}_or_{w.si}({a}, {b}));')
             entry('Xor', [g], f'xor_{V}', f'a: {V}, b: {V}', V, f'return {st}({P}_xor_{w.si}({a}, {b}));')
             entry('Not', [g], f'not_{V}', f'a: {V}', V, f'return {st}({P}_xor_{w.si}({a}, {P}_set1_epi32(-1)));')
-
-
-def w_only(*bits):
-    return [w for w in WS if w.bits in bits]
 
 
 # ---- Integer multiply -----------------------------------------------------------------------
@@ -349,10 +286,6 @@ def fam_int_minmax():
                 entry(op, f, f'{nm}_{V}', f'a: {V}, b: {V}', V, f'return {st}({ex});')
                 if w.bits == 128 and t not in ('u8', 'i16') or w.bits == 256 and e == 64:
                     # A comparison and a blend.
-                    if w.bits == 128 and e == 64:
-                        gf = ['Sse42']
-                    else:
-                        gf = [w.fi]
                     if w.bits == 128 and t == 'u16':
                         # min(a, b) = a - (a -sat b); max(a, b) = b + (a -sat b).
                         body = (f'let x = {a};\nlet d = {P}_subs_epu16(x, {b});\n'
@@ -540,7 +473,6 @@ def fam_overflow():
             V = B(t, n)
             mk = f'mask{n}'
             a, b = f'{w.ld(t)}(a)', f'{w.ld(t)}(b)'
-            f = [w.fi] if not (e == 64 and not sg(t) and w.bits == 128) else ['Sse42']
             if sg(t):
                 # Signed: the sign of (a ^ r) & (b ^ r) for a sum, of (a ^ b) & (a ^ r) for a difference.
                 add = f'let x = {a};\nlet y = {b};\nlet r = {P}_add_epi{e}(x, y);\nlet o = {P}_and_{w.si}({P}_xor_{w.si}(x, r), {P}_xor_{w.si}(y, r));\n'
@@ -769,7 +701,7 @@ def fam_cast():
             entry('Cast', ['Avx512f'], f'cast_{fu}_{fi}', f'a: {fu}', fi, f'return {w.st("f32")}({P}_cvtepi32_ps({w.ld("i32")}(a)));')
             entry('Cast', ['Avx512f'], f'cast_{uu}_{fi}', f'a: {uu}', fi, f'return {w.st("f32")}({P}_cvtepu32_ps({w.ld("u32")}(a)));')
             # Truncation; past either end that end, NaN 0, by the comparison masks.
-            for d, cv, lo, hi in (('i32', 'cvttps_epi32', 'cvt_lo', '1325400064'), ('u32', 'cvttps_epu32', 'cvt_lo', '1333788672')):
+            for d, cv, hi in (('i32', 'cvttps_epi32', '1325400064'), ('u32', 'cvttps_epu32', '1333788672')):
                 dv = B(d, n)
                 mx = '2147483647' if d == 'i32' else '-1'
                 mn = '-2147483648' if d == 'i32' else '0'
@@ -923,7 +855,6 @@ def fam_reduce():
     for t in FLTS:
         n = w.n(t)
         V = B(t, n)
-        k = w.ps(t)
         # The tree: the upper half onto the lower half, until one lane.
         for op, nm in (('ReduceAddTree', 'add'), ('ReduceMulTree', 'mul')):
             if t == 'f32':
@@ -933,11 +864,10 @@ def fam_reduce():
                 body = f'let x = xd(v);\nreturn _mm_cvtsd_f64(_mm_{nm}_sd(x, _mm_unpackhi_pd(x, x)));'
             entry(op, ['Sse2'], f'reduce_{nm}_tree_{V}', f'v: {V}', t, body)
     # `dot::<i32>` of i16 lanes: the pairs' products summed by `pmaddwd` (modulo 2^32), then the sum.
-    if True:
-        entry('Dot', ['Sse2'], 'dot_i16x8_i32', 'a: i16x8, b: i16x8', 'i32',
-              'let s = _mm_madd_epi16(xi(a), xi(b));\n'
-              'let s2 = _mm_add_epi32(s, _mm_shuffle_epi32(s, 78));\n'
-              'return _mm_cvtsi128_si32(_mm_add_epi32(s2, _mm_shuffle_epi32(s2, 177)));')
+    entry('Dot', ['Sse2'], 'dot_i16x8_i32', 'a: i16x8, b: i16x8', 'i32',
+          'let s = _mm_madd_epi16(xi(a), xi(b));\n'
+          'let s2 = _mm_add_epi32(s, _mm_shuffle_epi32(s, 78));\n'
+          'return _mm_cvtsi128_si32(_mm_add_epi32(s2, _mm_shuffle_epi32(s2, 177)));')
     # A run-time byte index: `pshufb` gives 0 where the index byte's top bit is set, so the
     # indexes from 16 saturate past 127 first.
     for t in ('i8', 'u8'):
@@ -949,7 +879,6 @@ def fam_reduce():
 def lane_bits(w, e, n, m):
     """The lane masks (all ones where bit `i` of mask `m` is set) of `n` lanes of width 32 or 64."""
     P = w.p
-    sc = 'i32' if e == 32 else 'i64'
     if e == 32:
         bt = f'{P}_setr_epi32(' + ', '.join(str(1 << i) for i in range(n)) + ')'
         return f'{P}_cmpeq_epi32({P}_and_{w.si}({P}_set1_epi32({m} as u64 as i32), b), b)', bt
@@ -1136,10 +1065,6 @@ extern "C" "immintrin.h" {''']
 # The indexes widen to 64 bits (`vpmovzxdq`): a 32-bit index from 2^31 would be negative in the
 # 32-bit forms.
 def fam_gather():
-    def mask32(n):  # lane masks of `n` 32-bit lanes (n <= 4) from mask bits `m`
-        lb, bt = lane_bits(W128, 32, 4, 'm')
-        return bt, lb
-
     for t in ('i32', 'u32', 'f32', 'i64', 'u64', 'f64'):
         e = BITS[t]
         ps = isf(t)

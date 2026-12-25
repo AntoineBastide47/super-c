@@ -4639,11 +4639,10 @@ extend Package {
             }
         }
         {
-            let g = self.tt.deref_mut().get_mut();
             for m in 0..n {
                 let mut map = Vector::<TypeId>::new();
                 let mut imap = Vector::<u32>::new();
-                let mut cmap = replace(cpre.index_mut(m), Vector::<u32>::new());
+                let cmap = replace(cpre.index_mut(m), Vector::<u32>::new());
                 if self.modules[m].has_ast && self.modules[m].ast.get_ref().gt.p != null {
                     let a = self.modules[m].ast.get_mut();
                     let np = a.pool.len();
@@ -4683,9 +4682,6 @@ extend Package {
                             let ci = y.as_data.inst;
                             if (ci & TYPE_PROV) != 0 {
                                 let pi = (ci & TYPE_PROV_MASK) as usize;
-                                if cmap[pi] == 0xFFFFFFFFu32 {
-                                    cmap[pi] = g.insert_clin(a.pool.const_lin_at(pi));
-                                }
                                 y.as_data.inst = cmap[pi];
                             }
                         }
@@ -9439,11 +9435,6 @@ extend Package {
         }
     }
 
-    // Auto-import the prelude: every TOP-LEVEL `<std_dir>/*.spc` (not subdirectories) becomes a prelude module
-    // whose public items resolve unqualified. A file already loaded (explicitly imported) is flagged in place;
-    // otherwise it is loaded under the reserved `__std::` namespace so its build output never collides with a
-    // user's own `std/` folder. Names are sorted for deterministic module ids regardless of readdir order.
-    // `user_vectors`: a module the caller loads after the prelude names a vector (`package_from_source_arch`).
     /// Whether a loaded module names a vector (`Ast.names_vectors`; prelude modules aside).
     pub(package) const fn names_vectors(self: &Self) bool {
         for i in 0..self.modules.len() {

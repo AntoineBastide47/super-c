@@ -2353,7 +2353,7 @@ extend<K: Hash + Eq, V> Table<K, V> {
     }
 
     // Borrowed-key lookup probe (`Equivalent<K>`): same 16-byte SIMD control scan as `slot_h`.
-    const fn slot_h_by<Q: Hash + Equivalent<K>, S: BuildHasher>(self: &Table<K, V>, key: &Q, hash: u64, tag: u8) usize
+    const fn slot_h_by<Q: Hash + Equivalent<K>>(self: &Table<K, V>, key: &Q, hash: u64, tag: u8) usize
         requires self.well() && self.cap >= GROUP_WIDTH
         ensures |r| r < self.cap
     {
@@ -2628,19 +2628,6 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         ) || block(self.tab.used)[r as int] == 0 && self.tab.run_misses(&self.hasher, key, r))
     {
         return self.tab.slot_h(&self.hasher, key, hash, tag);
-    }
-
-    // The slot a key occupies, or the first empty slot on its probe sequence (`Table::slot`).
-    @always_inline
-    const fn slot(self: &Map<K, V, A, S>, key: &K) usize
-        requires self.tab.cap > 0
-        ensures block(self.tab.vals) == old(block(self.tab.vals))
-        ensures |r| r < self.tab.cap && (block(self.tab.used)[r as int] != 0 && K::equiv(
-            &block(self.tab.keys)[r as int],
-            key,
-        ) || block(self.tab.used)[r as int] == 0 && self.tab.run_misses(&self.hasher, key, r))
-    {
-        return self.tab.slot(&self.hasher, key);
     }
 
     // Whether a new key's insert panics: the table must grow, and the larger one does not fit.
@@ -3011,7 +2998,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
             assert !Dict::<K, V>::empty().has(*key) by {};
             return 0;
         }
-        let i = self.slot(key);
+        let i = self.tab.slot(&self.hasher, key);
         if unsafe self.tab.used[i] == 0 {
             absent_of(block(self.tab.used), block(self.tab.keys), self.tab.cap, &self.hasher, key, i);
             view_absent(block(self.tab.used), block(self.tab.keys), block(self.tab.vals), self.tab.cap, *key);
@@ -3077,7 +3064,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         }
         let hash = self.hasher.hash_one(key);
         let tag = tag_of(hash);
-        let i = self.tab.slot_h_by::<Q, S>(key, hash, tag);
+        let i = self.tab.slot_h_by::<Q>(key, hash, tag);
         if unsafe self.tab.used[i] == 0 {
             return self.tab.cap;
         }

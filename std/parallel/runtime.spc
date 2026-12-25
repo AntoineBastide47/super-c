@@ -3415,10 +3415,6 @@ fn build_scheduler() *mut Scheduler
         };
         unsafe shards[i] = PoolShard { free_head: null, cold_head: null, len: 0, cap: sc, spin: 0 };
     }
-    // Every deque buffer is empty until built, so a failure below releases only what exists.
-    for i in 0..nw {
-        unsafe (*(deques + i)).buf = Vector::<*mut Runnable>::new();
-    }
     unsafe s[0] = Scheduler {
         deques: deques,
         nw: nw,

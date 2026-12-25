@@ -74,14 +74,6 @@ const fn contains(v: &Vector<String>, s: str) bool {
     return false;
 }
 
-/// Recursive delete (files then directories); silently ignores a missing path. Never follows a link:
-/// a POSIX symlink is unlinked and a Windows directory link or junction is removed without descending.
-pub(package) fn rm_rf(path: str) {
-    // A read-only file (a vendored repository's git objects) goes too: Windows refuses to unlink one,
-    // and `fs::remove_all` makes it writable first.
-    let _ = fs::remove_all(path);
-}
-
 // The build cache: ~/.super-c/cache (`objcache::cache_base`), holding three shared directories across all
 // projects and scripts: `.prelude` (checked std prelude images, `driver::prelude_image`), `.prove`
 // (shared proof records), and `.obj` (shared content-addressed native objects).
@@ -269,11 +261,11 @@ fn rm_unlocked(p: str) {
             }
         }
         if !busy {
-            rm_rf(p);
+            let _ = fs::remove_all(p);
         }
     }
     if !busy {
-        rm_rf(p);
+        let _ = fs::remove_all(p);
     }
 }
 
@@ -285,8 +277,8 @@ fn rm_unlocked(p: str) {
 fn root_trees(m: &mf::Manifest) Vector<String> {
     let mut out = Vector::<String>::new();
     let b = loader::join2(loader::dirname_of(&m.root), "build");
-    let rb = real_path(&b);
-    if rb.len() != 0 && rb.as_str() == real_path(&m.out_dir).as_str() {
+    let rb = loader::real_path_of(&b);
+    if rb.len() != 0 && rb.as_str() == loader::real_path_of(&m.out_dir).as_str() {
         return out;
     }
     let names = list_dir(&b, false).unwrap_or(Vector::<String>::new());
@@ -311,8 +303,8 @@ fn rm_root_tree(pd: str) {
         if !h.held() {
             return;
         }
-        rm_rf(loader::join2(pd, "raw").as_str());
-        rm_rf(loader::join2(pd, "obj").as_str());
+        let _ = fs::remove_all(loader::join2(pd, "raw").as_str());
+        let _ = fs::remove_all(loader::join2(pd, "obj").as_str());
         let _ = fs::unlink(&lp);
     }
     let _ = fs::unlink(&lp);
@@ -2544,7 +2536,7 @@ fn strip_git(dir: str) {
     for i in 0..names.len() {
         let d = loader::join2(dir, names.at(i).as_str());
         if names.at(i).as_str() == ".git" {
-            rm_rf(&d);
+            let _ = fs::remove_all(&d);
         } else if fs::lstat(&d).map(|m: fs::Metadata| m.kind == fs::FileKind::Dir).unwrap_or(false) {
             strip_git(&d);
         }
@@ -2591,7 +2583,7 @@ pub(package) fn vendor_dep(root: str, src: str, name_arg: str, ref_arg: str, for
             eprintln("vendor: '{}' already exists (replace it with --force)", dest.as_str());
             return 1;
         }
-        rm_rf(&dest);
+        let _ = fs::remove_all(&dest);
     }
     let is_git = src.starts_with("git@") || src.ends_with(".git") || scheme_len(src) != 0;
     if !is_git && ref_arg.len() != 0 {
@@ -2626,7 +2618,7 @@ pub(package) fn vendor_dep(root: str, src: str, name_arg: str, ref_arg: str, for
             push_arg(&mut co, ref_arg);
             if exec_args(&co, "") != 0 {
                 eprintln("vendor: no ref '{}' in '{}'", ref_arg, src);
-                rm_rf(&dest);
+                let _ = fs::remove_all(&dest);
                 return 1;
             }
             // The checkout moves only the top repository: submodules must follow the ref's commits.
@@ -2641,7 +2633,7 @@ pub(package) fn vendor_dep(root: str, src: str, name_arg: str, ref_arg: str, for
             push_arg(&mut su, "--recursive");
             if exec_args(&su, "") != 0 {
                 eprintln("vendor: submodule update failed at '{}' in '{}'", ref_arg, src);
-                rm_rf(&dest);
+                let _ = fs::remove_all(&dest);
                 return 1;
             }
         }
@@ -2660,7 +2652,7 @@ pub(package) fn vendor_dep(root: str, src: str, name_arg: str, ref_arg: str, for
         }
         if !copy_tree(src, &dest, 0) {
             eprintln("vendor: copy failed for '{}'", src);
-            rm_rf(&dest);
+            let _ = fs::remove_all(&dest);
             return 1;
         }
     }
@@ -2698,7 +2690,7 @@ fn git_capture(dir: str, tmp: str, a: str, b: str, c: str) String {
             None => {},
         }
     }
-    rm_rf(tmp);
+    let _ = fs::remove_all(tmp);
     return out;
 }
 
@@ -2830,8 +2822,8 @@ pub(package) fn manifest_test(m: &mf::Manifest, profile: str, cx: &BuildCtx, top
         ""
     };
     // Set SC_STD_DIR before both builds so `test-bin` and `test` resolve std through the same path.
-    if real_path("std/core.spc").len() != 0 && stdlib::get_env("SC_STD_DIR").is_none() {
-        let sd = real_path("std");
+    if loader::real_path_of("std/core.spc").len() != 0 && stdlib::get_env("SC_STD_DIR").is_none() {
+        let sd = loader::real_path_of("std");
         let _ = unsafe env::set("SC_STD_DIR", &sd);
     }
     let mut binp = String::new();
@@ -2947,14 +2939,14 @@ pub(package) fn manifest_test(m: &mf::Manifest, profile: str, cx: &BuildCtx, top
         loader::join2(&tdir_out, "cache")
     };
     if kept.len() == 0 && fresh.len() != 0 {
-        rm_rf(&tcache);
+        let _ = fs::remove_all(&tcache);
     }
     mkdir_p(&tcache);
-    let ac = real_path(&tcache);
+    let ac = loader::real_path_of(&tcache);
     let _ = unsafe env::set("SC_CACHE_DIR", &ac);
     let trc = test_run_runner(&o, &tbin);
     if kept.len() == 0 && fresh.len() != 0 {
-        rm_rf(&tcache);
+        let _ = fs::remove_all(&tcache);
     }
     return trc;
 }
@@ -4128,7 +4120,7 @@ pub(package) fn manifest_clean(m: &mf::Manifest, full: bool) i32 {
         sweep(m, time::now(), true);
         return 0;
     }
-    rm_rf(&m.out_dir);
+    let _ = fs::remove_all(&m.out_dir);
     let trees = root_trees(m);
     for i in 0..trees.len() {
         rm_root_tree(trees.at(i).as_str());

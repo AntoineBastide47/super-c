@@ -10,6 +10,7 @@ import build_system::build as bsys;
 import build_system::manifest as mf;
 import driver_shim as shim;
 import std::cpu;
+import std::platform::fs;
 import std::cpu::detect as detect;
 import sc_cpu;
 
@@ -220,7 +221,7 @@ fn vector_functions_choose_their_copy_at_run_time() {
         "--profile=debug --arch=x86_64 --target=linux --simd-dispatch=x86-64-v2+,x86-64-v3",
     ];
     for i in 0..5 {
-        bsys::rm_rf(format("{}/build", root).as_str());
+        let _ = fs::remove_all(format("{}/build", root).as_str());
         let rb = p.run_raw(format("build \"{}/main.spc\" --emit-c {}", root, unsafe flags[i]).as_str());
         assert(rb.ok(), "dispatch build succeeds");
         let raw = format("{}/build/{}/raw", root, unsafe profs[i]);
@@ -285,7 +286,7 @@ fn native_vector_functions_choose_their_copy_at_run_time() {
     let root = p.dir();
     let flags: [str; 2] = [" --simd-dispatch=x86-64-v3", " --simd-dispatch=off"];
     for i in 0..2 {
-        bsys::rm_rf(format("{}/build", root).as_str());
+        let _ = fs::remove_all(format("{}/build", root).as_str());
         let env = format("1 SC_LIR_OPT=0 SC_NO_TU_CACHE=1 SC_NO_EMIT_CACHE=1 SC_LIR_TEXT={}/pkg.lir", root);
         let cmd = format("build main.spc --profile=debug --arch=x86_64 --target=linux -o app{}", unsafe flags[i]);
         let _ = cli::superc_env_in(root, "SC_LIR", &env, &cmd);

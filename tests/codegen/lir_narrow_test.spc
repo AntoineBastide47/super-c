@@ -78,32 +78,6 @@ fn same_eval(before: &Package, after: &Package, name: str, args: []u64, want: u6
     assert_eq(r2.value, want);
 }
 
-fn same_and_printed(label: str, src: str, name: str) String {
-    let print = format("SC_LIR_PRINT={}", name);
-    let a = h::diff_build(src, ["--profile=debug"]);
-    let b = h::diff_build(src, ["--profile=release", print.as_str()]);
-    if !a.built || !b.built {
-        eprintln("{}: {}{}", label, a.diag.as_str(), b.diag.as_str());
-    }
-    assert(a.built && b.built, label);
-    let d = h::same_runs(&a, &b, [""]);
-    if d.len() != 0 {
-        eprintln("{}: {}", label, d.as_str());
-    }
-    assert(d.len() == 0, label);
-    if !h::simd_lane() {
-        return String::from_str(&b.diag);
-    }
-    let p = cli::proj_new();
-    p.mkfile("main.spc", src);
-    let r = cli::superc_env_in(p.dir(), "SC_LIR_PRINT", name, "build --profile=release main.spc -o app");
-    if !r.ok() {
-        r.show();
-    }
-    assert(r.ok(), label);
-    return String::from_str(r.text());
-}
-
 fn printed<'a>(out: str<'a>, name: str) str<'a> {
     let head = format("fn @{}\n", name);
     let at = out.find(&head);
@@ -669,7 +643,7 @@ fn main() i32 {
 
 @test
 fn narrow_e2e_batch() {
-    let out = same_and_printed("narrow_e2e_batch", E2E_NARROW_BATCH, "e2e_narrow_");
+    let out = h::same_and_printed("narrow_e2e_batch", E2E_NARROW_BATCH, "e2e_narrow_");
     let s_sum = printed(&out, "e2e_narrow_sum_u32");
     let s_inv = printed(&out, "e2e_narrow_inv_u32");
     let s_divu = printed(&out, "e2e_narrow_div_u32");
@@ -748,7 +722,7 @@ pub fn main() i32 {
 
 @test
 fn vector_max_len_and_alloc_idx_e2e() {
-    let out = same_and_printed("vector_max_len_and_alloc_idx_e2e", E2E_VEC_MAX_LEN_BATCH, "e2e_");
+    let out = h::same_and_printed("vector_max_len_and_alloc_idx_e2e", E2E_VEC_MAX_LEN_BATCH, "e2e_");
     let s_u64 = printed(&out, "e2e_vec_u64_cap");
     let s_zst = printed(&out, "e2e_vec_zst_cap");
     let s_str = printed(&out, "e2e_str_sso_len");
@@ -855,7 +829,7 @@ pub fn main() i32 {
 
 @test
 fn slice_len_range_seeded_without_prover() {
-    let out = same_and_printed("slice_len_range_seeded_without_prover", E2E_SLICE_LEN_SEED, "e2e_");
+    let out = h::same_and_printed("slice_len_range_seeded_without_prover", E2E_SLICE_LEN_SEED, "e2e_");
     let s_u32 = printed(&out, "e2e_slice_u32_idx");
     let s_vec = printed(&out, "e2e_vec_u32_idx");
     let s_zst = printed(&out, "e2e_slice_zst_len");

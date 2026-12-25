@@ -88,7 +88,6 @@ import driver::tuc as tuc;
 import driver::taskctl as tctl;
 import driver::sched as sch;
 import driver::prelude_image as pimg;
-import atomic;
 import driver::util as *;
 
 import driver::extc as *;
@@ -439,9 +438,6 @@ fn compute_emit_live(p: &loader::Package) Vector<bool> {
     return live;
 }
 
-// Whether module `m` emits a unit: it has an AST, is not an unreachable prelude module or prelude
-// dependency (`live`, `Package::prelude_dep`), and
-// is not the vector backend file, whose entries render apart (`cemit_simd_entries`).
 // The module whose files hold module `m`'s definitions: the core module for the backend file, which
 // emits no unit of its own.
 const fn emit_owner(p: &loader::Package, m: ModuleId) ModuleId {
@@ -604,37 +600,61 @@ fn rs_job(raw: *mut void, j: u32) {
 // the package index. Build the index and every import closure up front (the shared lazy caches),
 // pin the syntax arrays (prelude scans read foreign nodes while their owners append), run LPT-sorted
 // jobs on a fixed worker pool, then replay diagnostics and counters in module order.
-fn resolve_all_par(p: &mut loader::Package, lint: bool) {
+// Run resolution + HIR lowering across `p.root_module..n`, optionally using a serial fast path.
+fn run_resolve_stage(p: &mut loader::Package, lint: bool, lint_mask: *const bool, allow_serial: bool) Vector<RsOut> {
     let n = p.modules.len();
+    let from = p.root_module as usize;
     p.ensure_index();
     for i in 0..n {
         // module_closure, not import_closure: only the former fills the clo_lists cache that
         // glob_lookup consults from the tasks.
         let _ = p.module_closure(i as ModuleId);
     }
-    for i in 0..n {
-        p.modules[i].ast.get_mut().freeze_nodes();
-    }
     let mut outs = Vector::<RsOut>::with_capacity(n);
     for _ in 0..n {
         outs.push(RsOut { ok: true, warns: 0, errors: diag::Errors::new(), edges: Vector::<u64>::new() });
     }
-    prt::set_stack_size(8usize << 20); // the resolver's expression recursion outgrows the default task stack
     gitems::open(p);
     let spans = gitems::spans_all(p);
-    let from = p.root_module as usize; // the prelude stage resolved the modules before it
     if from < n {
-        let mut g = sch::Jobs::independent(n - from);
-        for j in 0..n - from {
-            g.cost.set(j, p.modules[from + j].source.len() as u64);
+        let par = !allow_serial || p.jobs != 1 && n - from > 1;
+        if par {
+            for i in 0..n {
+                p.modules[i].ast.get_mut().freeze_nodes();
+            }
+            prt::set_stack_size(8usize << 20); // the resolver's expression recursion outgrows the default task stack
         }
-        g.sort_cost = true;
-        let mut ctx = RsCtx { p: p, outs: outs.index_mut(0), from: from, lint: lint, lint_mask: null, spans: &spans };
-        sch::run_jobs(&mut g, p.jobs, rs_job, &mut ctx, null);
+        let mut ctx = RsCtx {
+            p: p,
+            outs: outs.index_mut(0),
+            from: from,
+            lint: lint,
+            lint_mask: lint_mask,
+            spans: &spans,
+        };
+        if par {
+            let mut g = sch::Jobs::independent(n - from);
+            for j in 0..n - from {
+                g.cost.set(j, p.modules[from + j].source.len() as u64);
+            }
+            g.sort_cost = true;
+            sch::run_jobs(&mut g, p.jobs, rs_job, &mut ctx, null);
+            for i in 0..n {
+                p.modules[i].ast.get_mut().thaw_nodes(); // all four arrays: a body arena a lowering spilled into included
+            }
+        } else {
+            let ctxp = (&mut ctx) as *mut RsCtx;
+            for j in 0..n - from {
+                rs_job(ctxp, j as u32);
+            }
+        }
     }
-    for i in 0..n {
-        p.modules[i].ast.get_mut().thaw_nodes(); // all four arrays: a body arena a lowering spilled into included
-    }
+    return outs;
+}
+
+fn finish_resolve_cli(p: &mut loader::Package, outs: &mut Vector<RsOut>, build_always: bool, keep_carry: bool) {
+    let n = p.modules.len();
+    let from = p.root_module as usize;
     let mut edges = replace(&mut p.carry.rs_edges, Vector::<u64>::new());
     for i in from..n {
         let o = outs.index_mut(i);
@@ -647,65 +667,24 @@ fn resolve_all_par(p: &mut loader::Package, lint: bool) {
             edges.push(o.edges[k]);
         }
     }
-    gitems::build(p, &edges);
-    if p.carry.keep {
+    if build_always || p.ok {
+        gitems::build(p, &edges);
+    }
+    if keep_carry && p.carry.keep {
         p.carry.rs_edges = edges;
     }
+}
+
+fn resolve_all_par(p: &mut loader::Package, lint: bool) {
+    let mut outs = run_resolve_stage(p, lint, null, false);
+    finish_resolve_cli(p, &mut outs, true, true);
 }
 
 // Parallel resolution + HIR lowering + item-schedule build for `lint_package` / `check_package`
 // across modules `p.root_module..n`, gated per module by `want`.
 fn resolve_lint_par(p: &mut loader::Package, want: &Vector<bool>) {
-    let n = p.modules.len();
-    let from = p.root_module as usize;
-    p.ensure_index();
-    for i in 0..n {
-        let _ = p.module_closure(i as ModuleId);
-    }
-    for i in 0..n {
-        p.modules[i].ast.get_mut().freeze_nodes();
-    }
-    let mut outs = Vector::<RsOut>::with_capacity(n);
-    for _ in 0..n {
-        outs.push(RsOut { ok: true, warns: 0, errors: diag::Errors::new(), edges: Vector::<u64>::new() });
-    }
-    prt::set_stack_size(8usize << 20);
-    gitems::open(p);
-    let spans = gitems::spans_all(p);
-    if from < n {
-        let mut g = sch::Jobs::independent(n - from);
-        for j in 0..n - from {
-            g.cost.set(j, p.modules[from + j].source.len() as u64);
-        }
-        g.sort_cost = true;
-        let mut ctx = RsCtx {
-            p: p,
-            outs: outs.index_mut(0),
-            from: from,
-            lint: false,
-            lint_mask: want.as_ptr(),
-            spans: &spans,
-        };
-        sch::run_jobs(&mut g, p.jobs, rs_job, &mut ctx, null);
-    }
-    for i in 0..n {
-        p.modules[i].ast.get_mut().thaw_nodes();
-    }
-    let mut edges = replace(&mut p.carry.rs_edges, Vector::<u64>::new());
-    for i in from..n {
-        let o = outs.index_mut(i);
-        if !o.ok || o.errors.has_warnings() {
-            o.errors.log();
-        }
-        p.lint_warnings = p.lint_warnings + o.warns;
-        p.ok = o.ok && p.ok;
-        for k in 0..o.edges.len() {
-            edges.push(o.edges[k]);
-        }
-    }
-    if p.ok {
-        gitems::build(p, &edges);
-    }
+    let mut outs = run_resolve_stage(p, false, want.as_ptr(), false);
+    finish_resolve_cli(p, &mut outs, false, false);
 }
 
 /// LSP resolution + HIR lowering + item-schedule build for modules `p.root_module..n` (parallel
@@ -718,49 +697,7 @@ pub(package) fn lsp_resolve_stage(
 ) {
     let n = p.modules.len();
     let from = p.root_module as usize;
-    p.ensure_index();
-    for i in 0..n {
-        let _ = p.module_closure(i as ModuleId);
-    }
-    let mut outs = Vector::<RsOut>::with_capacity(n);
-    for _ in 0..n {
-        outs.push(RsOut { ok: true, warns: 0, errors: diag::Errors::new(), edges: Vector::<u64>::new() });
-    }
-    gitems::open(p);
-    let spans = gitems::spans_all(p);
-    if from < n {
-        let par = p.jobs != 1 && n - from > 1;
-        if par {
-            for i in 0..n {
-                p.modules[i].ast.get_mut().freeze_nodes();
-            }
-            prt::set_stack_size(8usize << 20);
-        }
-        let mut ctx = RsCtx {
-            p: p,
-            outs: outs.index_mut(0),
-            from: from,
-            lint: false,
-            lint_mask: lint.as_ptr(),
-            spans: &spans,
-        };
-        if par {
-            let mut g = sch::Jobs::independent(n - from);
-            for j in 0..n - from {
-                g.cost.set(j, p.modules[from + j].source.len() as u64);
-            }
-            g.sort_cost = true;
-            sch::run_jobs(&mut g, p.jobs, rs_job, &mut ctx, null);
-            for i in 0..n {
-                p.modules[i].ast.get_mut().thaw_nodes();
-            }
-        } else {
-            let ctxp = (&mut ctx) as *mut RsCtx;
-            for j in 0..n - from {
-                rs_job(ctxp, j as u32);
-            }
-        }
-    }
+    let mut outs = run_resolve_stage(p, false, lint.as_ptr(), true);
     out_errs.clear();
     res_ok.clear();
     for i in 0..n {
@@ -1974,10 +1911,6 @@ fn layout_pass(p: &mut loader::Package) {
         dt,
     );
 }
-
-// SC_CEMIT_TU=1: the backend's declaration layer over the whole package (every concrete
-// aggregate plus every anchored instance from a fresh graph, forward typedefs then dependency-first
-// definitions), gated by a strict-C11 syntax-only compile of the emitted scratch TU.
 
 /// Rendered bodies, one buffer per translation unit (slot `n` is the shared instance TU), plus the
 /// chunk table in emission order: `chunk_mod[i]` is chunk i's TU (65534 = the instance TU) and
@@ -3987,9 +3920,6 @@ fn zst_key(mg: &mut mbe::Mangler, d: DefId, subs: &Vector<mbe::MSub>) u64 {
     return skey_mix(skey_mix(0, d.module as u64 << 32 | d.node as u64), mg.chain_zst_bits(subs));
 }
 
-// Apply one shard's gated first-claimant emissions into the master emitter, in module order: the
-// first module-order claimant of each key wins, exactly as the serial loop's shared seen-sets
-// decided. Buffer segments are [previous end, end) of the shard's own (initially empty) buffers.
 fn cemit_drain_demand(
     p: &mut loader::Package,
     cem: &mut cbe::CEmit,
@@ -5861,8 +5791,8 @@ pub(package) fn cemit_package(
     }
     if qi < cem.demand.len() || gi9 < cem.glue.len() {
         // The drain stopped at its bound: every demand and destructor left is code not emitted.
+        // Unemitted demands in `qi..cem.demand.len()` are counted below by the `done` check.
         eprint("error: more than {} generic instance demands; the rest are not emitted\n", DEMAND_CAP);
-        acc.inst_skip += (cem.demand.len() - qi) as u64;
         acc.glue_skip += (cem.glue.len() - gi9) as u64;
     }
     if par9 {
@@ -6784,10 +6714,6 @@ fn ct_object(p: &loader::Package, pk: &mut lir_ir::Package, out: &mut Vector<u8>
 // Mark every defined Super-C function in a whole-package executable build that is not externally
 // visible (`@export`/`@used`, named section, `extern`, `main`, `_start`, test runner hooks, or in a
 // module with module-level assembly) as `Sym.pkg_internal`.
-fn mark_pkg_internal(pk: &mut lir_ir::Package, sealed: &Vector<bool>) {
-    lcfg::mark_pkg_internal(pk, sealed);
-}
-
 /// held record into the next per-TU cache image, the LIR check and dumps, then the render boundary.
 fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
     let mut tuc = replace(&mut o.tuc, Option::<tuc::Tuc>::None).unwrap();
@@ -6877,7 +6803,7 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         let whole = !p.lib_build || p.lib_exports_c;
         let whole_exe = whole && p.native && o.refused.len() == 0 && o.skips == 0;
         if whole_exe {
-            mark_pkg_internal(pkg, &sealed);
+            lcfg::mark_pkg_internal(pkg, &sealed);
         }
         // The training runs' counts (`SC_PROFILE_USE`, `-fblock-counts`): the functions they never ran
         // are cold, the others hot.
@@ -6887,7 +6813,11 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         let mut r = lrun::Run::new(
             pkg,
             &sealed,
-            lopt::Config { inline: inline_budget(p, p.opt, p.cg), loops: loop_budgets(p, p.opt, p.cg), jobs: p.jobs },
+            lopt::Config {
+                inline: lcfg::inline_budget(p.arch, p.opt, p.cg),
+                loops: lcfg::loop_budgets(p.build_target, p.arch, p.opt, p.cg),
+                jobs: p.jobs,
+            },
         );
         if p.opt_rep != null {
             r.set_opt_report(p.opt_rep);
@@ -7030,7 +6960,7 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
                 }
             }
             if (!p.lib_build || p.lib_exports_c) && p.native && o.refused.len() == 0 && o.skips == 0 {
-                mark_pkg_internal(pkg, &o.asm_has);
+                lcfg::mark_pkg_internal(pkg, &o.asm_has);
             }
             lhold::defs(pkg, &want, &mut recs);
             o.lir = Some(l);
@@ -7055,7 +6985,7 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
     }
     if !p.lir_opt && !tuc.on && p.ok && o.lir.is_some() && (!p.lib_build || p.lib_exports_c) && p.native && o.refused.len() == 0 && o.skips == 0 {
         let mut l = replace(&mut o.lir, Option::<Box<lw::Lower>>::None).unwrap();
-        mark_pkg_internal(&mut l.deref_mut().pkg, &o.asm_has);
+        lcfg::mark_pkg_internal(&mut l.deref_mut().pkg, &o.asm_has);
         o.lir = Some(l);
     }
     // The constant-time check of the `@constant_time` bodies on the LIR the generators receive, which then
@@ -10190,7 +10120,7 @@ fn c_next_key(filt: &Vector<u64>, keys: &Map<u64, u32>, text: str, i: &mut usize
     let n = text.len();
     while *i < n {
         let c = text.byte_at(*i);
-        let cls = c_class(c);
+        let cls = C_CLASS[c as usize];
         if cls != C_IDENT {
             if track_depth {
                 if c == b'(' {
@@ -11084,7 +11014,6 @@ fn def_guard(stem: str, out: &mut String) {
     out.push_str("\n");
 }
 
-// The name a `struct NAME {` definition (an environment struct body) defines.
 // Move every request of `src` whose name is not in `seen` to `out`.
 fn wrap_collect(src: &mut Vector<mbe::WrapReq>, seen: &mut Set<u64>, out: &mut Vector<mbe::WrapReq>) {
     for i in 0..src.len() {
@@ -11142,14 +11071,9 @@ const fn c_classes() [u8; 256] {
     return t;
 }
 
-// The C_CLASS entry of `c`: a byte indexes the 256 entries in bounds.
-const fn c_class(c: u8) u8 {
-    return C_CLASS[c as usize];
-}
-
 // True for a byte of a C identifier (or of a number, which never names a declaration).
 const fn c_ident_byte(c: u8) bool {
-    return c_class(c) == C_IDENT;
+    return C_CLASS[c as usize] == C_IDENT;
 }
 
 // The index past the byte at `i` of C text `text`, or past the string or character literal or the comment
@@ -11836,9 +11760,6 @@ fn man_line(man: &mut String, kind: str, root: str, path: str, h: u64, own: u32,
     man.push_str("\n");
 }
 
-// Publish `__sc_manifest` atomically (temporary + rename). A shard count that differs from the
-// previous manifest's is a schema migration: name it, so the full-module rewrite it causes is
-// never mistaken for an ordinary edit.
 /// The math functions a C compiler would replace with its builtins: they compile as written, so the C
 /// program computes what the native one does.
 const LIBM_AS_WRITTEN: str<'static> = " -fno-builtin-sin -fno-builtin-cos -fno-builtin-tan -fno-builtin-asin -fno-builtin-acos -fno-builtin-atan -fno-builtin-atan2 -fno-builtin-sinh -fno-builtin-cosh -fno-builtin-tanh -fno-builtin-asinh -fno-builtin-acosh -fno-builtin-atanh -fno-builtin-exp -fno-builtin-exp2 -fno-builtin-expm1 -fno-builtin-log -fno-builtin-log2 -fno-builtin-log10 -fno-builtin-log1p -fno-builtin-pow -fno-builtin-cbrt -fno-builtin-hypot -fno-builtin-sinf -fno-builtin-cosf -fno-builtin-tanf -fno-builtin-asinf -fno-builtin-acosf -fno-builtin-atanf -fno-builtin-atan2f -fno-builtin-sinhf -fno-builtin-coshf -fno-builtin-tanhf -fno-builtin-asinhf -fno-builtin-acoshf -fno-builtin-atanhf -fno-builtin-expf -fno-builtin-exp2f -fno-builtin-expm1f -fno-builtin-logf -fno-builtin-log2f -fno-builtin-log10f -fno-builtin-log1pf -fno-builtin-powf -fno-builtin-cbrtf -fno-builtin-hypotf";
@@ -14350,14 +14271,6 @@ fn trust_one(ctx: *mut void, m: usize) {
 
 // The inline budget of `opt-level` `opt` and code-generation flags `cg`. On 16-GP-register x86-64,
 // tighter caps (`X64_SPEED`/`X64_FAST`) prevent register-spill explosions and I-cache bloat in large callers.
-const fn inline_budget(p: &loader::Package, opt: i32, cg: u64) il::Budget {
-    return lcfg::inline_budget(p.arch, opt, cg);
-}
-
-const fn loop_budgets(p: &loader::Package, opt: i32, cg: u64) lu::Budgets {
-    return lcfg::loop_budgets(p.build_target, p.arch, opt, cg);
-}
-
 // The package part of a module's native key, which is its emission cache key (which covers the bodies
 // the LIR inliner can copy: its imports') xor this: what the native code reads beyond the C text: the
 // build configuration, the CPU features and run-time copy levels, the LIR optimizer's switches, the C
@@ -19898,19 +19811,17 @@ fn prove_cached(
                     }
                     if line.starts_with("i ") {
                         if active && !cur_bad {
-                            skip_body.set(cur_k, true);
-                            item_hits += 1;
-                            if cur_reads.len() != 0 {
-                                item_reads.set(cur_k, replace(&mut cur_reads, Vector::<u64>::new()));
-                            }
-                            for fi in 0..cur_facts.len() {
-                                let pay = cur_facts[fi];
-                                if fact_valid(&keep.kept.at(cur_k).body, pay) {
-                                    let f = cur_k as u64 << 32 | pay;
-                                    facts.push(f);
-                                    item_facts.push(f);
-                                }
-                            }
+                            commit_prove_item(
+                                &keep.kept.at(cur_k).body,
+                                cur_k,
+                                &mut cur_reads,
+                                &cur_facts,
+                                &mut skip_body,
+                                &mut item_hits,
+                                &mut item_reads,
+                                facts,
+                                &mut item_facts,
+                            );
                         }
                         active = false;
                         cur_bad = false;
@@ -20028,19 +19939,17 @@ fn prove_cached(
                     }
                 }
                 if active && !cur_bad {
-                    skip_body.set(cur_k, true);
-                    item_hits += 1;
-                    if cur_reads.len() != 0 {
-                        item_reads.set(cur_k, cur_reads);
-                    }
-                    for fi in 0..cur_facts.len() {
-                        let pay = cur_facts[fi];
-                        if fact_valid(&keep.kept.at(cur_k).body, pay) {
-                            let f = cur_k as u64 << 32 | pay;
-                            facts.push(f);
-                            item_facts.push(f);
-                        }
-                    }
+                    commit_prove_item(
+                        &keep.kept.at(cur_k).body,
+                        cur_k,
+                        &mut cur_reads,
+                        &cur_facts,
+                        &mut skip_body,
+                        &mut item_hits,
+                        &mut item_reads,
+                        facts,
+                        &mut item_facts,
+                    );
                 }
             }
         }
@@ -24230,46 +24139,63 @@ fn native_registry(p: &loader::Package, zst: &Vector<u64>, roots: str, has_ct: b
     let mut auxv = levels && p.simd_hwcap.len() != 0 && p.find("sc_cpu") < 0;
     if dit_byte(p, has_ct) {
         // The byte the constant-time bodies read (`Target.dit`): HWCAP_DIT of AT_HWCAP (16).
-        let sec = ctor_section(p);
-        if !auxv {
-            t.push_str("sym @getauxval fn global ext\n");
-            auxv = true;
-        }
-        t.format_into(
-            "sym @__sc_dit data global\nsym @__sc_dit_init fn local\nsym @__sc_dit_ctor data local used section \"{}\"\n",
-            sec,
-        );
-        t.push_str(
-            "fn @__sc_dit_init\n  sig () -> void\nb0:\n  v0 = iconst.i64 16\n  v1 = call.i64 @getauxval(v0) : (i64) -> i64\n",
-        );
-        t.format_into(
-            "  v2 = iconst.i64 {}\n  v3 = and.i64 v1, v2\n  v4 = iconst.i64 0\n  v5 = icmp.ne v3, v4\n  v6 = zext.i8 v5\n",
-            tgt::DIT_HWCAP_BIT as i64,
-        );
-        t.push_str("  v7 = symaddr @__sc_dit\n  store v6, v7 align 0\n  ret\ndata @__sc_dit size 1 align 0\n");
-        t.format_into("data @__sc_dit_ctor size {} align {} reloc 0 @__sc_dit_init\n", ptr, al);
+        emit_hwcap_byte(&mut t, ctor_section(p), &mut auxv, "__sc_dit", tgt::DIT_HWCAP_BIT as i64, ptr, al);
     }
     if cbe::sve_byte(p) {
         // The byte the masked last iterations test (`lir::ir::SYS_SVE`): HWCAP_SVE of AT_HWCAP (16).
-        let sec = ctor_section(p);
-        if !auxv {
-            t.push_str("sym @getauxval fn global ext\n");
-        }
-        t.format_into(
-            "sym @__sc_sve data global\nsym @__sc_sve_init fn local\nsym @__sc_sve_ctor data local used section \"{}\"\n",
-            sec,
-        );
-        t.push_str(
-            "fn @__sc_sve_init\n  sig () -> void\nb0:\n  v0 = iconst.i64 16\n  v1 = call.i64 @getauxval(v0) : (i64) -> i64\n",
-        );
-        t.format_into(
-            "  v2 = iconst.i64 {}\n  v3 = and.i64 v1, v2\n  v4 = iconst.i64 0\n  v5 = icmp.ne v3, v4\n  v6 = zext.i8 v5\n",
-            tgt::SVE_HWCAP_BIT as i64,
-        );
-        t.push_str("  v7 = symaddr @__sc_sve\n  store v6, v7 align 0\n  ret\ndata @__sc_sve size 1 align 0\n");
-        t.format_into("data @__sc_sve_ctor size {} align {} reloc 0 @__sc_sve_init\n", ptr, al);
+        emit_hwcap_byte(&mut t, ctor_section(p), &mut auxv, "__sc_sve", tgt::SVE_HWCAP_BIT as i64, ptr, al);
     }
     return compile_lir_obj(p, &t, "the registry", out);
+}
+
+fn commit_prove_item(
+    body: &irc::CoreBody,
+    cur_k: usize,
+    cur_reads: &mut Vector<u64>,
+    cur_facts: &Vector<u64>,
+    skip_body: &mut Vector<bool>,
+    item_hits: &mut usize,
+    item_reads: &mut Vector<Vector<u64>>,
+    facts: &mut Vector<u64>,
+    item_facts: &mut Vector<u64>,
+) {
+    skip_body.set(cur_k, true);
+    *item_hits += 1;
+    if cur_reads.len() != 0 {
+        item_reads.set(cur_k, replace(cur_reads, Vector::<u64>::new()));
+    }
+    for fi in 0..cur_facts.len() {
+        let pay = cur_facts[fi];
+        if fact_valid(body, pay) {
+            let f = cur_k as u64 << 32 | pay;
+            facts.push(f);
+            item_facts.push(f);
+        }
+    }
+}
+
+fn emit_hwcap_byte(t: &mut String, sec: str, auxv: &mut bool, sym: str, bit: i64, ptr: u32, al: u32) {
+    if !*auxv {
+        t.push_str("sym @getauxval fn global ext\n");
+        *auxv = true;
+    }
+    t.format_into(
+        "sym @{} data global\nsym @{}_init fn local\nsym @{}_ctor data local used section \"{}\"\n",
+        sym,
+        sym,
+        sym,
+        sec,
+    );
+    t.format_into(
+        "fn @{}_init\n  sig () -> void\nb0:\n  v0 = iconst.i64 16\n  v1 = call.i64 @getauxval(v0) : (i64) -> i64\n",
+        sym,
+    );
+    t.format_into(
+        "  v2 = iconst.i64 {}\n  v3 = and.i64 v1, v2\n  v4 = iconst.i64 0\n  v5 = icmp.ne v3, v4\n  v6 = zext.i8 v5\n",
+        bit,
+    );
+    t.format_into("  v7 = symaddr @{}\n  store v6, v7 align 0\n  ret\ndata @{} size 1 align 0\n", sym, sym);
+    t.format_into("data @{}_ctor size {} align {} reloc 0 @{}_init\n", sym, ptr, al, sym);
 }
 
 fn has_ct_attr(p: &loader::Package) bool {

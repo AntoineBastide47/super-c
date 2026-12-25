@@ -1131,9 +1131,7 @@ pub unsafe fn sc_io_free(ptr: *mut void) {
     }
     {
         unistd::close((*p).wake[0]);
-        if (*p).wake[1] != (*p).wake[0] {
-            unistd::close((*p).wake[1]);
-        }
+        unistd::close((*p).wake[1]);
         unistd::close((*p).q);
         stdlib::free(p);
     }
@@ -1401,6 +1399,7 @@ pub unsafe fn sc_io_wait_batch(
     };
     let mut ch = Uninit::<[kevent; EV_MAX as usize]> { none: 0 };
     let mut nchanges: i32 = 0;
+    let mut k: usize = 0;
     if nch > 0 {
         let mut i: usize = 0;
         let limit = if nch > EV_MAX {
@@ -1411,19 +1410,34 @@ pub unsafe fn sc_io_wait_batch(
         while i < limit {
             let fd = ch_fds[i];
             let dir = ch_dirs[i];
+            if fd == p.q || fd == p.wake[0] || fd == p.wake[1] {
+                if k as i32 < lim {
+                    out[3 * k] = fd;
+                    out[3 * k + 1] = ERR;
+                    out[3 * k + 2] = dir;
+                    k = k + 1;
+                }
+                i = i + 1;
+                continue;
+            }
             let filt = if dir == WR {
                 EVFILT_WRITE
             } else {
                 EVFILT_READ
             };
-            ch.value[i] = kevent { ident: fd as usize, filter: filt, flags: EV_ADD | EV_ONESHOT };
+            ch.value[nchanges as usize] = kevent { ident: fd as usize, filter: filt, flags: EV_ADD | EV_ONESHOT };
+            nchanges = nchanges + 1;
             i = i + 1;
         }
-        nchanges = limit as i32;
     }
     let mut evs = Uninit::<[kevent; EV_MAX as usize]> { none: 0 };
-    let ts = timespec { tv_sec: timeout_ms / 1000, tv_nsec: (timeout_ms % 1000) as i64 * 1000000 };
-    let tp: *const timespec = if timeout_ms >= 0 {
+    let eff_timeout = if k > 0 {
+        0
+    } else {
+        timeout_ms
+    };
+    let ts = timespec { tv_sec: eff_timeout / 1000, tv_nsec: (eff_timeout % 1000) as i64 * 1000000 };
+    let tp: *const timespec = if eff_timeout >= 0 {
         &ts
     } else {
         null
@@ -1433,15 +1447,21 @@ pub unsafe fn sc_io_wait_batch(
     } else {
         null
     };
-    let n = kevent_call(p.q, ch_ptr, nchanges, &mut evs.value[0], lim, tp);
+    let rem_lim = lim - k as i32;
+    if rem_lim <= 0 {
+        return k as i32;
+    }
+    let n = kevent_call(p.q, ch_ptr, nchanges, &mut evs.value[0], rem_lim, tp);
     if n < 0 {
+        if k > 0 {
+            return k as i32;
+        }
         return if errno::errno() == EINTR {
             0
         } else {
             -1
         };
     }
-    let mut k: usize = 0;
     for i in 0..n as usize {
         let e = evs.value[i];
         let fd = e.ident as i32;

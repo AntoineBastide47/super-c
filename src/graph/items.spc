@@ -184,15 +184,7 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
         let meta = *p.idx().items.at(it as usize);
         if meta.owner != loader::ITEM_NONE && !opened[(meta.owner - i0 as u32) as usize] {
             // The extend's header (generics, target, interface) precedes its first member.
-            let ed = a.ext_extend(p.idx().items.at(meta.owner as usize).node);
-            let mut he = ed.target_type;
-            if ed.interface_type != NODE_NONE {
-                he = he.max(ed.interface_type);
-            }
-            for g in 0..ed.generics.len {
-                let gn = a.list(ed.generics)[g as usize];
-                he = he.max(gn);
-            }
+            let he = ext_head(p, meta.owner);
             rs.push(Range { s: prev, e: he, o: meta.owner });
             mstart.set((meta.owner - i0 as u32) as usize, prev);
             mend.set((meta.owner - i0 as u32) as usize, he);
@@ -965,20 +957,9 @@ pub(package) fn owner_of(p: &loader::Package, m: ModuleId, node: NodeId) loader:
     if meta.owner != loader::ITEM_NONE && !Ast::in_body(node) {
         let a = p.modules.at(m as usize).ast.get_ref();
         if !a.past_decls(node) {
-            let onode = p.idx().items.at(meta.owner as usize).node;
-            if a.at_const(onode).kind == NodeKind::NODE_EXTEND {
-                let ed = a.ext_extend(onode);
-                let mut he = ed.target_type;
-                if ed.interface_type != NODE_NONE {
-                    he = he.max(ed.interface_type);
-                }
-                for g in 0..ed.generics.len {
-                    let gn = a.list(ed.generics)[g as usize];
-                    he = he.max(gn);
-                }
-                if node <= he {
-                    return meta.owner;
-                }
+            let he = ext_head(p, meta.owner);
+            if he != NODE_NONE && node <= he {
+                return meta.owner;
             }
         }
     }

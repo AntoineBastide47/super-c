@@ -255,9 +255,6 @@ fn wide_formats_compute_exactly() {
     assert((ms + ms).ieee_eq(&dbl));
 }
 
-// The FINITE_ONLY family, held to e4m3fn's published encodings: no infinities, one NaN encoding
-// (S.1111.111), and the top exponent otherwise ordinary, which puts max_finite at 448. Overflow and an
-// incoming infinity saturate; division by zero has no infinity to give and answers NaN.
 // One f128 operand: random bits; or a random sign and fraction with the exponent field 0 (zeros and
 // subnormals), all ones (infinities and NaN), tiny or huge (results that underflow or overflow), or near
 // `near` (cancelling sums, quotients near 1).

@@ -242,24 +242,20 @@ pub const fn parse_cpu_list(text: str) SiblingGroup {
     return g;
 }
 
-const fn default_line_size() usize {
-    return default_line_size_impl();
-}
-
 @platform(macos | ios)
 @arch(aarch64)
-const fn default_line_size_impl() usize {
+const fn default_line_size() usize {
     return 128;
 }
 
 @platform(macos | ios)
 @arch(!aarch64)
-const fn default_line_size_impl() usize {
+const fn default_line_size() usize {
     return 64;
 }
 
 @platform(linux | android | windows | wasm)
-const fn default_line_size_impl() usize {
+const fn default_line_size() usize {
     return 64;
 }
 

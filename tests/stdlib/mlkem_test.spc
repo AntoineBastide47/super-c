@@ -7,6 +7,7 @@
 import std::crypto::secret as *;
 import std::crypto::sha3;
 import std::crypto::mlkem;
+import tests::stdlib::tape as *;
 
 // The bytes that hex text `h` spells.
 fn unhex(h: str) Vector<Secret<u8>> {
@@ -22,22 +23,10 @@ fn unhex(h: str) Vector<Secret<u8>> {
     return v;
 }
 
-// `b` as lowercase hex.
-fn hex(b: []Secret<u8>) String {
-    let digits = "0123456789abcdef";
-    let mut s = String::new();
-    for x in b {
-        let v = x.declassify();
-        s.push_byte(digits.byte_at((v >> 4) as usize));
-        s.push_byte(digits.byte_at((v & 15) as usize));
-    }
-    return s;
-}
-
 // The SHA3-256 digest of `b` as hex.
 fn digest(b: []Secret<u8>) String {
     let d = sha3::sha3_256(b);
-    return hex(&d[0..32]);
+    return secret_hex(&d[0..32]);
 }
 
 // `n` zero bytes.
@@ -150,7 +139,7 @@ fn encaps_vectors() {
         }
         assert(mlkem::encaps_internal(&ekv, &mv, k, &mut c, &mut kv));
         assert_eq(digest(&c).as_str(), c_digest);
-        assert_eq(hex(&kv).as_str(), key);
+        assert_eq(secret_hex(&kv).as_str(), key);
     }
 }
 
@@ -202,7 +191,7 @@ fn decaps_vectors() {
         let (dkv, cv) = (unhex(dk), unhex(c));
         let mut kv = zeros(32);
         assert(mlkem::decaps(&dkv, &cv, k, &mut kv));
-        assert_eq(hex(&kv).as_str(), key);
+        assert_eq(secret_hex(&kv).as_str(), key);
     }
 }
 
@@ -256,7 +245,7 @@ fn input_checks() {
         let dkv = unhex(dk);
         assert(!mlkem::decaps(&dkv, &c, k, &mut kv));
         let z = zeros(32);
-        assert_eq(hex(&kv).as_str(), hex(&z).as_str());
+        assert_eq(secret_hex(&kv).as_str(), secret_hex(&z).as_str());
     }
     // A wrong rank or length: the contracts of `encaps` and `decaps` state the failure for every input.
 }
@@ -273,6 +262,6 @@ fn round_trip() {
         assert(mlkem::encaps(&ek, k, &mut c, &mut sent));
         let mut got = zeros(32);
         assert(mlkem::decaps(&dk, &c, k, &mut got));
-        assert_eq(hex(&got).as_str(), hex(&sent).as_str());
+        assert_eq(secret_hex(&got).as_str(), secret_hex(&sent).as_str());
     }
 }

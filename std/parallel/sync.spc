@@ -566,6 +566,7 @@ pub unsafe fn raw_mutex_try_lock(m: *mut RawMutex) bool
             return false;
         }
         if atomic::cas_i32(w, c, c | 1, false, 1, 0) {
+            sc_runtime::sc_rt_lockdep_acquire(&mut (*m).id);
             if unlikely(runtime::deadlock_detect_on()) {
                 runtime::lock_note_acquire(m as usize);
             }
@@ -1634,11 +1635,16 @@ extend Condvar {
             self.notify_one();
             return;
         }
-        let mut left = n;
+        self.wake_batch(n, false);
+    }
+
+    // Pop and wake up to `left` waiters (or every queued waiter when `all` is true).
+    fn wake_batch(self: &Condvar, limit: usize, all: bool) {
+        let mut left = limit;
         let mut chead: *mut runtime::Coroutine = null;
         let mut ctail: *mut runtime::Coroutine = null;
         let mut ccount: i32 = 0;
-        while left > 0 {
+        while all || left > 0 {
             let wp = self.pop();
             if wp == null {
                 break;
@@ -1672,7 +1678,7 @@ extend Condvar {
                     stat_add(&mut unsafe G_SYNC.wakes_stale);
                 }
             }
-            if won {
+            if won && !all {
                 left = left - 1;
             }
         }
@@ -1680,53 +1686,14 @@ extend Condvar {
             unsafe runtime::run_claimed(chead, ctail, ccount);
         }
     }
+
     /// Wake every waiter. Call under the paired mutex.
     pub fn notify_all(self: &Condvar) {
         let q = self.wq.get();
         if likely(unsafe (*q).head == null) {
             return;
         }
-        let mut chead: *mut runtime::Coroutine = null;
-        let mut ctail: *mut runtime::Coroutine = null;
-        let mut ccount: i32 = 0;
-        loop {
-            let wp = self.pop();
-            if wp == null {
-                break;
-            }
-            publish_arm(wp);
-            let co = unsafe (*wp).co;
-            let mut won = false;
-            if co != null {
-                won = unsafe runtime::claim_wake(co, (*wp).token, runtime::WR_NOTIFY);
-                if won {
-                    unsafe (*co).run.next = null;
-                    if ctail == null {
-                        chead = co;
-                    } else {
-                        unsafe (*ctail).run.next = co as *mut runtime::Runnable;
-                    }
-                    ctail = co;
-                    ccount = ccount + 1;
-                }
-            } else {
-                let word = unsafe (*wp).os;
-                won = unsafe atomic::cas_i32(word, 0, 1, false, 2, 0);
-                if won {
-                    unsafe sc_runtime::sc_rt_unpark_one(word);
-                }
-            }
-            if sync_stats_on() {
-                if won {
-                    stat_add(&mut unsafe G_SYNC.wakes);
-                } else {
-                    stat_add(&mut unsafe G_SYNC.wakes_stale);
-                }
-            }
-        }
-        if ccount > 0 {
-            unsafe runtime::run_claimed(chead, ctail, ccount);
-        }
+        self.wake_batch(0, true);
     }
 }
 

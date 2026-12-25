@@ -266,7 +266,7 @@ fn check_site(b: &ir::CoreBody, ow: &mut bfx::Owner, tn: &Taint, bi: u32) TailMi
         let o = b.operand(oi);
         let pt = b.local(b.returns + k).ty;
         m.arg = k;
-        let ak = arg_kind(ow, b, &o, pt);
+        let ak = arg_kind(ow, b.module, &o, pt);
         if ak == AK_NONE {
             m.reason = TR_ADJUST;
             return m;
@@ -360,11 +360,11 @@ const AK_REF: u8 = 2;
 const AK_DEREF: u8 = 3;
 const AK_CAST: u8 = 4;
 
-fn arg_kind(ow: &bfx::Owner, b: &ir::CoreBody, o: &ir::Operand, pt: TypeId) u8 {
+fn arg_kind(ow: &bfx::Owner, m: ModuleId, o: &ir::Operand, pt: TypeId) u8 {
     if o.ty == pt {
         return AK_SAME;
     }
-    let a = ow.ast_of(b.module);
+    let a = ow.ast_of(m);
     let y = *a.type_at(pt);
     let z = *a.type_at(o.ty);
     if y.kind == TypeKind::TYPE_BUILTIN && z.kind == TypeKind::TYPE_BUILTIN {
@@ -1173,7 +1173,7 @@ fn rewrite(b: &mut ir::CoreBody, ow: &bfx::Owner, tn: &Taint, sites: &Vector<u32
             let o = bt.oper_pool[(t.args_start + k) as usize];
             let op = *bt.operands.at(o as usize);
             let pt = bt.locals.at((b.returns + k) as usize).ty;
-            let ak = arg_kind_t(ow, b.module, &op, pt);
+            let ak = arg_kind(ow, b.module, &op, pt);
             if ak == AK_REF {
                 let y = *ow.ast_of(b.module).type_at(pt);
                 let mt = (y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8) as u32;
@@ -1315,25 +1315,6 @@ fn reachable(b: &ir::CoreBody, out: &mut Vector<bool>) {
             }
         }
     }
-}
-
-fn arg_kind_t(ow: &bfx::Owner, m: ModuleId, op: &ir::Operand, pt: TypeId) u8 {
-    if op.kind == ir::OP_CONST {
-        return AK_SAME;
-    }
-    let a = ow.ast_of(m);
-    let yt = *a.type_at(pt);
-    let yo = *a.type_at(op.ty);
-    if yt.kind == TypeKind::TYPE_REFERENCE && yo.kind != TypeKind::TYPE_REFERENCE {
-        return AK_REF;
-    }
-    if yt.kind != TypeKind::TYPE_REFERENCE && yo.kind == TypeKind::TYPE_REFERENCE {
-        return AK_DEREF;
-    }
-    if op.ty != pt {
-        return AK_CAST;
-    }
-    return AK_SAME;
 }
 
 const fn identity_t(bt: &ir::CoreTables, rv: &ir::Rvalue, l: u32) bool {

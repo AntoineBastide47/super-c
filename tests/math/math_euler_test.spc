@@ -306,13 +306,9 @@ fn nan_angles_give_nan_rotations() {
 }
 
 // A constant initializer evaluates at compile time; each must give the bits the run-time call gives.
-fn runtime_x(a: f32) mat4 {
-    return euler_angle_x(a);
-}
-
 @test
 fn constant_initializers() {
-    assert(EX == runtime_x(0.5));
+    assert(EX == euler_angle_x(0.5));
     assert(EZYX == euler_angle_zyx(0.1f64, 0.2f64, 0.3f64));
     assert(YPR == yaw_pitch_roll(0.3f32, -0.2f32, 1.1f32));
     assert(OR2 == orientate2(0.25f64));

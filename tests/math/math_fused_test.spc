@@ -10,7 +10,6 @@ import std::math::geometric as *;
 import std::math::mat as *;
 import std::math::fused as *;
 import std::float as fl;
-import tests::harness as h;
 import tests::cli_harness as cli;
 
 // A fixed sequence of values in [-1, 1).

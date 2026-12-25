@@ -26,14 +26,9 @@ fn call_doc<'a>(p: &mut d::DocPool<'a>, args: []str<'a>) d::DocId {
     return g;
 }
 
-fn render_of(p: &d::DocPool, root: d::DocId, width: i32) String {
-    let mut out = String::new();
-    p.render(root, width, &mut out);
-    return out;
-}
-
 fn expect_render(p: &d::DocPool, root: d::DocId, width: i32, want: str) {
-    let got = render_of(p, root, width);
+    let mut got = String::new();
+    p.render(root, width, &mut got);
     let gs = got.as_str();
     assert(gs == want, "render mismatch");
 }

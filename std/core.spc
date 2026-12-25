@@ -10167,7 +10167,7 @@ extend f32 {
     }
     /// True for +inf or -inf.
     pub const fn is_infinite(self: f32) bool {
-        return !self.is_nan() && self == 1.0 / 0.0 || self == -1.0 / 0.0;
+        return self == 1.0 / 0.0 || self == -1.0 / 0.0;
     }
     /// True when neither NaN nor infinite.
     pub const fn is_finite(self: f32) bool {
@@ -10581,7 +10581,7 @@ extend f64 {
     }
     /// True for +inf or -inf.
     pub const fn is_infinite(self: f64) bool {
-        return !self.is_nan() && self == 1.0 as f64 / 0.0 as f64 || self == (-1.0) as f64 / 0.0 as f64;
+        return self == 1.0 as f64 / 0.0 as f64 || self == (-1.0) as f64 / 0.0 as f64;
     }
     /// True when neither NaN nor infinite.
     pub const fn is_finite(self: f64) bool {

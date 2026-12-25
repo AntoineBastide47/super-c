@@ -23,7 +23,6 @@ import ir::layout as lay;
 
 /// Normalized constructor kinds.
 pub(package) const PC_WILD: u8 = 0; // wildcard or a pure binding
-/// Pattern constructor kinds (Pat.kind); PC_WILD is 0.
 pub(package) const PC_VARIANT: u8 = 1; // val = ordinal; decl = variant; subs = payload
 pub(package) const PC_BOOL: u8 = 2; // val = 0/1
 pub(package) const PC_INT: u8 = 3; // val = the value's bits
@@ -88,7 +87,6 @@ pub(package) struct PatCx<'a> {
 
 /// Decision-tree node kinds.
 pub(package) const DT_LEAF: u8 = 0; // arm chosen
-/// Decision-tree node kinds (DtNode.kind); DT_LEAF is 0.
 pub(package) const DT_TEST: u8 = 1; // test `place` against edge constructors; default child otherwise
 pub(package) const DT_FAIL: u8 = 2; // no row matches (unreachable for exhaustive matches)
 
@@ -595,6 +593,21 @@ extend<'a> PatCx<'a> {
             }
             kids.push(ChildAlts { slot: slot, start: start as u32, len: (alts.len() - start) as u32, cursor: 0 });
         }
+        self.expand_cartesian(pid, kind, ord, 0, decl, arity, &alts, &mut kids, out);
+    }
+
+    fn expand_cartesian(
+        self: &mut Self,
+        pid: NodeId,
+        kind: u8,
+        val: i64,
+        hi: i64,
+        decl: DefId,
+        arity: u32,
+        alts: &Vector<u32>,
+        kids: &mut Vector<ChildAlts>,
+        out: &mut Vector<u32>,
+    ) {
         // Cartesian expansion over children with several alternatives (nested or-patterns), bounded
         // by the budget; the common case is one alternative each = one parent.
         loop {
@@ -604,7 +617,7 @@ extend<'a> PatCx<'a> {
             }
             let sub_start = self.subs.len() as u32;
             // Default every slot to wild, then place the children.
-            for s in 0..arity {
+            for _s in 0..arity {
                 self.subs.push(P_NONE);
             }
             for i in 0..kids.len() {
@@ -624,8 +637,8 @@ extend<'a> PatCx<'a> {
                     kind: kind,
                     uns: false,
                     bits: 0,
-                    val: ord,
-                    hi: 0,
+                    val: val,
+                    hi: hi,
                     decl: decl,
                     node: pid,
                     sub_start: sub_start,
@@ -686,87 +699,16 @@ extend<'a> PatCx<'a> {
         }
         let plen = pre.len() as u32;
         let slen = suf.len() as u32;
-        if arr_len >= 0 {
+        let (kind, arity, suf_base, val, hi) = if arr_len >= 0 {
             let n = arr_len as u32;
             if !has_rest && plen != n || has_rest && plen + slen > n {
                 out.push(self.leaf(PC_OPAQUE, pid, pid));
                 return;
             }
-            let mut alts = Vector::<u32>::new();
-            let mut kids = Vector::<ChildAlts>::new();
-            for i in 0..plen {
-                let start = alts.len();
-                self.normalize(pre[i as usize], &mut alts);
-                if alts.len() == start {
-                    alts.push(self.wild(pre[i as usize]));
-                }
-                kids.push(
-                    ChildAlts { slot: i as i32, start: start as u32, len: (alts.len() - start) as u32, cursor: 0 },
-                );
-            }
-            for i in 0..slen {
-                let start = alts.len();
-                self.normalize(suf[i as usize], &mut alts);
-                if alts.len() == start {
-                    alts.push(self.wild(suf[i as usize]));
-                }
-                let slot = (n - slen + i) as i32;
-                kids.push(ChildAlts { slot: slot, start: start as u32, len: (alts.len() - start) as u32, cursor: 0 });
-            }
-            loop {
-                if !self.spend(n + 1) {
-                    out.push(self.wild(pid));
-                    return;
-                }
-                let sub_start = self.subs.len() as u32;
-                for _s in 0..n {
-                    self.subs.push(P_NONE);
-                }
-                for i in 0..kids.len() {
-                    let k = kids[i];
-                    self.subs.set((sub_start + k.slot as u32) as usize, alts[(k.start + k.cursor) as usize]);
-                }
-                for s in 0..n {
-                    if self.subs[(sub_start + s) as usize] == P_NONE {
-                        let w = self.wild(pid);
-                        self.subs.set((sub_start + s) as usize, w);
-                    }
-                }
-                self.pats.push(
-                    NPat {
-                        kind: PC_TUPLE,
-                        uns: false,
-                        bits: 0,
-                        val: 0,
-                        hi: 0,
-                        decl: DefId { module: 0, node: NODE_NONE },
-                        node: pid,
-                        sub_start: sub_start,
-                        sub_len: n,
-                        arity: n,
-                    },
-                );
-                out.push(self.pats.len() as u32 - 1);
-                let mut carried = true;
-                let mut i2: usize = 0;
-                while carried && i2 < kids.len() {
-                    let c = kids[i2].cursor + 1;
-                    if c < kids[i2].len {
-                        kids[i2].cursor = c;
-                        carried = false;
-                    } else {
-                        kids[i2].cursor = 0;
-                        i2 += 1;
-                    }
-                }
-                if carried {
-                    break;
-                }
-            }
-            return;
-        }
-        // Dynamic slice: build PC_SLICE with subs = prefix ++ suffix (Cartesian expansion for nested or-patterns).
-        let total = plen + slen;
+            (PC_TUPLE, n, n - slen, 0i64, 0i64)
+        } else {
+            (PC_SLICE, plen + slen, plen, plen as i64, pick(has_rest, slen, -1i64))
+        };
         let mut alts = Vector::<u32>::new();
         let mut kids = Vector::<ChildAlts>::new();
         for i in 0..plen {
@@ -784,53 +726,15 @@ extend<'a> PatCx<'a> {
                 alts.push(self.wild(suf[i as usize]));
             }
             kids.push(
-                ChildAlts { slot: (plen + i) as i32, start: start as u32, len: (alts.len() - start) as u32, cursor: 0 },
-            );
-        }
-        loop {
-            if !self.spend(total + 1) {
-                out.push(self.wild(pid));
-                return;
-            }
-            let sub_start = self.subs.len() as u32;
-            for _s in 0..total {
-                self.subs.push(P_NONE);
-            }
-            for i in 0..kids.len() {
-                let k = kids[i];
-                self.subs.set((sub_start + k.slot as u32) as usize, alts[(k.start + k.cursor) as usize]);
-            }
-            self.pats.push(
-                NPat {
-                    kind: PC_SLICE,
-                    uns: false,
-                    bits: 0,
-                    val: plen,
-                    hi: pick(has_rest, slen, -1i64),
-                    decl: DefId { module: 0, node: NODE_NONE },
-                    node: pid,
-                    sub_start: sub_start,
-                    sub_len: total,
-                    arity: total,
+                ChildAlts {
+                    slot: (suf_base + i) as i32,
+                    start: start as u32,
+                    len: (alts.len() - start) as u32,
+                    cursor: 0,
                 },
             );
-            out.push(self.pats.len() as u32 - 1);
-            let mut carried = true;
-            let mut i2: usize = 0;
-            while carried && i2 < kids.len() {
-                let c = kids[i2].cursor + 1;
-                if c < kids[i2].len {
-                    kids[i2].cursor = c;
-                    carried = false;
-                } else {
-                    kids[i2].cursor = 0;
-                    i2 += 1;
-                }
-            }
-            if carried {
-                break;
-            }
         }
+        self.expand_cartesian(pid, kind, val, hi, DefId { module: 0, node: NODE_NONE }, arity, &alts, &mut kids, out);
     }
 
     /// Append arm pattern `pid` (all alternatives) as single-column rows for arm `arm`.

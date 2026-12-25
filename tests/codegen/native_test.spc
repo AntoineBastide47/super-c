@@ -16,6 +16,7 @@ import codegen::abi as ab;
 import codegen::live as lv;
 import codegen::obj as ob;
 import tests::cli_harness as cli;
+import tests::codegen::lir_harness as lh;
 import std::platform::fs;
 import std::platform::process;
 import stdio;
@@ -135,19 +136,7 @@ fn run_rosetta_with(text: str, driver: str, opts: u32) i32 {
 // `run_native` with 32-byte vectors on an x86-64 host: the driver's `main` (`int main(void) {`) returns 0
 // first on a processor without AVX2. 0 on another host.
 fn run_wide(text: str, driver: str) i32 {
-    if tgt::host_isa() != tgt::axis_index("x86_64", true) {
-        return 0;
-    }
-    let head = "int main(void) {\n";
-    let at = driver.find(head);
-    assert(at >= 0, "the driver's main");
-    let d = format(
-        "{}{}  if (!__builtin_cpu_supports(\"avx2\")) return 0;\n{}",
-        driver.slice(0, at as usize),
-        head,
-        driver.slice(at as usize + head.len(), driver.len()),
-    );
-    return run_native_with(text, &d, WIDE);
+    return run_x64_feature(text, driver, "avx2", WIDE);
 }
 
 // `run_native` with `popcnt` on an x86-64 host: the driver's `main` returns 0 first on a processor without
@@ -391,25 +380,7 @@ fn run_zmm(text: str, driver: str) i32 {
     return run_native_with(text, &d, Z512);
 }
 
-// `run_native` for wasm32, its pointers 4 bytes in place of the text's 8: the wasi-sdk's clang links,
-// wasmtime runs. 0 without WASI_SDK_PATH.
-fn run_wasm(text: str, driver: str) i32 {
-    let sdk = stdlib::get_env("WASI_SDK_PATH").unwrap_or(String::new());
-    if sdk.len() == 0 {
-        return 0;
-    }
-    let t = if text.starts_with("lir ptr 4\n") {
-        String::from_str(text)
-    } else {
-        assert(text.starts_with("lir ptr 8\n"), "the text's header");
-        format("lir ptr 4\n{}", text.slice(10, text.len()))
-    };
-    let cc = format("\"{}/bin/clang\" --target=wasm32-wasip1", sdk.as_str());
-    return run_lir(&t, driver, tgt::axis_index("wasm", false), tgt::axis_index("wasm32", true), &cc, "wasmtime run ", 0);
-}
-
-// `run_wasm` with relaxed SIMD (`Cpu.relaxed`); 0 without WASI_SDK_PATH.
-fn run_wasm_relaxed(text: str, driver: str) i32 {
+fn run_wasm_with(text: str, driver: str, opts: u32) i32 {
     let sdk = stdlib::get_env("WASI_SDK_PATH").unwrap_or(String::new());
     if sdk.len() == 0 {
         return 0;
@@ -428,8 +399,19 @@ fn run_wasm_relaxed(text: str, driver: str) i32 {
         tgt::axis_index("wasm32", true),
         &cc,
         "wasmtime run ",
-        RELAXED,
+        opts,
     );
+}
+
+// `run_native` for wasm32, its pointers 4 bytes in place of the text's 8: the wasi-sdk's clang links,
+// wasmtime runs. 0 without WASI_SDK_PATH.
+fn run_wasm(text: str, driver: str) i32 {
+    return run_wasm_with(text, driver, 0);
+}
+
+// `run_wasm` with relaxed SIMD (`Cpu.relaxed`); 0 without WASI_SDK_PATH.
+fn run_wasm_relaxed(text: str, driver: str) i32 {
+    return run_wasm_with(text, driver, RELAXED);
 }
 
 // Compile LIR `text` for `(os, isa)` into object `obj`, with package options `opts` (TAIL, WIDE, HALF, Z512, POPCNT);
@@ -517,7 +499,7 @@ fn object_of(text: str, os: i32, isa: i32, opts: u32, obj: &mut Vector<u8>) bool
     }
     if (opts & SHARE) != 0 {
         for d in 0..p.bodies.len() {
-            share_edges(p.bodies.index_mut(d));
+            lh::share_edges(p.bodies.index_mut(d));
         }
     }
     let mut v = verify::Verifier::new();
@@ -562,43 +544,6 @@ fn object_of(text: str, os: i32, isa: i32, opts: u32, obj: &mut Vector<u8>) bool
         return false;
     }
     return true;
-}
-
-// Each jump's and branch's edge of `b` that equals an earlier one (its target and arguments) takes that
-// one's record.
-fn share_edges(b: &mut Body) {
-    let mut seen = Vector::<u32>::new();
-    for k in 0..b.blocks.len() {
-        let bk = b.blocks[k];
-        if bk.len == 0 {
-            continue;
-        }
-        let at = (bk.start + bk.len - 1) as usize;
-        let mut t = b.insts[at];
-        if t.op == O_JMP {
-            t.a = shared_edge(b, &mut seen, t.a);
-        } else if t.op == O_BR {
-            t.b = shared_edge(b, &mut seen, t.b);
-            t.c = shared_edge(b, &mut seen, t.c);
-        }
-        b.insts[at] = t;
-    }
-}
-
-// The edge of `seen` equal to edge `e` of `b`, else `e`, which `seen` takes.
-fn shared_edge(b: &Body, seen: &mut Vector<u32>, e: u32) u32 {
-    for j in 0..seen.len() {
-        let s = seen[j];
-        let mut same = b.edge_target(s) == b.edge_target(e) && b.edge_nargs(s) == b.edge_nargs(e);
-        for q in 0..b.edge_nargs(e) {
-            same = same && b.edge_arg(s, q) == b.edge_arg(e, q);
-        }
-        if same {
-            return s;
-        }
-    }
-    seen.push(e);
-    return e;
 }
 
 // `text` with each function symbol of the package that `driver` names marked `used`: C reaches it by name,
@@ -1495,9 +1440,7 @@ sym @umax28 fn global
 sym @smax28 fn global
 sym @umin8 fn global
 sym @smaxk8 fn global
-sym @umink8 fn global
 sym @smink8 fn global
-sym @umaxk8 fn global
 sym @ctz16 fn global
 sym @popcnt16 fn global
 sym @smin16 fn global
@@ -1591,25 +1534,11 @@ b0(v0: i8):
   v2 = icmp.sgt v0, v1
   v3 = select.i8 v2, v0, v1
   ret v3
-fn @umink8
-  sig (i8) -> i8
-b0(v0: i8):
-  v1 = iconst.i8 200
-  v2 = icmp.ult v0, v1
-  v3 = select.i8 v2, v0, v1
-  ret v3
 fn @smink8
   sig (i8) -> i8
 b0(v0: i8):
   v1 = iconst.i8 -128
   v2 = icmp.slt v0, v1
-  v3 = select.i8 v2, v0, v1
-  ret v3
-fn @umaxk8
-  sig (i8) -> i8
-b0(v0: i8):
-  v1 = iconst.i8 255
-  v2 = icmp.ugt v0, v1
   v3 = select.i8 v2, v0, v1
   ret v3
 fn @ctz16
@@ -2836,8 +2765,22 @@ b0(v0: ptr, v1: ptr, v2: ptr):
     // x86-64 AVX-512 BW (64B) without and with VNNI.
     obj.truncate(0);
     assert(object_of(lir64, linux, x64, SSE41 | WIDE | Z512, &mut obj), "x64 avx512bw 64B vdot");
+    let mut has_evex512_04 = false;
+    for k in 0..obj.len() {
+        if k + 4 < obj.len() && obj[k] == 0x62 && (obj[k + 1] & 0x0F) == 2 && (obj[k + 3] & 0x60) == 0x40 && obj[k + 4] == 0x04 {
+            has_evex512_04 = true;
+        }
+    }
+    assert(has_evex512_04, "x64 avx512bw 64B emits 512-bit EVEX vpmaddubsw");
     obj.truncate(0);
     assert(object_of(lir64, linux, x64, SSE41 | WIDE | Z512 | VNNI, &mut obj), "x64 avx512vnni 64B vdot");
+    let mut has_evex512_50 = false;
+    for k in 0..obj.len() {
+        if k + 4 < obj.len() && obj[k] == 0x62 && (obj[k + 1] & 0x0F) == 2 && (obj[k + 3] & 0x60) == 0x40 && obj[k + 4] == 0x50 {
+            has_evex512_50 = true;
+        }
+    }
+    assert(has_evex512_50, "x64 avx512vnni 64B emits 512-bit EVEX vpdpbusd");
     // Wasm32 relaxed-simd emits `i32x4.relaxed_dot_i8x16_i7x16_add_s` (0xFD 0x93 0x02).
     let wlir = format("lir ptr 4\n{}", lir16.slice(10, lir16.len()));
     let rdot: [u8; 3] = [0xFD, 0x93, 0x02];
@@ -8563,7 +8506,7 @@ fn lane_compares_and_selects_run() {
         );
         decl.format_into("void s{}(void *, const void *, const void *, const void *);\n", k);
         body.format_into(
-            "    s{}(o, m, x, y); if (memcmp(o, x, 0) != 0) r = 999; for (int i = 0; i < {}; i++) if (memcmp(&o[i], m[i] ? &x[i] : &y[i], sizeof o[i]) != 0) r = {};\n  }}\n",
+            "    s{}(o, m, x, y); for (int i = 0; i < {}; i++) if (memcmp(&o[i], m[i] ? &x[i] : &y[i], sizeof o[i]) != 0) r = {};\n  }}\n",
             k,
             nl[k],
             200 + k,
@@ -10043,7 +9986,7 @@ b4:
 void acc(const uint64_t *, int64_t, uint64_t *);
 int main(void) {
   static uint64_t s[9];
-  uint64_t a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0, h = 0;
+  uint64_t a = 0, b = 0, c = 0, d = 0;
   for (int k = 0; k < 9; k++) {
     s[k] = (uint64_t)k * 0x9E3779B97F4A7C15u + 3;
     a += s[k]; b ^= s[k]; c -= s[k]; d |= s[k];
@@ -10051,7 +9994,6 @@ int main(void) {
   uint64_t r[2] = {5, 7};
   acc(s, 9, r);
   uint64_t w = a + b + c + d;
-  (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h;
   uint64_t q;
   int o = __builtin_mul_overflow(w, w, &q);
   return r[0] != w || r[1] != q + (uint64_t)o;
@@ -33601,42 +33543,25 @@ b0(v0: ptr, v1: ptr, v2: i64):
         object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), TAIL | OMIT_FP, &mut o),
         "arm64 object",
     );
-    let mut has_mset0 = false;
-    let mut has_mcpy = false;
-    let n1 = "__sc_out.mset0";
-    let n2 = "__sc_out.mcpy";
-    if o.len() >= n1.len() {
-        for k in 0..o.len() - n1.len() + 1 {
-            let mut eq = true;
-            for j in 0..n1.len() {
-                if o[k + j] != n1[j] {
-                    eq = false;
+    for needle in ["__sc_out.mset0", "__sc_out.mcpy"] {
+        let mut found = false;
+        if o.len() >= needle.len() {
+            for k in 0..o.len() - needle.len() + 1 {
+                let mut eq = true;
+                for j in 0..needle.len() {
+                    if o[k + j] != needle[j] {
+                        eq = false;
+                        break;
+                    }
+                }
+                if eq {
+                    found = true;
                     break;
                 }
             }
-            if eq {
-                has_mset0 = true;
-                break;
-            }
         }
+        assert(found, needle);
     }
-    if o.len() >= n2.len() {
-        for k in 0..o.len() - n2.len() + 1 {
-            let mut eq = true;
-            for j in 0..n2.len() {
-                if o[k + j] != n2[j] {
-                    eq = false;
-                    break;
-                }
-            }
-            if eq {
-                has_mcpy = true;
-                break;
-            }
-        }
-    }
-    assert(has_mset0, "__sc_out.mset0 shared stub emitted");
-    assert(has_mcpy, "__sc_out.mcpy shared stub emitted");
 }
 
 // Batched native regression for rotated nested/multi-continue latches (`rotate_latches` with `cr.fix`
@@ -34100,7 +34025,12 @@ fn x64_mul_const_mulo_and_mem_stubs_emit_and_run() {
 sym @mul_chains fn global noinline
 sym @mulo_const fn global noinline
 sym @narrow_const_logic fn global noinline
-sym @mem_ops fn global noinline
+sym @mem_set0_256 fn global noinline
+sym @mem_cpy_256 fn global noinline
+sym @mem_set0 fn global noinline
+sym @mem_set fn global noinline
+sym @mem_cpy fn global noinline
+sym @mem_mov fn global noinline
 fn @mul_chains
   sig (i64) -> i64
 b0(v0: i64):
@@ -34158,17 +34088,39 @@ b0(v0: ptr, v1: i32):
   v12 = add.i64 v5, v7
   v13 = add.i64 v12, v11
   ret v13
-fn @mem_ops
-  sig (ptr, ptr, i8, i64) -> void
-b0(v0: ptr, v1: ptr, v2: i8, v3: i64):
-  v4 = iconst.i8 0
-  v5 = iconst.i64 256
-  memset v0, v4, v5
-  memcpy v0, v1, v5
-  memset v0, v4, v3
-  memset v0, v2, v3
-  memcpy v0, v1, v3
-  memcpy.overlap v0, v1, v3
+fn @mem_set0_256
+  sig (ptr) -> void
+b0(v0: ptr):
+  v1 = iconst.i8 0
+  v2 = iconst.i64 256
+  memset v0, v1, v2
+  ret
+fn @mem_cpy_256
+  sig (ptr, ptr) -> void
+b0(v0: ptr, v1: ptr):
+  v2 = iconst.i64 256
+  memcpy v0, v1, v2
+  ret
+fn @mem_set0
+  sig (ptr, i64) -> void
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i8 0
+  memset v0, v2, v1
+  ret
+fn @mem_set
+  sig (ptr, i8, i64) -> void
+b0(v0: ptr, v1: i8, v2: i64):
+  memset v0, v1, v2
+  ret
+fn @mem_cpy
+  sig (ptr, ptr, i64) -> void
+b0(v0: ptr, v1: ptr, v2: i64):
+  memcpy v0, v1, v2
+  ret
+fn @mem_mov
+  sig (ptr, ptr, i64) -> void
+b0(v0: ptr, v1: ptr, v2: i64):
+  memcpy.overlap v0, v1, v2
   ret
 )";
     for os in ["linux", "windows"] {
@@ -34203,7 +34155,12 @@ b0(v0: ptr, v1: ptr, v2: i8, v3: i64):
 int64_t mul_chains(int64_t);
 int32_t mulo_const(uint64_t, uint64_t, uint64_t *);
 uint64_t narrow_const_logic(const unsigned char *, int32_t);
-void mem_ops(unsigned char *, const unsigned char *, unsigned char, uint64_t);
+void mem_set0_256(unsigned char *);
+void mem_cpy_256(unsigned char *, const unsigned char *);
+void mem_set0(unsigned char *, uint64_t);
+void mem_set(unsigned char *, unsigned char, uint64_t);
+void mem_cpy(unsigned char *, const unsigned char *, uint64_t);
+void mem_mov(unsigned char *, const unsigned char *, uint64_t);
 int main(void) {
   if (mul_chains(13) != 13LL * (56 + 120 + 136)) return 1;
   unsigned char b0 = 0x05;
@@ -34215,15 +34172,37 @@ int main(void) {
   if (f1 != (1 | 2 | 8)) return 3;
   int32_t f2 = mulo_const(0x8000000000000000ULL, 1, out);
   if (f2 != (1 | 4)) return 4;
-  unsigned char dst[600], src[600];
+  unsigned char dst[600], src[600], ov[600];
   for (int i = 0; i < 600; i++) { src[i] = (unsigned char)(i * 31 + 7); dst[i] = 0xAA; }
+  memset(dst, 0xAA, sizeof(dst));
+  mem_set0_256(dst);
+  for (int j = 0; j < 256; j++) if (dst[j] != 0) return 5;
+  if (dst[256] != 0xAA) return 6;
+  mem_cpy_256(dst, src);
+  for (int j = 0; j < 256; j++) if (dst[j] != src[j]) return 7;
+  if (dst[256] != 0xAA) return 8;
   uint64_t lens[] = {0, 1, 7, 15, 16, 31, 32, 48, 64, 65, 128, 256, 300, 512, 550};
   for (int k = 0; k < 15; k++) {
+    uint64_t n = lens[k];
     memset(dst, 0xAA, sizeof(dst));
-    mem_ops(dst, src, 0x55, lens[k]);
-    uint64_t chk = lens[k] > 256 ? lens[k] : 256;
-    for (uint64_t j = 0; j < chk; j++) if (dst[j] != src[j]) return 10 + k;
-    if (chk < 600 && dst[chk] != 0xAA) return 30 + k;
+    mem_set0(dst, n);
+    for (uint64_t j = 0; j < n; j++) if (dst[j] != 0) return 10 + k;
+    if (dst[n] != 0xAA) return 30 + k;
+    memset(dst, 0xAA, sizeof(dst));
+    mem_set(dst, 0x55, n);
+    for (uint64_t j = 0; j < n; j++) if (dst[j] != 0x55) return 50 + k;
+    if (dst[n] != 0xAA) return 70 + k;
+    memset(dst, 0xAA, sizeof(dst));
+    mem_cpy(dst, src, n);
+    for (uint64_t j = 0; j < n; j++) if (dst[j] != src[j]) return 90 + k;
+    if (dst[n] != 0xAA) return 110 + k;
+    // Overlapping forward move (dst > src) and backward move (dst < src).
+    memcpy(ov, src, sizeof(ov));
+    mem_mov(ov + 7, ov, n);
+    for (uint64_t j = 0; j < n; j++) if (ov[7 + j] != src[j]) return 130 + k;
+    memcpy(ov, src, sizeof(ov));
+    mem_mov(ov, ov + 7, n);
+    for (uint64_t j = 0; j < n; j++) if (ov[j] != src[7 + j]) return 150 + k;
   }
   return 0;
 }

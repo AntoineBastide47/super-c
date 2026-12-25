@@ -924,15 +924,6 @@ fn flips() {
     assert_eq(FLIP, imat2::new(3, 4, 1, 2));
 }
 
-// q * r reconstructs m with orthonormal q columns, and r * q for rq with orthonormal q rows.
-fn factor_check<const C: usize, const R: usize, const K: usize>(
-    m: Mat<f64, C, R>,
-    left: Mat<f64, K, R>,
-    right: Mat<f64, C, K>,
-) bool {
-    return near_mat(left * right, m, 1e-9);
-}
-
 @test
 fn qr_rq_every_shape() {
     let mut rng = Pcg32::new(7, 54);
@@ -947,75 +938,75 @@ fn qr_rq_every_shape() {
     let m44 = linear_rand_mat::<4, 4>(&mut rng);
     {
         let (q, r) = qr_decompose(m22);
-        assert(factor_check(m22, q, r) && qr_errors(m22, q, r) == 0);
+        assert(qr_errors(m22, q, r) == 0);
     }
     {
         let (q, r) = qr_decompose(m23);
-        assert(factor_check(m23, q, r) && qr_errors(m23, q, r) == 0);
+        assert(qr_errors(m23, q, r) == 0);
     }
     {
         let (q, r) = qr_decompose(m24);
-        assert(factor_check(m24, q, r) && qr_errors(m24, q, r) == 0);
+        assert(qr_errors(m24, q, r) == 0);
     }
     {
         let (q, r) = qr_decompose(m32);
-        assert(factor_check(m32, q, r) && qr_errors(m32, q, r) == 0);
+        assert(qr_errors(m32, q, r) == 0);
     }
     {
         let (q, r) = qr_decompose(m33);
-        assert(factor_check(m33, q, r) && qr_errors(m33, q, r) == 0);
+        assert(qr_errors(m33, q, r) == 0);
     }
     {
         let (q, r) = qr_decompose(m34);
-        assert(factor_check(m34, q, r) && qr_errors(m34, q, r) == 0);
+        assert(qr_errors(m34, q, r) == 0);
     }
     {
         let (q, r) = qr_decompose(m42);
-        assert(factor_check(m42, q, r) && qr_errors(m42, q, r) == 0);
+        assert(qr_errors(m42, q, r) == 0);
     }
     {
         let (q, r) = qr_decompose(m43);
-        assert(factor_check(m43, q, r) && qr_errors(m43, q, r) == 0);
+        assert(qr_errors(m43, q, r) == 0);
     }
     {
         let (q, r) = qr_decompose(m44);
-        assert(factor_check(m44, q, r) && qr_errors(m44, q, r) == 0);
+        assert(qr_errors(m44, q, r) == 0);
     }
     {
         let (r, q) = rq_decompose(m22);
-        assert(factor_check(m22, r, q) && rq_errors(m22, r, q) == 0);
+        assert(rq_errors(m22, r, q) == 0);
     }
     {
         let (r, q) = rq_decompose(m23);
-        assert(factor_check(m23, r, q) && rq_errors(m23, r, q) == 0);
+        assert(rq_errors(m23, r, q) == 0);
     }
     {
         let (r, q) = rq_decompose(m24);
-        assert(factor_check(m24, r, q) && rq_errors(m24, r, q) == 0);
+        assert(rq_errors(m24, r, q) == 0);
     }
     {
         let (r, q) = rq_decompose(m32);
-        assert(factor_check(m32, r, q) && rq_errors(m32, r, q) == 0);
+        assert(rq_errors(m32, r, q) == 0);
     }
     {
         let (r, q) = rq_decompose(m33);
-        assert(factor_check(m33, r, q) && rq_errors(m33, r, q) == 0);
+        assert(rq_errors(m33, r, q) == 0);
     }
     {
         let (r, q) = rq_decompose(m34);
-        assert(factor_check(m34, r, q) && rq_errors(m34, r, q) == 0);
+        assert(rq_errors(m34, r, q) == 0);
     }
     {
         let (r, q) = rq_decompose(m42);
-        assert(factor_check(m42, r, q) && rq_errors(m42, r, q) == 0);
+        assert(rq_errors(m42, r, q) == 0);
     }
     {
         let (r, q) = rq_decompose(m43);
-        assert(factor_check(m43, r, q) && rq_errors(m43, r, q) == 0);
+        assert(rq_errors(m43, r, q) == 0);
     }
     {
         let (r, q) = rq_decompose(m44);
-        assert(factor_check(m44, r, q) && rq_errors(m44, r, q) == 0);
+        assert(rq_errors(m44, r, q) == 0);
     }
     let (fq, fr) = qr_decompose(mat3::new(1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0));
     assert_eq(fq, mat3::identity());

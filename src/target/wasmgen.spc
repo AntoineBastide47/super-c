@@ -560,6 +560,7 @@ extend Gen {
     fn cstr(self: &mut Self, text: str) u32 {
         // The key in a reused buffer: a text seen before allocates nothing.
         self.msg_key.clear();
+        self.msg_key.push_byte(b's');
         self.msg_key.push_str(text);
         if let Some(k) = self.msg_sym.get(&self.msg_key) {
             return *k;
@@ -587,11 +588,11 @@ extend Gen {
     // Deduplicated 16-byte-aligned `.rodata` shuffle LUT for `SIMD_COMPRESS`/`SIMD_EXPAND` (`n <= 4`).
     fn ce_lut(self: &mut Self, comp: bool, n: u32, eb: u32) u32 {
         self.msg_key.clear();
-        self.msg_key.format_into("__sc_ce_{}_{}_{}", comp as u32, n, eb);
+        self.msg_key.format_into("l__sc_ce_{}_{}_{}", comp as u32, n, eb);
         if let Some(k) = self.msg_sym.get(&self.msg_key) {
             return *k;
         }
-        let name = self.msg_key.clone();
+        let name = format("__sc_ce_{}_{}_{}", comp as u32, n, eb);
         let rows = 1u32 << n;
         let o = self.obj();
         let k = o.sym(&name, wo::K_DATA);
@@ -619,7 +620,7 @@ extend Gen {
             }
         }
         o.define_data(k, wo::F_LOCAL, g);
-        self.msg_sym.insert(name, k);
+        self.msg_sym.insert(self.msg_key.clone(), k);
         return k;
     }
 
@@ -1438,7 +1439,6 @@ extend Gen {
         }
     }
 
-    // Whether a control instruction (`Code.ctl`) lies between code bytes `a` and `b`: a binary search.
     // Whether every byte in `[a..b)` is covered by sorted `self.cuts` (so `a` and `b` are adjacent after cuts).
     const fn cuts_cover(self: &Self, a: u32, b: u32) bool {
         if a >= b {
@@ -1699,7 +1699,6 @@ const fn log2u(n: u32) u32 {
     return n.trailing_zeros() as u32;
 }
 
-// The i64 comparison of integer lane rule `c` (SIMD_CMP_EQ .. SIMD_CMP_GE), signed `sg`.
 // i32.add .. i32.shr_s in the order of O_ADD .. O_ASHR (`lshr` before `ashr`); each i64 form is
 // `I64_ADD - I32_ADD` past its i32 one.
 const INT_OPS: [u8; 13] = [
@@ -2879,7 +2878,7 @@ extend Gen {
             self.load_op(T_I32, self.canary);
             self.guard();
             self.c.op(w::I32_NE);
-            self.open_if();
+            self.c.op(w::IF);
             self.c.op(w::BLOCK_EMPTY);
             self.call_rt("__stack_chk_fail", [], []);
             self.c.op(w::UNREACHABLE);
@@ -3691,7 +3690,6 @@ extend Gen {
         return self.refuse("an instruction the wasm generator does not compile");
     }
 
-    // Push the value of integer operation `t`.
     // Scalar float operation `t` (O_FADD .. O_FNEG, O_FSQRT) onto the stack.
     fn float_push(self: &mut Self, t: Inst) {
         let op = t.op;
@@ -4295,13 +4293,13 @@ extend Gen {
             self.c.op(w::I64_XOR);
             self.c.op(w::I64_OR);
             self.c.op(w::I64_EQZ);
-            self.open_if();
+            self.c.op(w::IF);
             self.c.op(w::I32);
             self.c.i32_const(0);
             self.c.op(w::ELSE);
             self.c.local(w::LOCAL_GET, la);
             self.c.op(w::I64_EQZ);
-            self.open_if();
+            self.c.op(w::IF);
             self.c.op(w::I32);
             self.c.i32_const(0);
             self.c.op(w::ELSE);
@@ -4312,7 +4310,7 @@ extend Gen {
             self.c.i64_const(i64::MIN);
             self.c.op(w::I64_EQ);
             self.c.op(w::I32_AND);
-            self.open_if();
+            self.c.op(w::IF);
             self.c.op(w::I32);
             self.c.i32_const(1);
             self.c.op(w::ELSE);
@@ -4332,13 +4330,13 @@ extend Gen {
             self.c.i64_const(32);
             self.c.op(w::I64_SHR_U);
             self.c.op(w::I64_EQZ);
-            self.open_if();
+            self.c.op(w::IF);
             self.c.op(w::I32);
             self.c.i32_const(0);
             self.c.op(w::ELSE);
             self.c.local(w::LOCAL_GET, la);
             self.c.op(w::I64_EQZ);
-            self.open_if();
+            self.c.op(w::IF);
             self.c.op(w::I32);
             self.c.i32_const(0);
             self.c.op(w::ELSE);
@@ -4646,7 +4644,7 @@ extend Gen {
         self.c.local(w::LOCAL_GET, x);
         self.c.local(w::LOCAL_GET, x);
         self.c.op(ast::pick(fd, w::F64_NE, w::F32_NE));
-        self.open_if();
+        self.c.op(w::IF);
         self.c.op(rt);
         self.int_const(wide, 0);
         self.c.op(w::ELSE);
@@ -4657,7 +4655,7 @@ extend Gen {
         }
         self.c.f64_const(fl::f64_bits(lo - 1.0));
         self.c.op(w::F64_LE);
-        self.open_if();
+        self.c.op(w::IF);
         self.c.op(rt);
         self.int_const(wide, trunc_to(mn, tb));
         self.c.op(w::ELSE);
@@ -4667,7 +4665,7 @@ extend Gen {
         }
         self.c.f64_const(fl::f64_bits(hi));
         self.c.op(w::F64_GE);
-        self.open_if();
+        self.c.op(w::IF);
         self.c.op(rt);
         self.int_const(wide, trunc_to(mx, tb));
         self.c.op(w::ELSE);
@@ -4971,7 +4969,7 @@ extend Gen {
         self.c.local(w::LOCAL_GET, n);
         self.c.i64_const(64);
         self.c.op(w::I64_GE_U);
-        self.open_if();
+        self.c.op(w::IF);
         self.c.op(w::BLOCK_EMPTY);
         if left {
             self.c.local(w::LOCAL_GET, al);
@@ -5298,7 +5296,7 @@ extend Gen {
             } else {
                 NONE
             };
-            self.open_if();
+            self.c.op(w::IF);
             self.c.op(w::BLOCK_EMPTY);
             self.c.local(w::LOCAL_GET, a);
             self.get(t.c);
@@ -5373,7 +5371,7 @@ extend Gen {
             let hb = self.mhome(t.b);
             let hc = self.mhome(t.c);
             self.get(t.a);
-            self.open_if();
+            self.c.op(w::IF);
             self.c.op(w::BLOCK_EMPTY);
             if d != hb {
                 self.copy_mem(self.fp, d, self.fp, hb, n);
@@ -5542,10 +5540,6 @@ extend Gen {
         }
         let _ = self.refuse("internal: a branch to a block no label encloses");
         return 0;
-    }
-
-    fn open_if(self: &mut Self) {
-        self.c.op(w::IF);
     }
 
     fn open(self: &mut Self, op: u8, kind: u8, blk: u32) {
@@ -6120,7 +6114,6 @@ extend Gen {
         return x == d;
     }
 
-    // Whether argument `a` is in parameter `x`'s local already (`arg_local`).
     // Whether edge `e` moves no value: each argument already in its parameter's local.
     const fn no_moves(self: &Self, e: u32) bool {
         let b = self.b();
@@ -7059,20 +7052,7 @@ extend Gen {
                 self.epilogue();
                 self.return_call_sym(k, ty);
             } else {
-                wa::encode(&self.cs, &mut self.enc);
-                let ty = self.obj().type_index(&self.enc);
-                self.get(t.a);
-                if self.table_sym == NONE {
-                    self.table_sym = self.obj().sym("__indirect_function_table", wo::K_TABLE);
-                    self.obj().syms.index_mut(self.table_sym as usize).flags = wo::F_UNDEFINED | wo::F_NO_STRIP;
-                }
-                self.epilogue();
-                self.obj().tail_call = true;
-                self.c.op(w::RETURN_CALL_INDIRECT);
-                self.reloc(w::R_TYPE_INDEX_LEB, ty, 0);
-                self.c.uleb5(ty);
-                self.reloc(w::R_TABLE_NUMBER_LEB, self.table_sym, 0);
-                self.c.uleb5(0);
+                self.emit_call_indirect(t.a, true);
             }
             self.tail_ret = blk.start + blk.len - 1;
             self.tail_end = self.c.len();
@@ -7083,18 +7063,7 @@ extend Gen {
             let k = self.osym_of(t.a);
             self.call_sym(k, ty);
         } else {
-            wa::encode(&self.cs, &mut self.enc);
-            let ty = self.obj().type_index(&self.enc);
-            self.get(t.a);
-            if self.table_sym == NONE {
-                self.table_sym = self.obj().sym("__indirect_function_table", wo::K_TABLE);
-                self.obj().syms.index_mut(self.table_sym as usize).flags = wo::F_UNDEFINED | wo::F_NO_STRIP;
-            }
-            self.c.op(w::CALL_INDIRECT);
-            self.reloc(w::R_TYPE_INDEX_LEB, ty, 0);
-            self.c.uleb5(ty);
-            self.reloc(w::R_TABLE_NUMBER_LEB, self.table_sym, 0);
-            self.c.uleb5(0);
+            self.emit_call_indirect(t.a, false);
         }
         // The result. A narrow one comes extended (the C ABI's `zeroext` and `signext`, `ret`): a signed one
         // back to its bits zero-extended.
@@ -8120,17 +8089,7 @@ extend Gen {
             self.shift_count(t.b, lt);
             self.sop(V_SHL[k] + ast::pick(op == O_SHL, 0, ast::pick(op == O_ASHR, 1u32, 2)));
         } else if op == O_MUL && k == 0 {
-            // Bytes: the low bytes of the 16-bit products.
-            self.vget(t.a);
-            self.vget(t.b);
-            self.sop(V_EXTMUL[0] + 2);
-            self.vget(t.a);
-            self.vget(t.b);
-            self.sop(V_EXTMUL[0] + 3);
-            for j in 0..16u32 {
-                idx[j as usize] = (2 * j) as u8;
-            }
-            self.shuffle(&idx);
+            self.vmul_i8x16(t.a, t.b);
         } else {
             // A commutative operation reads the value the instruction before computed first: it stays on the
             // stack (`stack_values`).
@@ -8203,18 +8162,59 @@ extend Gen {
             } else if eb == 2 {
                 self.sop(0x7F);
             } else {
-                // Each 8-byte lane: its low 4 bytes plus its high 4.
-                let x = self.tmp(w::V128);
-                self.c.local(w::LOCAL_TEE, x);
-                self.vconst(0xFFFFFFFF, 0xFFFFFFFF);
-                self.sop(0x4E);
-                self.c.local(w::LOCAL_GET, x);
-                self.c.i32_const(32);
-                self.sop(V_SHL[3] + 2);
-                self.sop(V_ADD[3]);
+                self.vsum_u32_to_u64();
             }
             eb *= 2;
         }
+    }
+
+    fn emit_call_indirect(self: &mut Self, callee: Value, is_tail: bool) {
+        wa::encode(&self.cs, &mut self.enc);
+        let ty = self.obj().type_index(&self.enc);
+        self.get(callee);
+        if self.table_sym == NONE {
+            self.table_sym = self.obj().sym("__indirect_function_table", wo::K_TABLE);
+            self.obj().syms.index_mut(self.table_sym as usize).flags = wo::F_UNDEFINED | wo::F_NO_STRIP;
+        }
+        if is_tail {
+            self.epilogue();
+            self.obj().tail_call = true;
+            self.c.op(w::RETURN_CALL_INDIRECT);
+        } else {
+            self.c.op(w::CALL_INDIRECT);
+        }
+        self.reloc(w::R_TYPE_INDEX_LEB, ty, 0);
+        self.c.uleb5(ty);
+        self.reloc(w::R_TABLE_NUMBER_LEB, self.table_sym, 0);
+        self.c.uleb5(0);
+    }
+
+    fn vsum_u32_to_u64(self: &mut Self) {
+        // Each 8-byte lane: its low 4 bytes plus its high 4.
+        let x = self.tmp(w::V128);
+        self.c.local(w::LOCAL_TEE, x);
+        self.vconst(0xFFFFFFFF, 0xFFFFFFFF);
+        self.sop(0x4E);
+        self.c.local(w::LOCAL_GET, x);
+        self.c.i32_const(32);
+        self.sop(V_SHL[3] + 2);
+        self.sop(V_ADD[3]);
+    }
+
+    fn vmul_i8x16(self: &mut Self, a: Value, b: Value) {
+        let x = self.vlocal(a);
+        let z = self.vlocal(b);
+        self.c.local(w::LOCAL_GET, x);
+        self.c.local(w::LOCAL_GET, z);
+        self.sop(V_EXTMUL[0] + 2);
+        self.c.local(w::LOCAL_GET, x);
+        self.c.local(w::LOCAL_GET, z);
+        self.sop(V_EXTMUL[0] + 3);
+        let mut idx: [u8; 16] = [0; 16];
+        for j in 0..16u32 {
+            idx[j as usize] = (2 * j) as u8;
+        }
+        self.shuffle(&idx);
     }
 
     // Whether bitcast `t` has a SIMD128 form: between a vector that fits a v128 (`vfit`) and a vector or an
@@ -8739,14 +8739,7 @@ extend Gen {
                 self.sop(w::I32X4_EXTADD_PAIRWISE_I16X8_U);
             }
             if eb == 8 {
-                let x = self.tmp(w::V128);
-                self.c.local(w::LOCAL_TEE, x);
-                self.vconst(0x00000000FFFFFFFF, 0x00000000FFFFFFFF);
-                self.sop(0x4E);
-                self.c.local(w::LOCAL_GET, x);
-                self.c.i32_const(32);
-                self.sop(V_SHL[3] + 2);
-                self.sop(V_ADD[3]);
+                self.vsum_u32_to_u64();
             }
         } else {
             let y = if t.b == 2 {
@@ -8783,19 +8776,7 @@ extend Gen {
             return;
         }
         if !is_float(lt) && c == core::SIMD_WRAP_MUL && k == 0 {
-            let x = self.vlocal(a);
-            let z = self.vlocal(y);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.local(w::LOCAL_GET, z);
-            self.sop(V_EXTMUL[0] + 2);
-            self.c.local(w::LOCAL_GET, x);
-            self.c.local(w::LOCAL_GET, z);
-            self.sop(V_EXTMUL[0] + 3);
-            let mut idx: [u8; 16] = [0; 16];
-            for j in 0..16u32 {
-                idx[j as usize] = (2 * j) as u8;
-            }
-            self.shuffle(&idx);
+            self.vmul_i8x16(a, y);
             return;
         }
         self.vget(a);

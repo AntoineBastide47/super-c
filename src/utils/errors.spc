@@ -277,8 +277,10 @@ extend Errors {
     }
 
     // Append `msg` to error `index`'s note chain (shared pool; insertion order preserved).
+    /// Attach a note to a SPECIFIC diagnostic (the index `emit_ordered` returned); `note` always
+    /// targets the last one, which is wrong once a diagnostic has been inserted out of order.
     @cold
-    fn attach_note(self: &mut Self, index: usize, msg: String) {
+    pub(package) fn note_at(self: &mut Self, index: usize, msg: String) {
         if index >= self.errors.len() {
             return;
         }
@@ -319,14 +321,7 @@ extend Errors {
         if n == 0 {
             return;
         }
-        self.attach_note(n - 1, msg);
-    }
-
-    /// Attach a note to a SPECIFIC diagnostic (the index `emit_ordered` returned); `note` always
-    /// targets the last one, which is wrong once a diagnostic has been inserted out of order.
-    @cold
-    pub(package) fn note_at(self: &mut Self, index: usize, msg: String) {
-        self.attach_note(index, msg);
+        self.note_at(n - 1, msg);
     }
 
     // Structural equality for dedup: span, message bytes, and the note chains. Severity is
@@ -621,7 +616,7 @@ fn render(d: &Diagnostic, source: str, line_starts: &Vector<u32>, file: str, poo
 }
 
 @cold
-fn push_json_str(out: &mut String, s: str) {
+pub(package) fn push_json_str(out: &mut String, s: str) {
     out.push_byte(b'"');
     for i in 0..s.len() {
         let b = s[i];

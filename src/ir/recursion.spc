@@ -111,29 +111,11 @@ extend Sums {
 
     /// Reallocate small (<= 32640 B) buffers onto packed slabs after borrowck finishes.
     pub(package) fn repack_small(self: &mut Self) {
-        repack_vec_r(&mut self.fns);
-        repack_vec_r(&mut self.points);
-        repack_vec_r(&mut self.succ);
-        repack_vec_r(&mut self.extra);
+        repack_small_vec(&mut self.fns);
+        repack_small_vec(&mut self.points);
+        repack_small_vec(&mut self.succ);
+        repack_small_vec(&mut self.extra);
     }
-}
-
-fn repack_vec_r<T: Copy>(v: &mut Vector<T>) {
-    let n = v.len();
-    if n == 0 {
-        if v.capacity() != 0 {
-            *v = Vector::<T>::new();
-        }
-        return;
-    }
-    if n * sizeof(T) > 32640 {
-        return;
-    }
-    let mut nv = Vector::<T>::with_capacity(n);
-    for i in 0..n {
-        nv.push(*v.at(i));
-    }
-    *v = nv;
 }
 
 /// The language server's recursion state of a package: per module, the summaries of its last borrow
@@ -187,6 +169,40 @@ extend Summarizer {
         self.out.succ.shrink_to_fit();
         self.out.extra.shrink_to_fit();
         return replace(&mut self.out, Sums::new());
+    }
+
+    const fn resolve_rep_chains(self: &mut Self, nb: usize) {
+        for k in 0..nb {
+            if self.rep[k] != REP_UNSET {
+                continue;
+            }
+            let mut cur = k as u32;
+            let mut r = REP_NONE;
+            loop {
+                let s = self.rep[cur as usize];
+                if s != REP_UNSET {
+                    if s != REP_CHAIN {
+                        r = s;
+                    }
+                    break;
+                }
+                let role = self.role[cur as usize];
+                if role != R_PASS {
+                    if role != R_DEAD {
+                        r = REP_BLOCK + cur;
+                    }
+                    self.rep.set(cur as usize, r);
+                    break;
+                }
+                self.rep.set(cur as usize, REP_CHAIN);
+                cur = self.next[cur as usize];
+            }
+            cur = k as u32;
+            while self.rep[cur as usize] == REP_CHAIN {
+                self.rep.set(cur as usize, r);
+                cur = self.next[cur as usize];
+            }
+        }
     }
 
     /// Add the summary of `b`, the body of a function or method (not of a closure).
@@ -245,37 +261,7 @@ extend Summarizer {
         }
         // Resolve each block to the point control reaches first from it: follow its chain of passing
         // blocks (each joins a chain once), then walk the chain again to store the answer.
-        for k in 0..nb {
-            if self.rep[k] != REP_UNSET {
-                continue;
-            }
-            let mut cur = k as u32;
-            let mut r = REP_NONE;
-            loop {
-                let s = self.rep[cur as usize];
-                if s != REP_UNSET {
-                    if s != REP_CHAIN {
-                        r = s;
-                    }
-                    break; // a resolved block, or a loop of passing blocks: no point
-                }
-                let role = self.role[cur as usize];
-                if role != R_PASS {
-                    if role != R_DEAD {
-                        r = REP_BLOCK + cur;
-                    }
-                    self.rep.set(cur as usize, r);
-                    break;
-                }
-                self.rep.set(cur as usize, REP_CHAIN);
-                cur = self.next[cur as usize];
-            }
-            cur = k as u32;
-            while self.rep[cur as usize] == REP_CHAIN {
-                self.rep.set(cur as usize, r);
-                cur = self.next[cur as usize];
-            }
-        }
+        self.resolve_rep_chains(nb);
         // Collapse trivial branches whose arms all reach the same target (e.g. `if`/`for` blocks
         // containing no reported call or end) into passing blocks, then re-resolve chains.
         for _ in 0..8 {
@@ -326,37 +312,7 @@ extend Summarizer {
             for k in 0..nb {
                 self.rep.set(k, REP_UNSET);
             }
-            for k in 0..nb {
-                if self.rep[k] != REP_UNSET {
-                    continue;
-                }
-                let mut cur = k as u32;
-                let mut r = REP_NONE;
-                loop {
-                    let s = self.rep[cur as usize];
-                    if s != REP_UNSET {
-                        if s != REP_CHAIN {
-                            r = s;
-                        }
-                        break;
-                    }
-                    let role = self.role[cur as usize];
-                    if role != R_PASS {
-                        if role != R_DEAD {
-                            r = REP_BLOCK + cur;
-                        }
-                        self.rep.set(cur as usize, r);
-                        break;
-                    }
-                    self.rep.set(cur as usize, REP_CHAIN);
-                    cur = self.next[cur as usize];
-                }
-                cur = k as u32;
-                while self.rep[cur as usize] == REP_CHAIN {
-                    self.rep.set(cur as usize, r);
-                    cur = self.next[cur as usize];
-                }
-            }
+            self.resolve_rep_chains(nb);
         }
         // Back-propagate PK_END through PK_BRANCH: any branch with an arm reaching PK_END without
         // passing a call unconditionally ends the function once reached, so it collapses to PK_END.
@@ -844,38 +800,7 @@ extend Recur {
                     for f in lo..hi {
                         let e0 = edges_w.len();
                         let b = &kp.kept.at(rc.members[f].fi as usize).body;
-                        let mark = (f - lo + 1) as u32;
-                        let mut cyc = false;
-                        if b.tail_jumps.len() != 0 {
-                            edges_w.push(f as u32);
-                            edge_seen.set(f, mark);
-                            cyc = true;
-                        }
-                        let mut last_m: ModuleId = 0xFFFF;
-                        let mut last_n: NodeId = NODE_NONE;
-                        let mut last_g: u32 = NONE;
-                        for k in 0..b.blocks_len() {
-                            let t = &b.block(k as u32).term;
-                            if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || !gr[t.callee.module as usize] {
-                                continue;
-                            }
-                            let g = if t.callee.node == last_n && t.callee.module == last_m {
-                                last_g
-                            } else {
-                                last_m = t.callee.module;
-                                last_n = t.callee.node;
-                                last_g = rc.member_of(t.callee);
-                                last_g
-                            };
-                            if g == NONE || edge_seen[g as usize] == mark {
-                                continue;
-                            }
-                            edge_seen.set(g as usize, mark);
-                            edges_w.push(g);
-                            if g == f as u32 {
-                                cyc = true;
-                            }
-                        }
+                        let cyc = Recur::collect_body_edges(rc, gr, b, f, (f - lo + 1) as u32, &mut edge_seen, edges_w);
                         unsafe ecnt_p[f] = (edges_w.len() - e0) as u32;
                         unsafe cyc_p[f] = cyc;
                     }
@@ -906,39 +831,57 @@ extend Recur {
         for f in 0..nm {
             self.members[f].edge_start = self.edges.len() as u32;
             let b = &keep.kept.at(self.members[f].fi as usize).body;
-            let mark = (f + 1) as u32;
-            if b.tail_jumps.len() != 0 {
-                self.edges.push(f as u32);
-                edge_seen.set(f, mark);
+            let mut edges_tmp = replace(&mut self.edges, Vector::<u32>::new());
+            let cyc = Recur::collect_body_edges(self, graph, b, f, (f + 1) as u32, &mut edge_seen, &mut edges_tmp);
+            self.edges = edges_tmp;
+            if cyc {
                 self.members[f].cyclic = true;
-            }
-            let mut last_m: ModuleId = 0xFFFF;
-            let mut last_n: NodeId = NODE_NONE;
-            let mut last_g: u32 = NONE;
-            for k in 0..b.blocks_len() {
-                let t = &b.block(k as u32).term;
-                if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || !graph[t.callee.module as usize] {
-                    continue;
-                }
-                let g = if t.callee.node == last_n && t.callee.module == last_m {
-                    last_g
-                } else {
-                    last_m = t.callee.module;
-                    last_n = t.callee.node;
-                    last_g = self.member_of(t.callee);
-                    last_g
-                };
-                if g == NONE || edge_seen[g as usize] == mark {
-                    continue;
-                }
-                edge_seen.set(g as usize, mark);
-                self.edges.push(g);
-                if g == f as u32 {
-                    self.members[f].cyclic = true;
-                }
             }
             self.members[f].edge_end = self.edges.len() as u32;
         }
+    }
+
+    fn collect_body_edges(
+        rc: &Recur,
+        graph: &Vector<bool>,
+        b: &ir::CoreBody,
+        f: usize,
+        mark: u32,
+        edge_seen: &mut Vector<u32>,
+        edges: &mut Vector<u32>,
+    ) bool {
+        let mut cyc = false;
+        if b.tail_jumps.len() != 0 {
+            edges.push(f as u32);
+            edge_seen.set(f, mark);
+            cyc = true;
+        }
+        let mut last_m: ModuleId = 0xFFFF;
+        let mut last_n: NodeId = NODE_NONE;
+        let mut last_g: u32 = NONE;
+        for k in 0..b.blocks_len() {
+            let t = &b.block(k as u32).term;
+            if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || !graph[t.callee.module as usize] {
+                continue;
+            }
+            let g = if t.callee.node == last_n && t.callee.module == last_m {
+                last_g
+            } else {
+                last_m = t.callee.module;
+                last_n = t.callee.node;
+                last_g = rc.member_of(t.callee);
+                last_g
+            };
+            if g == NONE || edge_seen[g as usize] == mark {
+                continue;
+            }
+            edge_seen.set(g as usize, mark);
+            edges.push(g);
+            if g == f as u32 {
+                cyc = true;
+            }
+        }
+        return cyc;
     }
 
     // The summary of member `f`.
