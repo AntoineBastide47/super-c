@@ -7338,3 +7338,157 @@ b0:
         assert(!saw_rsp_adj, "CVT_F2UI should use SV0 scratch without touching rsp");
     }
 }
+
+// Regression test: `post_ra_opt` Pass 3 backward copy-destination retargeting must not rewrite an
+// early-clobber / scratch-clobbering `BIT_POPCNT` destination into its scratch clobbers (`R10`,
+// `R11`) or its read operand (`src0`), while still retargeting into a non-clobbered register.
+@test
+fn post_ra_opt_popcnt_early_clob_does_not_retarget_into_scratch() {
+    let mut cpu = Package::new(8).cpu;
+    cpu.vector = 16;
+    cpu.popcnt = false;
+    let cfg = m::MirCfg {
+        sym: 0,
+        win: false,
+        sc_self: false,
+        sc_wide_self: false,
+        pm: false,
+        omit_fp: true,
+        avx: false,
+        cpu: cpu,
+        fb: x::IN,
+        max_align: 16,
+        out_size: 0,
+        tail_ok: false,
+        opt_tail: false,
+        verify: false,
+    };
+
+    // Case 1 & 2: `popcnt rdx, rdi` followed by `copy r10, rdx` (and `copy r11, rdx`) must keep
+    // `popcnt.dst == rdx` and keep the copy alive.
+    for target_reg in [x::R10 as u32, x::R11 as u32, x::RDI as u32] {
+        let mut mf = m::MirFn::new();
+        let mut p = m::minit(m::MI_BIT, 8);
+        p.sub = m::BIT_POPCNT;
+        p.dst = x::RDX;
+        p.src0 = x::RDI;
+        p.fl |= m::MIF_EARLY_CLOB | m::MIF_WFLAGS;
+        mf.insts.push(p);
+
+        let mut cp = m::minit(m::MI_COPY, 8);
+        cp.dst = target_reg;
+        cp.src0 = x::RDX;
+        mf.insts.push(cp);
+
+        mf.insts.push(m::minit(m::MI_RET, 8));
+        mf.blocks.push(
+            m::MBlock {
+                lo: 0,
+                hi: mf.insts.len() as u32,
+                succ0: m::NONE_BLK,
+                succ1: m::NONE_BLK,
+                lir_blk: 0,
+                freq: 1,
+                loop_depth: 0,
+                flags: 0,
+            },
+        );
+        mf.ret_mask = 1u64 << target_reg as u64;
+
+        emit::post_ra_opt(&mut mf, &cfg);
+        assert_eq(mf.insts[0].dst, x::RDX as u32);
+        assert((mf.insts[1].fl & m::MIF_DEAD) == 0, "copy into scratch/src must not be deleted");
+    }
+
+    // Case 3: `popcnt rdx, rdi; copy rcx, rdx; ret` (rcx live out) safely retargets into `rcx`.
+    {
+        let mut mf = m::MirFn::new();
+        let mut p = m::minit(m::MI_BIT, 8);
+        p.sub = m::BIT_POPCNT;
+        p.dst = x::RDX;
+        p.src0 = x::RDI;
+        p.fl |= m::MIF_EARLY_CLOB | m::MIF_WFLAGS;
+        mf.insts.push(p);
+
+        let mut cp = m::minit(m::MI_COPY, 8);
+        cp.dst = x::RCX;
+        cp.src0 = x::RDX;
+        mf.insts.push(cp);
+
+        mf.insts.push(m::minit(m::MI_RET, 8));
+        mf.blocks.push(
+            m::MBlock {
+                lo: 0,
+                hi: mf.insts.len() as u32,
+                succ0: m::NONE_BLK,
+                succ1: m::NONE_BLK,
+                lir_blk: 0,
+                freq: 1,
+                loop_depth: 0,
+                flags: 0,
+            },
+        );
+        mf.ret_mask = 1u64 << x::RCX as u64;
+
+        emit::post_ra_opt(&mut mf, &cfg);
+        assert_eq(mf.insts[0].dst, x::RCX as u32);
+        assert((mf.insts[1].fl & m::MIF_DEAD) != 0, "copy into safe reg should be retargeted");
+    }
+}
+
+// Regression test: `post_ra_opt` Pass 1c forward copy propagation must not substitute a scratch
+// clobber register (`R10`/`R11` for `CVT_UI2F` u64->f64, `SV0` for `CVT_F2UI` f64->u64) into `src0`.
+@test
+fn post_ra_opt_pass1c_respects_fp_cvt_scratch_clobbers() {
+    let mut cpu = Package::new(8).cpu;
+    cpu.vector = 16;
+    let cfg = m::MirCfg {
+        sym: 0,
+        win: false,
+        sc_self: false,
+        sc_wide_self: false,
+        pm: false,
+        omit_fp: true,
+        avx: false,
+        cpu: cpu,
+        fb: x::IN,
+        max_align: 16,
+        out_size: 0,
+        tail_ok: false,
+        opt_tail: false,
+        verify: false,
+    };
+
+    // `copy rax, r10; cvt_ui2f xmm0, rax (scale=8)` must NOT propagate `r10` into `cvt.src0`.
+    let mut mf = m::MirFn::new();
+    let mut cp = m::minit(m::MI_COPY, 8);
+    cp.dst = x::RAX;
+    cp.src0 = x::R10;
+    mf.insts.push(cp);
+
+    let mut cvt = m::minit(m::MI_FP_CVT, 8);
+    cvt.sub = m::CVT_UI2F;
+    cvt.scale = 8;
+    cvt.dst = m::FP_BASE;
+    cvt.src0 = x::RAX;
+    cvt.fl |= m::MIF_FP | m::MIF_WFLAGS;
+    mf.insts.push(cvt);
+
+    mf.insts.push(m::minit(m::MI_RET, 8));
+    mf.blocks.push(
+        m::MBlock {
+            lo: 0,
+            hi: mf.insts.len() as u32,
+            succ0: m::NONE_BLK,
+            succ1: m::NONE_BLK,
+            lir_blk: 0,
+            freq: 1,
+            loop_depth: 0,
+            flags: 0,
+        },
+    );
+    mf.ret_mask = 1u64 << m::FP_BASE as u64;
+
+    emit::post_ra_opt(&mut mf, &cfg);
+    assert_eq(mf.insts[1].src0, x::RAX as u32);
+}

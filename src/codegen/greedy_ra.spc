@@ -5471,6 +5471,18 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
                 return 30;
             }
         }
+        if (inst.fl & RAF_CALL) == 0 {
+            let clob_only: u64 = inst.clob & ~inst.fix_wr & PHYS_MASK;
+            if clob_only != 0 {
+                for kw in 0..inst.nwr as usize {
+                    let orig = inst.wr[kw];
+                    let pw = res.inst_wr[i][kw];
+                    if orig >= VREG_BASE && pw < VREG_BASE as u8 && (clob_only >> pw & 1u64) != 0 {
+                        return 44;
+                    }
+                }
+            }
+        }
         if (inst.fl & RAF_EARLY_CLOB) != 0 {
             let mut forbid: u64 = (inst.clob | inst.fix_wr) & PHYS_MASK;
             for kw in 0..inst.nwr as usize {

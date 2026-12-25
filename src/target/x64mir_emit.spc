@@ -877,7 +877,7 @@ const fn can_rewrite_read_reg(ins: &m::MInst, r: u32) bool {
 }
 
 const fn is_retarget_producer(ins: &m::MInst) bool {
-    if is_tied_op(ins.op, ins.sub) || (ins.fl & m::MIF_TIED) != 0 {
+    if is_tied_op(ins.op, ins.sub) || (ins.fl & (m::MIF_TIED | m::MIF_EARLY_CLOB)) != 0 {
         return false;
     }
     if ins.op == m::MI_SYMADDR {
@@ -1016,6 +1016,15 @@ const fn inst_writes_mask_slow(mf: &m::MirFn, ins: &m::MInst, wr0: u64) u64 {
         }
     }
     return wr;
+}
+
+@always_inline
+const fn inst_clob_mask(mf: &m::MirFn, ins: &m::MInst) u64 {
+    let slow = ins.op < 64 && (WRITES_SLOW_MASK >> ins.op as u64 & 1) != 0;
+    if unlikely(slow) {
+        return inst_writes_mask_slow(mf, ins, 0);
+    }
+    return 0u64;
 }
 
 @always_inline
@@ -2205,15 +2214,12 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             let fixed_op = ins.op == m::MI_IDIV || ins.op == m::MI_CALL || ins.op == m::MI_TAILCALL || ins.op == m::MI_RET || ins.op == m::MI_JTBL || ins.op == m::MI_ASM || ins.op == m::MI_SYS || ins.op == m::MI_ATOMIC;
             if !fixed_op {
                 let tied = (ins.fl & m::MIF_TIED) != 0 || is_tied_op(ins.op, ins.sub);
-                let mut ec_forbid: u64 = 0;
+                let mut ec_forbid: u64 = inst_clob_mask(mf, &ins);
                 if (ins.fl & m::MIF_EARLY_CLOB) != 0 && is_phys(ins.dst) {
                     ec_forbid |= rbit(ins.dst);
                 }
-                if ins.op == m::MI_SIMD && ins.imm_idx as usize < mf.simds.len() {
-                    ec_forbid |= mf.simds[ins.imm_idx as usize].clob;
-                    if is_phys(ins.dst) {
-                        ec_forbid |= rbit(ins.dst);
-                    }
+                if ins.op == m::MI_SIMD && is_phys(ins.dst) {
+                    ec_forbid |= rbit(ins.dst);
                 }
                 if !tied && is_phys(ins.src0) {
                     let need_full = if is_fp(ins.src0) {
@@ -3459,7 +3465,12 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 let rm = inst_reads_mask(mf, &uk, cfg);
                 let wm = inst_writes_mask(mf, &uk);
                 if (rm & rbit(r)) != 0 {
-                    if !can_rewrite_read_reg(&uk, r) || n_rew >= 16 {
+                    let uk_forbid = inst_clob_mask(mf, &uk) | if (uk.fl & m::MIF_EARLY_CLOB) != 0 {
+                        rbit(uk.dst)
+                    } else {
+                        0u64
+                    };
+                    if !can_rewrite_read_reg(&uk, r) || (uk_forbid & rbit(d)) != 0 || n_rew >= 16 {
                         ok = false;
                         break;
                     }
@@ -3834,7 +3845,12 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 } else {
                     csz >= 8 || csz == 4 && ins.sz <= 4
                 };
-                if is_phys(d) && d != x::RSP as u32 && is_fp(d) == is_fp(r) && w_ok {
+                let dst_ok = (inst_clob_mask(mf, &ins) & rbit(d)) == 0 && ((ins.fl & m::MIF_EARLY_CLOB) == 0 || (inst_reads_mask(
+                    mf,
+                    &ins,
+                    cfg,
+                ) & rbit(d)) == 0);
+                if is_phys(d) && d != x::RSP as u32 && is_fp(d) == is_fp(r) && w_ok && dst_ok {
                     mf.insts.index_mut(cp_idx[r as usize]).fl |= m::MIF_DEAD;
                     ins.dst = d;
                     mf.insts[idx] = ins;
@@ -7487,7 +7503,11 @@ fn emit_bit_op(c: &mut x::Code, ins: &m::MInst, cfg: &m::MirCfg) bool {
                 c.rr(0xF3, 0x0FB8, wsz == 8, dst, src, false);
             }
         } else {
-            emit_popcount_sw(c, dst, src, sz, (ins.fl & m::MIF_EARLY_CLOB) != 0);
+            let use_scratch = (ins.fl & m::MIF_EARLY_CLOB) != 0;
+            if use_scratch && (dst == x::R10 || dst == x::R11) {
+                return false;
+            }
+            emit_popcount_sw(c, dst, src, sz, use_scratch);
         }
         return true;
     }
@@ -7604,6 +7624,9 @@ fn emit_fp_cvt(cr: &mut place::Core, c: &mut x::Code, ins: &m::MInst) bool {
             c.cvtsi2f(d, 8, xd, x::R10);
             return true;
         }
+        if gp == x::R10 || gp == x::R11 {
+            return false;
+        }
         c.test_rr(8, gp, gp);
         let neg = c.jcc32(x::CC_S);
         c.cvtsi2f(d, 8, xd, gp);
@@ -7636,6 +7659,9 @@ fn emit_fp_cvt(cr: &mut place::Core, c: &mut x::Code, ins: &m::MInst) bool {
         let gp = ins.dst as u8;
         let xs = (ins.src0 - m::FP_BASE) as u8;
         let checked = ins.disp != 0;
+        if checked && gp == x::R11 {
+            return false;
+        }
         if ins.sz >= 4 {
             let dst_sz = ins.sz as u32;
             c.cvtf2si(d, dst_sz, gp, xs);
@@ -7668,6 +7694,9 @@ fn emit_fp_cvt(cr: &mut place::Core, c: &mut x::Code, ins: &m::MInst) bool {
         let gp = ins.dst as u8;
         let xs = (ins.src0 - m::FP_BASE) as u8;
         let checked = ins.disp != 0;
+        if checked && gp == x::R11 || ins.sz == 8 && xs == xsimd::SV0 {
+            return false;
+        }
         if ins.sz < 8 {
             c.cvtf2si(d, 8, gp, xs);
             if !checked {
@@ -8986,6 +9015,9 @@ pub(package) fn emit(
                         c.rm(0, opc, false, xd, x::rip(), false);
                         reloc_rip(cr, c, x::R_PC32, k, 0);
                     } else if ins.sub == m::FP_ROUND {
+                        if xd == xsimd::SV0 {
+                            return false;
+                        }
                         if is_fp(ins.src0) && ins.dst != ins.src0 {
                             c.vmov(xd, (ins.src0 - m::FP_BASE) as u8);
                         }
@@ -9446,6 +9478,17 @@ pub(package) fn emit(
                         return false;
                     }
                     let ms = &mf.simds[ins.imm_idx as usize];
+                    if ms.clob != 0 && is_phys(ins.dst) && (ms.clob & rbit(ins.dst)) != 0 {
+                        cr.err.format_into(
+                            "x64mir MI_SIMD dst aliases clobber (kind={} aux=0x{:x} fl=0x{:x} dst={} clob=0x{:x})",
+                            ms.kind,
+                            ms.aux,
+                            ins.fl,
+                            ins.dst,
+                            ms.clob,
+                        );
+                        return false;
+                    }
                     let mut bad_in: u64 = ms.clob;
                     if (ins.fl & m::MIF_EARLY_CLOB) != 0 && is_phys(ins.dst) {
                         bad_in |= rbit(ins.dst);

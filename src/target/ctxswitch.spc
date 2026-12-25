@@ -18,7 +18,8 @@
 // the TEB, and the kernel reads the stack guarantee from it when the stack overflows. Its frame: 160 bytes
 // of xmm, 64 of GPRs, 24 of TEB fields, 16 of MXCSR, the x87 control word and the guarantee; sp stays
 // 16-aligned (movaps needs it) and the return address `ret` consumes sits above it at +264. Its entry
-// provides the 32-byte shadow space the Win64 caller owes its callee.
+// pushes a zero return address (stopping SEH unwind cleanly inside the stack) and provides 40 bytes of
+// shadow space and alignment for the callee.
 import target::assembler as asmr;
 import target::table as tgt;
 import lir::ir as ir;
@@ -218,8 +219,9 @@ const WIN_SWAP: str<'static> = M"(  subq $264, %rsp
   ret
   .seh_endproc)";
 
-const WIN_ENTRY: str<'static> = M"(  subq $32, %rsp
-  .seh_stackalloc 32
+const WIN_ENTRY: str<'static> = M"(  pushq $0
+  subq $40, %rsp
+  .seh_stackalloc 40
   .seh_endprologue
   movq %r13, %rcx
   callq *%r12
@@ -241,8 +243,9 @@ const fn lines(op: u16, x64: bool, win: bool) str<'static> {
 
 /// The module-level assembly of naked function `name` whose body is context operation `op`, for
 /// instruction set `isa` (x86-64 or arm64, `tgt::isa`) and object format `fmt` (`asmr::FMT_*`): `.text`,
-/// the symbol global and hidden (`.private_extern` on Mach-O, `.hidden` on ELF; a COFF one opens its
-/// unwind procedure first), aligned to 16 bytes, its label (`_name` on Mach-O), then `lines`.
+/// the symbol global and hidden (`.private_extern` on Mach-O, `.hidden` on ELF), aligned to 16 bytes
+/// (before `.seh_proc` on COFF so alignment padding stays out of `.pdata`), its label (`_name` on
+/// Mach-O), then `lines`.
 pub(package) fn text(op: u16, isa: i32, fmt: u8, name: str, out: &mut String) {
     let x64 = tgt::isa(isa).name == "x86_64";
     let lab = if fmt == asmr::FMT_MACHO {
@@ -251,17 +254,18 @@ pub(package) fn text(op: u16, isa: i32, fmt: u8, name: str, out: &mut String) {
         String::from_str(name)
     };
     out.push_str(".text\n");
-    let win = fmt == asmr::FMT_COFF;
-    if win && x64 {
-        out.format_into(".seh_proc {}\n", lab.as_str());
-    }
     out.format_into(".globl {}\n", lab.as_str());
     if fmt == asmr::FMT_MACHO {
         out.format_into(".private_extern {}\n", lab.as_str());
     } else if fmt == asmr::FMT_ELF {
         out.format_into(".hidden {}\n", lab.as_str());
     }
-    out.format_into(".p2align 4\n{}:\n", lab.as_str());
+    out.push_str(".p2align 4\n");
+    let win = fmt == asmr::FMT_COFF;
+    if win && x64 {
+        out.format_into(".seh_proc {}\n", lab.as_str());
+    }
+    out.format_into("{}:\n", lab.as_str());
     out.push_str(lines(op, x64, win));
     out.push_byte(b'\n');
 }

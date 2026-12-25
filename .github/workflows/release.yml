@@ -16,8 +16,8 @@ name: Release
 #            |                        +-> linux-arm64-test-build -> linux-arm64-test(x2)
 #            +-> windows-compile     -+-> windows-{gate,gate-extra,package,counts}
 #            |                        +-> windows-test-build -> windows-{test(x3),levels}
-#            +-> macos-compile       -+-> macos-gate -> macos-package+counts
-#                                     +-> macos-test(x1)
+#            +-> macos-package       (compile + gate + package + counts, 1 runner)
+#            +-> macos-test          (compile + test, 1 runner; zero sequential macOS queue hops)
 #                                     all checks, packages, build-counts + counts-approval -> release
 #
 # `commit` is what keeps a run of untagged commits from being all-or-nothing. Left empty the tag lands on the
@@ -520,60 +520,207 @@ jobs:
       sha: ${{ needs.resolve.outputs.sha }}
 
   # --- macOS (arm64) ----------------------------------------------------------------------------------
-  # Keep peak concurrent `macos-latest` runners at 2 so queued macOS jobs never hit the 900s runner
-  # acquisition timeout: `macos-compile` also builds `build/test/__tests`, then `macos-gate` and
-  # `macos-test` run in parallel (2 runners), followed by `macos-package` (+ counts) once `macos-gate`
-  # finishes (still at most 2 concurrent macOS runners).
-  macos-compile:
+  # Hosted `macos-latest` runners have strict pool capacity and a 900s queue timeout per job, so chained
+  # macOS jobs pay 10-15m of queue wait on every hop. Run macOS as two independent jobs directly off
+  # `resolve` (zero sequential macOS hops, 2 runners total, peak concurrency 2): `macos-package` builds
+  # stage-2, runs the correctness gate + SC_LIR check, packages the release archive, and measures build
+  # counts; `macos-test` builds stage-2 + `__tests` and runs the full suite in parallel.
+  macos-package:
     needs: resolve
     if: github.actor == github.repository_owner
-    name: macos
-    uses: ./.github/workflows/_release-compile.yml
-    with:
-      target: macos
-      runs-on: macos-latest
-      sha: ${{ needs.resolve.outputs.sha }}
-      build-tests: true
+    name: macos (gate + package + counts)
+    runs-on: macos-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - uses: ./.github/actions/toolchain
+        with:
+          target: macos
+          save: true
+
+      - name: Clean release outputs
+        run: rm -rf build src/build ci/build super-c super-c-boot* smoke*
+
+      - uses: ./.github/actions/bootstrap
+        id: boot
+        with:
+          target: macos
+
+      - name: Build the bootstrap and stage-2 compiler
+        run: |
+          set -eu
+          SC_LEAK_CHECK=fatal ./super-c-boot build --profile=test --bootstrap-tags -fno-prove
+          test -x ./super-c
+          SC_LEAK_CHECK=fatal ./super-c build --profile=test --out-dir=build/stage2 -o super-c-stage2
+          mv super-c-stage2 ./super-c
+          rm -rf super-c-boot* super-c-macos-*
+          test -x ./super-c
+
+      - name: Check for new proof cache entries
+        id: prove-save
+        run: |
+          if [ -d "${SC_CACHE_DIR}/.prove" ]; then
+            n=$(find "${SC_CACHE_DIR}/.prove" -maxdepth 1 -type f | wc -l | tr -d ' ')
+          else
+            n=0
+          fi
+          echo "changed=$([ "$n" -gt "${SC_PROVE_BEFORE:-0}" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Save proof cache
+        if: steps.prove-save.outputs.changed == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.SC_CACHE_DIR }}/.prove
+          key: ${{ env.SC_PROVE_CACHE_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Run the correctness gate
+        run: sh ci/gate.sh --core
+
+      - name: Check LIR lowering over the compiler and test suite
+        run: |
+          set -eu
+          SC_LIR=1 SC_LEAK_CHECK=fatal ./super-c test --no-run
+
+      - name: Build the release binary
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -eu
+          if [ -n "$RELEASE_TAG" ]; then
+            case "$RELEASE_TAG" in
+              *[!A-Za-z0-9._+-]*) echo "invalid release tag: $RELEASE_TAG" >&2; exit 1 ;;
+            esac
+            printf '// Stamped by release.yml.\npub(package) const RELEASE_TAG: str<'\''static> = "%s";\n' "$RELEASE_TAG" > src/build_system/version.spc
+          fi
+          SC_LEAK_CHECK=fatal ./super-c release
+          if [ -n "$RELEASE_TAG" ]; then
+            git checkout -- src/build_system/version.spc
+          fi
+          test -x ./super-c
+          file ./super-c
+
+      - name: Run the concurrency smoke test
+        run: |
+          set -eu
+          ./super-c build ci/parallel_smoke.spc -o smoke
+          SC_LEAK_CHECK=fatal ./smoke
+
+      - name: Pre-generate bundled std proof cache
+        run: |
+          set -eu
+          rm -rf dist_prove_tmp
+          mkdir -p dist_prove_tmp/cache
+          cat > dist_prove_tmp/all_std.spc << 'EOF'
+          import std::slice;
+          import std::map;
+          import std::set;
+          import std::array;
+          import std::box;
+          import std::iter;
+          import std::float;
+          import std::int;
+          import std::static_vector;
+          import std::collections::bits;
+          import std::collections::btree;
+          import std::collections::deque;
+          import std::collections::heap;
+          import std::fs as sfs;
+          import std::net as snet;
+          import std::time as stime;
+          import std::parallel::runtime as prt;
+          import std::simd;
+          import std::math::all;
+          fn main() i32 {
+              return 0;
+          }
+          EOF
+          SC_PROVE_FULL_STD=1 SC_CACHE_DIR="$PWD/dist_prove_tmp/cache" ./super-c build dist_prove_tmp/all_std.spc -o dist_prove_tmp/a_dbg
+          SC_PROVE_FULL_STD=1 SC_CACHE_DIR="$PWD/dist_prove_tmp/cache" ./super-c release dist_prove_tmp/all_std.spc -o dist_prove_tmp/a_rel
+          test -d dist_prove_tmp/cache/.prove
+
+      - name: Package
+        run: |
+          set -eu
+          name="super-c-macos-$(uname -m)"
+          rm -rf dist
+          mkdir -p "dist/${name}"
+          cp super-c "dist/${name}/super-c"
+          cp -R std ffi "dist/${name}/"
+          cp -R dist_prove_tmp/cache/.prove "dist/${name}/prove"
+          tar -C dist -czf "${name}.tar.gz" "${name}"
+          echo "ASSET=${name}.tar.gz" >> "$GITHUB_ENV"
+          rm -rf dist_prove_tmp
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: asset-macos
+          path: ${{ env.ASSET }}
+          compression-level: 0
+          if-no-files-found: error
+
+      - uses: ./.github/actions/build-counts
+        with:
+          target: macos
+          sha: ${{ needs.resolve.outputs.sha }}
+          base-tag: ${{ steps.boot.outputs.tag }}
 
   macos-test:
-    needs: [resolve, macos-compile]
+    needs: resolve
     if: github.actor == github.repository_owner
-    name: macos (${{ matrix.test_shard }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - test_shard: "1/1"
-            shard_index: 1
-    uses: ./.github/workflows/_release-test.yml
-    with:
-      target: macos
-      runs-on: macos-latest
-      sha: ${{ needs.resolve.outputs.sha }}
-      test-shard: ${{ matrix.test_shard }}
-      shard-index: ${{ matrix.shard_index }}
+    name: macos (1/1) / test
+    runs-on: macos-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
 
-  macos-gate:
-    needs: [resolve, macos-compile]
-    if: github.actor == github.repository_owner
-    name: macos
-    uses: ./.github/workflows/_release-gate.yml
-    with:
-      target: macos
-      runs-on: macos-latest
-      sha: ${{ needs.resolve.outputs.sha }}
+      - uses: ./.github/actions/toolchain
+        with:
+          target: macos
 
-  macos-package:
-    needs: [resolve, macos-compile, macos-gate]
-    if: github.actor == github.repository_owner
-    name: macos
-    uses: ./.github/workflows/_release-package.yml
-    with:
-      target: macos
-      runs-on: macos-latest
-      sha: ${{ needs.resolve.outputs.sha }}
-      counts: true
-      tag: ${{ github.event.inputs.tag }}
+      - name: Clean release outputs
+        run: rm -rf build src/build ci/build super-c super-c-boot* smoke*
+
+      - uses: ./.github/actions/bootstrap
+        with:
+          target: macos
+
+      - name: Build the bootstrap, stage-2 compiler, and test runner
+        run: |
+          set -eu
+          SC_LEAK_CHECK=fatal ./super-c-boot build --profile=test --bootstrap-tags -fno-prove
+          test -x ./super-c
+          SC_LEAK_CHECK=fatal ./super-c build --profile=test --out-dir=build/stage2 -o super-c-stage2
+          mv super-c-stage2 ./super-c
+          rm -rf super-c-boot* super-c-macos-*
+          SC_TEST_SUPERC=./super-c SC_LEAK_CHECK=fatal ./super-c test --no-run
+          test -x ./build/test/__tests
+
+      - uses: ./.github/actions/test-durations
+
+      - name: Run the test suite
+        run: |
+          set -eu
+          dur=tests/durations/macos.tsv; [ -f "$dur" ] || dur=tests/durations.tsv
+          SC_TEST_CACHE_DIR="$SC_CACHE_DIR" SC_TEST_SUPERC=./super-c SC_LEAK_CHECK=fatal ./super-c test --no-build --quiet \
+            --test-shard=1/1 --test-durations="$dur" \
+            --test-record-durations="durations-macos-1.tsv"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: durations-shard-macos-1
+          path: durations-macos-1.tsv
+          if-no-files-found: ignore
+          retention-days: 1
 
   # --- wasm ------------------------------------------------------------------------------------------
   # Reuses the stage-2 Linux compiler from `linux-compile` (no duplicate bootstrap or `__tests` build)
@@ -870,7 +1017,6 @@ jobs:
       - windows-package
       - windows-counts
       - macos-test
-      - macos-gate
       - macos-package
       - wasm-checks
       - wasm-target
@@ -906,7 +1052,6 @@ jobs:
       - windows-package
       - windows-counts
       - macos-test
-      - macos-gate
       - macos-package
       - wasm-checks
       - wasm-target
@@ -925,8 +1070,7 @@ jobs:
       needs.windows-test.result == 'success' && needs.windows-levels.result == 'success' &&
       needs.windows-gate.result == 'success' && needs.windows-gate-extra.result == 'success' &&
       needs.windows-package.result == 'success' && needs.windows-counts.result == 'success' &&
-      needs.macos-test.result == 'success' && needs.macos-gate.result == 'success' &&
-      needs.macos-package.result == 'success' &&
+      needs.macos-test.result == 'success' && needs.macos-package.result == 'success' &&
       needs.wasm-checks.result == 'success' && needs.wasm-target.result == 'success' &&
       needs.wasm-test.result == 'success' &&
       needs.build-counts.result == 'success' &&

@@ -1808,6 +1808,44 @@ fn module_assembly_matches_the_c_compiler() {
     assert_eq(module_blocks("ffi/sc_sme.spc") + ctx_blocks(), 0);
 }
 
+// Windows x64 coroutine entry must start its `.pdata` frame at the aligned symbol (not before `.p2align`
+// padding), push a zero return address inside the stack, and record `UWOP_ALLOC_SMALL 40` so SEH unwind
+// stops cleanly on RIP == 0 instead of reading past StackBase.
+@test
+fn win64_ctx_entry_seh_frame_terminates_cleanly() {
+    let mut text = String::from_str(".text\n  nop\n");
+    let x64 = tgt::axis_index("x86_64", true);
+    ctxs::text(lir_ir::SYS_CTXENTRY, x64, asmr::FMT_COFF, "sc_ctx_entry", &mut text);
+    ctxs::text(lir_ir::SYS_CTXSWAP, x64, asmr::FMT_COFF, "sc_ctx_swap", &mut text);
+    let mut o = ob::Obj::new();
+    let mut asr = asmr::Asm::new(asmr::ISA_X64, asmr::FMT_COFF);
+    assert(asr.module(&mut o, &text), "assembles cleanly");
+    assert_eq(o.frames.len(), 2);
+    let entry_sym = o.sym("sc_ctx_entry");
+    let swap_sym = o.sym("sc_ctx_swap");
+    let entry_off = o.syms[entry_sym as usize].off;
+    let swap_off = o.syms[swap_sym as usize].off;
+    assert_eq(entry_off & 15, 0);
+    assert_eq(swap_off & 15, 0);
+    assert_eq(o.syms[o.frames[0].sym as usize].off, entry_off);
+    assert_eq(o.syms[o.frames[1].sym as usize].off, swap_off);
+    let code = &o.secs[ob::S_TEXT as usize].bytes;
+    let p = entry_off as usize;
+    assert_eq(code[p], 0x6A); // pushq $0
+    assert_eq(code[p + 1], 0x00);
+    assert_eq(code[p + 2], 0x48); // subq $40, %rsp
+    assert_eq(code[p + 3], 0x83);
+    assert_eq(code[p + 4], 0xEC);
+    assert_eq(code[p + 5], 0x28);
+    let cfi = o.cfi.as_slice();
+    let c0 = o.frames[0].cfi_at as usize;
+    assert_eq(cfi[c0], 1); // UNWIND_INFO version 1
+    assert_eq(cfi[c0 + 1], 6); // SizeOfProlog = len(pushq $0; subq $40, %rsp)
+    assert_eq(cfi[c0 + 2], 1); // CountOfCodes = 1
+    assert_eq(cfi[c0 + 4], 6); // CodeOffset = 6
+    assert_eq(cfi[c0 + 5], 0x42); // UWOP_ALLOC_SMALL (2) with info 4 -> (4 + 1) * 8 = 40 bytes
+}
+
 // ---- wasm ----
 
 // The bodies of the code section of wasm object `o`: each body's instructions (past its locals) as a

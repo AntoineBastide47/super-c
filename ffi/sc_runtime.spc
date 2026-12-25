@@ -2588,9 +2588,10 @@ pub unsafe fn sc_rt_ctx_init(ctx: *mut void, stack: *mut void, size: usize, entr
     let pg = sc_rt_page_size();
     let base = stack as usize;
     let top = base + size & ~15usize;
-    // 264 bytes of frame plus the return address above it, keeping the forged sp 16-aligned.
-    let f = ptr::from_addr_mut::<*mut void>(top - 272);
-    for i in 0..34 {
+    // 264 bytes of frame, the return address above it, and 16 zero bytes below StackBase so SEH
+    // unwinding through `sc_ctx_entry` lands strictly inside the stack on a zero return address.
+    let f = ptr::from_addr_mut::<*mut void>(top - 288);
+    for i in 0..36 {
         unsafe f[i] = null;
     }
     let body = CodeBits { entry: entry };
