@@ -440,3 +440,28 @@ fn manifest_lint_exclude() {
         "'lint-exclude': '/abs' is not a path inside the project",
     );
 }
+
+// `[doc]` section configures default `super-c doc` behavior and rejects unknown keys or out-of-project paths.
+@test
+fn manifest_doc_section() {
+    let (m, _) = manifest::parse_check(
+        "bin = \"a\"\nroot = \"m.spc\"\n[doc]\nname = \"Docs\"\nout-dir = \"site\"\ninclude = [\"std\", \"extra\", \"README.md\"]\nstd = true\nprivate = true\nmarkdown = true\nllms-txt = false\n",
+        "",
+        false,
+    );
+    let man = m.unwrap();
+    assert_eq(man.doc_name.as_str(), "Docs");
+    assert_eq(man.doc_out_dir.as_str(), "site");
+    assert_eq(man.doc_include.len(), 3usize);
+    assert(man.doc_std, "doc_std");
+    assert(man.doc_private, "doc_private");
+    assert(man.doc_markdown, "doc_markdown");
+    assert(man.doc_llms_set && !man.doc_llms, "doc_llms_set false");
+
+    manifest_err(
+        "outside include",
+        "bin = \"a\"\nroot = \"m.spc\"\n[doc]\ninclude = [\"../escape\"]\n",
+        "[doc] 'include': '../escape' is not a path inside the project",
+    );
+    manifest_err("unknown doc key", "bin = \"a\"\nroot = \"m.spc\"\n[doc]\nbogus = true\n", "unknown [doc] key 'bogus'");
+}

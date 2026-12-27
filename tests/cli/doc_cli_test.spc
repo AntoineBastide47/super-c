@@ -209,8 +209,8 @@ Core compiler architecture invariants.
 )");
     let root = p.dir();
 
-    let rg = cli::superc_in(root, "doc -o out_docs --guides=docs --markdown --llms-txt");
-    assert(rg.ok(), "super-c doc --guides succeeds");
+    let rg = cli::superc_in(root, "doc -o out_docs --include=docs --markdown --llms-txt");
+    assert(rg.ok(), "super-c doc --include=docs succeeds");
 
     let idx = read_rel(root, "out_docs/index.html");
     assert(idx.as_str().contains("<h2>Guides</h2>"), "index.html has Guides section");
@@ -234,4 +234,114 @@ Core compiler architecture invariants.
 
     let md = read_rel(root, "out_docs/guides/guide-intro.md");
     assert(md.as_str().contains("# Getting Started"), "markdown export writes raw guide");
+}
+
+@test
+fn doc_cli_defaults_search_js_include_and_manifest() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"auto_demo\"\nroot = \"src/main.spc\"\n");
+    p.mkfile(
+        "src/main.spc",
+        M"(// Main module for default doc generation.
+
+/// Compute square of `x`.
+pub fn square(x: i32) i32 {
+    return x * x;
+}
+
+/// Entry point.
+pub fn main() i32 {
+    return square(0);
+}
+)",
+    );
+    p.mkfile(
+        "extra/helpers.spc",
+        M"(// Extra directory included via `--include` or `[doc] include`.
+
+/// Double an integer.
+pub fn twice(x: i32) i32 {
+    return x * 2;
+}
+)",
+    );
+    p.mkfile("docs/overview.md", M"(# Project Overview
+
+Auto-discovered guide content.
+)");
+    p.mkfile("NOTES.md", M"(# Release Notes
+
+Standalone markdown file included via --include or [doc] include.
+)");
+    let root = p.dir();
+
+    // Bare `super-c doc` auto-discovers `docs/`, emits `search-index.js` + `search-index.json` + `llms.txt`,
+    // and prints the output `index.html` path.
+    let rb = cli::superc_in(root, "doc");
+    assert(rb.ok(), "bare super-c doc succeeds");
+    assert(rb.out_has("doc: wrote build/doc/index.html"), "prints output index.html path");
+    let idx = read_rel(root, "build/doc/index.html");
+    assert(idx.as_str().contains("auto_demo"), "uses manifest bin as title");
+    assert(idx.as_str().contains("guides/overview.html"), "auto-includes docs/ guides");
+    assert(!idx.as_str().contains("guides/NOTES.html"), "standalone .md excluded unless included");
+    let sjs = read_rel(root, "build/doc/search-index.js");
+    assert(sjs.as_str().starts_with("window.__SC_SEARCH_INDEX__="), "search-index.js wraps index");
+    assert(sjs.as_str().contains("square"), "search-index.js contains project symbol");
+    assert(!sjs.as_str().contains("twice"), "extra/ is excluded unless passed via --include or [doc] include");
+    let search_script = read_rel(root, "build/doc/search.js");
+    assert(search_script.as_str().contains("search-index.js"), "search.js loads search-index.js for file://");
+    let llms = read_rel(root, "build/doc/llms.txt");
+    assert(llms.as_str().contains("square"), "llms.txt emitted by default");
+
+    // Explicit path + `--no-llms-txt` + `--include` overrides defaults cleanly (handles both `.spc` dirs and `.md` files).
+    let ri = cli::superc_in(root, "doc src -o out_inc --no-llms-txt --include=extra --include=NOTES.md");
+    assert(ri.ok(), "super-c doc --include succeeds");
+    assert(ri.out_has("doc: wrote out_inc/index.html"), "prints custom output path");
+    assert(read_rel(root, "out_inc/llms.txt").len() == 0, "--no-llms-txt suppresses llms.txt");
+    let idx_inc = read_rel(root, "out_inc/index.html");
+    assert(!idx_inc.as_str().contains("guides/overview.html"), "explicit src excludes auto docs/");
+    assert(idx_inc.as_str().contains("guides/NOTES.html"), "--include=NOTES.md adds standalone markdown guide");
+    let sjs_inc = read_rel(root, "out_inc/search-index.js");
+    assert(sjs_inc.as_str().contains("twice"), "--include=extra indexes extra module");
+    assert(sjs_inc.as_str().contains("Release Notes"), "--include=NOTES.md indexes guide title");
+
+    // Missing `--include` path fails cleanly.
+    let rbad = cli::superc_in(root, "doc --include=does_not_exist");
+    assert(!rbad.ok(), "missing --include path fails");
+
+    // `[doc]` section in `build.toml` configures defaults cleanly (unified `include` handles dirs and `.md`).
+    p.mkfile(
+        "build.toml",
+        M"(bin = "auto_demo"
+root = "src/main.spc"
+
+[doc]
+name = "Custom Site"
+out-dir = "out_manifest"
+include = ["extra", "NOTES.md"]
+markdown = true
+llms-txt = false
+)",
+    );
+    let rm = cli::superc_in(root, "doc");
+    assert(rm.ok(), "super-c doc with [doc] manifest succeeds");
+    assert(rm.out_has("doc: wrote out_manifest/index.html"), "uses [doc] out-dir");
+    let idx_m = read_rel(root, "out_manifest/index.html");
+    assert(idx_m.as_str().contains("Custom Site"), "uses [doc] name");
+    assert(idx_m.as_str().contains("guides/overview.html"), "auto-includes docs/ in whole-project mode");
+    assert(idx_m.as_str().contains("guides/NOTES.html"), "uses [doc] include for standalone .md");
+    assert(
+        read_rel(root, "out_manifest/search-index.js").as_str().contains("twice"),
+        "uses [doc] include for extra dir",
+    );
+    assert(read_rel(root, "out_manifest/index.md").as_str().contains("Custom Site"), "uses [doc] markdown");
+    assert(read_rel(root, "out_manifest/llms.txt").len() == 0, "uses [doc] llms-txt = false");
+
+    // CLI `--llms-txt` overrides `[doc] llms-txt = false`.
+    let rmo = cli::superc_in(root, "doc --llms-txt");
+    assert(rmo.ok(), "CLI --llms-txt override succeeds");
+    assert(read_rel(root, "out_manifest/llms.txt").as_str().contains("twice"), "CLI overrides [doc] llms-txt");
 }

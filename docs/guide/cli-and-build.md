@@ -268,18 +268,26 @@ super-c lint [--fix] [--const] [--proofs] [--docs] [--jobs=N] [--target=T --arch
 ### Documentation (`doc`)
 
 ```sh
-super-c doc [<path>...] [-o DIR|--out-dir=DIR] [--name=TITLE] [--guides=DIR] [--std] [--private]
-            [--markdown] [--llms-txt] [--check] [--test]
+super-c doc [<path>...] [-o DIR|--out-dir=DIR] [--name=TITLE] [--include=PATH]
+            [--open] [--std] [--private] [--markdown] [--llms-txt|--no-llms-txt] [--check] [--test]
             [--inventory|--excuses|--strip] [--write] [--keep-triple] [--keep-header] [--jobs=N]
 ```
 
+Generates static HTML (`index.html`, `search-index.js` for zero-server `file://` search,
+`search-index.json`, and `llms.txt` by default) and prints `doc: wrote <out-dir>/index.html`.
+Whole-project mode automatically includes `src/` (and `docs/` when present); paths and `--include`
+dispatch by extension (`.spc` files build API pages, `.md` files build Guides). Defaults can also
+be configured under `[doc]` in `build.toml` (`name`, `out-dir`, `include`, `std`, `private`,
+`markdown`, `llms-txt`).
+
 - `-o DIR` / `--out-dir=DIR`: output directory (default `build/doc`).
 - `--name=TITLE`: site title.
-- `--guides=DIR`: include Markdown guides from `DIR` in the generated documentation site.
-- `--std`: include `std` and `ffi` modules.
+- `--include=PATH`: include an extra `.spc`/`.md` file or directory (repeatable; e.g. `--include=std`, `--include=README.md`).
+- `--open`: open the generated `index.html` in the default browser.
+- `--std`: include `std` modules (also enabled automatically when `std` is passed via path or `--include`).
 - `--private`: include non-public items.
 - `--markdown`: emit Markdown mirror files alongside HTML.
-- `--llms-txt`: emit `llms.txt` index for LLM consumption.
+- `--llms-txt` / `--no-llms-txt`: control `llms.txt` emission (enabled by default).
 - `--check`: validate doc structure and intra-doc links without writing files.
 - `--test`: compile and run fenced Super-C doc-tests in `.spc` comments and `.md` files. Supported
   fence modifiers: ```` ```superc ```` (compile and run), ```` ```superc,no_run ```` (compile only),

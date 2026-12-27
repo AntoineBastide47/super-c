@@ -12,18 +12,19 @@ variables.
 | [CLI, Build System, Targets, and Emitted C](cli-and-build.md) | Installation, `build.toml`, profiles, optimization flags, targets and CPU features, full CLI subcommand reference, and `--emit-c` output layout. |
 | [Environment Variables](env-vars.md) | Complete reference for toolchain, cache, compiler-check, debug, LSP, test-harness, and runtime environment variables. |
 
-## Architecture and SDK Documentation
+## SDK Documentation
 
-- [Architecture Decision Records](../adr/README.md) — cross-cutting compiler and standard library design decisions.
 - [Super-C Compiler API](../compiler-api/README.md) — native SDK, compiled-in analyzers and build hooks, C ABI (`libsuperc.h`), and JSON protocol (`super-c tool-server`).
 
 ## Generating Documentation and Running Doc-Tests
 
-`super-c doc` builds a static HTML documentation site from `///` doc comments and tier-1 module
-headers, with optional Markdown, `llms.txt`, and Markdown guides:
+`super-c doc` builds a static HTML documentation site from `///` doc comments, tier-1 module
+headers, auto-discovered `docs/` Markdown guides, `search-index.js` (so client-side search works
+directly over `file://`), `search-index.json`, and `llms.txt` by default:
 
 ```sh
-super-c doc -o build/doc --name="Super-C" --guides=docs/guide --std --markdown --llms-txt
+super-c doc --open                      # build docs into build/doc and open index.html in your browser
+super-c doc --include=std --markdown    # add extra source dirs and emit Markdown mirrors
 super-c doc --check                     # verify doc structure and intra-doc links without writing files
 super-c doc --test docs/guide/*.md      # compile and run fenced Super-C doc-tests in Markdown guides
 super-c lint --docs                     # enforce module headers, `///` placement, and intra-doc links

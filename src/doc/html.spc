@@ -1651,14 +1651,38 @@ const fn search_js() str<'static> {
   var root = document.body.getAttribute('data-root') || '';
   var index = null;
   var loading = false;
+  var pending = [];
+  function flush(data) {
+    index = Array.isArray(data) ? data : [];
+    var q = pending;
+    pending = [];
+    for (var i = 0; i < q.length; i++) q[i](index);
+  }
   function loadIndex(cb) {
     if (index !== null) { cb(index); return; }
+    if (Array.isArray(window.__SC_SEARCH_INDEX__)) {
+      index = window.__SC_SEARCH_INDEX__;
+      cb(index);
+      return;
+    }
+    pending.push(cb);
     if (loading) return;
     loading = true;
-    fetch(root + 'search-index.json').then(function (r) { return r.json(); }).then(function (data) {
-      index = Array.isArray(data) ? data : [];
-      cb(index);
-    }).catch(function () { index = []; });
+    var s = document.createElement('script');
+    s.src = root + 'search-index.js';
+    s.onload = function () {
+      if (Array.isArray(window.__SC_SEARCH_INDEX__)) {
+        flush(window.__SC_SEARCH_INDEX__);
+      } else {
+        flush([]);
+      }
+    };
+    s.onerror = function () {
+      fetch(root + 'search-index.json').then(function (r) { return r.json(); }).then(function (data) {
+        flush(data);
+      }).catch(function () { flush([]); });
+    };
+    (document.head || document.body).appendChild(s);
   }
   function score(entry, q) {
     var n = (entry.short || '').toLowerCase();
@@ -2168,6 +2192,14 @@ pub(package) fn write_site(site: &model::DocSite, out_dir: str, emit_markdown: b
     let sjson = render_search_index_json(site);
     let sjson_path = join_path(out_dir, "search-index.json");
     if !write_out(&sjson_path, &sjson) {
+        return 1;
+    }
+    let mut sjs = String::with_capacity(sjson.len() + 32);
+    sjs.push_str("window.__SC_SEARCH_INDEX__=");
+    sjs.push_string(&sjson);
+    sjs.push_str(";\n");
+    let sjs_path = join_path(out_dir, "search-index.js");
+    if !write_out(&sjs_path, &sjs) {
         return 1;
     }
     if site.guides.len() != 0 {

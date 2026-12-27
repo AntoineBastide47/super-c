@@ -2138,19 +2138,131 @@ fn audit_run(
     return 0;
 }
 
+const fn strip_rel_slashes(s: str) str {
+    let mut start: usize = 0;
+    while start + 1 < s.len() && s[start] == b'.' && (s[start + 1] == b'/' || s[start + 1] == b'\\') {
+        start += 2;
+    }
+    let mut end = s.len();
+    while end > start && (s[end - 1] == b'/' || s[end - 1] == b'\\') {
+        end -= 1;
+    }
+    return s.slice(start, end);
+}
+
+const fn path_targets_std(pa: str, std_dir: str) bool {
+    let np = strip_rel_slashes(pa);
+    if np == "std" || np.starts_with("std/") || np.starts_with("std\\") {
+        return true;
+    }
+    let ns = strip_rel_slashes(std_dir);
+    if ns.len() == 0 {
+        return false;
+    }
+    if np == ns {
+        return true;
+    }
+    if np.len() > ns.len() && np.starts_with(ns) && (np[ns.len()] == b'/' || np[ns.len()] == b'\\') {
+        return true;
+    }
+    return false;
+}
+
+fn doc_push_unique(dst: &mut Vector<String>, seen: &mut Set<String>, path: String) {
+    if !seen.contains(&path) {
+        seen.insert(path.clone());
+        dst.push(path);
+    }
+}
+
+fn doc_collect_path(
+    pa: str,
+    files: &mut Vector<String>,
+    seen: &mut Set<String>,
+    guides: &mut Vector<String>,
+    seen_guides: &mut Set<String>,
+    nested: &mut Vector<String>,
+) i32 {
+    if is_dir(pa) {
+        let mut tmp = Vector::<String>::new();
+        if spc_collect_in(pa, "doc", &mut tmp, nested) != 0 {
+            return 1;
+        }
+        for i in 0..tmp.len() {
+            doc_push_unique(files, seen, tmp[i].clone());
+        }
+        doc_push_unique(guides, seen_guides, String::from_str(strip_rel_slashes(pa)));
+        return 0;
+    }
+    if fs::stat(pa).is_err() {
+        eprintln("doc: cannot find '{}'", pa);
+        return 1;
+    }
+    if pa.ends_with(".md") {
+        doc_push_unique(guides, seen_guides, String::from_str(pa));
+    } else {
+        doc_push_unique(files, seen, String::from_str(pa));
+    }
+    return 0;
+}
+
+fn doc_collect_default(
+    has_man: bool,
+    man_root: str,
+    man_lib_root: str,
+    files: &mut Vector<String>,
+    seen: &mut Set<String>,
+    guides: &mut Vector<String>,
+    seen_guides: &mut Set<String>,
+    nested: &mut Vector<String>,
+) {
+    if is_dir("src") {
+        let mut tmp = Vector::<String>::new();
+        let _ = spc_collect_in("src", "doc", &mut tmp, nested);
+        for j in 0..tmp.len() {
+            doc_push_unique(files, seen, tmp[j].clone());
+        }
+        doc_push_unique(guides, seen_guides, String::from_str("src"));
+    }
+    if is_dir("docs") {
+        doc_push_unique(guides, seen_guides, String::from_str("docs"));
+    }
+    if has_man {
+        if man_root.len() != 0 && !man_root.starts_with("src/") && fs::stat(man_root).is_ok() {
+            doc_push_unique(files, seen, String::from_str(man_root));
+        }
+        if man_lib_root.len() != 0 && !man_lib_root.starts_with("src/") && fs::stat(man_lib_root).is_ok() {
+            doc_push_unique(files, seen, String::from_str(man_lib_root));
+        }
+    }
+    if files.len() == 0 {
+        let eo = dir_entries(".");
+        if !eo.is_none() {
+            let names = eo.unwrap();
+            for i in 0..names.len() {
+                let n = names.at(i).as_str();
+                if n.ends_with(".spc") {
+                    doc_push_unique(files, seen, String::from_str(n));
+                }
+            }
+        }
+    }
+}
+
 fn doc_run(
     paths: &Vector<String>,
+    includes: &Vector<String>,
     whole: bool,
     co: &CommonOpts,
     std_dir: str,
     jobs: u32,
     out_dir: str,
     site_name: str,
-    guides_dir: str,
     include_std: bool,
     include_private: bool,
     emit_markdown: bool,
-    emit_llms: bool,
+    emit_llms: i32,
+    open_browser: bool,
     check_only: bool,
     run_tests: bool,
     mode_inventory: bool,
@@ -2161,11 +2273,24 @@ fn doc_run(
     keep_header: bool,
 ) i32 {
     let mut files = Vector::<String>::new();
+    let mut seen = Set::<String>::new();
+    let mut guides = Vector::<String>::new();
+    let mut seen_guides = Set::<String>::new();
     let mut nested = Vector::<String>::new();
     let has_man = has_manifest(".");
     let mut default_name = String::new();
+    let mut man_root = String::new();
+    let mut man_lib_root = String::new();
+    let mut man_out = String::new();
+    let mut man_name = String::new();
+    let mut man_includes = Vector::<String>::new();
+    let mut man_std = false;
+    let mut man_private = false;
+    let mut man_markdown = false;
+    let mut man_llms = true;
+    let mut man_llms_set = false;
     if has_man {
-        let mo = bman::load("build.toml", false);
+        let mo = bman::load("build.toml", co.bootstrap_tags);
         if !mo.is_none() {
             let man = mo.unwrap();
             if man.bin.len() != 0 {
@@ -2173,68 +2298,140 @@ fn doc_run(
             } else if man.lib_name.len() != 0 {
                 default_name = man.lib_name.clone();
             }
+            man_root = man.root.clone();
+            man_lib_root = man.lib_root.clone();
+            man_out = man.doc_out_dir.clone();
+            man_name = man.doc_name.clone();
+            for k in 0..man.doc_include.len() {
+                man_includes.push(man.doc_include.at(k).clone());
+            }
+            man_std = man.doc_std;
+            man_private = man.doc_private;
+            man_markdown = man.doc_markdown;
+            man_llms = man.doc_llms;
+            man_llms_set = man.doc_llms_set;
         }
     }
+    let mut eff_std = include_std || man_std;
     if whole {
-        let pp = project_paths();
-        for k in 0..pp.len() {
-            let pa = pp.at(k).as_str();
-            if is_dir(pa) {
-                let _ = spc_collect_in(pa, "doc", &mut files, &mut nested);
-            } else {
-                files.push(String::from_str(pa));
+        doc_collect_default(
+            has_man,
+            &man_root,
+            &man_lib_root,
+            &mut files,
+            &mut seen,
+            &mut guides,
+            &mut seen_guides,
+            &mut nested,
+        );
+        for k in 0..man_includes.len() {
+            let pa = man_includes.at(k).as_str();
+            if path_targets_std(pa, std_dir) {
+                eff_std = true;
+            }
+            if doc_collect_path(pa, &mut files, &mut seen, &mut guides, &mut seen_guides, &mut nested) != 0 {
+                return 1;
             }
         }
-        if include_std && std_dir.len() != 0 && is_dir(std_dir) {
-            let _ = spc_collect_in(std_dir, "doc", &mut files, &mut nested);
+        for k in 0..includes.len() {
+            let pa = includes.at(k).as_str();
+            if path_targets_std(pa, std_dir) {
+                eff_std = true;
+            }
+            if doc_collect_path(pa, &mut files, &mut seen, &mut guides, &mut seen_guides, &mut nested) != 0 {
+                return 1;
+            }
+        }
+        if eff_std && std_dir.len() != 0 && is_dir(std_dir) {
+            let mut tmp = Vector::<String>::new();
+            let _ = spc_collect_in(std_dir, "doc", &mut tmp, &mut nested);
+            for j in 0..tmp.len() {
+                doc_push_unique(&mut files, &mut seen, tmp[j].clone());
+            }
         }
         if run_tests && fs::stat("README.md").is_ok() {
-            files.push(String::from_str("README.md"));
+            doc_push_unique(&mut files, &mut seen, String::from_str("README.md"));
         }
     } else {
         for k in 0..paths.len() {
             let pa = paths.at(k).as_str();
-            if is_dir(pa) {
-                if spc_collect_in(pa, "doc", &mut files, &mut nested) != 0 {
-                    return 1;
-                }
-            } else {
-                files.push(String::from_str(pa));
+            if path_targets_std(pa, std_dir) {
+                eff_std = true;
+            }
+            if doc_collect_path(pa, &mut files, &mut seen, &mut guides, &mut seen_guides, &mut nested) != 0 {
+                return 1;
+            }
+        }
+        for k in 0..includes.len() {
+            let pa = includes.at(k).as_str();
+            if path_targets_std(pa, std_dir) {
+                eff_std = true;
+            }
+            if doc_collect_path(pa, &mut files, &mut seen, &mut guides, &mut seen_guides, &mut nested) != 0 {
+                return 1;
             }
         }
     }
-    if files.len() == 0 {
-        eprintln("doc: no source files found");
-        return 1;
-    }
     if run_tests {
+        let mut dt_files = Vector::<String>::new();
+        let mut dt_seen = Set::<String>::new();
+        for i in 0..files.len() {
+            doc_push_unique(&mut dt_files, &mut dt_seen, files[i].clone());
+        }
+        for i in 0..guides.len() {
+            let g = guides.at(i).as_str();
+            if g.ends_with(".md") {
+                doc_push_unique(&mut dt_files, &mut dt_seen, String::from_str(g));
+            }
+        }
+        if dt_files.len() == 0 {
+            eprintln("doc: no source files found");
+            return 1;
+        }
         let bin = exe_path();
-        let (rc, s) = doctest::run_doctests(&bin, &files, std_dir);
+        let (rc, s) = doctest::run_doctests(&bin, &dt_files, std_dir);
         println("doc-test: {} passed, {} failed, {} ignored", s.passed, s.failed, s.ignored);
         return rc;
     }
+    if files.len() == 0 && guides.len() == 0 {
+        eprintln("doc: no source files found");
+        return 1;
+    }
     if mode_inventory || mode_excuses || mode_strip {
+        if files.len() == 0 {
+            eprintln("doc: no source files found");
+            return 1;
+        }
         return docstrip::run_comment_tool(&files, mode_strip, write_in_place, keep_triple, keep_header, mode_excuses);
     }
     let mut opts = docdrv::default_opts();
     if out_dir.len() != 0 {
         opts.out_dir = String::from_str(out_dir);
+    } else if man_out.len() != 0 {
+        opts.out_dir = man_out;
     }
     if site_name.len() != 0 {
         opts.site_name = String::from_str(site_name);
+    } else if man_name.len() != 0 {
+        opts.site_name = man_name;
     } else if default_name.len() != 0 {
         opts.site_name = default_name;
     } else {
         let cwd = canon_cwd();
         opts.site_name = String::from_str(loader::basename_of(&cwd));
     }
-    if guides_dir.len() != 0 {
-        opts.guides_dir = String::from_str(guides_dir);
-    }
-    opts.include_std = include_std;
-    opts.include_private = include_private;
-    opts.emit_markdown = emit_markdown;
-    opts.emit_llms = emit_llms;
+    opts.guide_paths = guides;
+    opts.include_std = eff_std;
+    opts.include_private = include_private || man_private;
+    opts.emit_markdown = emit_markdown || man_markdown;
+    opts.emit_llms = if emit_llms >= 0 {
+        emit_llms != 0
+    } else if man_llms_set {
+        man_llms
+    } else {
+        true
+    };
+    opts.open_browser = open_browser;
     opts.check_only = check_only;
     opts.jobs = jobs;
     opts.std_dir = String::from_str(std_dir);
@@ -2243,7 +2440,7 @@ fn doc_run(
     opts.ce_steps = co.ce_steps;
     opts.ce_mem = co.ce_mem;
     let alt = lint_alt();
-    let rdir: str = if has_man || alt.len() != 0 {
+    let rdir: str = if has_man || alt.len() != 0 || files.len() == 0 {
         "."
     } else {
         loader::dirname_of(files.at(0).as_str())
@@ -3235,8 +3432,9 @@ COMMANDS:
     hotspot [<file>]       post-opt complexity & native CPU sampler (default: --profile=release;
                            --sample[=HZ], --block-counts, --static, --sort=self|incl|calls, --suggest, --cold, -o <path>)
     lir <file.lir>         verify, optimize, check axioms, or compile a LIR file to an object/LIR
-    doc [<path>...]        generate static HTML/Markdown docs (--guides=DIR: include Markdown guides;
-                           --test: doc-tests; --check: verify links; --inventory/--excuses/--strip: comment tools)
+    doc [<path>...]        generate static HTML/Markdown docs (auto-includes src/, docs/, and llms.txt;
+                           --include=PATH: add .spc/.md file or dir; --open: open in browser; --test: doc-tests;
+                           --check: verify links; --inventory/--excuses/--strip: comment tools)
 
 OPTIONS:
     -h, --help             print this usage and exit
@@ -3300,10 +3498,12 @@ OPTIONS:
                            with --fix, remove the proof steps no proof needs
     --docs                 lint: enforce module headers, `///` placement on pub/private items, and intra-doc links
     --name=TITLE           doc: site title for generated HTML, Markdown, and llms.txt
-    --guides=DIR           doc: recursively render Markdown guides from DIR into the site
+    --include=PATH         doc: include an extra .spc/.md file or directory, e.g. --include=std (repeatable)
+    --open                 doc: open generated index.html in the default browser
     --private              doc: include non-public items and private fields
     --markdown             doc: also emit plain Markdown pages alongside HTML
-    --llms-txt             doc: also emit a concise llms.txt API index
+    --llms-txt             doc: emit llms.txt API index (enabled by default; disable with --no-llms-txt)
+    --no-llms-txt          doc: omit llms.txt API index
     --test                 doc: compile and run fenced Super-C doc-test blocks
     --inventory            doc: emit a JSONL inventory of all comments
     --excuses              doc: emit JSONL comment inventory filtered to excuse markers
@@ -3410,11 +3610,12 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let mut lint_docs = false;
     let mut doc_out: str = "";
     let mut doc_name: str = "";
-    let mut doc_guides: str = "";
+    let mut doc_includes = Vector::<String>::new();
     let mut doc_std = false;
     let mut doc_private = false;
     let mut doc_markdown = false;
-    let mut doc_llms = false;
+    let mut doc_llms: i32 = -1;
+    let mut doc_open = false;
     let mut doc_check = false;
     let mut doc_test = false;
     let mut doc_inventory = false;
@@ -4000,8 +4201,10 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     doc_out = arg[10..];
                 } else if arg.starts_with("--name=") && arg.len() > 7 {
                     doc_name = arg[7..];
-                } else if arg.starts_with("--guides=") && arg.len() > 9 {
-                    doc_guides = arg[9..];
+                } else if arg.starts_with("--include=") && arg.len() > 10 {
+                    doc_includes.push(String::from_str(arg[10..]));
+                } else if arg == "--open" {
+                    doc_open = true;
                 } else if arg == "--std" {
                     doc_std = true;
                 } else if arg == "--private" {
@@ -4009,7 +4212,9 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 } else if arg == "--markdown" {
                     doc_markdown = true;
                 } else if arg == "--llms-txt" {
-                    doc_llms = true;
+                    doc_llms = 1;
+                } else if arg == "--no-llms-txt" {
+                    doc_llms = 0;
                 } else if arg == "--check" {
                     doc_check = true;
                 } else if arg == "--test" {
@@ -4326,17 +4531,18 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     if mode == Mode::MODE_DOC {
         return doc_run(
             &paths,
+            &doc_includes,
             file.len() == 0,
             &co,
             &std_dir,
             jobs,
             doc_out,
             doc_name,
-            doc_guides,
             doc_std,
             doc_private,
             doc_markdown,
             doc_llms,
+            doc_open,
             doc_check,
             doc_test,
             doc_inventory,

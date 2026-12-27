@@ -437,6 +437,7 @@ fn html_markdown_llms_escaping_and_determinism() {
         "style.css",
         "search.js",
         "search-index.json",
+        "search-index.js",
         "mod/math.html",
         "mod/shapes.html",
         "index.md",
@@ -444,7 +445,7 @@ fn html_markdown_llms_escaping_and_determinism() {
         "mod/shapes.md",
         "llms.txt",
     ];
-    for k in 0..10usize {
+    for k in 0..11usize {
         let p1 = format("{}/{}", out1.as_str(), rels[k]);
         let p2 = format("{}/{}", out2.as_str(), rels[k]);
         let b1 = cli::read_text(&p1);
@@ -452,6 +453,8 @@ fn html_markdown_llms_escaping_and_determinism() {
         assert(b1.len() != 0, "generated file is non-empty");
         assert(b1.as_str() == b2.as_str(), "output must be byte-identical across runs and jobs");
     }
+    let sjs = read_rel(&out1, "search-index.js");
+    assert(sjs.as_str().starts_with("window.__SC_SEARCH_INDEX__="), "search-index.js prefix");
 
     // Verify HTML escaping, links, contracts, callouts, and hidden doc-test lines.
     let idx = read_rel(&out1, "index.html");
@@ -577,7 +580,7 @@ Keep enum discriminants append-only. Return to [Language Tour](../guide/tour.md)
     let mut opts1 = ddrv::default_opts();
     opts1.out_dir = out1.clone();
     opts1.site_name = String::from_str("GeoLib");
-    opts1.guides_dir = guides_dir.clone();
+    opts1.guide_paths.push(guides_dir.clone());
     opts1.emit_markdown = true;
     opts1.emit_llms = true;
     opts1.jobs = 1;
@@ -586,7 +589,7 @@ Keep enum discriminants append-only. Return to [Language Tour](../guide/tour.md)
     let mut opts2 = ddrv::default_opts();
     opts2.out_dir = out2.clone();
     opts2.site_name = String::from_str("GeoLib");
-    opts2.guides_dir = guides_dir.clone();
+    opts2.guide_paths.push(guides_dir.clone());
     opts2.emit_markdown = true;
     opts2.emit_llms = true;
     opts2.jobs = if cli::on_wasm() {
@@ -681,6 +684,6 @@ Keep enum discriminants append-only. Return to [Language Tour](../guide/tour.md)
     // Missing guides directory fails cleanly.
     let mut bad_opts = ddrv::default_opts();
     bad_opts.out_dir = format("{}/site_bad", root);
-    bad_opts.guides_dir = format("{}/does_not_exist", root);
-    assert(ddrv::run_doc_files(&files, root, "", &bad_opts) != 0, "missing guides_dir returns error");
+    bad_opts.guide_paths.push(format("{}/does_not_exist", root));
+    assert(ddrv::run_doc_files(&files, root, "", &bad_opts) != 0, "missing guide path returns error");
 }

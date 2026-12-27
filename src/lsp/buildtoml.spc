@@ -17,7 +17,7 @@ struct Key {
     pub(package) doc: str<'static>,
 }
 
-const KEYS: [Key; 32] = [
+const KEYS: [Key; 39] = [
     Key { sec: "", name: "bin", doc: "name of the binary this project builds" },
     Key { sec: "", name: "root", doc: "entry source file (default: src/main.spc)" },
     Key { sec: "", name: "out-dir", doc: "directory for build output (default: build)" },
@@ -62,13 +62,25 @@ const KEYS: [Key; 32] = [
     Key { sec: "lib", name: "root", doc: "library entry source file (default: src/lib.spc)" },
     Key { sec: "lib", name: "type", doc: "array of \"static\" and/or \"shared\"" },
     Key { sec: "bin.", name: "root", doc: "entry source file for this binary target" },
+    Key { sec: "doc", name: "name", doc: "site title for super-c doc (default: bin/lib or directory name)" },
+    Key { sec: "doc", name: "out-dir", doc: "output directory for super-c doc (default: build/doc)" },
+    Key {
+        sec: "doc",
+        name: "include",
+        doc: "extra source/guide directories or .spc/.md files to include, e.g. [\"std\", \"README.md\"]",
+    },
+    Key { sec: "doc", name: "std", doc: "include standard library modules in super-c doc (bool)" },
+    Key { sec: "doc", name: "private", doc: "include private items and fields in super-c doc (bool)" },
+    Key { sec: "doc", name: "markdown", doc: "also emit Markdown pages alongside HTML (bool)" },
+    Key { sec: "doc", name: "llms-txt", doc: "emit llms.txt index (bool; default: true)" },
 ];
 
-const SECTIONS: [Key; 4] = [
+const SECTIONS: [Key; 5] = [
     Key { sec: "", name: "lib", doc: "build this project as a library" },
     Key { sec: "", name: "profile.", doc: "flags for one build profile, e.g. [profile.release]" },
     Key { sec: "", name: "command.", doc: "a custom subcommand, e.g. [command.fuzz]" },
     Key { sec: "", name: "bin.", doc: "an extra binary target, e.g. [bin.tool]" },
+    Key { sec: "", name: "doc", doc: "defaults for super-c doc (name, out-dir, include, std, llms-txt)" },
 ];
 
 const fn sec_matches(pat: str, sec: str) bool {

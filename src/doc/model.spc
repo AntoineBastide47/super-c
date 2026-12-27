@@ -148,7 +148,7 @@ pub(package) struct DocSymbolEntry {
     pub(package) summary: String,
 }
 
-/// Standalone Markdown guide ingested from `guides_dir` into the generated documentation site.
+/// Standalone Markdown guide ingested from included `.md` files or directories into the doc site.
 pub(package) struct DocGuide {
     pub(package) title: String,
     pub(package) slug: String,
@@ -1828,39 +1828,69 @@ fn collect_md_files(base_dir: str, cur_rel: str, out_rels: &mut Vector<String>, 
     return 0;
 }
 
-/// Recursively load `.md` guides from `guides_dir` in sorted relative-path order and index them in
-/// `site.symbols` for client-side search.
-/// Errors: returns 1 if `guides_dir` or any discovered guide file cannot be read; 0 on success.
-pub(package) fn load_guides(site: &mut DocSite, guides_dir: str) i32 {
-    let mut rels = Vector::<String>::new();
-    if collect_md_files(guides_dir, "", &mut rels, 0) != 0 {
+const fn strip_dot_slash(p: str) str {
+    let mut s: usize = 0;
+    while s + 1 < p.len() && p[s] == b'.' && (p[s + 1] == b'/' || p[s + 1] == b'\\') {
+        s += 2;
+    }
+    return p.slice(s, p.len());
+}
+
+fn push_guide_file(site: &mut DocSite, seen: &mut Set<String>, full: str, rel: str) i32 {
+    let key = String::from_str(rel);
+    if seen.contains(&key) {
+        return 0;
+    }
+    let raw_opt = loader::read_file(full);
+    if raw_opt.is_none() {
+        eprintln("doc: failed to read guide '{}'", full);
         return 1;
     }
-    rels.sort();
-    for i in 0..rels.len() {
-        let rel = rels.at(i).as_str();
-        let full = join_slash(guides_dir, rel);
-        let raw_opt = loader::read_file(&full);
-        if raw_opt.is_none() {
-            eprintln("doc: failed to read guide '{}'", &full);
+    seen.insert(key);
+    let raw = raw_opt.unwrap();
+    let (title, summary) = extract_guide_meta(&raw, rel);
+    let slug = guide_slug(rel);
+    let mut page = String::from_str("guides/");
+    page.push_string(&slug);
+    page.push_str(".html");
+    site.guides.push(
+        DocGuide { title: title, slug: slug, page: page, rel_path: String::from_str(rel), summary: summary, raw: raw },
+    );
+    return 0;
+}
+
+/// Load `.md` guides from every directory or `.md` file in `guide_paths` in sorted relative-path
+/// order and index them in `site.symbols` for client-side search.
+/// Errors: returns 1 if any listed path or discovered guide file cannot be read; 0 on success.
+pub(package) fn load_guide_paths(site: &mut DocSite, guide_paths: &Vector<String>) i32 {
+    let mut seen = Set::<String>::new();
+    for pi in 0..guide_paths.len() {
+        let gp = guide_paths.at(pi).as_str();
+        let st_res = pfs::stat(gp);
+        if st_res.is_err() {
+            eprintln("doc: cannot read guide path '{}'", gp);
             return 1;
         }
-        let raw = raw_opt.unwrap();
-        let (title, summary) = extract_guide_meta(&raw, rel);
-        let slug = guide_slug(rel);
-        let mut page = String::from_str("guides/");
-        page.push_string(&slug);
-        page.push_str(".html");
-        site.guides.push(
-            DocGuide {
-                title: title,
-                slug: slug,
-                page: page,
-                rel_path: String::from_str(rel),
-                summary: summary,
-                raw: raw,
-            },
-        );
+        let st = st_res.unwrap();
+        if st.kind == pfs::FileKind::Dir {
+            let mut rels = Vector::<String>::new();
+            if collect_md_files(gp, "", &mut rels, 0) != 0 {
+                return 1;
+            }
+            rels.sort();
+            for i in 0..rels.len() {
+                let rel = rels.at(i).as_str();
+                let full = join_slash(gp, rel);
+                if push_guide_file(site, &mut seen, &full, rel) != 0 {
+                    return 1;
+                }
+            }
+        } else if st.kind == pfs::FileKind::File && gp.ends_with(".md") {
+            let rel = strip_dot_slash(gp);
+            if push_guide_file(site, &mut seen, gp, rel) != 0 {
+                return 1;
+            }
+        }
     }
     site.guides.sort_by(guide_cmp);
     for gi in 0..site.guides.len() {

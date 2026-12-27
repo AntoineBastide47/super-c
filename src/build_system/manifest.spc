@@ -318,6 +318,14 @@ pub(package) struct Manifest<'a> {
     pub(package) lint_exclude: Vector<String>,
     pub(package) no_trusted_code: Vector<String>,
     pub(package) forbid_capabilities: Vector<String>,
+    pub(package) doc_name: String,
+    pub(package) doc_out_dir: String,
+    pub(package) doc_include: Vector<String>,
+    pub(package) doc_std: bool,
+    pub(package) doc_private: bool,
+    pub(package) doc_markdown: bool,
+    pub(package) doc_llms: bool,
+    pub(package) doc_llms_set: bool,
     pub(package) src_id: u64,
     pub(package) mtime: i64,
 }
@@ -350,6 +358,9 @@ extend Manifest as Free {
         self.lint_exclude.free();
         self.no_trusted_code.free();
         self.forbid_capabilities.free();
+        self.doc_name.free();
+        self.doc_out_dir.free();
+        self.doc_include.free();
     }
 }
 
@@ -947,6 +958,36 @@ pub(package) fn parse_check<'a>(src: str, file: str, bootstrap: bool) (Option<Ma
                 set_bool(it, &mut errs, &mut st.cache);
             } else {
                 unknown(&mut errs, bootstrap, it.at, key.len() as u32, format("unknown [step.{}] key '{}'", name, key));
+            }
+        } else if sec == "doc" {
+            if key == "name" {
+                set_str(it, &mut errs, &mut m.doc_name);
+            } else if key == "out-dir" {
+                set_str(it, &mut errs, &mut m.doc_out_dir);
+            } else if key == "include" {
+                take_arr(it, &mut errs, &mut m.doc_include);
+                for k in 0..m.doc_include.len() {
+                    let d = m.doc_include[k].as_str();
+                    if !project_path(d) {
+                        errs.emit(
+                            dc::MANIFEST_ERROR,
+                            it.at,
+                            key.len() as u32,
+                            format("[doc] 'include': '{}' is not a path inside the project", d),
+                        );
+                    }
+                }
+            } else if key == "std" {
+                set_bool(it, &mut errs, &mut m.doc_std);
+            } else if key == "private" {
+                set_bool(it, &mut errs, &mut m.doc_private);
+            } else if key == "markdown" {
+                set_bool(it, &mut errs, &mut m.doc_markdown);
+            } else if key == "llms-txt" {
+                set_bool(it, &mut errs, &mut m.doc_llms);
+                m.doc_llms_set = true;
+            } else {
+                unknown(&mut errs, bootstrap, it.at, key.len() as u32, format("unknown [doc] key '{}'", key));
             }
         } else if sec.starts_with("bin.") && sec.len() > 4 {
             let name = sec.slice(4, sec.len());

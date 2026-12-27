@@ -15,8 +15,7 @@ Only `src/api/` is visible to clients. All other compiler items are `pub(package
 directly or through a glob import causes a visibility error. Facade items expose only client-visible
 types.
 
-See the [Language Guide](../guide/README.md) for language documentation and
-[Architecture Decision Records](../adr/README.md) for compiler design records.
+See the [Language Guide](../guide/README.md) for language documentation.
 
 ## Integration Modes
 

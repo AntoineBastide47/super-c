@@ -71,7 +71,7 @@ into one of four buckets and apply its rule without exception:
 | **Tautology** | Repeats the item name, type signature, literal value, or immediate control flow. | Delete. |
 | **Stale** | Contradicts current code, cites removed symbols, or narrates past edits. | Delete. |
 | **Excuse** | Justifies a hack, workaround, missing check, or temporary bypass ("workaround for...", "hack because...", "for now..."). | Delete the comment **and** fix the underlying defect (or record a concrete defect if outside current scope). Never preserve excuse prose. |
-| **Decision Record / Invariant** | Captures a load-bearing invariant, safety precondition, why-not, or cross-module architectural constraint. | Keep concise single-site invariants as Tier 3 `//`. Move multi-module rationale to `docs/adr/NNNN-slug.md` (see [docs/adr/README.md](../../../docs/adr/README.md)) and cite the ADR ID briefly only where a maintainer would otherwise break it. |
+| **Decision Record / Invariant** | Captures a load-bearing invariant, safety precondition, why-not, or cross-module architectural constraint. | Keep concise single-site invariants as Tier 3 `//`. Document cross-module rationale once in the owning module header or skill reference and keep only a brief local invariant where enforced. |
 
 ### Triage Examples
 
@@ -80,11 +80,12 @@ into one of four buckets and apply its rule without exception:
 - **Stale (delete):** `// Returns -1 on failure` on a function that now returns `Option<u32>`.
 - **Excuse (delete + fix defect):** `// Hack: skip drop here because borrowck rejects the move`
   -> delete the comment, trace and fix the borrowck root cause, and restore natural code.
-- **Decision Record / Invariant (keep or promote to ADR):**
+- **Decision Record / Invariant (keep concise):**
   - Local invariant -> keep as Tier 3 `//`:
     `// Sort imports before emission so gen-1 and gen-2 object bytes stay identical.`
   - Multi-module architecture (e.g., Core IR freeze contract shared by lower, borrowck, and emit)
-    -> write `docs/adr/NNNN-slug.md` and keep only the one-line local invariant where enforced.
+    -> document the full contract once in the owning module header or skill reference and keep only
+    the one-line local invariant where enforced.
 
 ## Valid Comment Reasons
 

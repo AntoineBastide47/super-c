@@ -34,6 +34,15 @@ exports = "all"                  # "all" | "c" (restrict shared/static exports t
 [bin.tool]                       # extra binary
 root = "tools/tool.spc"
 
+[doc]                            # optional defaults for `super-c doc` (CLI flags override; auto-includes src/ and docs/)
+name = "MyProject"               # site title (default: bin/lib or cwd basename)
+out-dir = "build/doc"            # output directory (default: "build/doc")
+include = ["std", "README.md"]   # extra project-relative .spc/.md files or dirs to include
+std = false                      # include standard library modules
+private = false                  # include private items and fields
+markdown = false                 # emit Markdown pages alongside HTML
+llms-txt = true                  # emit llms.txt index (default: true)
+
 [command.bootstrap]              # custom command (`env` inline table sets process env, no shell)
 needs-build = false              # optional: build main target before running `run`
 env = { SC_NO_CACHE = "1" }

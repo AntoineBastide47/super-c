@@ -1,6 +1,6 @@
 ---
 name: super-c-documentation
-description: "Super-C comment and doc-comment rules for .spc files: delete-test, three tiers, triage taxonomy, /// format, and ADRs."
+description: "Super-C comment and doc-comment rules for .spc files: delete-test, three tiers, triage taxonomy, and /// format."
 allowed-tools: Bash Read
 ---
 
@@ -24,8 +24,8 @@ cannot.
   multi-phase functions (`>= 150` lines).
 - **Four-bucket triage:** classify existing comments as **Tautology** (delete), **Stale**
   (delete), **Excuse** (delete and fix or record the defect), or **Decision Record / Invariant**
-  (keep concise local invariant as Tier 3 `//`; move cross-module rationale to
-  [docs/adr/README.md](../../docs/adr/README.md)).
+  (keep concise local invariant as Tier 3 `//`; document cross-module contracts once in the
+  owning module header or skill reference).
 
 ## Agent checklist
 
