@@ -14,7 +14,7 @@ variables.
 
 ## SDK Documentation
 
-- [Super-C Compiler API](../compiler-api/README.md) — native SDK, compiled-in analyzers and build hooks, C ABI (`libsuperc.h`), and JSON protocol (`super-c tool-server`).
+- [Super-C Compiler API](../compiler-api/README.md) - native SDK, compiled-in analyzers and build hooks, C ABI (`libsuperc.h`), and JSON protocol (`super-c tool-server`).
 
 ## Generating Documentation and Running Doc-Tests
 

@@ -61,8 +61,8 @@ super-c test
 super-c fmt
 super-c lint --docs
 
-# Generate static HTML docs (guides + API), client-side search, and llms.txt in build/doc/
-super-c doc std --std --guides=docs --llms-txt
+# Generate static HTML docs (API + guides), zero-server search, and llms.txt in build/doc/
+super-c doc --open
 ```
 
 ## A Taste of Super-C
@@ -121,7 +121,7 @@ import std::simd::math::fast as fast;
 
 fn dot(a: []f32, b: []f32) f32 {
     let mut acc = f32x4::splat(0.0);
-    let n = a.len() - a.len() % 4;
+    let n = a.len() - b.len() % 4;
     let mut i = 0usize;
     while i < n {
         acc = simd::load::<f32, 4>(a, i).fma(simd::load::<f32, 4>(b, i), acc);
@@ -176,25 +176,17 @@ Super-C source (.spc)
 | [Standard Library & Concurrency](docs/guide/stdlib-and-concurrency.md) | Collections, `std::crypto`, `Simd<T, N>`, `launch`, channels, and async I/O |
 | [CLI & Build System](docs/guide/cli-and-build.md) | `build.toml`, profiles, targets, CPU features, testing, and tooling |
 | [Environment Variables](docs/guide/env-vars.md) | Toolchain, cache, compiler-debug, LSP, and runtime variables |
-| [Architecture Decision Records](docs/adr/README.md) | Cross-cutting compiler and `std` design records (ADR 0001–0006) |
 | [Compiler API & SDK](docs/compiler-api/README.md) | Native SDK (`src/api/`), C ABI (`libsuperc.h`), and `tool-server` protocol |
 | [VS Code Extension](editors/vscode/README.md) | Editor setup and settings for `super-c lsp` |
 
-Generate local HTML, Markdown, and `llms.txt` documentation (guides, ADRs, and `std` API):
+Generate local HTML docs, zero-server search (`search-index.js` / `search-index.json`), and
+`llms.txt` (add `--open` to view in your browser, or `--markdown` for Markdown mirrors):
 
 ```sh
-super-c doc std --std --guides=docs --markdown --llms-txt -o build/doc
+super-c doc
 ```
 
 ## Status & Roadmap
 
-Super-C is self-hosting with a byte-identical two-generation bootstrap fixpoint, native x86-64,
-AArch64, and wasm32 backends, a C11 backend, 4,200+ automated tests (run under
-`SC_LEAK_CHECK=fatal`), and formally verified `std::crypto` primitives.
-
-Next priorities:
-
-1. **Concurrency benchmarks:** benchmark the coroutine and parallel runtime against Go, Rust, and
-   C, and close performance gaps.
-2. **Self-contained standard library:** replace C-backed file and console I/O with direct Super-C
-   platform implementations.
+1. **Formally verify the compiler:** verify the critical and worthwhile parts of the frontend + the whole backend
+2. **Test the backend:** replace LLVM backend's in existing compilers and check the correctness and performance of generated code

@@ -180,9 +180,9 @@ fn main() i32 {
   `compress_store` writes only inside `s[start..start + N]`.
 - **Three-tier vector math:** `std::simd::math` (`exp`, `log`, `pow`, `sin`, `atan2`, `erf`, ...)
   provides three bit-reproducible accuracy classes across all targets:
-  - `std::simd::math` — precise (`<= 1 ULP`)
-  - `std::simd::math::balanced` — balanced (`<= 3.5 ULP`)
-  - `std::simd::math::fast` — fast (relative error `<= 2^-11` for `f32`, `<= 2^-22` for `f64`)
+  - `std::simd::math`: precise (`<= 1 ULP`)
+  - `std::simd::math::balanced`: balanced (`<= 3.5 ULP`)
+  - `std::simd::math::fast`: fast (relative error `<= 2^-11` for `f32`, `<= 2^-22` for `f64`)
 - **Matrix multiplication:** `std::simd::matrix::mul_f32`, `mul_f64`, `mul_i8`, `mul_f16`, and
   `mul_bf16` multiply row-major matrices, dispatching to SME2 kernels on Arm CPUs with SME2.
 - **Backends and target-specific intrinsics:** native and C emission map portable vectors to SSE2

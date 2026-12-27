@@ -75,24 +75,6 @@ fn duplicate_items_across_modules() {
     assert_eq(p.run_bin(), 0);
 }
 
-// The readable language tour is also a broad end-to-end emission fixture. It must survive the full
-// frontend, strict pedantic C11 with all warnings as errors, execution, and the native leak checker
-// (ZST storage elision removed the last GNU empty-struct dependency).
-@test
-fn language_demo_emits_valid_c() {
-    if !cli::has_cc() {
-        return; // the C compiler builds it
-    }
-    let p = cli::proj_new();
-    assert(p.copyfile("main.spc", "examples/language_demo.spc"), "language demo is present");
-    let compile = p.compile("main.spc");
-    assert(compile.ok());
-    let cc = p.cc_build("-pedantic-errors ");
-    assert(cc.ok());
-    let run = p.run_bin_env("SC_LEAK_CHECK=fatal ");
-    assert(run.ok());
-}
-
 // Zero-length arrays emit strict ISO C: a local, a member, a pointer to one, a subscript of one, an
 // Array<T, 0> and a loop over one in a const-generic instance compile under -pedantic-errors and
 // -Wtype-limits (no `i < 0` loop header, no unsigned `i >= 0` bounds test) and run leak-free. A

@@ -172,9 +172,9 @@ defaults (last wins):
 - Each profile directory holds a `.lock` file during a build; concurrent builds of the same profile
   wait up to 30 minutes rather than corrupting shared outputs.
 - Shared build caches live under `$SC_CACHE_DIR` (default `~/.super-c/cache`):
-  - `.prelude/` — checked standard library prelude images
-  - `.prove/` — cached module proof records
-  - `.obj/` — shared native object cache (1 GiB LRU cap)
+  - `.prelude/`: checked standard library prelude images
+  - `.prove/`: cached module proof records
+  - `.obj/`: shared native object cache (1 GiB LRU cap)
 - `super-c clean` sweeps idle build outputs and expired cache entries; `super-c clean --full`
   removes `out-dir` and emitted trees below the project root.
 
@@ -216,19 +216,19 @@ super-c command <name>                # run [command.<name>] from build.toml
 
 Additional `build`/`release` flags:
 
-- `--transpiler=CMD` — run external transpiler command (for example WASI self-host fixpoint) before
+- `--transpiler=CMD`: run external transpiler command (for example WASI self-host fixpoint) before
   linking with the host engine.
-- `--opt-report[=PATH]` — write deterministic JSONL optimization report (vectorize, inline, BCE).
-- `--layout-report[=PATH]` — write deterministic JSONL struct layout report (size, alignment,
+- `--opt-report[=PATH]`: write deterministic JSONL optimization report (vectorize, inline, BCE).
+- `--layout-report[=PATH]`: write deterministic JSONL struct layout report (size, alignment,
   padding holes, cache lines, field offsets).
-- `--emit-dts[=PATH]` — emit TypeScript `.d.ts` declarations for Wasm exports.
-- `--no-lint` — disable on-by-default build lints.
-- `--no-trusted-code=PKG` — forbid trusted code in `PKG` (`*` for all vendored packages).
-- `--forbid-capabilities=PKG=CAPS` — forbid comma-separated OS/FFI capabilities
+- `--emit-dts[=PATH]`: emit TypeScript `.d.ts` declarations for Wasm exports.
+- `--no-lint`: disable on-by-default build lints.
+- `--no-trusted-code=PKG`: forbid trusted code in `PKG` (`*` for all vendored packages).
+- `--forbid-capabilities=PKG=CAPS`: forbid comma-separated OS/FFI capabilities
   (`fs,net,process,env,dylib,vm,signal,numa,platform,ffi,all`) in `PKG`.
-- `--diagnostics-json[=PATH]` — write structured JSONL diagnostics.
-- `--const-eval-steps=N`, `--const-eval-memory=SIZE` — override compile-time evaluation budgets.
-- `--bootstrap-tags` — accept unknown attributes, std intrinsics, and `build.toml` keys when
+- `--diagnostics-json[=PATH]`: write structured JSONL diagnostics.
+- `--const-eval-steps=N`, `--const-eval-memory=SIZE`: override compile-time evaluation budgets.
+- `--bootstrap-tags`: accept unknown attributes, std intrinsics, and `build.toml` keys when
   building newer source with an older compiler.
 
 ### Testing and Benchmarking (`test`, `bench`)

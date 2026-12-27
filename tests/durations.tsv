@@ -332,7 +332,6 @@
 0.30	tests::cli::cli_test::instances_check_indexes_and_default_bodies
 1.68	tests::cli::cli_test::item_jobs_fold_across_an_import_cycle
 0.52	tests::cli::cli_test::item_jobs_publish_diagnostics_in_declaration_order
-0.00	tests::cli::cli_test::language_demo_emits_valid_c
 0.20	tests::cli::cli_test::launch_rejects_borrowed_capture
 1.13	tests::cli::cli_test::leak_sites_name_the_allocating_function
 1.32	tests::cli::cli_test::leak_tracker

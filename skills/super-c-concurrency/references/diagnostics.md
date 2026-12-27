@@ -71,9 +71,6 @@ cancellation point, as a negative-test defect window, or as a bounded poll inter
   twice each under `lockdep = true` and `SC_LOCK_ORDER=fatal`.
 - `Condvar::unlink` is O(n) per waiter; spread timed waiters across multiple condvars in
   benchmarks.
-- **Formal verification (`formal/`):**
-  - `python3 formal/runtime/run_tlc.py` checks `formal/runtime/WaitWake.tla` (`SingleWakePerPark`, `NoStaleWake`, `NoLostWake`, liveness) and 3 mutation configs (uses TLC when installed, else its exhaustive BFS mirror).
-  - `python3 formal/genmc/run_genmc.py --superc ./super-c` runs the 4 atomic litmus programs (`mutex_three_tasks`, `semaphore_three_tasks`, `channel_fifo`, `arc_two_holders`) under `--emit-c`, `-frelaxed-acquire`, native execution, and GenMC when installed.
 
 ## Measuring the Runtime
 
