@@ -241,6 +241,7 @@ extend<T: Float> DualQuat<T> as Eq {
 
 extend<T: Float> DualQuat<T> as Neg {
     type Output = DualQuat<T>;
+    @always_inline
     pub fn neg(self: &DualQuat<T>) DualQuat<T> {
         return DualQuat::<T> { real: -self.real, dual: -self.dual };
     }
@@ -248,6 +249,7 @@ extend<T: Float> DualQuat<T> as Neg {
 
 extend<T: Float> DualQuat<T> as Add {
     type Output = DualQuat<T>;
+    @always_inline
     pub fn add(self: &DualQuat<T>, p: &DualQuat<T>) DualQuat<T> {
         return DualQuat::<T> { real: self.real + p.real, dual: self.dual + p.dual };
     }
@@ -255,6 +257,7 @@ extend<T: Float> DualQuat<T> as Add {
 
 extend<T: Float> DualQuat<T> as Mul {
     type Output = DualQuat<T>;
+    @always_inline
     pub fn mul(self: &DualQuat<T>, o: &DualQuat<T>) DualQuat<T> {
         return DualQuat::<T> { real: self.real * o.real, dual: self.real * o.dual + self.dual * o.real };
     }
@@ -262,16 +265,42 @@ extend<T: Float> DualQuat<T> as Mul {
 
 extend<T: Float> DualQuat<T> as Mul<Vec<T, 3>> {
     type Output = Vec<T, 3>;
+    @always_inline
     pub fn mul(self: &DualQuat<T>, v: &Vec<T, 3>) Vec<T, 3> {
-        let r = Vec::<T, 3>::new(self.real.x, self.real.y, self.real.z);
-        let d = Vec::<T, 3>::new(self.dual.x, self.dual.y, self.dual.z);
+        let rx = self.real.x;
+        let ry = self.real.y;
+        let rz = self.real.z;
+        let rw = self.real.w;
+        let dx = self.dual.x;
+        let dy = self.dual.y;
+        let dz = self.dual.z;
+        let dw = self.dual.w;
+        let vx = v.e[0];
+        let vy = v.e[1];
+        let vz = v.e[2];
+        let crvx = ry * vz - vy * rz;
+        let crvy = rz * vx - vz * rx;
+        let crvz = rx * vy - vx * ry;
+        let tx = crvx + vx * rw + dx;
+        let ty = crvy + vy * rw + dy;
+        let tz = crvz + vz * rw + dz;
+        let crtx = ry * tz - ty * rz;
+        let crty = rz * tx - tz * rx;
+        let crtz = rx * ty - tx * ry;
         let two = T::from_i64(2);
-        return (cross(r, cross(r, *v) + *v * self.real.w + d) + d * self.real.w - r * self.dual.w) * two + *v;
+        return Vec::<T, 3> {
+            e: [
+                (crtx + dx * rw - rx * dw) * two + vx,
+                (crty + dy * rw - ry * dw) * two + vy,
+                (crtz + dz * rw - rz * dw) * two + vz,
+            ],
+        };
     }
 }
 
 extend<T: Float> Vec<T, 3> as Mul<DualQuat<T>> {
     type Output = Vec<T, 3>;
+    @always_inline
     pub fn mul(self: &Vec<T, 3>, q: &DualQuat<T>) Vec<T, 3> {
         return q.inverse() * *self;
     }
@@ -279,13 +308,16 @@ extend<T: Float> Vec<T, 3> as Mul<DualQuat<T>> {
 
 extend<T: Float> DualQuat<T> as Mul<Vec<T, 4>> {
     type Output = Vec<T, 4>;
+    @always_inline
     pub fn mul(self: &DualQuat<T>, v: &Vec<T, 4>) Vec<T, 4> {
-        return (*self * v.xyz()).append(v.e[3]);
+        let r = *self * Vec::<T, 3> { e: [v.e[0], v.e[1], v.e[2]] };
+        return Vec::<T, 4> { e: [r.e[0], r.e[1], r.e[2], v.e[3]] };
     }
 }
 
 extend<T: Float> Vec<T, 4> as Mul<DualQuat<T>> {
     type Output = Vec<T, 4>;
+    @always_inline
     pub fn mul(self: &Vec<T, 4>, q: &DualQuat<T>) Vec<T, 4> {
         return q.inverse() * *self;
     }
@@ -293,6 +325,7 @@ extend<T: Float> Vec<T, 4> as Mul<DualQuat<T>> {
 
 extend<T: Float> DualQuat<T> as Mul<T> {
     type Output = DualQuat<T>;
+    @always_inline
     pub fn mul(self: &DualQuat<T>, s: &T) DualQuat<T> {
         return DualQuat::<T> { real: self.real * *s, dual: self.dual * *s };
     }
@@ -300,6 +333,7 @@ extend<T: Float> DualQuat<T> as Mul<T> {
 
 extend<T: Float> T as Mul<DualQuat<T>> {
     type Output = DualQuat<T>;
+    @always_inline
     pub fn mul(self: &T, q: &DualQuat<T>) DualQuat<T> {
         return *q * *self;
     }
@@ -307,18 +341,21 @@ extend<T: Float> T as Mul<DualQuat<T>> {
 
 extend<T: Float> DualQuat<T> as Div<T> {
     type Output = DualQuat<T>;
+    @always_inline
     pub fn div(self: &DualQuat<T>, s: &T) DualQuat<T> {
         return DualQuat::<T> { real: self.real / *s, dual: self.dual / *s };
     }
 }
 
 extend<T: Float> DualQuat<T> as Normalize {
+    @always_inline
     pub fn normalize(self: DualQuat<T>) DualQuat<T> {
         return self / length(self.real);
     }
 }
 
 extend<T: Float> DualQuat<T> as Invertible {
+    @always_inline
     pub fn inverse(self: DualQuat<T>) DualQuat<T> {
         let real = conjugate(self.real);
         let dual = conjugate(self.dual);
@@ -327,6 +364,7 @@ extend<T: Float> DualQuat<T> as Invertible {
 }
 
 extend<T: Float> DualQuat<T> as Lerp<T> {
+    @always_inline
     pub fn lerp(self: DualQuat<T>, y: DualQuat<T>, a: T) DualQuat<T> {
         assert(a.greater_equal(T::zero()) && a.less_equal(T::one()), "lerp: the interpolant is outside [0, 1]");
         let k = if dot(self.real, y.real).less(T::zero()) {

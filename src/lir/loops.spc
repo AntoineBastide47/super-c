@@ -787,7 +787,7 @@ extend LoopOpt {
                 }
                 if n != 0 && (n - last) * self.residual(b) + last <= peel_bu {
                     let vok = bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && (b.blocks[h as usize].flags & (BLOCK_EPI | BLOCK_NOVEC)) == 0;
-                    if vok && self.vplan(b, ptr, fmath, h, p, u, cl, false) && !self.vone && n >= 2 * self.vlanes {
+                    if vok && self.vplan(b, ptr, fmath, h, p, u, cl, false) && !self.vone && n - last >= 2 * self.vlanes {
                         let jam_res = self.try_jam_vord(
                             b,
                             ptr,
@@ -812,7 +812,7 @@ extend LoopOpt {
                             h,
                             p,
                             u,
-                            self.vcopies(b, self.const_cap(b, h, p, bu.vector.min(n / self.vlanes))),
+                            self.vcopies(b, self.const_cap(b, h, p, bu.vector.min((n - last) / self.vlanes))),
                         );
                         nt += 1;
                         continue;
@@ -12310,14 +12310,12 @@ extend LoopOpt {
         }
         self.lin_open(b, h, e, u, ein);
         let ub = b.blocks[u as usize];
-        let (sx, sy) = if ax != NONE && ay != NONE && nw == NONE {
-            (last_store(b, ax), last_store(b, ay))
-        } else {
-            (NONE, NONE)
-        };
-        let twin = sx != NONE && sy != NONE && same_address(b, b.insts[sx as usize].a, b.insts[sy as usize].a) && b.insts[sx as usize].c == b.insts[sy as usize].c && b.type_of(
-            b.insts[sx as usize].b,
-        ) == b.type_of(b.insts[sy as usize].b) && ((b.insts[sx as usize].aux | b.insts[sy as usize].aux) & MEM_VOLATILE) == 0;
+        let mut tw_x: [u32; 8] = [NONE; 8];
+        let mut tw_y: [u32; 8] = [NONE; 8];
+        let mut ntwin: usize = 0;
+        if ax != NONE && ay != NONE && nw == NONE {
+            ntwin = match_twin_stores(b, ax, ay, &mut tw_x, &mut tw_y);
+        }
         let start = b.insts.len() as u32;
         // Emit linearized instructions and select merges in topological side order.
         for k in 0..5usize {
@@ -12393,7 +12391,14 @@ extend LoopOpt {
                     }
                     continue;
                 }
-                if twin && i == sx {
+                let mut skip_tw = false;
+                for tw_k in 0..ntwin {
+                    if i == tw_x[tw_k] {
+                        skip_tw = true;
+                        break;
+                    }
+                }
+                if skip_tw {
                     continue;
                 }
                 let ss = if t0.op == O_STORE {
@@ -12424,10 +12429,17 @@ extend LoopOpt {
                     }
                     continue;
                 }
-                if twin && i == sy {
+                let mut pair_x = NONE;
+                for tw_k in 0..ntwin {
+                    if i == tw_y[tw_k] {
+                        pair_x = tw_x[tw_k];
+                        break;
+                    }
+                }
+                if pair_x != NONE {
                     let ty = b.type_of(t0.b);
                     let c = self.um(b, h, te.a);
-                    let x = self.um(b, h, b.insts[sx as usize].b);
+                    let x = self.um(b, h, b.insts[pair_x as usize].b);
                     let y = self.um(b, h, t0.b);
                     let sel = b.push_at(Inst { op: O_SELECT, ty: ty, aux: 0, a: c, b: x, c: y }, i);
                     self.lorig.push(NONE);
@@ -30461,6 +30473,92 @@ const fn last_store(b: &Body, k: u32) u32 {
         }
     }
     return NONE;
+}
+
+const fn tail_stores(b: &Body, k: u32, out: &mut [u32; 8]) usize {
+    let bk = b.blocks[k as usize];
+    let mut n: usize = 0;
+    let mut i = bk.start + bk.len - 1;
+    while i > bk.start {
+        i -= 1;
+        let t = b.insts[i as usize];
+        if t.op == O_STORE {
+            if (t.aux & MEM_VOLATILE) != 0 || n >= 8 {
+                return 0;
+            }
+            out[n] = i;
+            n += 1;
+        } else if !cf_pure(b, t) {
+            break;
+        }
+    }
+    return n;
+}
+
+const fn stores_disjoint(b: &Body, list: &[u32; 8], n: usize) bool {
+    for p in 0..n {
+        let tp = b.insts[list[p] as usize];
+        let op = (tp.c as i32) as i64;
+        let sp = type_bytes(b.type_of(tp.b), 8) as i64;
+        for q in p + 1..n {
+            let tq = b.insts[list[q] as usize];
+            if !same_address(b, tp.a, tq.a) {
+                return false;
+            }
+            let oq = (tq.c as i32) as i64;
+            let sq = type_bytes(b.type_of(tq.b), 8) as i64;
+            if op < oq + sq && oq < op + sp {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+const fn match_twin_stores(b: &Body, ax: u32, ay: u32, out_x: &mut [u32; 8], out_y: &mut [u32; 8]) usize {
+    let mut sx: [u32; 8] = [NONE; 8];
+    let mut sy: [u32; 8] = [NONE; 8];
+    let nx = tail_stores(b, ax, &mut sx);
+    let ny = tail_stores(b, ay, &mut sy);
+    if nx > 1 && nx == ny && stores_disjoint(b, &sx, nx) && stores_disjoint(b, &sy, ny) {
+        let mut used: [bool; 8] = [false; 8];
+        let mut matched: usize = 0;
+        for p in 0..nx {
+            let tx = b.insts[sx[p] as usize];
+            let mut hit = NONE;
+            for q in 0..ny {
+                if used[q] {
+                    continue;
+                }
+                let ty = b.insts[sy[q] as usize];
+                if same_address(b, tx.a, ty.a) && tx.c == ty.c && b.type_of(tx.b) == b.type_of(ty.b) {
+                    hit = q as u32;
+                    break;
+                }
+            }
+            if hit == NONE {
+                matched = 0;
+                break;
+            }
+            used[hit as usize] = true;
+            out_x[matched] = sx[p];
+            out_y[matched] = sy[hit as usize];
+            matched += 1;
+        }
+        if matched == nx {
+            return matched;
+        }
+    }
+    let lx = last_store(b, ax);
+    let ly = last_store(b, ay);
+    if lx != NONE && ly != NONE && same_address(b, b.insts[lx as usize].a, b.insts[ly as usize].a) && b.insts[lx as usize].c == b.insts[ly as usize].c && b.type_of(
+        b.insts[lx as usize].b,
+    ) == b.type_of(b.insts[ly as usize].b) && ((b.insts[lx as usize].aux | b.insts[ly as usize].aux) & MEM_VOLATILE) == 0 {
+        out_x[0] = lx;
+        out_y[0] = ly;
+        return 1;
+    }
+    return 0;
 }
 
 const fn of_pair(t: Inst, x: Value, y: Value) bool {

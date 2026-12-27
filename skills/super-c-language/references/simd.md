@@ -80,6 +80,21 @@ precision, horizontal association order) follow the target ISA:
 - `reduce_min`, `reduce_max`, `reduce_add`, `reduce_mul`
 - `narrow`, `swizzle`
 
+## Approximate Math (`std::math::approx`)
+
+Opt-in non-bit-exact math free functions (`std/math/approx.spc`, excluded from `std/math/all.spc`;
+free functions only, never `const fn`, safe and trap-free including under `--emit-c`). Reciprocal,
+FMA-contraction, and min/max edge-case behavior follows `std::simd::approx` on the target ISA;
+vector elementary functions delegate to `std::simd::math::fast`:
+
+- Reciprocal and normalization: `rcp`, `rcp_nr`, `inversesqrt`, `div`, `normalize` (`Vec`, `Quat`,
+  `DualQuat`), `normalized` (`&LargeVec`)
+- Hardware min/max and FMA: `min`, `max`, `clamp`, `mul_add`, `mul_sub`, `mix`, `dot`, `reflect`,
+  `mul` (`Mat4 * Vec4`, `Mat4 * Mat4`, `Quat * Quat`, `Quat * Vec3`, `DualQuat * DualQuat`)
+- Quaternion interpolation: `nlerp`, `slerp` (quintic counter-warp, `< 4e-4 rad` max error)
+- Vector elementary (`Vec<f32|f64, 2|3|4>`): `sin`, `cos`, `tan`, `exp`, `exp2`, `log`, `log2`,
+  `pow`, `atan2`
+
 ## Vector Math (`std::simd::math`)
 
 Portable, branch-free elementary functions over `Simd<f32|f64, N>` (bit-identical across targets,

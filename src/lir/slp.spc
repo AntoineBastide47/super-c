@@ -955,7 +955,8 @@ extend Slp {
                 continue;
             }
             let (root, off) = address(b, t);
-            if self.in_regs(b, root) {
+            let reg_store = self.in_regs(b, root);
+            if reg_store && batch {
                 continue;
             }
             let size = type_bytes(ty, self.ptr) as i64;
@@ -989,12 +990,32 @@ extend Slp {
             }
             let mut m = fit(got, n, size as u32);
             let mut last = NONE;
-            while m != 0 {
-                last = self.group_last(b, sat, m);
-                if last != NONE {
-                    break;
+            if reg_store {
+                let mut max_v: u32 = 0;
+                let mut min_s = NONE;
+                let mut ok_v = m != 0;
+                for q in 0..m {
+                    let v = self.tmp[at + q as usize];
+                    if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || self.iblk[v as usize] != k {
+                        ok_v = false;
+                        break;
+                    }
+                    max_v = max_v.max(v);
+                    min_s = min_s.min(self.stores[sat + q as usize]);
                 }
-                m = fit(m - 1, n, size as u32);
+                if ok_v && min_s > max_v {
+                    last = max_v;
+                } else {
+                    m = 0;
+                }
+            } else {
+                while m != 0 {
+                    last = self.group_last(b, sat, m);
+                    if last != NONE {
+                        break;
+                    }
+                    m = fit(m - 1, n, size as u32);
+                }
             }
             let np0 = self.packs.len();
             let nl0 = self.lv.len();
@@ -1004,20 +1025,38 @@ extend Slp {
             } else {
                 NONE
             };
-            let mut keep = vp != NONE && self.packs[vp as usize].kind != PK_SPLAT && self.packs[vp as usize].kind != PK_GATHER;
+            let mut keep = vp != NONE && if reg_store {
+                self.packs[vp as usize].kind == PK_OP || self.packs[vp as usize].kind == PK_ALTOP
+            } else {
+                self.packs[vp as usize].kind != PK_SPLAT && self.packs[vp as usize].kind != PK_GATHER
+            };
             if keep {
-                let saved = (m - 1) as i64 * self.wgt[k as usize] as i64 / ast::pick(self.pairs, 2i64, 1);
-                for q in 0..m {
-                    self.use_lane(self.tmp[at + q as usize], 1);
-                }
-                if batch {
-                    saved_b += saved;
-                } else {
-                    keep = self.pays(b, np0, saved);
+                if reg_store {
+                    for q in 0..m {
+                        let cq = self.tmp[at + q as usize];
+                        self.use_lane(cq, self.uses[cq as usize] as i32);
+                    }
+                    keep = self.pays(b, np0, -(m as i64) * self.wgt[k as usize] as i64);
                     if !keep {
-                        rejected += 1;
                         for q in 0..m {
-                            self.use_lane(self.tmp[at + q as usize], -1);
+                            let cq = self.tmp[at + q as usize];
+                            self.use_lane(cq, -(self.uses[cq as usize] as i32));
+                        }
+                    }
+                } else {
+                    let saved = (m - 1) as i64 * self.wgt[k as usize] as i64 / ast::pick(self.pairs, 2i64, 1);
+                    for q in 0..m {
+                        self.use_lane(self.tmp[at + q as usize], 1);
+                    }
+                    if batch {
+                        saved_b += saved;
+                    } else {
+                        keep = self.pays(b, np0, saved);
+                        if !keep {
+                            rejected += 1;
+                            for q in 0..m {
+                                self.use_lane(self.tmp[at + q as usize], -1);
+                            }
                         }
                     }
                 }
@@ -1029,9 +1068,14 @@ extend Slp {
                 continue;
             }
             self.stores.truncate(sat + m as usize);
-            self.groups.push((sat as u32, vp));
             for q in sat..self.stores.len() {
                 self.sclaim[self.stores[q] as usize] = true;
+            }
+            if reg_store {
+                self.froots.push(vp);
+                self.stores.truncate(sat);
+            } else {
+                self.groups.push((sat as u32, vp));
             }
         }
         if batch && self.groups.len() > ng_b && !self.pays(b, np_b, saved_b) {

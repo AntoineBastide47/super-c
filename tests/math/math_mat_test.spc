@@ -851,3 +851,28 @@ fn inverse_const_initializers() {
         ),
     );
 }
+
+// 4x4 float matrix-vector products match their exact unfused pairwise scalar sums bit for bit.
+@test
+fn mat4_vec4_products_match_unfused_bits() {
+    let m = mat4::new(0.1, -0.3, 0.7, -1.1, 1.3, -0.9, 0.2, 0.6, -0.4, 1.7, -0.8, 0.5, 0.9, -1.2, 0.3, -0.7);
+    let v = vec4::new(0.3, -0.7, 1.1, -0.5);
+    let mv = m * v;
+    let vm = v * m;
+    for j in 0..4usize {
+        let e_mv = m[0][j] * v[0] + m[1][j] * v[1] + (m[2][j] * v[2] + m[3][j] * v[3]);
+        let e_vm = m[j][0] * v[0] + m[j][1] * v[1] + (m[j][2] * v[2] + m[j][3] * v[3]);
+        assert(mv[j].to_bits() == e_mv.to_bits());
+        assert(vm[j].to_bits() == e_vm.to_bits());
+    }
+    let dm = dmat4::new(0.1, -0.3, 0.7, -1.1, 1.3, -0.9, 0.2, 0.6, -0.4, 1.7, -0.8, 0.5, 0.9, -1.2, 0.3, -0.7);
+    let dv = dvec4::new(0.3, -0.7, 1.1, -0.5);
+    let dmv = dm * dv;
+    let dvm = dv * dm;
+    for j in 0..4usize {
+        let e_dmv = dm[0][j] * dv[0] + dm[1][j] * dv[1] + (dm[2][j] * dv[2] + dm[3][j] * dv[3]);
+        let e_dvm = dm[j][0] * dv[0] + dm[j][1] * dv[1] + (dm[j][2] * dv[2] + dm[j][3] * dv[3]);
+        assert(dmv[j].to_bits() == e_dmv.to_bits());
+        assert(dvm[j].to_bits() == e_dvm.to_bits());
+    }
+}

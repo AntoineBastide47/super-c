@@ -88,6 +88,34 @@ pub interface Scalar: Elem {
     /// Returns `true` for signed types (signed integers and floats) and `false` for unsigned integers.
     const fn is_signed() bool
         panics if false;
+    /// Multiplies column-major `4x4` matrix `c` by 4-element column vector `v` (unfused, pairwise sum).
+    fn mul_col4(c: &[[Self; 4]; 4], v: &[Self; 4]) [Self; 4] {
+        let mut r: [Self; 4] = [Self::zero(); 4];
+        for j in 0..4usize {
+            let p0 = c[0][j].mul(&v[0]);
+            let p1 = c[1][j].mul(&v[1]);
+            let p2 = c[2][j].mul(&v[2]);
+            let p3 = c[3][j].mul(&v[3]);
+            let lo = p0.add(&p1);
+            let hi = p2.add(&p3);
+            r[j] = lo.add(&hi);
+        }
+        return r;
+    }
+    /// Multiplies 4-element row vector `v` by column-major `4x4` matrix `c` (unfused, pairwise sum).
+    fn mul_row4(v: &[Self; 4], c: &[[Self; 4]; 4]) [Self; 4] {
+        let mut r: [Self; 4] = [Self::zero(); 4];
+        for k in 0..4usize {
+            let p0 = c[k][0].mul(&v[0]);
+            let p1 = c[k][1].mul(&v[1]);
+            let p2 = c[k][2].mul(&v[2]);
+            let p3 = c[k][3].mul(&v[3]);
+            let lo = p0.add(&p1);
+            let hi = p2.add(&p3);
+            r[k] = lo.add(&hi);
+        }
+        return r;
+    }
 }
 
 /// Floating-point scalar type: `f32`, `f64`, or `Float<E, F>`.
@@ -323,6 +351,22 @@ extend f32 as Scalar {
     }
     pub const fn is_signed() bool {
         return true;
+    }
+    @always_inline
+    pub const fn mul_col4(c: &[[f32; 4]; 4], v: &[f32; 4]) [f32; 4] {
+        let c0 = Simd::<f32, 4>::from_array(c[0]);
+        let c1 = Simd::<f32, 4>::from_array(c[1]);
+        let c2 = Simd::<f32, 4>::from_array(c[2]);
+        let c3 = Simd::<f32, 4>::from_array(c[3]);
+        return (c0 * v[0] + c1 * v[1] + (c2 * v[2] + c3 * v[3])).to_array();
+    }
+    @always_inline
+    pub const fn mul_row4(v: &[f32; 4], c: &[[f32; 4]; 4]) [f32; 4] {
+        let r0 = Simd::<f32, 4>::from_array([c[0][0], c[1][0], c[2][0], c[3][0]]);
+        let r1 = Simd::<f32, 4>::from_array([c[0][1], c[1][1], c[2][1], c[3][1]]);
+        let r2 = Simd::<f32, 4>::from_array([c[0][2], c[1][2], c[2][2], c[3][2]]);
+        let r3 = Simd::<f32, 4>::from_array([c[0][3], c[1][3], c[2][3], c[3][3]]);
+        return (r0 * v[0] + r1 * v[1] + (r2 * v[2] + r3 * v[3])).to_array();
     }
 }
 
@@ -570,6 +614,22 @@ extend f64 as Scalar {
     }
     pub const fn is_signed() bool {
         return true;
+    }
+    @always_inline
+    pub const fn mul_col4(c: &[[f64; 4]; 4], v: &[f64; 4]) [f64; 4] {
+        let c0 = Simd::<f64, 4>::from_array(c[0]);
+        let c1 = Simd::<f64, 4>::from_array(c[1]);
+        let c2 = Simd::<f64, 4>::from_array(c[2]);
+        let c3 = Simd::<f64, 4>::from_array(c[3]);
+        return (c0 * v[0] + c1 * v[1] + (c2 * v[2] + c3 * v[3])).to_array();
+    }
+    @always_inline
+    pub const fn mul_row4(v: &[f64; 4], c: &[[f64; 4]; 4]) [f64; 4] {
+        let r0 = Simd::<f64, 4>::from_array([c[0][0], c[1][0], c[2][0], c[3][0]]);
+        let r1 = Simd::<f64, 4>::from_array([c[0][1], c[1][1], c[2][1], c[3][1]]);
+        let r2 = Simd::<f64, 4>::from_array([c[0][2], c[1][2], c[2][2], c[3][2]]);
+        let r3 = Simd::<f64, 4>::from_array([c[0][3], c[1][3], c[2][3], c[3][3]]);
+        return (r0 * v[0] + r1 * v[1] + (r2 * v[2] + r3 * v[3])).to_array();
     }
 }
 

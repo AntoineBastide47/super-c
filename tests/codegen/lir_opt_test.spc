@@ -32477,3 +32477,169 @@ b5:
     same_result(&before, &after, "check_sub", a_out[0..3], 0);
     same_result(&before, &after, "check_sub", a_small[0..3], 0);
 }
+
+// Under `Package.hfa_regs = true` (AAPCS64): (1) promoting a 4-`f32` HFA call result and return slot
+// keeps four `f32` scalars instead of packing two `i64` words; (2) SLP seeds from the four scalar stores
+// into the HFA return pointer (`froots`) for deep memory-loaded trees (`mat4 * vec4`), vectorizing the
+// column arithmetic into `v4f32` while leaving the four scalar return stores intact for register return.
+@test
+fn hfa_f32_promote_and_slp_froots() {
+    let src = M"(lir ptr 8
+sym @mat4_vec4 fn global noinline
+sym @wrap_hfa fn global noinline
+sym @drive fn global
+fn @mat4_vec4
+  layout l0 size 16 align 2 [0 f32, 4 f32, 8 f32, 12 f32]
+  sig (ptr, ptr) -> l0
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.f32 v1 align 2
+  v4 = load.f32 v1+4 align 2
+  v5 = load.f32 v1+8 align 2
+  v6 = load.f32 v1+12 align 2
+  v7 = load.f32 v0 align 2
+  v8 = load.f32 v0+4 align 2
+  v9 = load.f32 v0+8 align 2
+  v10 = load.f32 v0+12 align 2
+  v11 = load.f32 v0+16 align 2
+  v12 = load.f32 v0+20 align 2
+  v13 = load.f32 v0+24 align 2
+  v14 = load.f32 v0+28 align 2
+  v15 = load.f32 v0+32 align 2
+  v16 = load.f32 v0+36 align 2
+  v17 = load.f32 v0+40 align 2
+  v18 = load.f32 v0+44 align 2
+  v19 = load.f32 v0+48 align 2
+  v20 = load.f32 v0+52 align 2
+  v21 = load.f32 v0+56 align 2
+  v22 = load.f32 v0+60 align 2
+  v23 = fmul.f32 v7, v3
+  v24 = fmul.f32 v8, v3
+  v25 = fmul.f32 v9, v3
+  v26 = fmul.f32 v10, v3
+  v27 = fmul.f32 v11, v4
+  v28 = fmul.f32 v12, v4
+  v29 = fmul.f32 v13, v4
+  v30 = fmul.f32 v14, v4
+  v31 = fadd.f32 v23, v27
+  v32 = fadd.f32 v24, v28
+  v33 = fadd.f32 v25, v29
+  v34 = fadd.f32 v26, v30
+  v35 = fmul.f32 v15, v5
+  v36 = fmul.f32 v16, v5
+  v37 = fmul.f32 v17, v5
+  v38 = fmul.f32 v18, v5
+  v39 = fadd.f32 v31, v35
+  v40 = fadd.f32 v32, v36
+  v41 = fadd.f32 v33, v37
+  v42 = fadd.f32 v34, v38
+  v43 = fmul.f32 v19, v6
+  v44 = fmul.f32 v20, v6
+  v45 = fmul.f32 v21, v6
+  v46 = fmul.f32 v22, v6
+  v47 = fadd.f32 v39, v43
+  v48 = fadd.f32 v40, v44
+  v49 = fadd.f32 v41, v45
+  v50 = fadd.f32 v42, v46
+  store v47, v2 align 2
+  store v48, v2+4 align 2
+  store v49, v2+8 align 2
+  store v50, v2+12 align 2
+  ret
+fn @wrap_hfa
+  layout l0 size 16 align 2 [0 f32, 4 f32, 8 f32, 12 f32]
+  sig (ptr, ptr) -> l0
+  slot s0 size 16 align 2
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = slotaddr s0
+  call @mat4_vec4(v0, v1, v3) : (ptr, ptr) -> l0
+  v4 = load.f32 v3 align 2
+  v5 = load.f32 v3+4 align 2
+  v6 = load.f32 v3+8 align 2
+  v7 = load.f32 v3+12 align 2
+  v8 = fconst.f32 0x3f800000
+  v9 = fadd.f32 v4, v8
+  v10 = fadd.f32 v5, v8
+  v11 = fadd.f32 v6, v8
+  v12 = fadd.f32 v7, v8
+  store v9, v2 align 2
+  store v10, v2+4 align 2
+  store v11, v2+8 align 2
+  store v12, v2+12 align 2
+  ret
+fn @drive
+  layout l0 size 16 align 2 [0 f32, 4 f32, 8 f32, 12 f32]
+  sig (i32) -> i32
+  slot s0 size 64 align 4
+  slot s1 size 16 align 4
+  slot s2 size 16 align 4
+b0(v0: i32):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  v3 = slotaddr s2
+  v4 = sitofp.f32 v0
+  v5 = fconst.f32 0x3f800000
+  v6 = fconst.f32 0x40000000
+  v7 = fconst.f32 0x0
+  store v5, v1 align 2
+  store v7, v1+4 align 2
+  store v7, v1+8 align 2
+  store v7, v1+12 align 2
+  store v7, v1+16 align 2
+  store v6, v1+20 align 2
+  store v7, v1+24 align 2
+  store v7, v1+28 align 2
+  store v7, v1+32 align 2
+  store v7, v1+36 align 2
+  store v5, v1+40 align 2
+  store v7, v1+44 align 2
+  store v7, v1+48 align 2
+  store v7, v1+52 align 2
+  store v7, v1+56 align 2
+  store v6, v1+60 align 2
+  store v4, v2 align 2
+  store v5, v2+4 align 2
+  store v6, v2+8 align 2
+  store v4, v2+12 align 2
+  call @wrap_hfa(v1, v2, v3) : (ptr, ptr) -> l0
+  v8 = load.f32 v3 align 2
+  v9 = load.f32 v3+4 align 2
+  v10 = load.f32 v3+8 align 2
+  v11 = load.f32 v3+12 align 2
+  v12 = fadd.f32 v8, v9
+  v13 = fadd.f32 v10, v11
+  v14 = fadd.f32 v12, v13
+  v15 = fptosi.i32 v14
+  ret v15
+)";
+    let mut err = String::new();
+    let before = lparse::parse(src, &mut err).unwrap();
+    let mut after = lparse::parse(src, &mut err).unwrap();
+    after.hfa_regs = true;
+    let none = Vector::<bool>::new();
+    lrun::optimize(
+        &mut after,
+        &none,
+        lopt::Config {
+            inline: il::SPEED,
+            loops: lu::Budgets {
+                peel: 0,
+                partial: 0,
+                version: 0,
+                version_checks: u32::MAX,
+                unswitch: 0,
+                rotate: 0,
+                vector: 4,
+                interleave: 4,
+                fin: 0,
+            },
+        },
+    );
+    verified(&after);
+    let tm = text_of(&after, "mat4_vec4");
+    assert(tm.contains("load.v4f32") && tm.contains("fmul.v4f32") && tm.contains("vextract.0.f32"), tm.as_str());
+    let tw = text_of(&after, "wrap_hfa");
+    assert(!tw.contains("load.i64") && !tw.contains("bitcast"), tw.as_str());
+    let x: []u64 = [3];
+    // m*v = [3, 2, 2, 6]; wrap_hfa adds 1 to each -> [4, 3, 3, 7] -> sum = 17.
+    same_result(&before, &after, "drive", x, 17);
+}

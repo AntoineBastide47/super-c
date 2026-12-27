@@ -838,15 +838,20 @@ extend<T: Scalar, const C: usize, const R: usize, const K: usize> Mat<T, C, R> a
 
 extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Mul<Vec<T, C>> {
     type Output = Vec<T, R>;
+    @always_inline
     pub fn mul(self: &Mat<T, C, R>, v: &Vec<T, C>) Vec<T, R> {
         let mut r = Vec::<T, R>::zero();
         if C == 4 && R == 4 {
-            for j in 0..R {
-                r.e[j] = mc(self, 0, j) * v.at(0) + mc(self, 1, j) * v.at(1) + (mc(self, 2, j) * v.at(2) + mc(
-                    self,
-                    3,
-                    j,
-                ) * v.at(3));
+            let a4: [[T; 4]; 4] = [
+                [mc(self, 0, 0), mc(self, 0, 1), mc(self, 0, 2), mc(self, 0, 3)],
+                [mc(self, 1, 0), mc(self, 1, 1), mc(self, 1, 2), mc(self, 1, 3)],
+                [mc(self, 2, 0), mc(self, 2, 1), mc(self, 2, 2), mc(self, 2, 3)],
+                [mc(self, 3, 0), mc(self, 3, 1), mc(self, 3, 2), mc(self, 3, 3)],
+            ];
+            let v4: [T; 4] = [v.at(0), v.at(1), v.at(2), v.at(3)];
+            let res = T::mul_col4(&a4, &v4);
+            for j in 0..4usize {
+                r.e[j] = res[j];
             }
             return r;
         }
@@ -863,13 +868,20 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Mul<Vec<T, C>>
 
 extend<T: Scalar, const C: usize, const R: usize> Vec<T, R> as Mul<Mat<T, C, R>> {
     type Output = Vec<T, C>;
+    @always_inline
     pub fn mul(self: &Vec<T, R>, m: &Mat<T, C, R>) Vec<T, C> {
         let mut r = Vec::<T, C>::zero();
         if C == 4 && R == 4 {
-            for k in 0..C {
-                r.e[k] = mc(m, k, 0) * self.at(0) + mc(m, k, 1) * self.at(1) + (mc(m, k, 2) * self.at(2) + mc(m, k, 3) * self.at(
-                    3,
-                ));
+            let m4: [[T; 4]; 4] = [
+                [mc(m, 0, 0), mc(m, 0, 1), mc(m, 0, 2), mc(m, 0, 3)],
+                [mc(m, 1, 0), mc(m, 1, 1), mc(m, 1, 2), mc(m, 1, 3)],
+                [mc(m, 2, 0), mc(m, 2, 1), mc(m, 2, 2), mc(m, 2, 3)],
+                [mc(m, 3, 0), mc(m, 3, 1), mc(m, 3, 2), mc(m, 3, 3)],
+            ];
+            let v4: [T; 4] = [self.at(0), self.at(1), self.at(2), self.at(3)];
+            let res = T::mul_row4(&v4, &m4);
+            for k in 0..4usize {
+                r.e[k] = res[k];
             }
             return r;
         }

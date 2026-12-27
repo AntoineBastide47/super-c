@@ -47,10 +47,56 @@ pub fn normalize_fused<T: Float, const N: usize>(v: Vec<T, N>) Vec<T, N> {
 pub interface LargeElem: Scalar {
     /// Computes the dot product of equal-length slices `a` and `b`.
     fn dot_of(a: []Self, b: []Self) Self;
-    /// Computes row-major `c = a * b` for dimensions `m x k` and `k x n`.
+    /// Computes column-major `c = a * b` for dimensions `m x k` and `k x n`.
     fn product_of(c: []mut Self, a: []Self, b: []Self, m: usize, k: usize, n: usize);
     /// Computes `y[i] = a * x[i] + y[i]` in place for equal-length slices.
     fn axpy_of(y: []mut Self, a: Self, x: []Self);
+    /// Computes `dst[i] = a[i] + b[i]` for equal-length slices.
+    fn add_of(dst: []mut Self, a: []Self, b: []Self) {
+        for i in 0..dst.len() {
+            dst[i] = a[i] + b[i];
+        }
+    }
+    /// Computes `dst[i] = a[i] - b[i]` for equal-length slices.
+    fn sub_of(dst: []mut Self, a: []Self, b: []Self) {
+        for i in 0..dst.len() {
+            dst[i] = a[i] - b[i];
+        }
+    }
+    /// Computes `dst[i] = a[i] * s` for equal-length slices.
+    fn mul_scalar_of(dst: []mut Self, a: []Self, s: Self) {
+        for i in 0..dst.len() {
+            dst[i] = a[i] * s;
+        }
+    }
+    /// Transposes column-major `rows x cols` slice `src` into column-major `cols x rows` slice `dst`.
+    fn transpose_of(dst: []mut Self, src: []Self, rows: usize, cols: usize) {
+        let blk: usize = 32;
+        let mut j0: usize = 0;
+        while j0 < cols {
+            let je = if cols - j0 < blk {
+                cols
+            } else {
+                j0 + blk
+            };
+            let mut i0: usize = 0;
+            while i0 < rows {
+                let ie = if rows - i0 < blk {
+                    rows
+                } else {
+                    i0 + blk
+                };
+                for j in j0..je {
+                    let srow = j * rows;
+                    for i in i0..ie {
+                        dst[i * cols + j] = src[srow + i];
+                    }
+                }
+                i0 = ie;
+            }
+            j0 = je;
+        }
+    }
 }
 
 interface MatKernel: Float + SimdFloat {
@@ -88,7 +134,88 @@ fn dot_lanes<T: MatKernel>(a: []T, b: []T) T {
     return simd::reduce_add_tree(lo + hi);
 }
 
-fn product_lanes<T: MatKernel>(c: []mut T, a: []T, b: []T, m: usize, k: usize, n: usize) {
+@noinline
+unsafe fn gemv_strip_lanes<T: MatKernel, const W: usize>(
+    c: *mut T,
+    a: *const T,
+    b: *const T,
+    m: usize,
+    k: usize,
+    i0: usize,
+    ie: usize,
+) {
+    let iv = ie - (ie - i0) % W;
+    let z = Simd::<T, W>::splat(T::zero());
+    let mut i = i0;
+    while i < iv {
+        simd::store_unaligned::<T, W>(c + i, z);
+        i += W;
+    }
+    while i < ie {
+        *(c + i) = T::zero();
+        i += 1;
+    }
+    let mut p: usize = 0;
+    let mut a0 = a + i0;
+    while p + 4 <= k {
+        let a1 = a0 + m;
+        let a2 = a1 + m;
+        let a3 = a2 + m;
+        let b0 = *(b + p);
+        let b1 = *(b + p + 1);
+        let b2 = *(b + p + 2);
+        let b3 = *(b + p + 3);
+        let v0 = Simd::<T, W>::splat(b0);
+        let v1 = Simd::<T, W>::splat(b1);
+        let v2 = Simd::<T, W>::splat(b2);
+        let v3 = Simd::<T, W>::splat(b3);
+        let mut off: usize = 0;
+        let mut ii = i0;
+        while ii < iv {
+            let mut acc = simd::load_unaligned::<T, W>(c + ii);
+            acc = simd::load_unaligned::<T, W>(a0 + off).fma(v0, acc);
+            acc = simd::load_unaligned::<T, W>(a1 + off).fma(v1, acc);
+            acc = simd::load_unaligned::<T, W>(a2 + off).fma(v2, acc);
+            acc = simd::load_unaligned::<T, W>(a3 + off).fma(v3, acc);
+            simd::store_unaligned::<T, W>(c + ii, acc);
+            off += W;
+            ii += W;
+        }
+        while ii < ie {
+            let mut acc = *(c + ii);
+            acc = (*(a0 + off)).fma(b0, acc);
+            acc = (*(a1 + off)).fma(b1, acc);
+            acc = (*(a2 + off)).fma(b2, acc);
+            acc = (*(a3 + off)).fma(b3, acc);
+            *(c + ii) = acc;
+            off += 1;
+            ii += 1;
+        }
+        a0 = a3 + m;
+        p += 4;
+    }
+    while p < k {
+        let b0 = *(b + p);
+        let v0 = Simd::<T, W>::splat(b0);
+        let mut off: usize = 0;
+        let mut ii = i0;
+        while ii < iv {
+            let acc = simd::load_unaligned::<T, W>(a0 + off).fma(v0, simd::load_unaligned::<T, W>(c + ii));
+            simd::store_unaligned::<T, W>(c + ii, acc);
+            off += W;
+            ii += W;
+        }
+        while ii < ie {
+            *(c + ii) = (*(a0 + off)).fma(b0, *(c + ii));
+            off += 1;
+            ii += 1;
+        }
+        a0 = a0 + m;
+        p += 1;
+    }
+}
+
+fn product_lanes<T: MatKernel, const W: usize>(c: []mut T, a: []T, b: []T, m: usize, k: usize, n: usize) {
     let lanes = if n == 1 {
         m < 64 || m * k > 1048576
     } else {
@@ -98,41 +225,160 @@ fn product_lanes<T: MatKernel>(c: []mut T, a: []T, b: []T, m: usize, k: usize, n
         T::mat_mul(c, b, a, n, k, m);
         return;
     }
-    let mv = m - m % 8;
-    for j in 0..n {
-        let cj = j * m;
-        for i in 0..m {
-            c[cj + i] = T::zero();
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        for idx in 0..m * n {
+            c[idx] = T::zero();
         }
-        for p in 0..k {
-            let bp = b[j * k + p];
-            let bv = Simd::<T, 8>::splat(bp);
-            let ap = p * m;
-            let mut i: usize = 0;
-            while i < mv {
-                simd::store(c, cj + i, simd::load::<T, 8>(a, ap + i).fma(bv, simd::load::<T, 8>(c, cj + i)));
-                i += 8;
-            }
-            while i < m {
-                c[cj + i] = a[ap + i].fma(bp, c[cj + i]);
-                i += 1;
-            }
+        return;
+    }
+    let strip: usize = 8192 / sizeof(T);
+    for j in 0..n {
+        let mut i0: usize = 0;
+        while i0 < m {
+            let ie = if m - i0 < strip {
+                m
+            } else {
+                i0 + strip
+            };
+            unsafe gemv_strip_lanes::<T, W>(c.as_mut_ptr() + j * m, a.as_ptr(), b.as_ptr() + j * k, m, k, i0, ie);
+            i0 = ie;
         }
     }
 }
 
-fn axpy_lanes<T: MatKernel>(y: []mut T, a: T, x: []T) {
+fn axpy_lanes<T: MatKernel, const W: usize>(y: []mut T, a: T, x: []T) {
     let n = y.len();
-    let nv = n - n % 8;
-    let av = Simd::<T, 8>::splat(a);
+    let nv = n - n % W;
+    let av = Simd::<T, W>::splat(a);
+    let yp = y.as_mut_ptr();
+    let xp = x.as_ptr();
     let mut i: usize = 0;
     while i < nv {
-        simd::store(y, i, av.fma(simd::load::<T, 8>(x, i), simd::load::<T, 8>(y, i)));
-        i += 8;
+        unsafe simd::store_unaligned::<T, W>(
+            yp + i,
+            av.fma(simd::load_unaligned::<T, W>(xp + i), simd::load_unaligned::<T, W>(yp + i)),
+        );
+        i += W;
     }
     while i < n {
         y[i] = a.fma(x[i], y[i]);
         i += 1;
+    }
+}
+
+const fn add_lanes<T: MatKernel, const W: usize>(dst: []mut T, a: []T, b: []T) {
+    let n = dst.len();
+    let nv = n - n % W;
+    let dp = dst.as_mut_ptr();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut i: usize = 0;
+    while i < nv {
+        unsafe simd::store_unaligned::<T, W>(
+            dp + i,
+            simd::load_unaligned::<T, W>(ap + i) + simd::load_unaligned::<T, W>(bp + i),
+        );
+        i += W;
+    }
+    while i < n {
+        dst[i] = a[i] + b[i];
+        i += 1;
+    }
+}
+
+const fn sub_lanes<T: MatKernel, const W: usize>(dst: []mut T, a: []T, b: []T) {
+    let n = dst.len();
+    let nv = n - n % W;
+    let dp = dst.as_mut_ptr();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut i: usize = 0;
+    while i < nv {
+        unsafe simd::store_unaligned::<T, W>(
+            dp + i,
+            simd::load_unaligned::<T, W>(ap + i) - simd::load_unaligned::<T, W>(bp + i),
+        );
+        i += W;
+    }
+    while i < n {
+        dst[i] = a[i] - b[i];
+        i += 1;
+    }
+}
+
+const fn mul_scalar_lanes<T: MatKernel, const W: usize>(dst: []mut T, a: []T, s: T) {
+    let n = dst.len();
+    let nv = n - n % W;
+    let sv = Simd::<T, W>::splat(s);
+    let dp = dst.as_mut_ptr();
+    let ap = a.as_ptr();
+    let mut i: usize = 0;
+    while i < nv {
+        unsafe simd::store_unaligned::<T, W>(dp + i, simd::load_unaligned::<T, W>(ap + i) * sv);
+        i += W;
+    }
+    while i < n {
+        dst[i] = a[i] * s;
+        i += 1;
+    }
+}
+
+@noinline
+unsafe const fn transpose_f64_simd(dst: *mut f64, src: *const f64, rows: usize, cols: usize) {
+    let blk: usize = 32;
+    let mut j0: usize = 0;
+    while j0 < cols {
+        let je = if cols - j0 < blk {
+            cols
+        } else {
+            j0 + blk
+        };
+        let jv = je - (je - j0) % 2;
+        let mut i0: usize = 0;
+        while i0 < rows {
+            let ie = if rows - i0 < blk {
+                rows
+            } else {
+                i0 + blk
+            };
+            let iv = ie - (ie - i0) % 2;
+            let mut j = j0;
+            while j < jv {
+                let s0 = src + j * rows;
+                let s1 = s0 + rows;
+                let mut i = i0;
+                while i < iv {
+                    let r0 = simd::load_unaligned::<f64, 2>(s0 + i);
+                    let r1 = simd::load_unaligned::<f64, 2>(s1 + i);
+                    let (c0, c1) = simd::zip(r0, r1);
+                    let d0 = dst + i * cols + j;
+                    simd::store_unaligned::<f64, 2>(d0, c0);
+                    simd::store_unaligned::<f64, 2>(d0 + cols, c1);
+                    i += 2;
+                }
+                while i < ie {
+                    let dp = dst + i * cols + j;
+                    *dp = *(s0 + i);
+                    *(dp + 1) = *(s1 + i);
+                    i += 1;
+                }
+                j += 2;
+            }
+            while j < je {
+                let sp = src + j * rows;
+                let mut i = i0;
+                while i < ie {
+                    *(dst + i * cols + j) = *(sp + i);
+                    i += 1;
+                }
+                j += 1;
+            }
+            i0 = ie;
+        }
+        j0 = je;
     }
 }
 
@@ -141,10 +387,22 @@ extend f32 as LargeElem {
         return dot_lanes(a, b);
     }
     pub fn product_of(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize) {
-        product_lanes(c, a, b, m, k, n);
+        product_lanes::<f32, 16>(c, a, b, m, k, n);
     }
     pub fn axpy_of(y: []mut f32, a: f32, x: []f32) {
-        axpy_lanes(y, a, x);
+        axpy_lanes::<f32, 16>(y, a, x);
+    }
+    pub fn add_of(dst: []mut f32, a: []f32, b: []f32) {
+        add_lanes::<f32, 16>(dst, a, b);
+    }
+    pub fn sub_of(dst: []mut f32, a: []f32, b: []f32) {
+        sub_lanes::<f32, 16>(dst, a, b);
+    }
+    pub fn mul_scalar_of(dst: []mut f32, a: []f32, s: f32) {
+        mul_scalar_lanes::<f32, 16>(dst, a, s);
+    }
+    pub fn transpose_of(dst: []mut f32, src: []f32, rows: usize, cols: usize) {
+        matrix::transpose_f32(dst, src, cols, rows);
     }
 }
 
@@ -153,10 +411,22 @@ extend f64 as LargeElem {
         return dot_lanes(a, b);
     }
     pub fn product_of(c: []mut f64, a: []f64, b: []f64, m: usize, k: usize, n: usize) {
-        product_lanes(c, a, b, m, k, n);
+        product_lanes::<f64, 8>(c, a, b, m, k, n);
     }
     pub fn axpy_of(y: []mut f64, a: f64, x: []f64) {
-        axpy_lanes(y, a, x);
+        axpy_lanes::<f64, 8>(y, a, x);
+    }
+    pub fn add_of(dst: []mut f64, a: []f64, b: []f64) {
+        add_lanes::<f64, 8>(dst, a, b);
+    }
+    pub fn sub_of(dst: []mut f64, a: []f64, b: []f64) {
+        sub_lanes::<f64, 8>(dst, a, b);
+    }
+    pub fn mul_scalar_of(dst: []mut f64, a: []f64, s: f64) {
+        mul_scalar_lanes::<f64, 8>(dst, a, s);
+    }
+    pub fn transpose_of(dst: []mut f64, src: []f64, rows: usize, cols: usize) {
+        unsafe transpose_f64_simd(dst.as_mut_ptr(), src.as_ptr(), rows, cols);
     }
 }
 
@@ -373,19 +643,15 @@ extend<T: LargeElem> LargeVec<T> {
 
     /// Allocates a vector containing `n` copies of `v`.
     pub fn splat(n: usize, v: T) LargeVec<T> {
-        let mut e = Vector::<T>::with_capacity(n);
-        for _ in 0..n {
-            e.push(v);
-        }
+        let mut e = Vector::<T>::new();
+        e.assign_fill(n, v);
         return LargeVec::<T> { e: e };
     }
 
     /// Allocates a vector by copying slice `s`.
     pub fn from_slice(s: []T) LargeVec<T> {
-        let mut e = Vector::<T>::with_capacity(s.len());
-        for i in 0..s.len() {
-            e.push(s[i]);
-        }
+        let mut e = Vector::<T>::new();
+        e.extend_from_slice(s);
         return LargeVec::<T> { e: e };
     }
 
@@ -434,17 +700,13 @@ extend<T: LargeElem> LargeVec<T> {
         if self.len() != b.len() {
             panic(what);
         }
-        let mut e = Vector::<T>::with_capacity(self.len());
-        for i in 0..self.len() {
-            e.push(
-                if sub {
-                    self.e[i] - b.e[i]
-                } else {
-                    self.e[i] + b.e[i]
-                },
-            );
+        let mut out = LargeVec::<T>::zeros(self.len());
+        if sub {
+            T::sub_of(out.as_mut_slice(), self.as_slice(), b.as_slice());
+        } else {
+            T::add_of(out.as_mut_slice(), self.as_slice(), b.as_slice());
         }
-        return LargeVec::<T> { e: e };
+        return out;
     }
 }
 
@@ -520,11 +782,9 @@ extend<T: LargeElem> LargeVec<T> as Sub {
 extend<T: LargeElem> LargeVec<T> as Mul<T> {
     type Output = LargeVec<T>;
     pub fn mul(self: &LargeVec<T>, s: &T) LargeVec<T> {
-        let mut e = Vector::<T>::with_capacity(self.len());
-        for i in 0..self.len() {
-            e.push(self.e[i] * *s);
-        }
-        return LargeVec::<T> { e: e };
+        let mut out = LargeVec::<T>::zeros(self.len());
+        T::mul_scalar_of(out.as_mut_slice(), self.as_slice(), *s);
+        return out;
     }
 }
 
@@ -541,10 +801,8 @@ extend<T: LargeElem> LargeMat<T> {
     /// Allocates a `rows` by `cols` zero matrix.
     pub fn zeros(rows: usize, cols: usize) LargeMat<T> {
         let n = rows * cols;
-        let mut e = Vector::<T>::with_capacity(n);
-        for _ in 0..n {
-            e.push(T::zero());
-        }
+        let mut e = Vector::<T>::new();
+        e.assign_fill(n, T::zero());
         return LargeMat::<T> { r: rows, c: cols, e: e };
     }
 
@@ -564,10 +822,8 @@ extend<T: LargeElem> LargeMat<T> {
         if s.len() != rows * cols {
             panic("LargeMat::from_slice: the slice length is not rows * cols");
         }
-        let mut e = Vector::<T>::with_capacity(s.len());
-        for i in 0..s.len() {
-            e.push(s[i]);
-        }
+        let mut e = Vector::<T>::new();
+        e.extend_from_slice(s);
         return LargeMat::<T> { r: rows, c: cols, e: e };
     }
 
@@ -631,11 +887,8 @@ extend<T: LargeElem> LargeMat<T> {
     /// Returns a newly allocated transpose of `self`.
     pub fn transpose(self: &LargeMat<T>) LargeMat<T> {
         let mut t = LargeMat::<T>::zeros(self.c, self.r);
-        for j in 0..self.c {
-            for i in 0..self.r {
-                t.e[i * self.c + j] = self.e[j * self.r + i];
-            }
-        }
+        let n = t.e.len();
+        T::transpose_of(t.e.index_range_mut(0..n), self.as_slice(), self.r, self.c);
         return t;
     }
 }
@@ -679,21 +932,23 @@ extend<T: LargeElem> LargeMat<T> as Mul<LargeVec<T>> {
 
 /// Multiplies `a` and `b` using fused multiply-add accumulation, matching [`LargeMat`] product semantics.
 ///
-/// Results may differ in ULPs from unfused `a * b`. Matrices with at least 32,768 multiply-adds dispatch to the matrix kernel.
+/// Results may differ in ULPs from unfused `a * b`. Matrices with more than 1,024 multiply-adds dispatch to the matrix kernel.
 pub fn mul_fused<T: LargeElem + Float, const C: usize, const R: usize, const K: usize>(a: Mat<T, C, R>, b: Mat<T, K, C>) Mat<
     T,
     K,
     R
 > {
     let mut out = Mat::<T, K, R>::zero();
-    if C * R * K < 32768 {
+    if C * R * K <= 1024 {
         for j in 0..K {
+            let mut col = Vec::<T, R>::zero();
             for p in 0..C {
                 let s = b.c[j].e[p];
                 for i in 0..R {
-                    out.c[j].e[i] = a.c[p].e[i].fma(s, out.c[j].e[i]);
+                    col.e[i] = a.c[p].e[i].fma(s, col.e[i]);
                 }
             }
+            out.c[j] = col;
         }
         return out;
     }

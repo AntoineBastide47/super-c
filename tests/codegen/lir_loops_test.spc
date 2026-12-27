@@ -25976,3 +25976,207 @@ b3:
         same_as(&before, &after, "drive", args);
     }
 }
+
+// A pre-tested 3-iteration `f64` loop (`trip = 4`, `last = 1`, `vlanes = 2`) has only 3 body
+// iterations (`n - last = 3 < 2 * vlanes`), so it must peel completely instead of vectorizing with VF=2.
+@test
+fn pre_tested_three_trip_f64_peels_not_vectorizes() {
+    let src = M"(lir ptr 8
+sym @add3 fn global noinline
+sym @drive fn global
+fn @add3
+  sig (ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 3
+  v5 = iconst.i64 1
+  jmp b1(v3)
+b1(v6: i64):
+  v7 = icmp.ult v6, v4
+  br v7, b2, b3
+b2:
+  v8 = ptradd v0, v6 * 8
+  v9 = load.f64 v8 align 3
+  v10 = ptradd v1, v6 * 8
+  v11 = load.f64 v10 align 3
+  v12 = fadd.f64 v9, v11
+  v13 = ptradd v2, v6 * 8
+  store v12, v13 align 3
+  v14 = add.i64 v6, v5
+  jmp b1(v14)
+b3:
+  ret
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 24 align 3
+  slot s1 size 24 align 3
+  slot s2 size 24 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  v3 = slotaddr s2
+  v4 = sitofp.f64 v0
+  v5 = fconst.f64 0x3ff0000000000000
+  v6 = fadd.f64 v4, v5
+  v7 = fadd.f64 v6, v5
+  store v4, v1 align 3
+  store v6, v1+8 align 3
+  store v7, v1+16 align 3
+  store v5, v2 align 3
+  store v4, v2+8 align 3
+  store v6, v2+16 align 3
+  call @add3(v1, v2, v3) : (ptr, ptr, ptr) -> void
+  v8 = load.f64 v3 align 3
+  v9 = load.f64 v3+8 align 3
+  v10 = load.f64 v3+16 align 3
+  v11 = fadd.f64 v8, v9
+  v12 = fadd.f64 v11, v10
+  v13 = fptosi.i64 v12
+  ret v13
+)";
+    let bu = lu::Budgets {
+        peel: 200,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 4,
+        interleave: 4,
+        fin: 0,
+    };
+    let (before, after) = optimized_with(src, bu, 16, VOPS_ALL, 4, false);
+    let t = text_of(&after, "add3");
+    assert(!t.contains("br ") && !t.contains("v2f64"), t.as_str());
+    let args: []u64 = [5];
+    same_as(&before, &after, "drive", args);
+}
+
+// An `if/else` writing four pairwise-disjoint `f32` fields per iteration linearizes via multi-store
+// coalescing into `select` + unconditional stores so the enclosing loop vectorizes to `v4f32`.
+@test
+fn linearize_four_disjoint_stores_vectorizes() {
+    let src = M"(lir ptr 8
+sym @norm_like fn global noinline
+sym @drive fn global
+fn @norm_like
+  sig (ptr, ptr, i64) -> void
+  ref p0 16 noalias
+  ref p1 16 readonly
+b0(v0: ptr, v1: ptr, v2: i64):
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = fconst.f32 0x0
+  v6 = fconst.f32 0x3f800000
+  jmp b1(v3)
+b1(v7: i64):
+  v8 = icmp.ult v7, v2
+  br v8, b2, b6
+b2:
+  v9 = ptradd v1, v7 * 16
+  v10 = load.f32 v9 align 2
+  v11 = load.f32 v9+4 align 2
+  v12 = load.f32 v9+8 align 2
+  v13 = load.f32 v9+12 align 2
+  v14 = fmul.f32 v10, v10
+  v15 = fmul.f32 v11, v11
+  v16 = fmul.f32 v12, v12
+  v17 = fmul.f32 v13, v13
+  v18 = fadd.f32 v14, v15
+  v19 = fadd.f32 v16, v17
+  v20 = fadd.f32 v18, v19
+  v21 = fsqrt.f32 v20
+  v22 = fcmp.ole v21, v5
+  v23 = ptradd v0, v7 * 16
+  br v22, b3, b4
+b3:
+  store v5, v23 align 2
+  store v5, v23+4 align 2
+  store v5, v23+8 align 2
+  store v6, v23+12 align 2
+  jmp b5
+b4:
+  v24 = fdiv.f32 v6, v21
+  v25 = fmul.f32 v10, v24
+  v26 = fadd.f32 v11, v24
+  v27 = fsub.f32 v12, v24
+  v28 = fmul.f32 v13, v24
+  store v25, v23 align 2
+  store v26, v23+4 align 2
+  store v27, v23+8 align 2
+  store v28, v23+12 align 2
+  jmp b5
+b5:
+  v29 = add.i64 v7, v4
+  jmp b1(v29)
+b6:
+  ret
+fn @drive
+  sig (i64) -> i64
+  slot s0 size 512 align 4
+  slot s1 size 512 align 4
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = slotaddr s1
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i64 3
+  v6 = fconst.f32 0x0
+  v7 = fconst.f32 0x40400000
+  v8 = fconst.f32 0x40800000
+  jmp b1(v3)
+b1(v9: i64):
+  v10 = icmp.ult v9, v0
+  br v10, b2, b3
+b2:
+  v11 = ptradd v2, v9 * 16
+  v12 = and.i64 v9, v5
+  v13 = icmp.eq v12, v3
+  v14 = select.f32 v13, v6, v7
+  v15 = select.f32 v13, v6, v8
+  store v14, v11 align 2
+  store v15, v11+4 align 2
+  store v6, v11+8 align 2
+  store v6, v11+12 align 2
+  v16 = add.i64 v9, v4
+  jmp b1(v16)
+b3:
+  call @norm_like(v1, v2, v0) : (ptr, ptr, i64) -> void
+  v17 = fconst.f32 0x0
+  jmp b4(v3, v17)
+b4(v18: i64, v19: f32):
+  v20 = icmp.ult v18, v0
+  br v20, b5, b6
+b5:
+  v21 = ptradd v1, v18 * 16
+  v22 = load.f32 v21 align 2
+  v23 = load.f32 v21+12 align 2
+  v24 = fadd.f32 v22, v23
+  v25 = fadd.f32 v19, v24
+  v26 = add.i64 v18, v4
+  jmp b4(v26, v25)
+b6:
+  v27 = fconst.f32 0x42c80000
+  v28 = fmul.f32 v19, v27
+  v29 = fptosi.i64 v28
+  ret v29
+)";
+    let bu = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 200,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 4,
+        interleave: 4,
+        fin: 0,
+    };
+    let (before, after) = optimized_with(src, bu, 16, VOPS_ALL, 4, false);
+    let t = text_of(&after, "norm_like");
+    assert(t.contains("v4f32") && t.contains("vsel"), t.as_str());
+    for n in [0u64, 1, 3, 4, 7, 16, 19] {
+        let args: []u64 = [n];
+        same_as(&before, &after, "drive", args);
+    }
+}

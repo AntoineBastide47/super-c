@@ -59,6 +59,7 @@ extend Fld as Copy {}
 pub(package) struct Promoter {
     ptr: u32,
     argreg: u32,
+    hfa_regs: bool,
     cargs: Vector<u64>,
     cfirst: Vector<u32>,
     cblk: Vector<u32>,
@@ -160,10 +161,12 @@ extend Promoter {
         ops: []Value,
         ptr: u32,
         argreg: u32,
+        hfa_regs: bool,
         out: &mut Body,
     ) bool {
         self.ptr = ptr;
         self.argreg = argreg;
+        self.hfa_regs = hfa_regs;
         let ns = b.slots.len();
         if ns == 0 || b.naked {
             return false;
@@ -1913,7 +1916,8 @@ extend Promoter {
         return any;
     }
 
-    fn fill_range(self: &mut Self, s: u32, lo: i64, n: i64, chunk8: bool) bool {
+    fn fill_range(self: &mut Self, s: u32, lo: i64, n: i64, max_w: i64) bool {
+        let chunked = max_w != 0;
         let mut p = lo;
         while p < lo + n {
             let mut covered: i64 = -1;
@@ -1928,8 +1932,8 @@ extend Promoter {
                 continue;
             }
             let mut ge = lo + n;
-            if chunk8 {
-                let ce = lo + ((p - lo) / 8 + 1) * 8;
+            if chunked {
+                let ce = lo + ((p - lo) / max_w + 1) * max_w;
                 if ce < ge {
                     ge = ce;
                 }
@@ -1940,12 +1944,16 @@ extend Promoter {
                     ge = fl.off;
                 }
             }
-            let al_off = if chunk8 {
+            let al_off = if chunked {
                 p - lo
             } else {
                 p
             };
-            let mut w: i64 = 8;
+            let mut w: i64 = if chunked {
+                max_w
+            } else {
+                8
+            };
             while w > 1 && (al_off % w != 0 || p + w > ge) {
                 w /= 2;
             }
@@ -1981,7 +1989,13 @@ extend Promoter {
             }
             let t = b.insts[ci as usize];
             let rv = b.pool[(t.c + b.pool[t.b as usize]) as usize];
-            if !self.fill_range(s, self.doff[rv as usize], Promoter::ret_size(b, t), true) {
+            let lay = (b.pool[t.b as usize + 2] & ~AGG) as usize;
+            let mw: i64 = if self.hfa_regs && hfa_f32(b, lay) {
+                4
+            } else {
+                8
+            };
+            if !self.fill_range(s, self.doff[rv as usize], Promoter::ret_size(b, t), mw) {
                 return;
             }
         }
@@ -1996,7 +2010,7 @@ extend Promoter {
                 if cs != s {
                     continue;
                 }
-                if !self.fill_range(s, co, cp.size, false) {
+                if !self.fill_range(s, co, cp.size, 0) {
                     return;
                 }
             }
@@ -2735,14 +2749,17 @@ extend Promoter {
             }
             let lay = (b.pool[(t.b + 3 + q) as usize] & ~AGG) as usize;
             let is_f64_hfa = hfa_f64(b, lay);
+            let is_f32_hfa = self.hfa_regs && hfa_f32(b, lay);
             let mut offs: [u32; 6] = [0; 6];
             let mut lens: [u32; 6] = [0; 6];
-            let nc = chunk_plan(n, &mut offs, &mut lens) as usize;
+            let nc = hfa_chunk_plan(n, is_f32_hfa, &mut offs, &mut lens) as usize;
             let mut vals: [u32; 6] = [NONE; 6];
             for c in 0..nc {
                 let off = doff + offs[c] as i64;
                 let ct = if is_f64_hfa {
                     T_F64
+                } else if is_f32_hfa {
+                    T_F32
                 } else {
                     int_type(lens[c])
                 };
@@ -2780,11 +2797,28 @@ extend Promoter {
         if self.partial[s as usize] && (self.poison_overlaps(s, doff, n) || !self.covered_by_fields(s, doff, n)) {
             return true;
         }
-        let mut offs: [u32; 6] = [0; 6];
-        let mut lens: [u32; 6] = [0; 6];
-        let nc = chunk_plan(n, &mut offs, &mut lens);
+        let lay = (b.pool[t.b as usize + 2] & ~AGG) as usize;
+        let is_f64_hfa = hfa_f64(b, lay);
         let f_lo = self.fat[s as usize];
         let f_hi = self.fat[s as usize + 1];
+        let mut is_f32_hfa = self.hfa_regs && hfa_f32(b, lay);
+        if is_f32_hfa {
+            for f2 in f_lo..f_hi {
+                let fl = self.flds[f2 as usize];
+                if !in_range(fl, doff, n, self.ptr) {
+                    continue;
+                }
+                let rel = fl.off - doff;
+                let fb = size_of(fl.ty, self.ptr);
+                if fb > 4 || rel / 4 != (rel + fb - 1) / 4 {
+                    is_f32_hfa = false;
+                    break;
+                }
+            }
+        }
+        let mut offs: [u32; 6] = [0; 6];
+        let mut lens: [u32; 6] = [0; 6];
+        let nc = hfa_chunk_plan(n, is_f32_hfa, &mut offs, &mut lens);
         let mut need_chunk: [bool; 6] = [false; 6];
         let mut sole_fld: [u32; 6] = [NONE; 6];
         let mut multi_fld: [bool; 6] = [false; 6];
@@ -2806,8 +2840,6 @@ extend Promoter {
                 multi_fld[ch] = true;
             }
         }
-        let lay = (b.pool[t.b as usize + 2] & ~AGG) as usize;
-        let is_f64_hfa = hfa_f64(b, lay);
         let mut rdst = rv;
         if doff != 0 || b.insts[rv as usize].op != O_SLOTADDR || self.rret_cnt[s as usize] > 1 || self.cargs_cnt[s as usize] != 0 || self.partial[s as usize] {
             let ns_id = (b.slots.len() + self.xslots.len()) as u32;
@@ -2831,11 +2863,13 @@ extend Promoter {
             let cs = lens[c];
             let mut lty = if is_f64_hfa {
                 T_F64
+            } else if is_f32_hfa {
+                T_F32
             } else {
                 int_type(cs)
             };
             let sf = sole_fld[c];
-            if !is_f64_hfa && sf != NONE {
+            if !is_f64_hfa && !is_f32_hfa && sf != NONE {
                 let fl = self.flds[sf as usize];
                 if fl.off - doff == offs[c] as i64 && size_of(fl.ty, self.ptr) == cs as i64 && (fl.ty == T_PTR || is_int(
                     fl.ty,
@@ -3234,6 +3268,32 @@ const fn hfa_f64(b: &Body, lay: usize) bool {
         }
     }
     return true;
+}
+
+const fn hfa_f32(b: &Body, lay: usize) bool {
+    let sz = b.pool[lay];
+    let nl = b.pool[lay + 2] as usize;
+    if nl == 0 || nl > 4 || sz != (4 * nl) as u32 {
+        return false;
+    }
+    for l in 0..nl {
+        if b.pool[lay + 3 + 2 * l] != (4 * l) as u32 || b.pool[lay + 4 + 2 * l] as u8 != T_F32 {
+            return false;
+        }
+    }
+    return true;
+}
+
+const fn hfa_chunk_plan(n: i64, f32_hfa: bool, offs: &mut [u32; 6], lens: &mut [u32; 6]) u32 {
+    if f32_hfa && n > 0 && n <= 16 && n % 4 == 0 {
+        let nc = (n / 4) as u32;
+        for c in 0..nc {
+            offs[c as usize] = 4 * c;
+            lens[c as usize] = 4;
+        }
+        return nc;
+    }
+    return chunk_plan(n, offs, lens);
 }
 
 const fn nonneg_val(b: &Body, v: Value, depth: u32) (bool, i64) {

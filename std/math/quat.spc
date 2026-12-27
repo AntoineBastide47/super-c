@@ -66,10 +66,12 @@ pub interface QuatRotate<T: Float>: Copy {
 
 extend<T: Float> Quat<T> {
     /// Constructs `w + xi + yj + zk` with the scalar component `w` first.
+    @always_inline
     pub const fn new(w: T, x: T, y: T, z: T) Quat<T> {
         return Quat::<T> { x: x, y: y, z: z, w: w };
     }
     /// Constructs a quaternion from scalar part `s` and vector part `v`.
+    @always_inline
     pub const fn from_scalar_vec(s: T, v: Vec<T, 3>) Quat<T> {
         return Quat::<T> { x: v.e[0], y: v.e[1], z: v.e[2], w: s };
     }
@@ -77,6 +79,7 @@ extend<T: Float> Quat<T> {
     pub const LEN: usize = 4;
 
     /// Returns the identity rotation `1 + 0i + 0j + 0k`.
+    @always_inline
     pub fn identity() Quat<T> {
         return Quat::<T> { x: T::zero(), y: T::zero(), z: T::zero(), w: T::one() };
     }
@@ -103,13 +106,21 @@ extend<T: Float> Quat<T> {
     }
     /// Builds a rotation quaternion from Euler angles `(pitch, yaw, roll)` in radians.
     pub fn from_euler(angles: Vec<T, 3>) Quat<T> {
-        let c = cos(angles * T::from_f64(0.5));
-        let s = sin(angles * T::from_f64(0.5));
+        let half = T::from_f64(0.5);
+        let hx = angles.e[0] * half;
+        let hy = angles.e[1] * half;
+        let hz = angles.e[2] * half;
+        let cx = hx.cos();
+        let cy = hy.cos();
+        let cz = hz.cos();
+        let sx = hx.sin();
+        let sy = hy.sin();
+        let sz = hz.sin();
         return Quat::<T>::new(
-            c.e[0] * c.e[1] * c.e[2] + s.e[0] * s.e[1] * s.e[2],
-            s.e[0] * c.e[1] * c.e[2] - c.e[0] * s.e[1] * s.e[2],
-            c.e[0] * s.e[1] * c.e[2] + s.e[0] * c.e[1] * s.e[2],
-            c.e[0] * c.e[1] * s.e[2] - s.e[0] * s.e[1] * c.e[2],
+            cx * cy * cz + sx * sy * sz,
+            sx * cy * cz - cx * sy * sz,
+            cx * sy * cz + sx * cy * sz,
+            cx * cy * sz - sx * sy * cz,
         );
     }
     /// Extracts a unit quaternion from a 3x3 or 4x4 rotation matrix via [`quat_cast`].
@@ -206,6 +217,7 @@ extend<T: Float> Quat<T> as Eq {
 
 extend<T: Float> Quat<T> as Neg {
     type Output = Quat<T>;
+    @always_inline
     pub fn neg(self: &Quat<T>) Quat<T> {
         return Quat::<T>::new(-self.w, -self.x, -self.y, -self.z);
     }
@@ -213,6 +225,7 @@ extend<T: Float> Quat<T> as Neg {
 
 extend<T: Float> Quat<T> as Add {
     type Output = Quat<T>;
+    @always_inline
     pub fn add(self: &Quat<T>, p: &Quat<T>) Quat<T> {
         return Quat::<T>::new(self.w + p.w, self.x + p.x, self.y + p.y, self.z + p.z);
     }
@@ -220,6 +233,7 @@ extend<T: Float> Quat<T> as Add {
 
 extend<T: Float> Quat<T> as Sub {
     type Output = Quat<T>;
+    @always_inline
     pub fn sub(self: &Quat<T>, p: &Quat<T>) Quat<T> {
         return Quat::<T>::new(self.w - p.w, self.x - p.x, self.y - p.y, self.z - p.z);
     }
@@ -227,6 +241,7 @@ extend<T: Float> Quat<T> as Sub {
 
 extend<T: Float> Quat<T> as Mul {
     type Output = Quat<T>;
+    @always_inline
     pub fn mul(self: &Quat<T>, q: &Quat<T>) Quat<T> {
         let p = *self;
         return Quat::<T>::new(
@@ -240,6 +255,7 @@ extend<T: Float> Quat<T> as Mul {
 
 extend<T: Float> Quat<T> as Mul<T> {
     type Output = Quat<T>;
+    @always_inline
     pub fn mul(self: &Quat<T>, s: &T) Quat<T> {
         return Quat::<T>::new(self.w * *s, self.x * *s, self.y * *s, self.z * *s);
     }
@@ -247,6 +263,7 @@ extend<T: Float> Quat<T> as Mul<T> {
 
 extend<T: Float> T as Mul<Quat<T>> {
     type Output = Quat<T>;
+    @always_inline
     pub fn mul(self: &T, q: &Quat<T>) Quat<T> {
         return *q * *self;
     }
@@ -254,6 +271,7 @@ extend<T: Float> T as Mul<Quat<T>> {
 
 extend<T: Float> Quat<T> as Div<T> {
     type Output = Quat<T>;
+    @always_inline
     pub fn div(self: &Quat<T>, s: &T) Quat<T> {
         return Quat::<T>::new(self.w / *s, self.x / *s, self.y / *s, self.z / *s);
     }
@@ -261,16 +279,31 @@ extend<T: Float> Quat<T> as Div<T> {
 
 extend<T: Float> Quat<T> as Mul<Vec<T, 3>> {
     type Output = Vec<T, 3>;
+    @always_inline
     pub fn mul(self: &Quat<T>, v: &Vec<T, 3>) Vec<T, 3> {
-        let qv = Vec::<T, 3> { e: [self.x, self.y, self.z] };
-        let uv = cross(qv, *v);
-        let uuv = cross(qv, uv);
-        return *v + (uv * self.w + uuv) * T::from_f64(2.0);
+        let qx = self.x;
+        let qy = self.y;
+        let qz = self.z;
+        let qw = self.w;
+        let vx = v.e[0];
+        let vy = v.e[1];
+        let vz = v.e[2];
+        let uvx = qy * vz - vy * qz;
+        let uvy = qz * vx - vz * qx;
+        let uvz = qx * vy - vx * qy;
+        let uuvx = qy * uvz - uvy * qz;
+        let uuvy = qz * uvx - uvz * qx;
+        let uuvz = qx * uvy - uvx * qy;
+        let two = T::from_f64(2.0);
+        return Vec::<T, 3> {
+            e: [vx + (uvx * qw + uuvx) * two, vy + (uvy * qw + uuvy) * two, vz + (uvz * qw + uuvz) * two],
+        };
     }
 }
 
 extend<T: Float> Vec<T, 3> as Mul<Quat<T>> {
     type Output = Vec<T, 3>;
+    @always_inline
     pub fn mul(self: &Vec<T, 3>, q: &Quat<T>) Vec<T, 3> {
         return q.inverse() * *self;
     }
@@ -278,6 +311,7 @@ extend<T: Float> Vec<T, 3> as Mul<Quat<T>> {
 
 extend<T: Float> Quat<T> as Mul<Vec<T, 4>> {
     type Output = Vec<T, 4>;
+    @always_inline
     pub fn mul(self: &Quat<T>, v: &Vec<T, 4>) Vec<T, 4> {
         let r = *self * Vec::<T, 3> { e: [v.e[0], v.e[1], v.e[2]] };
         return Vec::<T, 4> { e: [r.e[0], r.e[1], r.e[2], v.e[3]] };
@@ -286,12 +320,14 @@ extend<T: Float> Quat<T> as Mul<Vec<T, 4>> {
 
 extend<T: Float> Vec<T, 4> as Mul<Quat<T>> {
     type Output = Vec<T, 4>;
+    @always_inline
     pub fn mul(self: &Vec<T, 4>, q: &Quat<T>) Vec<T, 4> {
         return q.inverse() * *self;
     }
 }
 
 extend<T: Float> Quat<T> as Invertible {
+    @always_inline
     pub fn inverse(self: Quat<T>) Quat<T> {
         return conjugate(self) / dot(self, self);
     }
@@ -318,6 +354,7 @@ fn mix_of<T: Float>(x: T, y: T, a: T) T {
 }
 
 /// Returns the quaternion conjugate `(w, -x, -y, -z)`.
+@always_inline
 pub const fn conjugate<T: Float>(q: Quat<T>) Quat<T> {
     return Quat::<T>::new(q.w, -q.x, -q.y, -q.z);
 }
@@ -373,9 +410,11 @@ pub fn axis<T: Float>(x: Quat<T>) Vec<T, 3> {
 }
 
 /// Constructs the rotation quaternion of `angle` radians around unit axis `v`.
+@always_inline
 pub fn angle_axis<T: Float>(angle: T, v: Vec<T, 3>) Quat<T> {
-    let s = (angle * T::from_f64(0.5)).sin();
-    return Quat::<T>::from_scalar_vec((angle * T::from_f64(0.5)).cos(), v * s);
+    let half = angle * T::from_f64(0.5);
+    let s = half.sin();
+    return Quat::<T>::new(half.cos(), v.e[0] * s, v.e[1] * s, v.e[2] * s);
 }
 
 /// Extracts Euler angles `(pitch, yaw, roll)` in radians from quaternion `x`.
@@ -409,6 +448,7 @@ pub fn yaw<T: Float>(q: Quat<T>) T {
 }
 
 /// Converts unit quaternion `q` into a 3x3 rotation matrix.
+@always_inline
 pub fn mat3_cast<T: Float>(q: Quat<T>) Mat<T, 3, 3> {
     let qxx = q.x * q.x;
     let qyy = q.y * q.y;
@@ -434,6 +474,7 @@ pub fn mat3_cast<T: Float>(q: Quat<T>) Mat<T, 3, 3> {
 }
 
 /// Converts unit quaternion `q` into a 4x4 homogeneous rotation matrix.
+@always_inline
 pub fn mat4_cast<T: Float>(q: Quat<T>) Mat<T, 4, 4> {
     return Mat::<T, 4, 4>::from_mat(mat3_cast(q));
 }
@@ -545,9 +586,11 @@ pub fn extract_real_component<T: Float>(q: Quat<T>) T {
 }
 
 extend<T: Float> Quat<T> as Length2<T> {
+    @always_inline
     pub fn length2(self: Quat<T>) T {
         return self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w;
     }
+    @always_inline
     pub fn distance2(self: Quat<T>, p1: Quat<T>) T {
         return (p1 - self).length2();
     }
@@ -598,6 +641,7 @@ pub fn short_mix<T: Float>(x: Quat<T>, y: Quat<T>, a: T) Quat<T> {
 }
 
 /// Computes normalized linear interpolation `normalize(x * (1 - a) + y * a)`.
+@always_inline
 pub fn fast_mix<T: Float>(x: Quat<T>, y: Quat<T>, a: T) Quat<T> {
     return normalize(x * (T::one() - a) + y * a);
 }
@@ -630,14 +674,47 @@ pub fn rotation<T: Float>(orig: Vec<T, 3>, dest: Vec<T, 3>) Quat<T> {
 }
 
 extend<T: Float> Quat<T> as Dot<T> {
+    @always_inline
     pub fn dot(self: Quat<T>, y: Quat<T>) T {
         return self.w * y.w + self.x * y.x + (self.y * y.y + self.z * y.z);
     }
 }
 
 extend<T: Float> Quat<T> as Normalize {
+    @always_inline
     pub fn normalize(self: Quat<T>) Quat<T> {
-        let len = self.length();
+        let len = dot(self, self).sqrt();
+        if sizeof(T) == 4 {
+            let zero_len = len.less_equal(T::zero());
+            let inv = T::one() / if zero_len {
+                T::one()
+            } else {
+                len
+            };
+            let z = T::zero();
+            return Quat::<T>::new(
+                if zero_len {
+                    T::one()
+                } else {
+                    self.w * inv
+                },
+                if zero_len {
+                    z
+                } else {
+                    self.x * inv
+                },
+                if zero_len {
+                    z
+                } else {
+                    self.y * inv
+                },
+                if zero_len {
+                    z
+                } else {
+                    self.z * inv
+                },
+            );
+        }
         if len.less_equal(T::zero()) {
             return Quat::<T>::identity();
         }
@@ -652,6 +729,7 @@ extend<T: Float> Quat<T> as Normalize {
 }
 
 extend<T: Float> Quat<T> as Cross {
+    @always_inline
     pub fn cross(self: Quat<T>, y: Quat<T>) Quat<T> {
         return self * y;
     }
@@ -858,6 +936,7 @@ extend<T: Float> Quat<T> as Slerp<T> {
 }
 
 extend<T: Float> Quat<T> as Lerp<T> {
+    @always_inline
     pub fn lerp(self: Quat<T>, y: Quat<T>, a: T) Quat<T> {
         assert(a.greater_equal(T::zero()) && a.less_equal(T::one()), "lerp: the interpolant is outside [0, 1]");
         return self * (T::one() - a) + y * a;
@@ -865,12 +944,14 @@ extend<T: Float> Quat<T> as Lerp<T> {
 }
 
 extend<T: Float> Vec<T, 3> as QuatRotate<T> {
+    @always_inline
     pub fn quat_rotate(self: Vec<T, 3>, q: Quat<T>) Vec<T, 3> {
         return q * self;
     }
 }
 
 extend<T: Float> Vec<T, 4> as QuatRotate<T> {
+    @always_inline
     pub fn quat_rotate(self: Vec<T, 4>, q: Quat<T>) Vec<T, 4> {
         return q * self;
     }

@@ -163,6 +163,34 @@ fn large_vector_arithmetic() {
     let mut c = y.clone();
     c[3] = 2.0;
     assert(c[3] == 2.0 && y[3] != 2.0);
+    // Element-wise SIMD paths across non-multiple vector lengths (0, 1, 15, 16, 17, 67) for f32 and f64.
+    let mut r: u64 = 99;
+    for n in [0usize, 1, 15, 16, 17, 67] {
+        let va64 = LargeVec::<f64>::from_slice(values(&mut r, n)[0..n]);
+        let vb64 = LargeVec::<f64>::from_slice(values(&mut r, n)[0..n]);
+        let s64 = &va64 + &vb64;
+        let d64 = &va64 - &vb64;
+        let m64 = &va64 * &-1.25;
+        for i in 0..n {
+            assert(fl::f64_bits(s64[i]) == fl::f64_bits(va64[i] + vb64[i]));
+            assert(fl::f64_bits(d64[i]) == fl::f64_bits(va64[i] - vb64[i]));
+            assert(fl::f64_bits(m64[i]) == fl::f64_bits(va64[i] * -1.25));
+        }
+        let mut a32 = LargeVec::<f32>::zeros(n);
+        let mut b32 = LargeVec::<f32>::zeros(n);
+        for i in 0..n {
+            a32[i] = va64[i] as f32;
+            b32[i] = vb64[i] as f32;
+        }
+        let s32 = &a32 + &b32;
+        let d32 = &a32 - &b32;
+        let m32 = &a32 * &2.75f32;
+        for i in 0..n {
+            assert(fl::f32_bits(s32[i]) == fl::f32_bits(a32[i] + b32[i]));
+            assert(fl::f32_bits(d32[i]) == fl::f32_bits(a32[i] - b32[i]));
+            assert(fl::f32_bits(m32[i]) == fl::f32_bits(a32[i] * 2.75f32));
+        }
+    }
 }
 
 // Column-major `rows` x `cols` elements of `next`.
@@ -182,7 +210,16 @@ const fn chain(a: &LargeMat<f64>, b: &LargeMat<f64>, i: usize, j: usize) f64 {
 @test
 fn large_products_are_the_fused_chain() {
     let mut r: u64 = 23;
-    let shapes: [[usize; 3]; 6] = [[1, 1, 1], [3, 5, 7], [16, 16, 16], [33, 17, 40], [64, 64, 64], [40, 1, 3]];
+    let shapes: [[usize; 3]; 8] = [
+        [1, 1, 1],
+        [3, 5, 7],
+        [16, 16, 16],
+        [33, 17, 40],
+        [64, 64, 64],
+        [40, 1, 3],
+        [1, 70, 35],
+        [70, 35, 45],
+    ];
     for s in shapes {
         let (m, k, n) = (s[0], s[1], s[2]);
         let a = large_mat(&mut r, m, k);
@@ -219,6 +256,25 @@ fn large_matrix_shape_and_access() {
     }
     i.set(1, 1, 5.0);
     assert(i.get(1, 1) == 5.0 && i.clone().get(1, 1) == 5.0);
+    // Blocked SIMD transpose above tile sizes, with non-multiple edges in both dimensions, for f32 and f64.
+    let mut big = LargeMat::<f64>::zeros(70, 45);
+    let mut big32 = LargeMat::<f32>::zeros(70, 45);
+    for r in 0..70usize {
+        for c in 0..45usize {
+            big.set(r, c, (r * 100 + c) as f64);
+            big32.set(r, c, (r * 100 + c) as f32);
+        }
+    }
+    let big_t = big.transpose();
+    let big32_t = big32.transpose();
+    assert(big_t.rows() == 45 && big_t.cols() == 70);
+    assert(big32_t.rows() == 45 && big32_t.cols() == 70);
+    for r in 0..70usize {
+        for c in 0..45usize {
+            assert(big_t.get(c, r) == big.get(r, c));
+            assert(big32_t.get(c, r) == big32.get(r, c));
+        }
+    }
 }
 
 @test
@@ -246,7 +302,40 @@ fn mul_fused_is_the_fused_chain() {
     }
     let x = mat2::cols(vec2::new(2.0, -3.0), vec2::new(0.5, 7.0));
     assert(mul_fused(mat2::identity(), x) == x);
-    // From 32 x 32 x 32 on, the matrix kernel: the same chain as `LargeMat`'s product.
+    // Medium shapes crossing the 1,024 multiply-add threshold (8x8 inline, 16x16 matrix kernel).
+    let mut m8 = Mat::<f32, 8, 8>::zero();
+    for j in 0..8usize {
+        for i in 0..8usize {
+            m8[j][i] = next(&mut r);
+        }
+    }
+    let f8 = mul_fused(m8, m8);
+    for q in 0..8usize {
+        for i in 0..8usize {
+            let mut s: f32 = 0.0;
+            for p in 0..8usize {
+                s = m8[p][i].mul_add(m8[q][p], s);
+            }
+            assert(fl::f32_bits(f8[q][i]) == fl::f32_bits(s));
+        }
+    }
+    let mut m16 = Mat::<f32, 16, 16>::zero();
+    for j in 0..16usize {
+        for i in 0..16usize {
+            m16[j][i] = next(&mut r);
+        }
+    }
+    let f16 = mul_fused(m16, m16);
+    for q in 0..16usize {
+        for i in 0..16usize {
+            let mut s: f32 = 0.0;
+            for p in 0..16usize {
+                s = m16[p][i].mul_add(m16[q][p], s);
+            }
+            assert(fl::f32_bits(f16[q][i]) == fl::f32_bits(s));
+        }
+    }
+    // Larger matrices dispatch to the matrix kernel: the same chain as `LargeMat`'s product.
     let mut big = Mat::<f64, 32, 32>::zero();
     for j in 0..32usize {
         for i in 0..32usize {

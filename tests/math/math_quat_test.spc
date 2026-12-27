@@ -718,3 +718,40 @@ fn quat_utility_const_initializers() {
     assert(QREAL == -0.8);
     assert(QROT == quat_rotate(angle_axis(pi::<f32>(), vec3::new(0.0, 0.0, 1.0)), vec3::new(1.0, 0.0, 0.0)));
 }
+
+@test
+fn quat_rotate_and_normalize_match_scalar_bits() {
+    let q = Quat::<f32>::new(0.70710677, 0.3, -0.5, 0.4);
+    let v = vec3::new(1.25, -2.75, 0.625);
+    let qv = vec3::new(q.x, q.y, q.z);
+    let uv = cross(qv, v);
+    let uuv = cross(qv, uv);
+    let expected = v + (uv * q.w + uuv) * 2.0f32;
+    let got = q * v;
+    for i in 0..3usize {
+        assert_eq(got.e[i].to_bits(), expected.e[i].to_bits());
+    }
+
+    let dq = Quat::<f64>::new(0.7071067811865476, 0.3, -0.5, 0.4);
+    let dv = dvec3::new(1.25, -2.75, 0.625);
+    let dqv = dvec3::new(dq.x, dq.y, dq.z);
+    let duv = cross(dqv, dv);
+    let duuv = cross(dqv, duv);
+    let dexpected = dv + (duv * dq.w + duuv) * 2.0;
+    let dgot = dq * dv;
+    for i in 0..3usize {
+        assert_eq(dgot.e[i].to_bits(), dexpected.e[i].to_bits());
+    }
+
+    // Branchless f32 normalize preserves exact zero/negative-zero -> identity and NaN propagation.
+    assert(normalize(Quat::<f32>::new(0.0, 0.0, 0.0, 0.0)) == Quat::<f32>::identity());
+    assert(normalize(Quat::<f32>::new(-0.0, -0.0, -0.0, -0.0)) == Quat::<f32>::identity());
+    let nq = normalize(Quat::<f32>::new(f32::nan(), 1.0, 2.0, 3.0));
+    assert(all(isnan(nq)));
+    let n = normalize(q);
+    let inv = 1.0f32 / (q.w * q.w + q.x * q.x + (q.y * q.y + q.z * q.z)).sqrt();
+    assert_eq(n.x.to_bits(), (q.x * inv).to_bits());
+    assert_eq(n.y.to_bits(), (q.y * inv).to_bits());
+    assert_eq(n.z.to_bits(), (q.z * inv).to_bits());
+    assert_eq(n.w.to_bits(), (q.w * inv).to_bits());
+}

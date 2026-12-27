@@ -2678,6 +2678,7 @@ extend Opt {
             } else {
                 pk.arg_copy
             },
+            pk.hfa_regs,
             &mut self.pbody,
         );
         if let Some(x) = own {

@@ -5322,6 +5322,7 @@ extend Lower {
             let l = self.layout_of(c, m, ty, ti) as usize;
             let nl = self.b.pool[l + 2] as usize;
             if nl > 0 && nl <= 4 {
+                let f32_hfa = self.pkg.hfa_regs && ti.size == (4 * nl) as u32 && self.is_hfa_layout(l, T_F32);
                 let mut pos: u32 = 0;
                 let mut exact = true;
                 for q in 0..nl {
@@ -5329,7 +5330,7 @@ extend Lower {
                     let lt = self.b.pool[l + 4 + 2 * q] as u8;
                     let lb = type_bytes(lt, self.pkg.ptr_bytes);
                     let scalar = is_int(lt) && lt != T_I128 || lt == T_PTR || is_float(lt);
-                    let chunk_ok = !prefer_chunks || lo % 8 == 0 && lb == (ti.size - lo).min(8);
+                    let chunk_ok = !prefer_chunks || f32_hfa || lo % 8 == 0 && lb == (ti.size - lo).min(8);
                     if !scalar || !chunk_ok || lo != pos {
                         exact = false;
                         break;
@@ -10459,8 +10460,8 @@ extend Lower {
             }
         } else if t.dests_len == 1 && ti.cls == VC_MEM && r != dst {
             if self.word_result(c, b.module, dty, ti, fv != VNONE || ext) {
-                let f64_hfa = self.is_f64_hfa(c, b.module, dty, ti);
-                self.result_words(ti, dplace.addr, r, f64_hfa);
+                let hfa_ty = self.hfa_elem_ty(c, b.module, dty, ti);
+                self.result_words(ti, dplace.addr, r, hfa_ty);
             } else {
                 self.memcpy(dplace.addr, r, ti.size);
             }
@@ -10501,29 +10502,50 @@ extend Lower {
         return nl != 0;
     }
 
-    fn is_f64_hfa(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, t: TypeId, ti: TyI) bool {
-        if t == TYPE_NONE || ti.size == 0 || ti.size > 32 || ti.size % 8 != 0 {
-            return false;
-        }
-        let l = self.layout_of(c, m, t, ti) as usize;
+    const fn is_hfa_layout(self: &Self, l: usize, want: u8) bool {
         let nl = self.b.pool[l + 2] as usize;
-        if nl == 0 || nl > 4 || ti.size != (8 * nl) as u32 {
+        let step = type_bytes(want, self.pkg.ptr_bytes);
+        if nl == 0 || nl > 4 || self.b.pool[l] != step * nl as u32 {
             return false;
         }
         for q in 0..nl {
-            if self.b.pool[l + 3 + 2 * q] != (8 * q) as u32 || self.b.pool[l + 4 + 2 * q] as u8 != T_F64 {
+            if self.b.pool[l + 3 + 2 * q] != step * q as u32 || self.b.pool[l + 4 + 2 * q] as u8 != want {
                 return false;
             }
         }
         return true;
     }
 
+    fn hfa_elem_ty(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, t: TypeId, ti: TyI) u8 {
+        if t == TYPE_NONE || ti.size == 0 || ti.size > 32 {
+            return T_NONE;
+        }
+        let l = self.layout_of(c, m, t, ti) as usize;
+        if ti.size % 8 == 0 && self.is_hfa_layout(l, T_F64) {
+            return T_F64;
+        }
+        if self.pkg.hfa_regs && ti.size <= 16 && ti.size % 4 == 0 && self.is_hfa_layout(l, T_F32) {
+            return T_F32;
+        }
+        return T_NONE;
+    }
+
     // Loads must immediately follow the call so `codegen::place::result_loads` reads them from return registers.
-    fn result_words(self: &mut Self, ti: TyI, dst: Value, src: Value, f64_hfa: bool) {
+    fn result_words(self: &mut Self, ti: TyI, dst: Value, src: Value, hfa_ty: u8) {
         let mut ws = [VNONE, VNONE, VNONE, VNONE];
+        if hfa_ty == T_F32 {
+            let nw = ti.size / 4;
+            for w in 0..nw {
+                ws[w as usize] = self.load(T_F32, src, 4 * w, ti.align < 4);
+            }
+            for w in 0..nw {
+                self.store(ws[w as usize], dst, 4 * w, ti.align < 4 || self.addr_unaligned(dst, 4 * w, 4));
+            }
+            return;
+        }
         for w in 0..(ti.size + 7) / 8 {
             let n = (ti.size - 8 * w).min(8);
-            let ty = if f64_hfa {
+            let ty = if hfa_ty == T_F64 {
                 T_F64
             } else {
                 int_type(n)

@@ -293,3 +293,29 @@ fn constant_initializers() {
     assert(DQ_T == DualQuat::<f64>::from_orientation_translation(Quat::<f64>::identity(), dvec3::new(1.0, 2.0, 3.0)));
     assert(DQ_P == vec3::new(2.0, 3.0, 4.0));
 }
+
+@test
+fn dual_quat_mul_and_rotate_match_scalar_bits() {
+    let ar = dquat::new(0.6, 0.3, -0.5, 0.5477225575051661);
+    let ad = dquat::new(-0.25, 0.75, -0.125, 0.375);
+    let br = dquat::new(0.8, -0.2, 0.4, 0.4);
+    let bd = dquat::new(0.125, -0.5, 0.625, -0.25);
+    let a = ddualquat::new(ar, ad);
+    let b = ddualquat::new(br, bd);
+    let prod = a * b;
+    let exp_real = ar * br;
+    let exp_dual = ar * bd + ad * br;
+    for i in 0..4usize {
+        assert_eq(prod.real[i].to_bits(), exp_real[i].to_bits());
+        assert_eq(prod.dual[i].to_bits(), exp_dual[i].to_bits());
+    }
+
+    let v = dvec3::new(1.25, -2.5, 0.75);
+    let r = dvec3::new(ar.x, ar.y, ar.z);
+    let d = dvec3::new(ad.x, ad.y, ad.z);
+    let exp_v = (cross(r, cross(r, v) + v * ar.w + d) + d * ar.w - r * ad.w) * 2.0 + v;
+    let got_v = a * v;
+    for i in 0..3usize {
+        assert_eq(got_v.e[i].to_bits(), exp_v.e[i].to_bits());
+    }
+}
