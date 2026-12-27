@@ -38,6 +38,7 @@ root = "tools/tool.spc"
 name = "MyProject"               # site title (default: bin/lib or cwd basename)
 out-dir = "build/doc"            # output directory (default: "build/doc")
 include = ["std", "README.md"]   # extra project-relative .spc/.md files or dirs to include
+playground-wasm = "build/wasm/super-c.wasm" # optional super-c.wasm binary staged into play/ with std-bundle.json
 std = false                      # include standard library modules
 private = false                  # include private items and fields
 markdown = false                 # emit Markdown pages alongside HTML

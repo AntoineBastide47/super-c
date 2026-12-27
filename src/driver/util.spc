@@ -779,6 +779,20 @@ pub(package) fn wasi_sysroot(out: &mut String) bool {
         out.push_string(&sr);
         return true;
     }
+    let home = stdlib::get_env("HOME").unwrap_or(String::new());
+    if home.len() != 0 {
+        let cand = format("{}/wasi-sdk/share/wasi-sysroot", home.as_str());
+        if is_dir(&cand) {
+            out.push_string(&cand);
+            return true;
+        }
+    }
+    for cand in ["/opt/homebrew/share/wasi-sysroot", "/usr/local/share/wasi-sysroot", "/usr/share/wasi-sysroot"] {
+        if is_dir(cand) {
+            out.push_str(cand);
+            return true;
+        }
+    }
     return false;
 }
 

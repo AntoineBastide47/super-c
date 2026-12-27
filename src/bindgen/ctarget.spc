@@ -31,6 +31,12 @@ pub(package) const fn builtin_header(name: str) str<'static> {
             return hs[i].text;
         }
     }
+    let ws: []hdrs::Header = hdrs::WASI_LIBC_HEADERS;
+    for i in 0..ws.len() {
+        if ws[i].name == name {
+            return ws[i].text;
+        }
+    }
     return "";
 }
 
@@ -93,6 +99,13 @@ fn fill_headers(arch: i32, out: &mut CTarget) {
         if (hs[i].arch >> arch as u8 & 1) != 0 {
             out.headers.push(hs[i].name);
         }
+    }
+}
+
+fn fill_wasi_libc_headers(out: &mut CTarget) {
+    let ws: []hdrs::Header = hdrs::WASI_LIBC_HEADERS;
+    for i in 0..ws.len() {
+        out.headers.push(ws[i].name);
     }
 }
 
@@ -282,10 +295,10 @@ fn windows_dirs(row: &data::Row, sysroot: str, out: &mut CTarget) bool {
 
 fn wasm_dirs(row: &data::Row, sysroot: str, out: &mut CTarget) bool {
     let mut root = String::from_str(trim_slashes(sysroot));
-    if sysroot.len() == 0 && !wasi_sysroot(&mut root) {
-        return no_sysroot(row, "set WASI_SDK_PATH or WASI_SYSROOT");
-    }
     out.sys_dirs.push(String::from_str(BUILTIN_DIR));
+    if sysroot.len() == 0 && !wasi_sysroot(&mut root) {
+        return true;
+    }
     let multiarch = format("/include/{}", row.dir);
     push_dir(&root, &multiarch, &mut out.sys_dirs);
     push_dir(&root, "/include", &mut out.sys_dirs);
@@ -320,12 +333,16 @@ pub(package) fn c_target(target: i32, arch: i32, sysroot: str, out: &mut CTarget
     if !ok {
         return false;
     }
-    if out.sys_dirs.len() <= 1 {
+    let builtin_wasi = sr == tgt::SYSROOT_WASI && sysroot.len() == 0 && out.sys_dirs.len() == 1;
+    if !builtin_wasi && out.sys_dirs.len() <= 1 {
         eprintln("super-c: no system include directory found for {}", row.triple);
         return false;
     }
     fill_tables(row, out);
     fill_headers(arch, out);
+    if builtin_wasi {
+        fill_wasi_libc_headers(out);
+    }
     return true;
 }
 
@@ -341,6 +358,16 @@ pub(package) fn builtin_target(target: i32, arch: i32, out: &mut CTarget) bool {
     out.sys_dirs.push(String::from_str(BUILTIN_DIR));
     fill_tables(row, out);
     fill_headers(arch, out);
+    return true;
+}
+
+/// Populate `out` with built-in WASI Preview 1 libc headers (matching `std::rt::libc`) and
+/// predefined macros, with no external sysroot directories.
+pub(package) fn wasi_builtin_target(target: i32, arch: i32, out: &mut CTarget) bool {
+    if !builtin_target(target, arch, out) {
+        return false;
+    }
+    fill_wasi_libc_headers(out);
     return true;
 }
 

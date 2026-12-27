@@ -4,6 +4,7 @@
 import ast::ast as ast;
 import doc::extract as ext;
 import doc::model as model;
+import doc::playground as play;
 import std::platform::fs as pfs;
 
 fn push_html_esc(out: &mut String, s: str) {
@@ -701,33 +702,482 @@ fn render_item_html(out: &mut String, it: &model::DocItem, site: &model::DocSite
     out.push_str("</article>\n");
 }
 
+fn push_asset_url(out: &mut String, root_rel: str, name: str, hash: u64) {
+    out.push_str(root_rel);
+    out.push_str(name);
+    out.push_str("?v=");
+    let hex = "0123456789abcdef";
+    let v = hash as u32;
+    for i in 0..8usize {
+        let shift = (7 - i) * 4;
+        let nib = v >> shift as u32 & 0xF;
+        out.push_byte(hex[nib as usize]);
+    }
+}
+
+fn push_search_script(out: &mut String, root_rel: str) {
+    out.push_str("<script src=\"");
+    push_asset_url(out, root_rel, "search.js", ast::fnv(search_js()));
+    out.push_str("\"></script>\n");
+}
+
 fn render_html_head(out: &mut String, title: str, root_rel: str) {
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
     out.push_str("<title>");
     push_html_esc(out, title);
     out.push_str("</title>\n<link rel=\"stylesheet\" href=\"");
-    out.push_str(root_rel);
-    out.push_str("style.css\">\n</head>\n<body data-root=\"");
+    push_asset_url(out, root_rel, "style.css", ast::fnv(style_css()));
+    out.push_str(
+        "\">\n<script>(function(){try{var t=localStorage.getItem('sc_theme');if(t==='dark'||t==='light'){document.documentElement.setAttribute('data-theme',t);}}catch(_){}})();</script>\n</head>\n<body data-root=\"",
+    );
     out.push_str(root_rel);
     out.push_str("\">\n");
+}
+
+fn render_masthead(out: &mut String, site: &model::DocSite, root_rel: str, active_nav: str) {
+    out.push_str("<header class=\"mast\">\n<div class=\"mast-inner\">\n<a class=\"mast-brand\" href=\"");
+    out.push_str(root_rel);
+    out.push_str("index.html\">");
+    push_html_esc(out, &site.name);
+    out.push_str("</a>\n<nav class=\"mast-nav\" aria-label=\"Primary\">\n");
+    if site.guides.len() != 0 {
+        out.push_str("<a href=\"");
+        out.push_str(root_rel);
+        push_html_esc(out, &site.guides.at(0).page);
+        out.push_str("\"");
+        if active_nav == "guides" {
+            out.push_str(" class=\"active\"");
+        }
+        out.push_str(">Guides</a>\n");
+    }
+    out.push_str("<a href=\"");
+    out.push_str(root_rel);
+    out.push_str("code.html\"");
+    if active_nav == "code" {
+        out.push_str(" class=\"active\"");
+    }
+    out.push_str(">Code</a>\n");
+    out.push_str("<a href=\"");
+    out.push_str(root_rel);
+    out.push_str("play.html\"");
+    if active_nav == "play" {
+        out.push_str(" class=\"active\"");
+    }
+    out.push_str(">Play</a>\n");
+    out.push_str("<a href=\"");
+    out.push_str(root_rel);
+    out.push_str("search.html\"");
+    if active_nav == "search" {
+        out.push_str(" class=\"active\"");
+    }
+    out.push_str(">Search</a>\n</nav>\n<div class=\"mast-actions\">\n");
+    out.push_str(
+        "<button id=\"cmd-open\" class=\"cmd-trigger\" type=\"button\" aria-label=\"Quick search\"><span>Search</span><kbd>&#8984;K</kbd></button>\n",
+    );
+    out.push_str(
+        "<button id=\"theme-toggle\" class=\"theme-btn\" type=\"button\" title=\"Toggle theme\" aria-label=\"Toggle light or dark theme\">&#9680;</button>\n",
+    );
+    out.push_str("</div>\n</div>\n</header>\n");
+}
+
+fn push_chapter_num(out: &mut String, idx: usize) {
+    let n = idx + 1;
+    if n < 10 {
+        out.push_byte(b'0');
+    }
+    out.push_u64(n as u64);
+}
+
+struct ModTreeNode {
+    name: String,
+    full_path: String,
+    mod_idx: i64,
+    children: Vector<usize>,
+    sub_mods: usize,
+    sub_defs: usize,
+}
+
+const fn str_lt(a: str, b: str) bool {
+    let n = if a.len() < b.len() {
+        a.len()
+    } else {
+        b.len()
+    };
+    for i in 0..n {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    return a.len() < b.len();
+}
+
+const fn node_contains_mod(full_path: str, active_mod: str) bool {
+    if full_path.len() == 0 || active_mod.len() == 0 {
+        return false;
+    }
+    if active_mod == full_path {
+        return true;
+    }
+    return active_mod.starts_with(full_path) && active_mod.len() > full_path.len() + 1 && active_mod[full_path.len()] == b':' && active_mod[full_path.len() + 1] == b':';
+}
+
+fn mod_tree_child(nodes: &mut Vector<ModTreeNode>, parent: usize, seg: str, full: str) usize {
+    let n_children = nodes.at(parent).children.len();
+    for ci in 0..n_children {
+        let idx = *nodes.at(parent).children.at(ci);
+        if nodes.at(idx).name.as_str() == seg {
+            return idx;
+        }
+    }
+    let idx = nodes.len();
+    nodes.push(
+        ModTreeNode {
+            name: String::from_str(seg),
+            full_path: String::from_str(full),
+            mod_idx: -1,
+            children: Vector::<usize>::new(),
+            sub_mods: 0,
+            sub_defs: 0,
+        },
+    );
+    nodes.index_mut(parent).children.push(idx);
+    return idx;
+}
+
+fn mod_tree_finalize(site: &model::DocSite, nodes: &mut Vector<ModTreeNode>, idx: usize, depth: usize) {
+    if depth > 64 {
+        return;
+    }
+    let n_children = nodes.at(idx).children.len();
+    for ci in 0..n_children {
+        let ch = *nodes.at(idx).children.at(ci);
+        mod_tree_finalize(site, nodes, ch, depth + 1);
+    }
+    for i in 1..n_children {
+        let key = *nodes.at(idx).children.at(i);
+        let key_dir = nodes.at(key).children.len() != 0;
+        let mut j = i;
+        while j > 0 {
+            let prev = *nodes.at(idx).children.at(j - 1);
+            let prev_dir = nodes.at(prev).children.len() != 0;
+            let before = if key_dir != prev_dir {
+                key_dir
+            } else {
+                str_lt(&nodes.at(key).name, &nodes.at(prev).name)
+            };
+            if !before {
+                break;
+            }
+            *nodes.index_mut(idx).children.index_mut(j) = prev;
+            j -= 1;
+        }
+        *nodes.index_mut(idx).children.index_mut(j) = key;
+    }
+    let mi = nodes.at(idx).mod_idx;
+    let mut mods: usize = if mi >= 0 {
+        1
+    } else {
+        0
+    };
+    let mut defs: usize = if mi >= 0 {
+        site.modules.at(mi as usize).items.len()
+    } else {
+        0
+    };
+    for ci in 0..n_children {
+        let ch = *nodes.at(idx).children.at(ci);
+        mods += nodes.at(ch).sub_mods;
+        defs += nodes.at(ch).sub_defs;
+    }
+    nodes.index_mut(idx).sub_mods = mods;
+    nodes.index_mut(idx).sub_defs = defs;
+}
+
+const fn is_std_mod(m: &model::DocModule) bool {
+    let mp = m.path.as_str();
+    return m.is_std || mp.starts_with("std::") || mp == "std";
+}
+
+fn build_mod_tree(site: &model::DocSite, want_std: i32) Vector<ModTreeNode> {
+    let mut nodes = Vector::<ModTreeNode>::new();
+    nodes.push(
+        ModTreeNode {
+            name: String::new(),
+            full_path: String::new(),
+            mod_idx: -1,
+            children: Vector::<usize>::new(),
+            sub_mods: 0,
+            sub_defs: 0,
+        },
+    );
+    for mi in 0..site.modules.len() {
+        let m = site.modules.at(mi);
+        let mp = m.path.as_str();
+        let is_std = is_std_mod(m);
+        if want_std == 1 && !is_std {
+            continue;
+        }
+        if want_std == 2 && is_std {
+            continue;
+        }
+        if mp.len() == 0 {
+            let idx = mod_tree_child(&mut nodes, 0, "root", "");
+            nodes.index_mut(idx).mod_idx = mi as i64;
+            continue;
+        }
+        let mut cur: usize = 0;
+        let mut seg_start: usize = 0;
+        let mut i: usize = 0;
+        while i <= mp.len() {
+            let at_sep = i + 1 < mp.len() && mp[i] == b':' && mp[i + 1] == b':';
+            let at_end = i == mp.len();
+            if at_sep || at_end {
+                if i > seg_start {
+                    let seg = mp.slice(seg_start, i);
+                    let full = mp.slice(0, i);
+                    cur = mod_tree_child(&mut nodes, cur, seg, full);
+                }
+                if at_sep {
+                    i += 2;
+                    seg_start = i;
+                } else {
+                    break;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        nodes.index_mut(cur).mod_idx = mi as i64;
+    }
+    mod_tree_finalize(site, &mut nodes, 0, 0);
+    return nodes;
+}
+
+const fn tree_has_folders(nodes: &Vector<ModTreeNode>, root_idx: usize) bool {
+    let r = nodes.at(root_idx);
+    for ci in 0..r.children.len() {
+        if nodes.at(*r.children.at(ci)).children.len() != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn render_sidebar_tree_nodes(
+    out: &mut String,
+    site: &model::DocSite,
+    nodes: &Vector<ModTreeNode>,
+    parent: usize,
+    active_mod: str,
+    root_rel: str,
+    expand_small: bool,
+    depth: usize,
+) {
+    if depth > 64 {
+        return;
+    }
+    let chs = &nodes.at(parent).children;
+    for ci in 0..chs.len() {
+        let idx = *chs.at(ci);
+        let nd = nodes.at(idx);
+        let is_active = nd.mod_idx >= 0 && active_mod.len() != 0 && site.modules.at(nd.mod_idx as usize).path.as_str() == active_mod;
+        if nd.children.len() == 0 {
+            if nd.mod_idx < 0 {
+                continue;
+            }
+            let m = site.modules.at(nd.mod_idx as usize);
+            out.push_str("<li class=\"tree-leaf");
+            if is_active {
+                out.push_str(" active");
+            }
+            out.push_str("\"><a href=\"");
+            out.push_str(root_rel);
+            push_html_esc(out, &m.page);
+            out.push_str("\" title=\"");
+            if m.path.len() != 0 {
+                push_html_esc(out, &m.path);
+            } else {
+                out.push_str("root");
+            }
+            out.push_str("\">");
+            push_html_esc(out, &nd.name);
+            out.push_str("</a></li>\n");
+        } else {
+            let open = expand_small || node_contains_mod(&nd.full_path, active_mod);
+            out.push_str("<li class=\"tree-branch\"><details class=\"tree-dir\" data-default-open=\"");
+            out.push_str(
+                if open {
+                    "1"
+                } else {
+                    "0"
+                },
+            );
+            out.push_str("\"");
+            if open {
+                out.push_str(" open");
+            }
+            out.push_str("><summary class=\"tree-summary");
+            if is_active {
+                out.push_str(" active");
+            }
+            out.push_str("\"><span class=\"tree-chev\" aria-hidden=\"true\"></span>");
+            if nd.mod_idx >= 0 {
+                let m = site.modules.at(nd.mod_idx as usize);
+                out.push_str("<a class=\"tree-link\" href=\"");
+                out.push_str(root_rel);
+                push_html_esc(out, &m.page);
+                out.push_str("\" title=\"");
+                push_html_esc(out, &m.path);
+                out.push_str("\">");
+                push_html_esc(out, &nd.name);
+                out.push_str("</a>");
+            } else {
+                out.push_str("<span class=\"tree-folder\" title=\"");
+                push_html_esc(out, &nd.full_path);
+                out.push_str("\">");
+                push_html_esc(out, &nd.name);
+                out.push_str("</span>");
+            }
+            out.push_str("<span class=\"tree-count\">");
+            out.push_u64(nd.sub_mods as u64);
+            out.push_str("</span></summary>\n<ul class=\"tree-children\">\n");
+            render_sidebar_tree_nodes(out, site, nodes, idx, active_mod, root_rel, expand_small, depth + 1);
+            out.push_str("</ul>\n</details></li>\n");
+        }
+    }
+}
+
+fn render_code_tree_nodes(
+    out: &mut String,
+    site: &model::DocSite,
+    nodes: &Vector<ModTreeNode>,
+    parent: usize,
+    open_top: bool,
+    open_all: bool,
+    depth: usize,
+) {
+    if depth > 64 {
+        return;
+    }
+    let chs = &nodes.at(parent).children;
+    for ci in 0..chs.len() {
+        let idx = *chs.at(ci);
+        let nd = nodes.at(idx);
+        if nd.children.len() == 0 {
+            if nd.mod_idx < 0 {
+                continue;
+            }
+            let m = site.modules.at(nd.mod_idx as usize);
+            let mname = if m.path.len() != 0 {
+                m.path.as_str()
+            } else {
+                "root"
+            };
+            out.push_str("<a class=\"code-row\" data-mod=\"");
+            push_html_esc(out, mname);
+            out.push_str("\" href=\"");
+            push_html_esc(out, &m.page);
+            out.push_str("\" title=\"");
+            push_html_esc(out, mname);
+            out.push_str("\"><div class=\"code-row-head\"><code>");
+            push_html_esc(out, &nd.name);
+            out.push_str("</code><span class=\"code-row-count\">");
+            out.push_u64(m.items.len() as u64);
+            out.push_str(
+                if m.items.len() == 1 {
+                    " definition"
+                } else {
+                    " definitions"
+                },
+            );
+            out.push_str("</span></div>");
+            if m.doc.summary.len() != 0 {
+                out.push_str("<div class=\"code-row-sum\">");
+                push_inline_md(out, &m.doc.summary, site, "");
+                out.push_str("</div>");
+            }
+            out.push_str("</a>\n");
+        } else {
+            let open = open_all || open_top && depth == 0;
+            out.push_str("<details class=\"code-tree-dir\" data-mod=\"");
+            push_html_esc(out, &nd.full_path);
+            out.push_str("\" data-default-open=\"");
+            out.push_str(
+                if open {
+                    "1"
+                } else {
+                    "0"
+                },
+            );
+            out.push_str("\"");
+            if open {
+                out.push_str(" open");
+            }
+            out.push_str(
+                "><summary class=\"code-tree-summary\"><div class=\"code-tree-head\"><span class=\"tree-chev\" aria-hidden=\"true\"></span>",
+            );
+            if nd.mod_idx >= 0 {
+                let m = site.modules.at(nd.mod_idx as usize);
+                out.push_str("<a class=\"code-tree-link\" href=\"");
+                push_html_esc(out, &m.page);
+                out.push_str("\" title=\"");
+                push_html_esc(out, &m.path);
+                out.push_str("\"><code>");
+                push_html_esc(out, &nd.name);
+                out.push_str("</code></a>");
+            } else {
+                out.push_str("<code class=\"code-tree-name\" title=\"");
+                push_html_esc(out, &nd.full_path);
+                out.push_str("\">");
+                push_html_esc(out, &nd.name);
+                out.push_str("</code>");
+            }
+            out.push_str("<span class=\"code-row-count\">");
+            out.push_u64(nd.sub_mods as u64);
+            out.push_str(
+                if nd.sub_mods == 1 {
+                    " module &middot; "
+                } else {
+                    " modules &middot; "
+                },
+            );
+            out.push_u64(nd.sub_defs as u64);
+            out.push_str(
+                if nd.sub_defs == 1 {
+                    " definition"
+                } else {
+                    " definitions"
+                },
+            );
+            out.push_str("</span></div>");
+            if nd.mod_idx >= 0 {
+                let m = site.modules.at(nd.mod_idx as usize);
+                if m.doc.summary.len() != 0 {
+                    out.push_str("<div class=\"code-row-sum\">");
+                    push_inline_md(out, &m.doc.summary, site, "");
+                    out.push_str("</div>");
+                }
+            }
+            out.push_str("</summary>\n<div class=\"code-tree-children\">\n");
+            render_code_tree_nodes(out, site, nodes, idx, open_top, open_all, depth + 1);
+            out.push_str("</div>\n</details>\n");
+        }
+    }
 }
 
 fn render_sidebar(
     out: &mut String,
     site: &model::DocSite,
+    tree: &Vector<ModTreeNode>,
     active_mod: str,
     active_guide: str,
     root_rel: str,
     m_opt: i64,
 ) {
-    out.push_str("<aside class=\"sidebar\">\n<div class=\"brand\"><a href=\"");
-    out.push_str(root_rel);
-    out.push_str("index.html\">");
-    push_html_esc(out, &site.name);
-    out.push_str("</a></div>\n");
+    out.push_str("<aside class=\"sidebar\">\n");
     out.push_str(
-        "<div class=\"search-box\"><input id=\"doc-search\" type=\"search\" placeholder=\"Search symbols (/)\" autocomplete=\"off\" aria-label=\"Search documentation\"></div>\n",
+        "<div class=\"search-box\"><input id=\"doc-search\" type=\"search\" placeholder=\"Filter or press /\" autocomplete=\"off\" aria-label=\"Search documentation\"></div>\n",
     );
     out.push_str("<div id=\"search-results\" class=\"search-results\" hidden></div>\n");
 
@@ -761,43 +1211,33 @@ fn render_sidebar(
             out.push_str("><a href=\"");
             out.push_str(root_rel);
             push_html_esc(out, &g.page);
-            out.push_str("\">");
+            out.push_str("\"><span class=\"chap-num\">");
+            push_chapter_num(out, gi);
+            out.push_str("</span>");
             push_html_esc(out, &g.title);
             out.push_str("</a></li>\n");
         }
         out.push_str("</ul></nav>\n");
     }
 
-    out.push_str("<nav class=\"mod-tree\"><h4>Modules</h4><ul>\n");
-    for mi in 0..site.modules.len() {
-        let m = site.modules.at(mi);
-        let active = active_mod.len() != 0 && m.path.as_str() == active_mod;
-        out.push_str("<li");
-        if active {
-            out.push_str(" class=\"active\"");
-        }
-        out.push_str("><a href=\"");
-        out.push_str(root_rel);
-        push_html_esc(out, &m.page);
-        out.push_str("\">");
-        if m.path.len() != 0 {
-            push_html_esc(out, &m.path);
-        } else {
-            out.push_str("root");
-        }
-        out.push_str("</a></li>\n");
+    out.push_str("<nav class=\"mod-tree\"><div class=\"sidebar-head\"><h4>Modules</h4>");
+    if tree_has_folders(tree, 0) {
+        out.push_str(
+            "<div class=\"tree-actions\"><button type=\"button\" class=\"tree-act-btn\" data-tree-toggle=\"open\" data-tree-target=\".mod-tree\" title=\"Expand all\" aria-label=\"Expand all modules\">+</button><button type=\"button\" class=\"tree-act-btn\" data-tree-toggle=\"close\" data-tree-target=\".mod-tree\" title=\"Collapse all\" aria-label=\"Collapse all modules\">&minus;</button></div>",
+        );
     }
+    out.push_str("</div><ul class=\"tree-list\">\n");
+    render_sidebar_tree_nodes(out, site, tree, 0, active_mod, root_rel, site.modules.len() <= 12, 0);
     out.push_str("</ul></nav>\n</aside>\n");
 }
 
-fn render_index_html(site: &model::DocSite) String {
-    let mut out = String::with_capacity(4096);
+fn render_index_html(site: &model::DocSite, tree: &Vector<ModTreeNode>) String {
+    let mut out = String::with_capacity(6144);
     render_html_head(&mut out, &site.name, "");
+    render_masthead(&mut out, site, "", "home");
     out.push_str("<div class=\"layout\">\n");
-    render_sidebar(&mut out, site, "", "", "", -1);
-    out.push_str("<main class=\"content\" id=\"top\">\n<header class=\"page-header\">\n<h1>");
-    push_html_esc(&mut out, &site.name);
-    out.push_str("</h1>\n<p class=\"subtitle\">");
+    render_sidebar(&mut out, site, tree, "", "", "", -1);
+    out.push_str("<main class=\"content landing\" id=\"top\">\n<section class=\"hero\">\n<div class=\"hero-eyebrow\">");
     if site.guides.len() != 0 {
         out.push_u64(site.guides.len() as u64);
         out.push_str(" guides &middot; ");
@@ -805,50 +1245,184 @@ fn render_index_html(site: &model::DocSite) String {
     out.push_u64(site.modules.len() as u64);
     out.push_str(" modules &middot; ");
     out.push_u64(site.symbols.len() as u64);
-    out.push_str(" documented symbols</p>\n</header>\n");
+    out.push_str(" documented symbols</div>\n<h1>");
+    push_html_esc(&mut out, &site.name);
+    out.push_str(
+        "</h1>\n<p class=\"hero-lead\">Guides, API reference, and a zero-server WebAssembly playground generated directly from source.</p>\n<div class=\"hero-actions\">\n",
+    );
+    if site.guides.len() != 0 {
+        out.push_str("<a class=\"btn btn-primary\" href=\"");
+        push_html_esc(&mut out, &site.guides.at(0).page);
+        out.push_str("\">Read the Guides &rarr;</a>\n");
+    }
+    out.push_str("<a class=\"btn\" href=\"code.html\">Browse Code</a>\n");
+    out.push_str("<a class=\"btn\" href=\"play.html\">Try in Browser</a>\n");
+    out.push_str("</div>\n</section>\n");
 
     if site.guides.len() != 0 {
-        out.push_str("<section class=\"guide-list\">\n<h2>Guides</h2>\n");
-        out.push_str("<table class=\"dir-table\"><thead><tr><th>Guide</th><th>Summary</th></tr></thead><tbody>\n");
+        out.push_str("<section class=\"guide-list\">\n<div class=\"section-head\"><h2>Guides</h2></div>\n");
+        out.push_str("<div class=\"chapter-grid\">\n");
         for gi in 0..site.guides.len() {
             let g = site.guides.at(gi);
-            out.push_str("<tr><td><a href=\"");
+            out.push_str("<a class=\"chapter-card\" href=\"");
             push_html_esc(&mut out, &g.page);
-            out.push_str("\">");
+            out.push_str("\"><div class=\"chapter-card-num\">");
+            push_chapter_num(&mut out, gi);
+            out.push_str("</div><div class=\"chapter-card-title\">");
             push_html_esc(&mut out, &g.title);
-            out.push_str("</a></td><td>");
-            push_inline_md(&mut out, &g.summary, site, "");
-            out.push_str("</td></tr>\n");
+            out.push_str("</div>");
+            if g.summary.len() != 0 {
+                out.push_str("<div class=\"chapter-card-sum\">");
+                push_html_esc(&mut out, &g.summary);
+                out.push_str("</div>");
+            }
+            out.push_str("</a>\n");
         }
-        out.push_str("</tbody></table>\n</section>\n");
+        out.push_str("</div>\n</section>\n");
     }
 
-    out.push_str("<section class=\"mod-list\">\n<h2>Modules</h2>\n");
+    out.push_str(
+        "<section class=\"mod-list\">\n<div class=\"section-head\"><h2>Modules</h2><div class=\"section-actions\">",
+    );
+    if tree_has_folders(tree, 0) {
+        out.push_str(
+            "<div class=\"tree-actions\"><button type=\"button\" class=\"tree-act-btn\" data-tree-toggle=\"open\" data-tree-target=\".mod-list\" title=\"Expand all\">Expand all</button><button type=\"button\" class=\"tree-act-btn\" data-tree-toggle=\"close\" data-tree-target=\".mod-list\" title=\"Collapse all\">Collapse all</button></div>",
+        );
+    }
+    out.push_str("<a class=\"section-more\" href=\"code.html\">Full code index &rarr;</a></div></div>\n");
     if site.modules.len() == 0 {
         out.push_str("<p class=\"muted\">No documented modules found.</p>\n");
     } else {
-        out.push_str(
-            "<table class=\"dir-table\"><thead><tr><th>Module</th><th>Items</th><th>Summary</th></tr></thead><tbody>\n",
-        );
-        for mi in 0..site.modules.len() {
-            let m = site.modules.at(mi);
-            out.push_str("<tr><td><a href=\"");
-            push_html_esc(&mut out, &m.page);
-            out.push_str("\"><code>");
-            if m.path.len() != 0 {
-                push_html_esc(&mut out, &m.path);
-            } else {
-                out.push_str("root");
-            }
-            out.push_str("</code></a></td><td>");
-            out.push_u64(m.items.len() as u64);
-            out.push_str("</td><td>");
-            push_inline_md(&mut out, &m.doc.summary, site, "");
-            out.push_str("</td></tr>\n");
-        }
-        out.push_str("</tbody></table>\n");
+        out.push_str("<div class=\"code-tree\">\n");
+        render_code_tree_nodes(&mut out, site, tree, 0, false, site.modules.len() <= 12, 0);
+        out.push_str("</div>\n");
     }
-    out.push_str("</section>\n</main>\n</div>\n<script src=\"search.js\"></script>\n</body>\n</html>\n");
+    out.push_str("</section>\n</main>\n</div>\n");
+    push_search_script(&mut out, "");
+    out.push_str("</body>\n</html>\n");
+    return out;
+}
+
+fn push_code_group(out: &mut String, site: &model::DocSite, heading: str, want_std: i32) {
+    let nodes = build_mod_tree(site, want_std);
+    let count = nodes.at(0).sub_mods;
+    if count == 0 {
+        return;
+    }
+    out.push_str("<section class=\"code-group\">\n<h2>");
+    push_html_esc(out, heading);
+    out.push_str(" <span class=\"group-count\">(");
+    out.push_u64(count as u64);
+    out.push_str(
+        if count == 1 {
+            " module)</span></h2>\n<div class=\"code-tree\">\n"
+        } else {
+            " modules)</span></h2>\n<div class=\"code-tree\">\n"
+        },
+    );
+    let open_top = want_std == 1 && nodes.at(0).children.len() == 1;
+    render_code_tree_nodes(out, site, &nodes, 0, open_top, count <= 12, 0);
+    out.push_str("</div>\n</section>\n");
+}
+
+fn render_code_index_html(site: &model::DocSite, tree: &Vector<ModTreeNode>) String {
+    let mut out = String::with_capacity(6144);
+    let mut title = String::from_str("Code - ");
+    title.push_string(&site.name);
+    render_html_head(&mut out, &title, "");
+    render_masthead(&mut out, site, "", "code");
+    out.push_str(
+        "<main class=\"content narrow\" id=\"top\">\n<header class=\"page-header\">\n<div class=\"breadcrumb\"><a href=\"index.html\">",
+    );
+    push_html_esc(&mut out, &site.name);
+    out.push_str("</a> / <span>Code</span></div>\n<h1>Code Reference</h1>\n<p class=\"subtitle\">");
+    out.push_u64(site.modules.len() as u64);
+    out.push_str(" modules &middot; ");
+    out.push_u64(site.symbols.len() as u64);
+    out.push_str(
+        " documented symbols</p>\n<div class=\"filter-bar\"><input id=\"code-filter\" type=\"search\" placeholder=\"Filter modules by name or summary...\" autocomplete=\"off\" aria-label=\"Filter modules\">",
+    );
+    if tree_has_folders(tree, 0) {
+        out.push_str(
+            "<div class=\"tree-actions\"><button type=\"button\" class=\"tree-act-btn\" data-tree-toggle=\"open\" data-tree-target=\".code-trees\" title=\"Expand all\">Expand all</button><button type=\"button\" class=\"tree-act-btn\" data-tree-toggle=\"close\" data-tree-target=\".code-trees\" title=\"Collapse all\">Collapse all</button></div>",
+        );
+    }
+    out.push_str("</div>\n</header>\n<div class=\"code-trees\">\n");
+
+    let mut has_std = false;
+    let mut has_proj = false;
+    for mi in 0..site.modules.len() {
+        if is_std_mod(site.modules.at(mi)) {
+            has_std = true;
+        } else {
+            has_proj = true;
+        }
+    }
+    if site.modules.len() == 0 {
+        out.push_str("<p class=\"muted\">No documented modules found.</p>\n");
+    } else if has_std && has_proj {
+        push_code_group(&mut out, site, "Standard Library", 1);
+        push_code_group(&mut out, site, "Project Modules", 2);
+    } else {
+        push_code_group(&mut out, site, "Modules", 0);
+    }
+    out.push_str("</div>\n</main>\n");
+    push_search_script(&mut out, "");
+    out.push_str("</body>\n</html>\n");
+    return out;
+}
+
+fn render_search_page_html(site: &model::DocSite) String {
+    let mut out = String::with_capacity(4096);
+    let mut title = String::from_str("Search - ");
+    title.push_string(&site.name);
+    render_html_head(&mut out, &title, "");
+    render_masthead(&mut out, site, "", "search");
+    out.push_str(
+        "<main class=\"content narrow\" id=\"top\">\n<header class=\"page-header\">\n<div class=\"breadcrumb\"><a href=\"index.html\">",
+    );
+    push_html_esc(&mut out, &site.name);
+    out.push_str(
+        "</a> / <span>Search</span></div>\n<h1>Search</h1>\n<p class=\"subtitle\">Instant client-side search across ",
+    );
+    out.push_u64(site.symbols.len() as u64);
+    out.push_str(" guides and API symbols.</p>\n</header>\n");
+    out.push_str(
+        M"(<div class="search-page-box">
+  <input id="page-search-input" type="search" placeholder="Type a module, function, struct, method, or guide..." autocomplete="off" autofocus aria-label="Search documentation">
+  <div id="page-search-kinds" class="kind-pills" role="group" aria-label="Filter by kind">
+    <button type="button" class="kind-pill active" data-kind="">All</button>
+    <button type="button" class="kind-pill" data-kind="guide">Guides</button>
+    <button type="button" class="kind-pill" data-kind="struct">Structs</button>
+    <button type="button" class="kind-pill" data-kind="enum">Enums</button>
+    <button type="button" class="kind-pill" data-kind="interface">Interfaces</button>
+    <button type="button" class="kind-pill" data-kind="fn">Functions</button>
+    <button type="button" class="kind-pill" data-kind="method">Methods</button>
+    <button type="button" class="kind-pill" data-kind="const">Constants</button>
+  </div>
+</div>
+<div id="page-search-meta" class="muted search-page-meta"></div>
+<div id="page-search-results" class="search-page-results"></div>
+</main>
+)",
+    );
+    push_search_script(&mut out, "");
+    out.push_str("</body>\n</html>\n");
+    return out;
+}
+
+fn render_play_page_html(site: &model::DocSite, has_wasm: bool) String {
+    let mut out = String::with_capacity(6144);
+    let mut title = String::from_str("Playground - ");
+    title.push_string(&site.name);
+    render_html_head(&mut out, &title, "");
+    render_masthead(&mut out, site, "", "play");
+    let body = play::play_main_html(has_wasm);
+    out.push_string(&body);
+    push_search_script(&mut out, "");
+    out.push_str("<script src=\"");
+    push_asset_url(&mut out, "", "play.js", ast::fnv(play::play_js()));
+    out.push_str("\"></script>\n</body>\n</html>\n");
     return out;
 }
 
@@ -883,7 +1457,7 @@ fn render_module_section(
     out.push_str("</section>\n");
 }
 
-fn render_module_html(site: &model::DocSite, mi: usize) String {
+fn render_module_html(site: &model::DocSite, tree: &Vector<ModTreeNode>, mi: usize) String {
     let m = site.modules.at(mi);
     let mut title = String::from_str(
         if m.path.len() != 0 {
@@ -897,12 +1471,13 @@ fn render_module_html(site: &model::DocSite, mi: usize) String {
 
     let mut out = String::with_capacity(8192);
     render_html_head(&mut out, &title, "../");
+    render_masthead(&mut out, site, "../", "code");
     out.push_str("<div class=\"layout\">\n");
-    render_sidebar(&mut out, site, &m.path, "", "../", mi as i64);
+    render_sidebar(&mut out, site, tree, &m.path, "", "../", mi as i64);
     out.push_str("<main class=\"content\" id=\"top\">\n<header class=\"page-header\">\n");
     out.push_str("<div class=\"breadcrumb\"><a href=\"../index.html\">");
     push_html_esc(&mut out, &site.name);
-    out.push_str("</a> / <span>");
+    out.push_str("</a> / <a href=\"../code.html\">Code</a> / <span>");
     push_html_esc(
         &mut out,
         if m.path.len() != 0 {
@@ -940,7 +1515,9 @@ fn render_module_html(site: &model::DocSite, mi: usize) String {
     render_module_section(&mut out, site, m, "Type Aliases", model::ITEM_TYPE, model::ITEM_TYPE);
     render_module_section(&mut out, site, m, "Constants", model::ITEM_CONST, model::ITEM_STATIC);
 
-    out.push_str("</main>\n</div>\n<script src=\"../search.js\"></script>\n</body>\n</html>\n");
+    out.push_str("</main>\n</div>\n");
+    push_search_script(&mut out, "../");
+    out.push_str("</body>\n</html>\n");
     return out;
 }
 
@@ -1474,7 +2051,7 @@ fn render_guide_markdown_html(out: &mut String, g: &model::DocGuide, site: &mode
     out.push_str("</article>\n");
 }
 
-fn render_guide_html(site: &model::DocSite, gi: usize) String {
+fn render_guide_html(site: &model::DocSite, tree: &Vector<ModTreeNode>, gi: usize, emit_markdown: bool) String {
     let g = site.guides.at(gi);
     let mut title = g.title.clone();
     title.push_str(" - ");
@@ -1482,14 +2059,21 @@ fn render_guide_html(site: &model::DocSite, gi: usize) String {
 
     let mut out = String::with_capacity(8192);
     render_html_head(&mut out, &title, "../");
+    render_masthead(&mut out, site, "../", "guides");
     out.push_str("<div class=\"layout\">\n");
-    render_sidebar(&mut out, site, "", &g.slug, "../", -1);
-    out.push_str("<main class=\"content\" id=\"top\">\n<header class=\"page-header\">\n");
-    out.push_str("<div class=\"breadcrumb\"><a href=\"../index.html\">");
+    render_sidebar(&mut out, site, tree, "", &g.slug, "../", -1);
+    out.push_str("<main class=\"content guide-page\" id=\"top\">\n<header class=\"page-header\">\n");
+    out.push_str("<div class=\"page-meta-row\"><div class=\"breadcrumb\"><a href=\"../index.html\">");
     push_html_esc(&mut out, &site.name);
     out.push_str("</a> / <span>Guides</span> / <span>");
     push_html_esc(&mut out, &g.title);
-    out.push_str("</span></div>\n<h1>");
+    out.push_str("</span></div>");
+    if emit_markdown {
+        out.push_str("<a class=\"raw-md-link\" href=\"");
+        push_html_esc(&mut out, &g.slug);
+        out.push_str(".md\">raw .md &#8599;</a>");
+    }
+    out.push_str("</div>\n<h1>");
     push_html_esc(&mut out, &g.title);
     out.push_str("</h1>\n<div class=\"src-loc\">");
     push_html_esc(&mut out, &g.rel_path);
@@ -1497,7 +2081,34 @@ fn render_guide_html(site: &model::DocSite, gi: usize) String {
 
     render_guide_markdown_html(&mut out, g, site);
 
-    out.push_str("</main>\n</div>\n<script src=\"../search.js\"></script>\n</body>\n</html>\n");
+    if site.guides.len() > 1 {
+        out.push_str("<nav class=\"chapter-pager\" aria-label=\"Chapter navigation\">\n");
+        if gi > 0 {
+            let prev = site.guides.at(gi - 1);
+            out.push_str("<a class=\"pager-link pager-prev\" href=\"../");
+            push_html_esc(&mut out, &prev.page);
+            out.push_str("\"><span class=\"pager-dir\">&larr; Previous</span><span class=\"pager-title\">");
+            push_html_esc(&mut out, &prev.title);
+            out.push_str("</span></a>\n");
+        } else {
+            out.push_str("<span></span>\n");
+        }
+        if gi + 1 < site.guides.len() {
+            let next = site.guides.at(gi + 1);
+            out.push_str("<a class=\"pager-link pager-next\" href=\"../");
+            push_html_esc(&mut out, &next.page);
+            out.push_str("\"><span class=\"pager-dir\">Next &rarr;</span><span class=\"pager-title\">");
+            push_html_esc(&mut out, &next.title);
+            out.push_str("</span></a>\n");
+        } else {
+            out.push_str("<span></span>\n");
+        }
+        out.push_str("</nav>\n");
+    }
+
+    out.push_str("</main>\n</div>\n");
+    push_search_script(&mut out, "../");
+    out.push_str("</body>\n</html>\n");
     return out;
 }
 
@@ -1536,31 +2147,36 @@ fn render_search_index_json(site: &model::DocSite) String {
 
 const fn style_css() str<'static> {
     return M"(:root {
-  --bg: #ffffff;
-  --bg-alt: #f6f8fa;
-  --bg-code: #f3f4f6;
-  --fg: #1f2328;
-  --fg-muted: #59636e;
-  --border: #d1d9e0;
-  --accent: #0969da;
-  --req: #1a7f37;
-  --ens: #0969da;
-  --inv: #8250df;
-  --warn: #9a6700;
-  --danger: #cf222e;
-  --radius: 6px;
+  --bg: #faf9f6;
+  --bg-card: #ffffff;
+  --bg-alt: #f3f2ee;
+  --bg-code: #f0efe9;
+  --fg: #18181b;
+  --fg-muted: #52525b;
+  --border: #e4e4e7;
+  --accent: #0f5bd8;
+  --accent-soft: #eaf1fd;
+  --req: #15803d;
+  --ens: #0f5bd8;
+  --inv: #7e22ce;
+  --warn: #a16207;
+  --danger: #b91c1c;
+  --radius: 8px;
+  --mast-h: 56px;
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #0d1117;
+    --bg-card: #131820;
     --bg-alt: #161b22;
-    --bg-code: #1f242c;
+    --bg-code: #1b222c;
     --fg: #e6edf3;
     --fg-muted: #8b949e;
-    --border: #30363d;
+    --border: #2a313c;
     --accent: #58a6ff;
+    --accent-soft: #14253d;
     --req: #3fb950;
     --ens: #58a6ff;
     --inv: #bc8cff;
@@ -1568,40 +2184,149 @@ const fn style_css() str<'static> {
     --danger: #f85149;
   }
 }
+:root[data-theme="dark"] {
+  --bg: #0d1117;
+  --bg-card: #131820;
+  --bg-alt: #161b22;
+  --bg-code: #1b222c;
+  --fg: #e6edf3;
+  --fg-muted: #8b949e;
+  --border: #2a313c;
+  --accent: #58a6ff;
+  --accent-soft: #14253d;
+  --req: #3fb950;
+  --ens: #58a6ff;
+  --inv: #bc8cff;
+  --warn: #d29922;
+  --danger: #f85149;
+}
 * { box-sizing: border-box; }
-body { margin: 0; font-family: var(--font-sans); background: var(--bg); color: var(--fg); line-height: 1.6; }
+body { margin: 0; font-family: var(--font-sans); background: var(--bg); color: var(--fg); line-height: 1.65; -webkit-font-smoothing: antialiased; }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
-code, pre { font-family: var(--font-mono); font-size: 0.9em; }
-code { background: var(--bg-code); padding: 0.1em 0.35em; border-radius: 4px; }
-pre { background: var(--bg-code); border: 1px solid var(--border); border-radius: var(--radius); padding: 0.75rem 1rem; overflow-x: auto; }
+code, pre { font-family: var(--font-mono); font-size: 0.89em; }
+code { background: var(--bg-code); padding: 0.12em 0.36em; border-radius: 4px; }
+pre { background: var(--bg-code); border: 1px solid var(--border); border-radius: var(--radius); padding: 0.85rem 1rem; overflow-x: auto; position: relative; }
 pre code { background: none; padding: 0; }
-.layout { display: grid; grid-template-columns: 270px minmax(0, 1fr); min-height: 100vh; }
-.sidebar { background: var(--bg-alt); border-right: 1px solid var(--border); padding: 1.25rem 1rem; position: sticky; top: 0; height: 100vh; overflow-y: auto; }
-.brand { font-size: 1.15rem; font-weight: 700; margin-bottom: 0.85rem; }
-.brand a { color: var(--fg); }
-.search-box input { width: 100%; padding: 0.45rem 0.65rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); color: var(--fg); font-size: 0.9rem; }
-.search-results { margin-top: 0.5rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); max-height: 50vh; overflow-y: auto; }
+.mast { position: sticky; top: 0; z-index: 40; height: var(--mast-h); background: var(--bg); border-bottom: 1px solid var(--border); }
+.mast-inner { max-width: 1320px; margin: 0 auto; height: 100%; padding: 0 1.25rem; display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.mast-brand { font-weight: 700; font-size: 1.02rem; letter-spacing: -0.015em; color: var(--fg); white-space: nowrap; }
+.mast-brand:hover { text-decoration: none; color: var(--accent); }
+.mast-nav { display: flex; align-items: center; gap: 0.25rem; }
+.mast-nav a { color: var(--fg-muted); font-size: 0.9rem; font-weight: 500; padding: 0.35rem 0.65rem; border-radius: 6px; }
+.mast-nav a:hover, .mast-nav a.active { color: var(--fg); background: var(--bg-alt); text-decoration: none; }
+.mast-nav a.active { font-weight: 600; }
+.mast-actions { display: flex; align-items: center; gap: 0.5rem; }
+.cmd-trigger { display: inline-flex; align-items: center; gap: 0.55rem; padding: 0.32rem 0.65rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-card); color: var(--fg-muted); font-size: 0.84rem; cursor: pointer; font-family: var(--font-sans); }
+.cmd-trigger:hover { border-color: var(--accent); color: var(--fg); }
+.cmd-trigger kbd { font-family: var(--font-mono); font-size: 0.74rem; padding: 0.05rem 0.3rem; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-alt); }
+.theme-btn { width: 32px; height: 32px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-card); color: var(--fg-muted); cursor: pointer; font-size: 1rem; display: inline-flex; align-items: center; justify-content: center; }
+.theme-btn:hover { color: var(--fg); border-color: var(--accent); }
+.layout { display: grid; grid-template-columns: 268px minmax(0, 1fr); min-height: calc(100vh - var(--mast-h)); max-width: 1320px; margin: 0 auto; }
+.sidebar { border-right: 1px solid var(--border); padding: 1.25rem 1rem 2rem; position: sticky; top: var(--mast-h); height: calc(100vh - var(--mast-h)); overflow-y: auto; }
+.search-box input { width: 100%; padding: 0.45rem 0.65rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-card); color: var(--fg); font-size: 0.88rem; }
+.search-results { margin-top: 0.45rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-card); max-height: 48vh; overflow-y: auto; }
 .search-hit { display: block; padding: 0.45rem 0.6rem; border-bottom: 1px solid var(--border); color: var(--fg); }
 .search-hit:last-child { border-bottom: none; }
-.search-hit:hover { background: var(--bg-alt); text-decoration: none; }
-.search-hit-meta { font-size: 0.78rem; color: var(--fg-muted); }
-.sidebar h4 { margin: 1.2rem 0 0.4rem; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--fg-muted); }
+.search-hit:hover, .search-hit.selected { background: var(--bg-alt); text-decoration: none; }
+.search-hit-meta { font-size: 0.77rem; color: var(--fg-muted); }
+.sidebar h4 { margin: 1.2rem 0 0.4rem; font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--fg-muted); }
+.sidebar .sidebar-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin: 1.2rem 0 0.4rem; }
+.sidebar .sidebar-head h4 { margin: 0; }
+.tree-actions { display: inline-flex; align-items: center; gap: 0.2rem; flex-shrink: 0; }
+.tree-act-btn { appearance: none; -webkit-appearance: none; font-family: var(--font-sans); font-size: 0.78rem; font-weight: 500; line-height: 1; padding: 0.28rem 0.55rem; border: 1px solid var(--border); border-radius: 5px; background: var(--bg-card); color: var(--fg-muted); cursor: pointer; transition: color 0.12s ease, border-color 0.12s ease, background 0.12s ease; }
+.tree-act-btn:hover { color: var(--fg); border-color: var(--accent); background: var(--bg-alt); }
+.sidebar .tree-act-btn { width: 22px; height: 22px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-color: transparent; background: transparent; font-size: 0.9rem; }
+.sidebar .tree-act-btn:hover { background: var(--bg-alt); border-color: var(--border); color: var(--fg); }
 .sidebar ul { list-style: none; padding: 0; margin: 0; }
-.sidebar li { margin: 0.15rem 0; }
-.sidebar li a { display: block; padding: 0.2rem 0.45rem; border-radius: 4px; color: var(--fg); font-size: 0.88rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sidebar li.active a, .sidebar li a:hover { background: var(--bg-code); color: var(--accent); text-decoration: none; }
-.toc-kind { font-size: 0.72rem; color: var(--fg-muted); margin-right: 0.25rem; }
-.content { padding: 2rem 2.5rem; max-width: 960px; width: 100%; }
-.page-header { border-bottom: 1px solid var(--border); padding-bottom: 1rem; margin-bottom: 1.5rem; }
-.page-header h1 { margin: 0.2rem 0 0.4rem; font-size: 1.85rem; }
+.sidebar li { margin: 0.06rem 0; }
+.sidebar li a { display: flex; align-items: baseline; gap: 0.45rem; padding: 0.24rem 0.5rem; border-radius: 5px; color: var(--fg-muted); font-size: 0.86rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar li.active a, .sidebar li a:hover { background: var(--bg-alt); color: var(--fg); text-decoration: none; }
+.sidebar li.active a { font-weight: 600; color: var(--accent); }
+.sidebar ul.tree-children { list-style: none; margin: 0.1rem 0 0.25rem 0.65rem; padding: 0 0 0 0.55rem; border-left: 1px solid var(--border); }
+.tree-dir { margin: 0; }
+.tree-summary, .code-tree-summary { list-style: none; list-style-type: none; }
+.tree-summary::-webkit-details-marker, .code-tree-summary::-webkit-details-marker { display: none; }
+.tree-summary::marker, .code-tree-summary::marker { content: ""; display: none; }
+.tree-summary { display: flex; align-items: center; gap: 0.42rem; padding: 0.24rem 0.45rem; border-radius: 5px; cursor: pointer; color: var(--fg); font-size: 0.84rem; line-height: 1.35; user-select: none; }
+.tree-summary:hover { background: var(--bg-alt); }
+.tree-summary.active { background: var(--accent-soft); font-weight: 600; color: var(--accent); }
+.tree-chev { width: 0.75rem; height: 0.75rem; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; color: var(--fg-muted); }
+.tree-chev::before { content: ""; display: block; width: 0.34rem; height: 0.34rem; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg) translate(-1px, -1px); transition: transform 0.12s ease; }
+details[open] > summary .tree-chev::before { transform: rotate(45deg) translate(-1px, -1px); }
+.tree-folder, .tree-link { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 0.81rem; }
+.tree-folder { font-weight: 500; color: var(--fg); }
+.sidebar .tree-summary a.tree-link { padding: 0; background: transparent; color: var(--fg); display: block; font-weight: 500; }
+.sidebar .tree-summary a.tree-link:hover { color: var(--accent); background: transparent; text-decoration: none; }
+.sidebar .tree-summary.active a.tree-link { color: var(--accent); font-weight: 600; }
+.tree-count { font-family: var(--font-mono); font-size: 0.7rem; color: var(--fg-muted); opacity: 0.7; margin-left: auto; flex-shrink: 0; }
+.sidebar ul.tree-list > li.tree-leaf > a { padding: 0.24rem 0.45rem 0.24rem 1.45rem; font-family: var(--font-mono); font-size: 0.81rem; line-height: 1.35; }
+.sidebar ul.tree-children > li.tree-leaf > a { padding: 0.22rem 0.45rem; font-family: var(--font-mono); font-size: 0.81rem; line-height: 1.35; }
+.sidebar ul li.tree-leaf.active > a { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.chap-num { font-family: var(--font-mono); font-size: 0.74rem; color: var(--fg-muted); flex-shrink: 0; }
+.toc-kind { font-size: 0.72rem; color: var(--fg-muted); font-family: var(--font-mono); flex-shrink: 0; }
+.content { padding: 2.25rem 2.75rem 4rem; max-width: 920px; width: 100%; }
+.content.narrow { max-width: 920px; margin: 0 auto; }
+.content.guide-page { max-width: 78ch; }
+.hero { padding: 1.5rem 0 2.25rem; border-bottom: 1px solid var(--border); margin-bottom: 2.25rem; }
+.hero-eyebrow { display: inline-block; font-size: 0.8rem; font-family: var(--font-mono); color: var(--fg-muted); background: var(--bg-alt); border: 1px solid var(--border); border-radius: 999px; padding: 0.2rem 0.7rem; margin-bottom: 0.9rem; }
+.hero h1 { margin: 0 0 0.6rem; font-size: 2.4rem; letter-spacing: -0.03em; line-height: 1.15; }
+.hero-lead { margin: 0 0 1.4rem; font-size: 1.06rem; color: var(--fg-muted); max-width: 58ch; }
+.hero-actions { display: flex; flex-wrap: wrap; gap: 0.65rem; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 0.35rem; padding: 0.48rem 0.95rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-card); color: var(--fg); font-size: 0.88rem; font-weight: 500; cursor: pointer; font-family: var(--font-sans); line-height: 1.2; }
+.btn:hover { border-color: var(--accent); text-decoration: none; }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-primary { background: var(--accent); border-color: var(--accent); color: #ffffff; }
+.btn-primary:hover { filter: brightness(1.06); color: #ffffff; }
+.section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; margin-bottom: 0.9rem; }
+.section-head h2 { margin: 0; font-size: 1.25rem; letter-spacing: -0.015em; }
+.section-more { font-size: 0.86rem; font-weight: 500; }
+.chapter-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 0.85rem; }
+.chapter-card { display: flex; flex-direction: column; gap: 0.35rem; padding: 1rem 1.1rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-card); color: var(--fg); transition: border-color 0.12s ease; }
+.chapter-card:hover { border-color: var(--accent); text-decoration: none; }
+.chapter-card-num { font-family: var(--font-mono); font-size: 0.76rem; color: var(--fg-muted); }
+.chapter-card-title { font-weight: 600; font-size: 0.98rem; }
+.chapter-card-sum { font-size: 0.84rem; color: var(--fg-muted); line-height: 1.45; }
+.page-header { border-bottom: 1px solid var(--border); padding-bottom: 1rem; margin-bottom: 1.65rem; }
+.page-header h1 { margin: 0.25rem 0 0.4rem; font-size: 1.9rem; letter-spacing: -0.02em; }
+.page-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+.raw-md-link { font-family: var(--font-mono); font-size: 0.78rem; color: var(--fg-muted); border: 1px solid var(--border); padding: 0.15rem 0.5rem; border-radius: 4px; background: var(--bg-card); }
+.raw-md-link:hover { color: var(--accent); border-color: var(--accent); text-decoration: none; }
 .breadcrumb, .subtitle, .src-loc, .muted { color: var(--fg-muted); font-size: 0.85rem; }
-.dir-table { width: 100%; border-collapse: collapse; }
-.dir-table th, .dir-table td { text-align: left; padding: 0.6rem 0.75rem; border-bottom: 1px solid var(--border); vertical-align: top; }
-.dir-table th { font-size: 0.8rem; text-transform: uppercase; color: var(--fg-muted); }
+.dir-table { width: 100%; border-collapse: collapse; background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+.dir-table th, .dir-table td { text-align: left; padding: 0.65rem 0.85rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+.dir-table tr:last-child td { border-bottom: none; }
+.dir-table th { font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--fg-muted); background: var(--bg-alt); }
+.def-count { font-family: var(--font-mono); font-size: 0.84rem; color: var(--fg-muted); white-space: nowrap; }
+.section-actions { display: inline-flex; align-items: center; gap: 0.65rem; flex-wrap: wrap; }
+.filter-bar { margin-top: 1rem; display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; }
+.filter-bar input { flex: 1; min-width: 220px; max-width: 440px; padding: 0.5rem 0.75rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-card); color: var(--fg); font-size: 0.92rem; }
+.code-group { margin: 1.75rem 0; }
+.code-group h2 { font-size: 1.12rem; margin: 0 0 0.75rem; }
+.group-count { font-weight: 400; color: var(--fg-muted); font-size: 0.9rem; }
+.code-tree { border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-card); overflow: hidden; }
+.code-tree-dir { border-bottom: 1px solid var(--border); }
+.code-tree-dir:last-child { border-bottom: none; }
+.code-tree-summary { display: block; padding: 0.65rem 0.95rem; cursor: pointer; user-select: none; background: var(--bg-card); }
+.code-tree-summary:hover { background: var(--bg-alt); }
+.code-tree-head { display: flex; align-items: center; gap: 0.55rem; }
+.code-tree-name, .code-tree-link, .code-tree-link code { font-family: var(--font-mono); font-weight: 600; font-size: 0.9rem; color: var(--fg); background: none; padding: 0; }
+.code-tree-link:hover, .code-tree-link:hover code { color: var(--accent); text-decoration: none; }
+.code-tree-head .code-row-count { margin-left: auto; }
+.code-tree-summary .code-row-sum { margin-left: 1.3rem; }
+.code-tree-children { padding: 0 0 0 1.25rem; border-top: 1px solid var(--border); background: var(--bg-alt); }
+.code-tree-children > .code-tree-dir, .code-tree-children > .code-row { border-left: 1px solid var(--border); }
+.code-tree-children > .code-row:last-child, .code-tree-children > .code-tree-dir:last-child { border-bottom: none; }
+.code-row { display: block; padding: 0.62rem 0.95rem; border-bottom: 1px solid var(--border); color: var(--fg); background: var(--bg-card); }
+.code-row:last-child { border-bottom: none; }
+.code-row:hover { background: var(--bg-alt); text-decoration: none; }
+.code-row-head { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
+.code-row-head code { background: none; padding: 0; font-weight: 600; font-size: 0.89rem; color: var(--accent); }
+.code-row-count { font-family: var(--font-mono); font-size: 0.78rem; color: var(--fg-muted); white-space: nowrap; }
+.code-row-sum { margin-top: 0.22rem; font-size: 0.85rem; color: var(--fg-muted); }
 .item-group { margin: 2rem 0; }
-.item-group > h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.35rem; font-size: 1.3rem; }
-.doc-item { border: 1px solid var(--border); border-radius: var(--radius); padding: 1rem 1.2rem; margin: 1rem 0; background: var(--bg); }
+.item-group > h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.35rem; font-size: 1.28rem; }
+.doc-item { border: 1px solid var(--border); border-radius: var(--radius); padding: 1rem 1.2rem; margin: 1rem 0; background: var(--bg-card); }
 .item-header { display: flex; justify-content: space-between; align-items: baseline; gap: 0.75rem; flex-wrap: wrap; }
 .item-title { display: flex; align-items: baseline; gap: 0.45rem; flex-wrap: wrap; }
 .item-name { margin: 0; font-size: 1.12rem; font-family: var(--font-mono); }
@@ -1616,48 +2341,101 @@ pre code { background: none; padding: 0; }
 .badge-const, .badge-sealed, .badge-default { color: var(--warn); border-color: var(--warn); }
 .contracts { margin: 0.5rem 0 0.75rem; display: flex; flex-direction: column; gap: 0.3rem; }
 .contract { display: flex; align-items: baseline; gap: 0.45rem; flex-wrap: wrap; }
-.callout { border-left: 3px solid var(--accent); background: var(--bg-alt); padding: 0.5rem 0.8rem; border-radius: 0 var(--radius) var(--radius) 0; margin: 0.65rem 0; }
+.callout { border-left: 3px solid var(--accent); background: var(--bg-alt); padding: 0.55rem 0.85rem; border-radius: 0 var(--radius) var(--radius) 0; margin: 0.7rem 0; }
 .callout-panics, .callout-safety { border-left-color: var(--danger); }
 .callout-errors, .callout-ownership { border-left-color: var(--warn); }
 .callout-complexity { border-left-color: var(--inv); }
 .callout-label { font-weight: 700; margin-right: 0.25rem; }
 .sub-section { margin-top: 1rem; }
-.sub-section h4 { margin: 0.5rem 0; font-size: 0.92rem; text-transform: uppercase; letter-spacing: 0.03em; color: var(--fg-muted); }
+.sub-section h4 { margin: 0.5rem 0; font-size: 0.86rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--fg-muted); }
 .member-list { list-style: none; padding: 0; margin: 0; }
 .member-list li { padding: 0.4rem 0; border-top: 1px solid var(--border); }
 .method-item { border-top: 1px solid var(--border); padding: 0.7rem 0; }
 .method-head { display: flex; align-items: baseline; gap: 0.5rem; flex-wrap: wrap; }
 .method-head .sig { flex: 1; margin: 0; }
 .conformance-item { border-top: 1px solid var(--border); padding: 0.65rem 0; }
-.guide-list { margin-bottom: 2rem; }
-.guide-body h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.3rem; margin-top: 1.75rem; }
-.guide-body h3, .guide-body h4 { margin-top: 1.35rem; }
-.guide-body blockquote { border-left: 3px solid var(--border); margin: 0.85rem 0; padding: 0.25rem 0.9rem; color: var(--fg-muted); }
-.guide-body hr { border: 0; border-top: 1px solid var(--border); margin: 1.5rem 0; }
+.guide-list { margin-bottom: 2.25rem; }
+.guide-body h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.3rem; margin-top: 2rem; }
+.guide-body h3, .guide-body h4 { margin-top: 1.45rem; }
+.guide-body blockquote { border-left: 3px solid var(--border); margin: 0.9rem 0; padding: 0.25rem 0.95rem; color: var(--fg-muted); }
+.guide-body hr { border: 0; border-top: 1px solid var(--border); margin: 1.6rem 0; }
 .guide-body table { margin: 1rem 0; }
-@media (max-width: 820px) {
+.code-wrap { position: relative; margin: 1rem 0; }
+.code-wrap > pre { margin: 0; }
+.code-tools { position: absolute; top: 0.45rem; right: 0.45rem; display: flex; gap: 0.3rem; z-index: 2; }
+.code-tool-btn { font-family: var(--font-sans); font-size: 0.74rem; padding: 0.2rem 0.5rem; border: 1px solid var(--border); border-radius: 5px; background: var(--bg-card); color: var(--fg-muted); cursor: pointer; }
+.code-tool-btn:hover { color: var(--fg); border-color: var(--accent); }
+.code-tool-play { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.chapter-pager { margin-top: 3rem; padding-top: 1.25rem; border-top: 1px solid var(--border); display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+.pager-link { display: flex; flex-direction: column; gap: 0.2rem; padding: 0.85rem 1rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-card); color: var(--fg); }
+.pager-link:hover { border-color: var(--accent); text-decoration: none; }
+.pager-next { text-align: right; }
+.pager-dir { font-size: 0.78rem; color: var(--fg-muted); }
+.pager-title { font-weight: 600; font-size: 0.94rem; }
+.search-page-box input { width: 100%; padding: 0.7rem 0.9rem; font-size: 1rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-card); color: var(--fg); }
+.kind-pills { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.75rem; }
+.kind-pill { padding: 0.28rem 0.7rem; border: 1px solid var(--border); border-radius: 999px; background: var(--bg-card); color: var(--fg-muted); font-size: 0.82rem; cursor: pointer; font-family: var(--font-sans); }
+.kind-pill.active, .kind-pill:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.search-page-meta { margin: 1rem 0 0.65rem; }
+.search-page-results { border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-card); overflow: hidden; }
+.search-page-results:empty { display: none; }
+.cmd-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.48); z-index: 100; display: flex; align-items: flex-start; justify-content: center; padding: 10vh 1rem 1rem; }
+.cmd-backdrop[hidden] { display: none; }
+.cmd-modal { width: 100%; max-width: 620px; background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.28); overflow: hidden; }
+.cmd-input-row { display: flex; align-items: center; border-bottom: 1px solid var(--border); padding: 0.65rem 0.9rem; gap: 0.6rem; }
+.cmd-input-row input { flex: 1; border: none; outline: none; background: transparent; color: var(--fg); font-size: 1rem; font-family: var(--font-sans); }
+.cmd-list { max-height: 55vh; overflow-y: auto; }
+.cmd-empty { padding: 1rem; color: var(--fg-muted); font-size: 0.9rem; text-align: center; }
+.play-shell { max-width: 1320px; margin: 0 auto; padding: 1rem 1.25rem 1.5rem; display: flex; flex-direction: column; gap: 0.85rem; min-height: calc(100vh - var(--mast-h)); }
+.play-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; }
+.play-toolbar-left, .play-toolbar-actions { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.play-title { margin: 0; font-size: 1.25rem; letter-spacing: -0.02em; }
+.play-select { padding: 0.42rem 0.65rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-card); color: var(--fg); font-size: 0.88rem; font-family: var(--font-sans); }
+.play-banner { padding: 0.65rem 0.9rem; border: 1px solid var(--warn); border-radius: 6px; background: var(--bg-alt); color: var(--fg); font-size: 0.88rem; }
+.play-workspace { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); gap: 0.85rem; flex: 1; min-height: 540px; }
+.play-pane { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-card); overflow: hidden; }
+.play-pane-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.45rem 0.8rem; border-bottom: 1px solid var(--border); background: var(--bg-alt); font-size: 0.82rem; }
+.play-pane-label { font-family: var(--font-mono); font-weight: 600; }
+.play-status { font-family: var(--font-mono); font-size: 0.78rem; color: var(--fg-muted); }
+.play-status.status-ok { color: var(--req); }
+.play-status.status-warn { color: var(--warn); }
+.play-status.status-err { color: var(--danger); }
+.play-status.status-busy { color: var(--accent); }
+.play-metrics { font-family: var(--font-mono); font-size: 0.76rem; color: var(--fg-muted); }
+.play-editor-wrap { display: flex; flex: 1; min-height: 480px; overflow: hidden; background: var(--bg-card); }
+.play-gutter { margin: 0; padding: 0.85rem 0.65rem 0.85rem 0.5rem; min-width: 44px; text-align: right; color: var(--fg-muted); background: var(--bg-alt); border: none; border-right: 1px solid var(--border); border-radius: 0; font-size: 0.88rem; line-height: 1.55; user-select: none; overflow: hidden; }
+.play-code { flex: 1; border: none; outline: none; resize: none; padding: 0.85rem 1rem; background: transparent; color: var(--fg); font-family: var(--font-mono); font-size: 0.88rem; line-height: 1.55; tab-size: 4; white-space: pre; overflow: auto; }
+.play-tabs { display: flex; gap: 0.25rem; }
+.play-tab { padding: 0.22rem 0.6rem; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--fg-muted); font-size: 0.8rem; font-weight: 500; cursor: pointer; font-family: var(--font-sans); }
+.play-tab.active { background: var(--bg-card); color: var(--fg); border-color: var(--border); }
+.play-output { flex: 1; margin: 0; border: none; border-radius: 0; background: var(--bg-card); padding: 0.9rem 1rem; font-size: 0.86rem; line-height: 1.55; white-space: pre-wrap; word-break: break-word; overflow: auto; }
+.play-local-loader { padding: 1rem; border-top: 1px solid var(--border); background: var(--bg-alt); font-size: 0.86rem; }
+.play-local-loader p { margin: 0 0 0.6rem; }
+.play-local-inputs { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+@media (max-width: 900px) {
   .layout { grid-template-columns: 1fr; }
   .sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
-  .content { padding: 1.25rem; }
+  .content { padding: 1.35rem 1.15rem 2.5rem; }
+  .play-workspace { grid-template-columns: 1fr; }
+  .chapter-pager { grid-template-columns: 1fr; }
 }
 )";
 }
 
 const fn search_js() str<'static> {
     return M"((function () {
-  var input = document.getElementById('doc-search');
-  var panel = document.getElementById('search-results');
-  if (!input || !panel) return;
   var root = document.body.getAttribute('data-root') || '';
   var index = null;
   var loading = false;
   var pending = [];
+
   function flush(data) {
     index = Array.isArray(data) ? data : [];
     var q = pending;
     pending = [];
     for (var i = 0; i < q.length; i++) q[i](index);
   }
+
   function loadIndex(cb) {
     if (index !== null) { cb(index); return; }
     if (Array.isArray(window.__SC_SEARCH_INDEX__)) {
@@ -1684,6 +2462,7 @@ const fn search_js() str<'static> {
     };
     (document.head || document.body).appendChild(s);
   }
+
   function score(entry, q) {
     var n = (entry.short || '').toLowerCase();
     var f = (entry.name || '').toLowerCase();
@@ -1703,51 +2482,319 @@ const fn search_js() str<'static> {
     if (s.indexOf(q) >= 0) return 100;
     return 0;
   }
-  function render(items) {
-    panel.textContent = '';
-    if (items.length === 0) { panel.hidden = true; return; }
-    for (var i = 0; i < items.length; i++) {
-      var e = items[i];
-      var a = document.createElement('a');
-      a.className = 'search-hit';
-      a.href = root + e.url;
-      var top = document.createElement('div');
-      var code = document.createElement('code');
-      code.textContent = e.name;
-      top.appendChild(code);
-      var meta = document.createElement('div');
-      meta.className = 'search-hit-meta';
-      meta.textContent = e.kind + (e.summary ? ' - ' + e.summary : '');
-      a.appendChild(top);
-      a.appendChild(meta);
-      panel.appendChild(a);
-    }
-    panel.hidden = false;
-  }
-  input.addEventListener('input', function () {
-    var q = input.value.trim().toLowerCase();
-    if (!q) { panel.hidden = true; panel.textContent = ''; return; }
-    loadIndex(function (data) {
-      var hits = [];
-      for (var i = 0; i < data.length; i++) {
-        var sc = score(data[i], q);
-        if (sc > 0) hits.push({ sc: sc, e: data[i] });
+
+  function queryIndex(data, q, kind, limit) {
+    var hits = [];
+    for (var i = 0; i < data.length; i++) {
+      var e = data[i];
+      if (kind && e.kind !== kind) continue;
+      if (!q) {
+        hits.push({ sc: 1, e: e });
+      } else {
+        var sc = score(e, q);
+        if (sc > 0) hits.push({ sc: sc, e: e });
       }
-      hits.sort(function (a, b) { return b.sc - a.sc || (a.e.name < b.e.name ? -1 : 1); });
-      var out = [];
-      for (var k = 0; k < hits.length && k < 25; k++) out.push(hits[k].e);
-      render(out);
+    }
+    hits.sort(function (a, b) { return b.sc - a.sc || (a.e.name < b.e.name ? -1 : 1); });
+    var out = [];
+    for (var k = 0; k < hits.length && k < limit; k++) out.push(hits[k].e);
+    return out;
+  }
+
+  function makeHitLink(e) {
+    var a = document.createElement('a');
+    a.className = 'search-hit';
+    a.href = root + e.url;
+    var top = document.createElement('div');
+    var code = document.createElement('code');
+    code.textContent = e.name;
+    top.appendChild(code);
+    var meta = document.createElement('div');
+    meta.className = 'search-hit-meta';
+    meta.textContent = e.kind + (e.summary ? ' - ' + e.summary : '');
+    a.appendChild(top);
+    a.appendChild(meta);
+    return a;
+  }
+
+  // Theme toggle.
+  var themeBtn = document.getElementById('theme-toggle');
+  if (themeBtn) {
+    themeBtn.addEventListener('click', function () {
+      var cur = document.documentElement.getAttribute('data-theme');
+      if (!cur) {
+        cur = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+      var next = cur === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      try { localStorage.setItem('sc_theme', next); } catch (_) {}
     });
+  }
+
+  // Sidebar quick filter.
+  var input = document.getElementById('doc-search');
+  var panel = document.getElementById('search-results');
+  if (input && panel) {
+    input.addEventListener('input', function () {
+      var q = input.value.trim().toLowerCase();
+      if (!q) { panel.hidden = true; panel.textContent = ''; return; }
+      loadIndex(function (data) {
+        var items = queryIndex(data, q, '', 25);
+        panel.textContent = '';
+        if (items.length === 0) { panel.hidden = true; return; }
+        for (var i = 0; i < items.length; i++) panel.appendChild(makeHitLink(items[i]));
+        panel.hidden = false;
+      });
+    });
+  }
+
+  // Dedicated search.html controller.
+  var pageInput = document.getElementById('page-search-input');
+  var pageResults = document.getElementById('page-search-results');
+  var pageMeta = document.getElementById('page-search-meta');
+  var kindBox = document.getElementById('page-search-kinds');
+  if (pageInput && pageResults) {
+    var activeKind = '';
+    function renderPageSearch() {
+      var q = pageInput.value.trim().toLowerCase();
+      loadIndex(function (data) {
+        var items = queryIndex(data, q, activeKind, 100);
+        pageResults.textContent = '';
+        for (var i = 0; i < items.length; i++) pageResults.appendChild(makeHitLink(items[i]));
+        if (pageMeta) {
+          pageMeta.textContent = items.length + (items.length === 1 ? ' result' : ' results') + (q ? ' for "' + q + '"' : '');
+        }
+      });
+    }
+    pageInput.addEventListener('input', renderPageSearch);
+    if (kindBox) {
+      var pills = kindBox.querySelectorAll('.kind-pill');
+      for (var p = 0; p < pills.length; p++) {
+        pills[p].addEventListener('click', function () {
+          activeKind = this.getAttribute('data-kind') || '';
+          for (var j = 0; j < pills.length; j++) pills[j].classList.toggle('active', pills[j] === this);
+          renderPageSearch();
+        });
+      }
+    }
+    var params = new URLSearchParams(window.location.search || '');
+    if (params.get('q')) pageInput.value = params.get('q');
+    renderPageSearch();
+  }
+
+  // Expand all / Collapse all tree buttons.
+  var treeBtns = document.querySelectorAll('.tree-act-btn[data-tree-toggle]');
+  for (var tb = 0; tb < treeBtns.length; tb++) {
+    treeBtns[tb].addEventListener('click', function () {
+      var sel = this.getAttribute('data-tree-target');
+      var open = this.getAttribute('data-tree-toggle') === 'open';
+      var scope = sel ? document.querySelector(sel) : document;
+      if (!scope) return;
+      var tdirs = scope.querySelectorAll('details');
+      for (var d = 0; d < tdirs.length; d++) tdirs[d].open = open;
+    });
+  }
+
+  // Code index module tree filter (code.html).
+  var codeFilter = document.getElementById('code-filter');
+  if (codeFilter) {
+    var rows = document.querySelectorAll('.code-row');
+    var dirs = document.querySelectorAll('.code-tree-dir');
+    var groups = document.querySelectorAll('.code-group');
+    codeFilter.addEventListener('input', function () {
+      var q = codeFilter.value.trim().toLowerCase();
+      if (q.length === 0) {
+        for (var i = 0; i < rows.length; i++) rows[i].hidden = false;
+        for (var d = 0; d < dirs.length; d++) {
+          dirs[d].hidden = false;
+          dirs[d].open = dirs[d].getAttribute('data-default-open') === '1';
+        }
+        for (var g = 0; g < groups.length; g++) groups[g].hidden = false;
+        return;
+      }
+      for (var i2 = 0; i2 < rows.length; i2++) {
+        var modAttr = rows[i2].getAttribute('data-mod') || '';
+        var txt = (modAttr + ' ' + (rows[i2].textContent || '')).toLowerCase();
+        rows[i2].hidden = txt.indexOf(q) < 0;
+      }
+      for (var d2 = dirs.length - 1; d2 >= 0; d2--) {
+        var dir = dirs[d2];
+        var dmod = (dir.getAttribute('data-mod') || '').toLowerCase();
+        var sumEl = dir.querySelector(':scope > summary');
+        var sumTxt = (dmod + ' ' + (sumEl ? sumEl.textContent || '' : '')).toLowerCase();
+        if (sumTxt.indexOf(q) >= 0) {
+          var subRows = dir.querySelectorAll('.code-row');
+          for (var sr = 0; sr < subRows.length; sr++) subRows[sr].hidden = false;
+          var subDirs = dir.querySelectorAll('.code-tree-dir');
+          for (var sd = 0; sd < subDirs.length; sd++) {
+            subDirs[sd].hidden = false;
+            subDirs[sd].open = true;
+          }
+          dir.hidden = false;
+          dir.open = true;
+          continue;
+        }
+        var childWrap = dir.querySelector(':scope > .code-tree-children');
+        var anyVis = false;
+        if (childWrap) {
+          for (var c = 0; c < childWrap.children.length; c++) {
+            if (!childWrap.children[c].hidden) {
+              anyVis = true;
+              break;
+            }
+          }
+        }
+        dir.hidden = !anyVis;
+        if (anyVis) dir.open = true;
+      }
+      for (var g2 = 0; g2 < groups.length; g2++) {
+        var gTree = groups[g2].querySelector('.code-tree');
+        var gVis = false;
+        if (gTree) {
+          for (var gc = 0; gc < gTree.children.length; gc++) {
+            if (!gTree.children[gc].hidden) {
+              gVis = true;
+              break;
+            }
+          }
+        }
+        groups[g2].hidden = !gVis;
+      }
+    });
+  }
+
+  // Global Command Palette (Cmd+K / Ctrl+K / /).
+  var cmdBackdrop = document.createElement('div');
+  cmdBackdrop.className = 'cmd-backdrop';
+  cmdBackdrop.hidden = true;
+  cmdBackdrop.innerHTML = '<div class="cmd-modal" role="dialog" aria-modal="true" aria-label="Search documentation"><div class="cmd-input-row"><input id="cmd-input" type="search" placeholder="Jump to guide, module, or symbol..." autocomplete="off"><kbd>Esc</kbd></div><div id="cmd-list" class="cmd-list"></div></div>';
+  document.body.appendChild(cmdBackdrop);
+  var cmdInput = document.getElementById('cmd-input');
+  var cmdList = document.getElementById('cmd-list');
+  var cmdSel = 0;
+
+  function updateCmdSelection() {
+    var links = cmdList.querySelectorAll('.search-hit');
+    for (var i = 0; i < links.length; i++) links[i].classList.toggle('selected', i === cmdSel);
+  }
+
+  function renderCmd() {
+    var q = cmdInput.value.trim().toLowerCase();
+    loadIndex(function (data) {
+      var items = queryIndex(data, q, '', 20);
+      cmdList.textContent = '';
+      cmdSel = 0;
+      if (items.length === 0) {
+        var emp = document.createElement('div');
+        emp.className = 'cmd-empty';
+        emp.textContent = 'No matching symbols or guides.';
+        cmdList.appendChild(emp);
+        return;
+      }
+      for (var i = 0; i < items.length; i++) cmdList.appendChild(makeHitLink(items[i]));
+      updateCmdSelection();
+    });
+  }
+
+  function openCmd() {
+    cmdBackdrop.hidden = false;
+    cmdInput.value = '';
+    cmdInput.focus();
+    renderCmd();
+  }
+
+  function closeCmd() {
+    cmdBackdrop.hidden = true;
+  }
+
+  var cmdOpenBtn = document.getElementById('cmd-open');
+  if (cmdOpenBtn) cmdOpenBtn.addEventListener('click', openCmd);
+  cmdBackdrop.addEventListener('click', function (ev) {
+    if (ev.target === cmdBackdrop) closeCmd();
   });
-  document.addEventListener('keydown', function (ev) {
-    if (ev.key === '/' && document.activeElement !== input && document.activeElement.tagName !== 'INPUT') {
+  cmdInput.addEventListener('input', renderCmd);
+  cmdInput.addEventListener('keydown', function (ev) {
+    var links = cmdList.querySelectorAll('.search-hit');
+    if (ev.key === 'Escape') {
+      closeCmd();
+    } else if (ev.key === 'ArrowDown' && links.length > 0) {
       ev.preventDefault();
-      input.focus();
-    } else if (ev.key === 'Escape' && document.activeElement === input) {
-      panel.hidden = true;
-      input.blur();
+      cmdSel = (cmdSel + 1) % links.length;
+      updateCmdSelection();
+    } else if (ev.key === 'ArrowUp' && links.length > 0) {
+      ev.preventDefault();
+      cmdSel = (cmdSel - 1 + links.length) % links.length;
+      updateCmdSelection();
+    } else if (ev.key === 'Enter' && links.length > 0) {
+      ev.preventDefault();
+      window.location.href = links[cmdSel].getAttribute('href');
     }
   });
+
+  document.addEventListener('keydown', function (ev) {
+    var tag = document.activeElement ? document.activeElement.tagName : '';
+    var typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
+      ev.preventDefault();
+      if (cmdBackdrop.hidden) openCmd(); else closeCmd();
+      return;
+    }
+    if (ev.key === '/' && !typing && cmdBackdrop.hidden) {
+      ev.preventDefault();
+      openCmd();
+      return;
+    }
+    if (ev.key === 'Escape' && !cmdBackdrop.hidden) {
+      closeCmd();
+    }
+  });
+
+  // Enhance code blocks with Copy and "Try in Playground" buttons.
+  var blocks = document.querySelectorAll('pre.code-block');
+  for (var b = 0; b < blocks.length; b++) {
+    (function (pre) {
+      if (pre.closest('.play-local-loader')) return;
+      var code = pre.querySelector('code');
+      if (!code) return;
+      var wrap = document.createElement('div');
+      wrap.className = 'code-wrap';
+      pre.parentNode.insertBefore(wrap, pre);
+      wrap.appendChild(pre);
+      var tools = document.createElement('div');
+      tools.className = 'code-tools';
+      var lang = (pre.getAttribute('data-lang') || '').toLowerCase();
+      if (lang === 'superc' || lang === 'spc') {
+        var playBtn = document.createElement('button');
+        playBtn.type = 'button';
+        playBtn.className = 'code-tool-btn code-tool-play';
+        playBtn.textContent = 'Play';
+        playBtn.addEventListener('click', function () {
+          var src = code.textContent || '';
+          if (src.indexOf('fn main' + String.fromCharCode(40)) < 0) {
+            src = 'pub fn main() i32 {\n    ' + src.trim().split('\n').join('\n    ') + '\n    return 0;\n}\n';
+          }
+          try { sessionStorage.setItem('sc_play_snippet', src); } catch (_) {}
+          window.location.href = root + 'play.html';
+        });
+        tools.appendChild(playBtn);
+      }
+      var copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'code-tool-btn';
+      copyBtn.textContent = 'Copy';
+      copyBtn.addEventListener('click', function () {
+        var txt = code.textContent || '';
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt).then(function () {
+            copyBtn.textContent = 'Copied';
+            setTimeout(function () { copyBtn.textContent = 'Copy'; }, 1200);
+          });
+        }
+      });
+      tools.appendChild(copyBtn);
+      wrap.appendChild(tools);
+    })(blocks[b]);
+  }
 })();
 )";
 }
@@ -2172,13 +3219,52 @@ pub(package) fn render_llms_txt(site: &model::DocSite, out_dir: str) i32 {
 /// Write the static HTML site (and optional Markdown / `llms.txt`) into `out_dir`.
 /// Errors: returns 1 on directory or file write error, 0 on success.
 pub(package) fn write_site(site: &model::DocSite, out_dir: str, emit_markdown: bool, emit_llms: bool) i32 {
+    return write_site_with_opts(site, out_dir, emit_markdown, emit_llms, "", "");
+}
+
+/// Write the static HTML site, code index, search page, Wasm playground, optional Markdown /
+/// `llms.txt`, and optional staged `super-c.wasm` + `std-bundle.json` into `out_dir`.
+/// Errors: returns 1 on directory, bundle, or file write error, 0 on success.
+pub(package) fn write_site_with_opts(
+    site: &model::DocSite,
+    out_dir: str,
+    emit_markdown: bool,
+    emit_llms: bool,
+    wasm_path: str,
+    std_dir: str,
+) i32 {
     if pfs::mkdir_all(out_dir).is_err() {
         eprintln("doc: failed to create output directory '{}'", out_dir);
         return 1;
     }
-    let idx_html = render_index_html(site);
+    let has_wasm = wasm_path.len() != 0;
+    let tree = build_mod_tree(site, 0);
+    let idx_html = render_index_html(site, &tree);
     let idx_path = join_path(out_dir, "index.html");
     if !write_out(&idx_path, &idx_html) {
+        return 1;
+    }
+    let code_html = render_code_index_html(site, &tree);
+    let code_path = join_path(out_dir, "code.html");
+    if !write_out(&code_path, &code_html) {
+        return 1;
+    }
+    let search_html = render_search_page_html(site);
+    let search_path = join_path(out_dir, "search.html");
+    if !write_out(&search_path, &search_html) {
+        return 1;
+    }
+    let play_html = render_play_page_html(site, has_wasm);
+    let play_path = join_path(out_dir, "play.html");
+    if !write_out(&play_path, &play_html) {
+        return 1;
+    }
+    let play_js_path = join_path(out_dir, "play.js");
+    if !write_out(&play_js_path, play::play_js()) {
+        return 1;
+    }
+    let worker_js_path = join_path(out_dir, "play-worker.js");
+    if !write_out(&worker_js_path, play::play_worker_js()) {
         return 1;
     }
     let css_path = join_path(out_dir, "style.css");
@@ -2209,7 +3295,7 @@ pub(package) fn write_site(site: &model::DocSite, out_dir: str, emit_markdown: b
             return 1;
         }
         for gi in 0..site.guides.len() {
-            let ghtml = render_guide_html(site, gi);
+            let ghtml = render_guide_html(site, &tree, gi, emit_markdown);
             let gp = join_path(out_dir, &site.guides.at(gi).page);
             if !write_out(&gp, &ghtml) {
                 return 1;
@@ -2217,7 +3303,7 @@ pub(package) fn write_site(site: &model::DocSite, out_dir: str, emit_markdown: b
         }
     }
     for mi in 0..site.modules.len() {
-        let mhtml = render_module_html(site, mi);
+        let mhtml = render_module_html(site, &tree, mi);
         let mp = join_path(out_dir, &site.modules.at(mi).page);
         if !write_out(&mp, &mhtml) {
             return 1;
@@ -2227,6 +3313,9 @@ pub(package) fn write_site(site: &model::DocSite, out_dir: str, emit_markdown: b
         return 1;
     }
     if emit_llms && render_llms_txt(site, out_dir) != 0 {
+        return 1;
+    }
+    if has_wasm && play::stage_wasm_bundle(out_dir, wasm_path, std_dir) != 0 {
         return 1;
     }
     return 0;

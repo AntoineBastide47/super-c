@@ -434,6 +434,11 @@ fn html_markdown_llms_escaping_and_determinism() {
     // Verify all core static site files exist and are byte-identical across runs.
     let rels = [
         "index.html",
+        "code.html",
+        "search.html",
+        "play.html",
+        "play.js",
+        "play-worker.js",
         "style.css",
         "search.js",
         "search-index.json",
@@ -445,7 +450,7 @@ fn html_markdown_llms_escaping_and_determinism() {
         "mod/shapes.md",
         "llms.txt",
     ];
-    for k in 0..11usize {
+    for k in 0..16usize {
         let p1 = format("{}/{}", out1.as_str(), rels[k]);
         let p2 = format("{}/{}", out2.as_str(), rels[k]);
         let b1 = cli::read_text(&p1);
@@ -459,9 +464,31 @@ fn html_markdown_llms_escaping_and_determinism() {
     // Verify HTML escaping, links, contracts, callouts, and hidden doc-test lines.
     let idx = read_rel(&out1, "index.html");
     assert(idx.as_str().contains("GeoLib &lt;v1&gt;"), "site name HTML-escaped");
+    assert(idx.as_str().contains("<header class=\"mast\">"), "shared masthead present");
+    assert(idx.as_str().contains("href=\"code.html\""), "index links to code reference");
+    assert(idx.as_str().contains("href=\"play.html\""), "index links to playground");
+    assert(idx.as_str().contains("href=\"search.html\""), "index links to search page");
     assert(idx.as_str().contains("mod/math.html"), "index links to math module");
     assert(idx.as_str().contains("mod/shapes.html"), "index links to shapes module");
     assert(idx.as_str().contains("search.js"), "index loads search.js");
+
+    let code_html = read_rel(&out1, "code.html");
+    assert(code_html.as_str().contains("Code Reference"), "code.html header");
+    assert(code_html.as_str().contains("mod/math.html"), "code.html links to math");
+    assert(code_html.as_str().contains("definitions"), "code.html shows definition counts");
+
+    let search_html = read_rel(&out1, "search.html");
+    assert(search_html.as_str().contains("page-search-input"), "search.html input present");
+    assert(search_html.as_str().contains("kind-pill"), "search.html kind filters present");
+
+    let play_html = read_rel(&out1, "play.html");
+    assert(play_html.as_str().contains("play-code"), "play.html editor present");
+    assert(play_html.as_str().contains("play.js"), "play.html loads play.js");
+    assert(play_html.as_str().contains("data-bundled=\"false\""), "unbundled playground flagged");
+
+    let worker_js = read_rel(&out1, "play-worker.js");
+    assert(worker_js.as_str().contains("wasi_snapshot_preview1"), "play-worker.js implements WASI shim");
+    assert(worker_js.as_str().contains("WASI_SYSROOT=/sysroot"), "play-worker.js sets virtual sysroot");
 
     let math_html = read_rel(&out1, "mod/math.html");
     assert(math_html.as_str().contains("Pair&lt;A, B&gt;"), "generic angle brackets escaped");
@@ -635,6 +662,10 @@ Keep enum discriminants append-only. Return to [Language Tour](../guide/tour.md)
 
     let tour = read_rel(&out1, "guides/guide-tour.html");
     assert(tour.as_str().contains("<h1>Language Tour &lt;v1&gt;</h1>"), "H1 rendered and escaped");
+    assert(tour.as_str().contains("raw-md-link"), "raw .md link emitted when emit_markdown");
+    assert(tour.as_str().contains("chapter-pager"), "chapter prev/next navigation emitted");
+    assert(tour.as_str().contains("href=\"../guides/adr-0001-layout.html\""), "prev chapter link rendered");
+    assert(tour.as_str().contains("href=\"../guides/plain.html\""), "next chapter link rendered");
     assert(tour.as_str().contains("<h2 id=\"overview\">Overview</h2>"), "H2 rendered");
     assert(tour.as_str().contains("<h3 id=\"feature-table\">Feature Table</h3>"), "H3 rendered");
     assert(tour.as_str().contains("<h4 id=\"quick-checklist\">Quick Checklist</h4>"), "H4 rendered");
@@ -686,4 +717,113 @@ Keep enum discriminants append-only. Return to [Language Tour](../guide/tour.md)
     bad_opts.out_dir = format("{}/site_bad", root);
     bad_opts.guide_paths.push(format("{}/does_not_exist", root));
     assert(ddrv::run_doc_files(&files, root, "", &bad_opts) != 0, "missing guide path returns error");
+}
+
+@test
+fn module_tree_ui_hierarchy_auto_expand_and_controls() {
+    let p = cli::proj_new();
+    let root = p.dir();
+    let mut files = Vector::<String>::new();
+
+    // 15 modules across nested namespaces (including `net` which is both a module and parent dir)
+    // so large-project default-collapsed mode (> 12 modules) is exercised.
+    let mods = [
+        "net.spc",
+        "net/tcp.spc",
+        "net/http/client.spc",
+        "net/http/server.spc",
+        "alpha/a1.spc",
+        "alpha/a2.spc",
+        "alpha/a3.spc",
+        "alpha/a4.spc",
+        "beta/b1.spc",
+        "beta/b2.spc",
+        "beta/b3.spc",
+        "beta/b4.spc",
+        "std/demo_io.spc",
+        "std/collections/demo_vec.spc",
+        "util.spc",
+    ];
+    for i in 0..15usize {
+        let rel = mods[i];
+        p.mkfile(rel, "// Module summary.\n\n/// Public symbol.\npub fn ping() i32 {\n    return 1;\n}\n");
+        files.push(format("{}/{}", root, rel));
+    }
+
+    let out = format("{}/site", root);
+    let mut opts = ddrv::default_opts();
+    opts.out_dir = out.clone();
+    opts.site_name = String::from_str("TreeDemo");
+    opts.include_std = true;
+    opts.jobs = 1;
+    assert(ddrv::run_doc_files(&files, root, "", &opts) == 0, "tree site builds");
+
+    let idx = read_rel(&out, "index.html");
+    assert(idx.as_str().contains("<ul class=\"tree-list\">"), "sidebar renders module tree");
+    assert(idx.as_str().contains("data-tree-toggle=\"open\""), "expand all control present");
+    assert(idx.as_str().contains("data-tree-toggle=\"close\""), "collapse all control present");
+    assert(idx.as_str().contains("<div class=\"code-tree\">"), "index renders collapsible module tree");
+    assert(!idx.as_str().contains("<table class=\"dir-table\">"), "index replaces flat table with tree");
+    assert(
+        idx.as_str().contains(
+            "<details class=\"tree-dir\" data-default-open=\"0\"><summary class=\"tree-summary\"><span class=\"tree-chev\" aria-hidden=\"true\"></span><a class=\"tree-link\" href=\"mod/net.html\" title=\"net\">net</a><span class=\"tree-count\">4</span></summary>",
+        ),
+        "parent module renders link + subtree count and starts collapsed on large index",
+    );
+    assert(
+        idx.as_str().contains(
+            "<span class=\"tree-folder\" title=\"net::http\">http</span><span class=\"tree-count\">2</span>",
+        ),
+        "virtual namespace renders folder label + count",
+    );
+
+    // On a deeply nested module page, ancestor branches open automatically while sibling branches stay collapsed.
+    let client = read_rel(&out, "mod/net-http-client.html");
+    assert(
+        client.as_str().contains(
+            "<details class=\"tree-dir\" data-default-open=\"1\" open><summary class=\"tree-summary\"><span class=\"tree-chev\" aria-hidden=\"true\"></span><a class=\"tree-link\" href=\"../mod/net.html\" title=\"net\">net</a>",
+        ),
+        "net ancestor auto-opens for net::http::client",
+    );
+    assert(
+        client.as_str().contains(
+            "<details class=\"tree-dir\" data-default-open=\"1\" open><summary class=\"tree-summary\"><span class=\"tree-chev\" aria-hidden=\"true\"></span><span class=\"tree-folder\" title=\"net::http\">http</span>",
+        ),
+        "net::http ancestor auto-opens for net::http::client",
+    );
+    assert(
+        client.as_str().contains(
+            "<li class=\"tree-leaf active\"><a href=\"../mod/net-http-client.html\" title=\"net::http::client\">client</a></li>",
+        ),
+        "active leaf highlights short segment name with full title",
+    );
+    assert(
+        client.as_str().contains(
+            "<details class=\"tree-dir\" data-default-open=\"0\"><summary class=\"tree-summary\"><span class=\"tree-chev\" aria-hidden=\"true\"></span><span class=\"tree-folder\" title=\"alpha\">alpha</span>",
+        ),
+        "unrelated alpha branch stays collapsed",
+    );
+
+    // code.html splits Standard Library (std root open) and Project Modules as collapsible trees.
+    let code = read_rel(&out, "code.html");
+    assert(code.as_str().contains("Standard Library"), "code.html has Standard Library group");
+    assert(code.as_str().contains("Project Modules"), "code.html has Project Modules group");
+    assert(
+        code.as_str().contains("<details class=\"code-tree-dir\" data-mod=\"std\" data-default-open=\"1\" open>"),
+        "std root opens by default in Standard Library tree",
+    );
+    assert(
+        code.as_str().contains("<details class=\"code-tree-dir\" data-mod=\"net\" data-default-open=\"0\">"),
+        "project namespace starts collapsed in large tree",
+    );
+    assert(code.as_str().contains("data-tree-target=\".code-trees\""), "code.html has expand/collapse controls");
+
+    // Cache-busting asset hashes prevent stale CSS/JS across root and nested pages.
+    assert(idx.as_str().contains("href=\"style.css?v="), "index.html versioned style.css link");
+    assert(idx.as_str().contains("src=\"search.js?v="), "index.html versioned search.js script");
+    assert(client.as_str().contains("href=\"../style.css?v="), "module page versioned style.css link");
+    assert(client.as_str().contains("src=\"../search.js?v="), "module page versioned search.js script");
+    let css = read_rel(&out, "style.css");
+    assert(css.as_str().contains(".sidebar ul.tree-children"), "nested tree ul overrides sidebar ul padding");
+    assert(css.as_str().contains(".tree-summary::marker"), "native details marker suppressed");
 }

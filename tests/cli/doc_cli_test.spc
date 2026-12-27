@@ -344,4 +344,35 @@ llms-txt = false
     let rmo = cli::superc_in(root, "doc --llms-txt");
     assert(rmo.ok(), "CLI --llms-txt override succeeds");
     assert(read_rel(root, "out_manifest/llms.txt").as_str().contains("twice"), "CLI overrides [doc] llms-txt");
+
+    // `--wasm=PATH` and `[doc] playground-wasm` stage `play/super-c.wasm`, `play/std-bundle.json`, and `play/manifest.json`.
+    p.mkfile("fake-super-c.wasm", "WASM_STUB_BYTES");
+    let rw = cli::superc_in(root, "doc -o out_play --wasm=fake-super-c.wasm");
+    assert(rw.ok(), "super-c doc --wasm succeeds");
+    let play_html = read_rel(root, "out_play/play.html");
+    assert(play_html.as_str().contains("data-bundled=\"true\""), "play.html marks wasm bundled");
+    let staged_wasm = read_rel(root, "out_play/play/super-c.wasm");
+    assert(staged_wasm.as_str() == "WASM_STUB_BYTES", "stages wasm compiler bytes");
+    let staged_man = read_rel(root, "out_play/play/manifest.json");
+    assert(staged_man.as_str().contains("\"bundled\":true"), "writes playground manifest");
+    let staged_std = read_rel(root, "out_play/play/std-bundle.json");
+    assert(staged_std.as_str().starts_with("{"), "writes std-bundle.json map");
+    assert(staged_std.as_str().contains("std/"), "std-bundle.json includes std sources");
+
+    p.mkfile(
+        "build.toml",
+        M"(bin = "auto_demo"
+root = "src/main.spc"
+
+[doc]
+out-dir = "out_play_man"
+playground-wasm = "fake-super-c.wasm"
+)",
+    );
+    let rwm = cli::superc_in(root, "doc");
+    assert(rwm.ok(), "super-c doc with [doc] playground-wasm succeeds");
+    assert(read_rel(root, "out_play_man/play/super-c.wasm").as_str() == "WASM_STUB_BYTES", "manifest stages wasm");
+
+    let rw_bad = cli::superc_in(root, "doc -o out_play_bad --wasm=no-such-file.wasm");
+    assert(!rw_bad.ok(), "missing --wasm path fails cleanly");
 }

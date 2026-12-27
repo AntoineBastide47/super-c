@@ -25,6 +25,7 @@ pub(package) struct DocOpts {
     pub(package) check_only: bool,
     pub(package) jobs: u32,
     pub(package) std_dir: String,
+    pub(package) wasm_path: String,
     pub(package) target: i32,
     pub(package) arch: i32,
     pub(package) ce_steps: u32,
@@ -44,6 +45,7 @@ pub(package) fn default_opts() DocOpts {
         check_only: false,
         jobs: 1,
         std_dir: String::new(),
+        wasm_path: String::new(),
         target: unsafe shim::sc_host_platform(),
         arch: unsafe shim::sc_host_arch(),
         ce_steps: 0,
@@ -274,7 +276,14 @@ pub(package) fn run_doc_files(files: &Vector<String>, root_dir: str, alt_dir: st
     if rc != 0 {
         return rc;
     }
-    let wrc = html::write_site(&site, &opts.out_dir, opts.emit_markdown, opts.emit_llms);
+    let wrc = html::write_site_with_opts(
+        &site,
+        &opts.out_dir,
+        opts.emit_markdown,
+        opts.emit_llms,
+        &opts.wasm_path,
+        &opts.std_dir,
+    );
     if wrc != 0 {
         return wrc;
     }

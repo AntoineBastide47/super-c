@@ -320,6 +320,7 @@ pub(package) struct Manifest<'a> {
     pub(package) forbid_capabilities: Vector<String>,
     pub(package) doc_name: String,
     pub(package) doc_out_dir: String,
+    pub(package) doc_wasm: String,
     pub(package) doc_include: Vector<String>,
     pub(package) doc_std: bool,
     pub(package) doc_private: bool,
@@ -360,6 +361,7 @@ extend Manifest as Free {
         self.forbid_capabilities.free();
         self.doc_name.free();
         self.doc_out_dir.free();
+        self.doc_wasm.free();
         self.doc_include.free();
     }
 }
@@ -964,6 +966,8 @@ pub(package) fn parse_check<'a>(src: str, file: str, bootstrap: bool) (Option<Ma
                 set_str(it, &mut errs, &mut m.doc_name);
             } else if key == "out-dir" {
                 set_str(it, &mut errs, &mut m.doc_out_dir);
+            } else if key == "playground-wasm" {
+                set_str(it, &mut errs, &mut m.doc_wasm);
             } else if key == "include" {
                 take_arr(it, &mut errs, &mut m.doc_include);
                 for k in 0..m.doc_include.len() {

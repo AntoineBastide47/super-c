@@ -268,21 +268,27 @@ super-c lint [--fix] [--const] [--proofs] [--docs] [--jobs=N] [--target=T --arch
 ### Documentation (`doc`)
 
 ```sh
-super-c doc [<path>...] [-o DIR|--out-dir=DIR] [--name=TITLE] [--include=PATH]
+super-c doc [<path>...] [-o DIR|--out-dir=DIR] [--name=TITLE] [--include=PATH] [--wasm=PATH]
             [--open] [--std] [--private] [--markdown] [--llms-txt|--no-llms-txt] [--check] [--test]
             [--inventory|--excuses|--strip] [--write] [--keep-triple] [--keep-header] [--jobs=N]
 ```
 
-Generates static HTML (`index.html`, `search-index.js` for zero-server `file://` search,
-`search-index.json`, and `llms.txt` by default) and prints `doc: wrote <out-dir>/index.html`.
-Whole-project mode automatically includes `src/` (and `docs/` when present); paths and `--include`
-dispatch by extension (`.spc` files build API pages, `.md` files build Guides). Defaults can also
-be configured under `[doc]` in `build.toml` (`name`, `out-dir`, `include`, `std`, `private`,
-`markdown`, `llms-txt`).
+Generates a static documentation website (`index.html` landing page, `code.html` module reference,
+`guides/*.html` chapters with previous/next navigation, `search.html` plus `Cmd+K`/`/` command
+palette backed by `search-index.js` for zero-server `file://` search, `play.html` client-side
+WebAssembly playground, `search-index.json`, and `llms.txt` by default) and prints
+`doc: wrote <out-dir>/index.html`. Whole-project mode automatically includes `src/` (and `docs/`
+when present); paths and `--include` dispatch by extension (`.spc` files build API pages, `.md`
+files build Guides). Defaults can also be configured under `[doc]` in `build.toml` (`name`,
+`out-dir`, `include`, `playground-wasm`, `std`, `private`, `markdown`, `llms-txt`).
 
 - `-o DIR` / `--out-dir=DIR`: output directory (default `build/doc`).
 - `--name=TITLE`: site title.
 - `--include=PATH`: include an extra `.spc`/`.md` file or directory (repeatable; e.g. `--include=std`, `--include=README.md`).
+- `--wasm=PATH`: stage a compiled `super-c.wasm` binary plus a deterministic `std-bundle.json`
+  snapshot of `std/` and `ffi/` under `<out-dir>/play/` for zero-server in-browser compilation and
+  execution (Run, Check, Emit C11, Format). Build the compiler bundle with
+  `super-c build --target=wasm --profile=release -o build/wasm/super-c.wasm`.
 - `--open`: open the generated `index.html` in the default browser.
 - `--std`: include `std` modules (also enabled automatically when `std` is passed via path or `--include`).
 - `--private`: include non-public items.

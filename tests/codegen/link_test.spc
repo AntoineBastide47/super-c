@@ -2035,3 +2035,18 @@ fn main() i32 {
         assert_eq(cli::run_with(ncmd.cstr(), null, null, null, ""), 0);
     }
 }
+
+@test
+fn lu_write_creates_missing_parent_directories() {
+    let p = cli::proj_new();
+    let out = format("{}/nested/dir/out.bin", p.dir());
+    let first: [u8; 4] = [0x00, 0x61, 0x73, 0x6d];
+    assert(lu::write(&out, first[0..4], 0o644), "lu::write creates missing parents");
+    let got = lu::read(&out).unwrap();
+    assert_eq(got.as_slice(), first[0..4]);
+
+    let second: [u8; 2] = [0xde, 0xad];
+    assert(lu::write(&out, second[0..2], 0o644), "lu::write overwrites existing file");
+    let got2 = lu::read(&out).unwrap();
+    assert_eq(got2.as_slice(), second[0..2]);
+}

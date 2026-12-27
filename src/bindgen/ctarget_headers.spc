@@ -1793,3 +1793,424 @@ typedef unsigned char __v16qu __attribute__((__vector_size__(16)));
 )",
     },
 ];
+
+/// Built-in WASI Preview 1 C headers matching `std::rt::libc` used when targeting WASI without an
+/// external `WASI_SDK_PATH` or `WASI_SYSROOT` on disk.
+pub(package) const WASI_LIBC_HEADERS: [Header; 15] = [
+    Header {
+        name: "errno.h",
+        arch: 4,
+        text: M"(#ifndef __SC_WASI_ERRNO_H
+#define __SC_WASI_ERRNO_H
+#define E2BIG 1
+#define EACCES 2
+#define EADDRINUSE 3
+#define EADDRNOTAVAIL 4
+#define EAFNOSUPPORT 5
+#define EAGAIN 6
+#define EALREADY 7
+#define EBADF 8
+#define EBADMSG 9
+#define EBUSY 10
+#define ECANCELED 11
+#define ECHILD 12
+#define ECONNABORTED 13
+#define ECONNREFUSED 14
+#define ECONNRESET 15
+#define EDEADLK 16
+#define EDESTADDRREQ 17
+#define EDOM 18
+#define EDQUOT 19
+#define EEXIST 20
+#define EFAULT 21
+#define EFBIG 22
+#define EHOSTUNREACH 23
+#define EIDRM 24
+#define EILSEQ 25
+#define EINPROGRESS 26
+#define EINTR 27
+#define EINVAL 28
+#define EIO 29
+#define EISCONN 30
+#define EISDIR 31
+#define ELOOP 32
+#define EMFILE 33
+#define EMLINK 34
+#define EMSGSIZE 35
+#define EMULTIHOP 36
+#define ENAMETOOLONG 37
+#define ENETDOWN 38
+#define ENETRESET 39
+#define ENETUNREACH 40
+#define ENFILE 41
+#define ENOBUFS 42
+#define ENODEV 43
+#define ENOENT 44
+#define ENOEXEC 45
+#define ENOLCK 46
+#define ENOLINK 47
+#define ENOMEM 48
+#define ENOMSG 49
+#define ENOPROTOOPT 50
+#define ENOSPC 51
+#define ENOSYS 52
+#define ENOTCONN 53
+#define ENOTDIR 54
+#define ENOTEMPTY 55
+#define ENOTRECOVERABLE 56
+#define ENOTSOCK 57
+#define ENOTSUP 58
+#define ENOTTY 59
+#define ENXIO 60
+#define EOVERFLOW 61
+#define EOWNERDEAD 62
+#define EPERM 63
+#define EPIPE 64
+#define EPROTO 65
+#define EPROTONOSUPPORT 66
+#define EPROTOTYPE 67
+#define ERANGE 68
+#define EROFS 69
+#define ESPIPE 70
+#define ESRCH 71
+#define ESTALE 72
+#define ETIMEDOUT 73
+#define ETXTBSY 74
+#define EXDEV 75
+#define ENOTCAPABLE 76
+#define EOPNOTSUPP ENOTSUP
+#define EWOULDBLOCK EAGAIN
+extern _Thread_local int errno;
+#endif
+)",
+    },
+    Header {
+        name: "fcntl.h",
+        arch: 4,
+        text: M"(#ifndef __SC_WASI_FCNTL_H
+#define __SC_WASI_FCNTL_H
+typedef unsigned int mode_t;
+#define O_APPEND 0x0001
+#define O_DSYNC 0x0002
+#define O_NONBLOCK 0x0004
+#define O_RSYNC 0x0008
+#define O_SYNC 0x0010
+#define O_CREAT (0x0001 << 12)
+#define O_DIRECTORY (0x0002 << 12)
+#define O_EXCL (0x0004 << 12)
+#define O_TRUNC (0x0008 << 12)
+#define O_NOFOLLOW (0x01000000)
+#define O_EXEC (0x02000000)
+#define O_RDONLY (0x04000000)
+#define O_SEARCH (0x08000000)
+#define O_WRONLY (0x10000000)
+#define O_CLOEXEC 0
+#define O_TTY_INIT 0
+#define O_NOCTTY 0
+#define O_RDWR (O_RDONLY | O_WRONLY)
+#define O_ACCMODE (O_EXEC | O_RDWR | O_SEARCH)
+#define F_GETFD 1
+#define F_SETFD 2
+#define F_GETFL 3
+#define F_SETFL 4
+#define FD_CLOEXEC 1
+#define AT_EACCESS 0
+#define AT_SYMLINK_NOFOLLOW 1
+#define AT_SYMLINK_FOLLOW 2
+#define AT_REMOVEDIR 4
+#define AT_FDCWD (-2)
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+int open(const char *, int, ...);
+int creat(const char *, mode_t);
+int fcntl(int, int, ...);
+#endif
+)",
+    },
+    Header {
+        name: "time.h",
+        arch: 4,
+        text: M"(#ifndef __SC_WASI_TIME_H
+#define __SC_WASI_TIME_H
+typedef long long time_t;
+typedef long long clock_t;
+struct __clockid;
+typedef const struct __clockid *clockid_t;
+struct timespec { time_t tv_sec; long tv_nsec; };
+struct tm {
+    int tm_sec; int tm_min; int tm_hour; int tm_mday; int tm_mon; int tm_year;
+    int tm_wday; int tm_yday; int tm_isdst; int __tm_gmtoff; const char *__tm_zone; int __tm_nsec;
+};
+#define CLOCK_REALTIME 0
+#define CLOCK_MONOTONIC 1
+#define CLOCK_PROCESS_CPUTIME_ID 2
+#define CLOCK_THREAD_CPUTIME_ID 3
+int clock_gettime(clockid_t, struct timespec *);
+int nanosleep(const struct timespec *, struct timespec *);
+time_t time(time_t *);
+struct tm *gmtime_r(const time_t *, struct tm *);
+struct tm *localtime_r(const time_t *, struct tm *);
+time_t mktime(struct tm *);
+#endif
+)",
+    },
+    Header {
+        name: "sys/stat.h",
+        arch: 4,
+        text: M"(#ifndef __SC_WASI_SYS_STAT_H
+#define __SC_WASI_SYS_STAT_H
+#include <time.h>
+typedef unsigned int mode_t;
+typedef unsigned long long dev_t;
+typedef unsigned long long ino_t;
+typedef unsigned long long nlink_t;
+typedef unsigned int uid_t;
+typedef unsigned int gid_t;
+typedef long long off_t;
+typedef long blksize_t;
+typedef long long blkcnt_t;
+#define S_IFMT 0170000
+#define S_IFIFO 0010000
+#define S_IFCHR 0020000
+#define S_IFDIR 0040000
+#define S_IFBLK 0060000
+#define S_IFREG 0100000
+#define S_IFLNK 0120000
+#define S_IFSOCK 0140000
+struct stat {
+    dev_t st_dev; ino_t st_ino; nlink_t st_nlink; mode_t st_mode;
+    uid_t st_uid; gid_t st_gid; unsigned int __pad0; dev_t st_rdev;
+    off_t st_size; blksize_t st_blksize; blkcnt_t st_blocks;
+    struct timespec st_atim; struct timespec st_mtim; struct timespec st_ctim;
+    long long __reserved[3];
+};
+int stat(const char *, struct stat *);
+int lstat(const char *, struct stat *);
+int fstat(int, struct stat *);
+int mkdir(const char *, mode_t);
+#endif
+)",
+    },
+    Header {
+        name: "dirent.h",
+        arch: 4,
+        text: M"(#ifndef __SC_WASI_DIRENT_H
+#define __SC_WASI_DIRENT_H
+typedef struct __dirstream DIR;
+struct dirent { unsigned long long d_ino; unsigned char d_type; char d_name[]; };
+DIR *opendir(const char *);
+struct dirent *readdir(DIR *);
+int closedir(DIR *);
+void rewinddir(DIR *);
+#endif
+)",
+    },
+    Header {
+        name: "poll.h",
+        arch: 4,
+        text: M"(#ifndef __SC_WASI_POLL_H
+#define __SC_WASI_POLL_H
+typedef unsigned long nfds_t;
+struct pollfd { int fd; short events; short revents; };
+#define POLLIN 1
+#define POLLOUT 2
+#define POLLERR 0x1000
+#define POLLHUP 0x2000
+#define POLLNVAL 0x4000
+int poll(struct pollfd *, nfds_t, int);
+#endif
+)",
+    },
+    Header {
+        name: "stdio.h",
+        arch: 4,
+        text: M"(#ifndef __SC_WASI_STDIO_H
+#define __SC_WASI_STDIO_H
+typedef struct _IO_FILE FILE;
+typedef unsigned long size_t;
+typedef long ssize_t;
+typedef long long off_t;
+#define EOF (-1)
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+#define BUFSIZ 4096
+extern FILE *stdin;
+extern FILE *stdout;
+extern FILE *stderr;
+FILE *fopen(const char *, const char *);
+int fclose(FILE *);
+int fflush(FILE *);
+size_t fread(void *, size_t, size_t, FILE *);
+size_t fwrite(void *, size_t, size_t, FILE *);
+int fprintf(FILE *, const char *, ...);
+int printf(const char *, ...);
+int snprintf(char *, size_t, const char *, ...);
+int remove(const char *);
+int rename(const char *, const char *);
+#endif
+)",
+    },
+    Header {
+        name: "stdlib.h",
+        arch: 4,
+        text: M"(#ifndef __SC_WASI_STDLIB_H
+#define __SC_WASI_STDLIB_H
+typedef unsigned long size_t;
+typedef struct { int quot; int rem; } div_t;
+typedef struct { long quot; long rem; } ldiv_t;
+typedef struct { long long quot; long long rem; } lldiv_t;
+#define EXIT_SUCCESS 0
+#define EXIT_FAILURE 1
+#define RAND_MAX 0x7fffffff
+void *malloc(size_t);
+void *calloc(size_t, size_t);
+void *realloc(void *, size_t);
+void free(void *);
+void abort(void);
+void exit(int);
+void _Exit(int);
+char *getenv(const char *);
+int setenv(const char *, const char *, int);
+int unsetenv(const char *);
+char *realpath(const char *, char *);
+double strtod(const char *, char **);
+long strtol(const char *, char **, int);
+long long strtoll(const char *, char **, int);
+unsigned long long strtoull(const char *, char **, int);
+void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
+#endif
+)",
+    },
+    Header {
+        name: "string.h",
+        arch: 4,
+        text: M"(#ifndef __SC_WASI_STRING_H
+#define __SC_WASI_STRING_H
+typedef unsigned long size_t;
+void *memcpy(void *, const void *, size_t);
+void *memmove(void *, const void *, size_t);
+void *memset(void *, int, size_t);
+int memcmp(const void *, const void *, size_t);
+void *memchr(const void *, int, size_t);
+size_t strlen(const char *);
+int strcmp(const char *, const char *);
+int strncmp(const char *, const char *, size_t);
+char *strerror(int);
+char *strdup(const char *);
+#endif
+)",
+    },
+    Header {
+        name: "unistd.h",
+        arch: 4,
+        text: M"(#ifndef __SC_WASI_UNISTD_H
+#define __SC_WASI_UNISTD_H
+typedef unsigned long size_t;
+typedef long ssize_t;
+typedef long long off_t;
+#define STDIN_FILENO 0
+#define STDOUT_FILENO 1
+#define STDERR_FILENO 2
+#define F_OK 0
+#define R_OK 4
+#define W_OK 2
+#define X_OK 1
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+ssize_t read(int, void *, size_t);
+ssize_t write(int, const void *, size_t);
+ssize_t pread(int, void *, size_t, off_t);
+ssize_t pwrite(int, const void *, size_t, off_t);
+off_t lseek(int, off_t, int);
+int close(int);
+int fsync(int);
+int unlink(const char *);
+int rmdir(const char *);
+int isatty(int);
+char *getcwd(char *, size_t);
+int chdir(const char *);
+int access(const char *, int);
+ssize_t readlink(const char *, char *, size_t);
+int symlink(const char *, const char *);
+int link(const char *, const char *);
+int ftruncate(int, off_t);
+#endif
+)",
+    },
+    Header {
+        name: "math.h",
+        arch: 4,
+        text: M"(#ifndef __SC_WASI_MATH_H
+#define __SC_WASI_MATH_H
+double sin(double); double cos(double); double tan(double);
+double asin(double); double acos(double); double atan(double); double atan2(double, double);
+double sinh(double); double cosh(double); double tanh(double);
+double exp(double); double exp2(double); double expm1(double);
+double log(double); double log2(double); double log10(double); double log1p(double);
+double pow(double, double); double sqrt(double); double cbrt(double); double hypot(double, double);
+double fabs(double); double floor(double); double ceil(double); double trunc(double); double round(double);
+double fmod(double, double); double remainder(double, double); double copysign(double, double);
+double scalbn(double, int); double ldexp(double, int); double frexp(double, int *); double modf(double, double *);
+double fmin(double, double); double fmax(double, double); double fma(double, double, double);
+float sinf(float); float cosf(float); float tanf(float); float sqrtf(float); float fabsf(float);
+float powf(float, float); float expf(float); float logf(float); float floorf(float); float ceilf(float);
+float truncf(float); float roundf(float); float fmodf(float, float); float atan2f(float, float);
+float scalbnf(float, int); float copysignf(float, float);
+#endif
+)",
+    },
+    Header {
+        name: "locale.h",
+        arch: 4,
+        text: M"(#ifndef __SC_WASI_LOCALE_H
+#define __SC_WASI_LOCALE_H
+struct lconv {
+    char *decimal_point; char *thousands_sep; char *grouping; char *int_curr_symbol;
+    char *currency_symbol; char *mon_decimal_point; char *mon_thousands_sep; char *mon_grouping;
+    char *positive_sign; char *negative_sign; char int_frac_digits; char frac_digits;
+    char p_cs_precedes; char p_sep_by_space; char n_cs_precedes; char n_sep_by_space;
+    char p_sign_posn; char n_sign_posn; char int_p_cs_precedes; char int_p_sep_by_space;
+    char int_n_cs_precedes; char int_n_sep_by_space; char int_p_sign_posn; char int_n_sign_posn;
+};
+char *setlocale(int, const char *);
+struct lconv *localeconv(void);
+#endif
+)",
+    },
+    Header {
+        name: "signal.h",
+        arch: 4,
+        text: M"(#ifndef __SC_WASI_SIGNAL_H
+#define __SC_WASI_SIGNAL_H
+#define SIGINT 2
+#define SIGTERM 15
+#define SIGABRT 6
+int raise(int);
+#endif
+)",
+    },
+    Header {
+        name: "wasi/api.h",
+        arch: 4,
+        text: M"(#ifndef __SC_WASI_API_H
+#define __SC_WASI_API_H
+typedef unsigned short __wasi_errno_t;
+typedef unsigned long __wasi_size_t;
+__wasi_errno_t __wasi_random_get(unsigned char *buf, __wasi_size_t buf_len);
+__wasi_errno_t __wasi_sched_yield(void);
+#endif
+)",
+    },
+    Header {
+        name: "wasi/libc-environ.h",
+        arch: 4,
+        text: M"(#ifndef __SC_WASI_LIBC_ENVIRON_H
+#define __SC_WASI_LIBC_ENVIRON_H
+extern char **environ;
+#endif
+)",
+    },
+];

@@ -2258,6 +2258,7 @@ fn doc_run(
     jobs: u32,
     out_dir: str,
     site_name: str,
+    wasm_path: str,
     include_std: bool,
     include_private: bool,
     emit_markdown: bool,
@@ -2283,6 +2284,7 @@ fn doc_run(
     let mut man_lib_root = String::new();
     let mut man_out = String::new();
     let mut man_name = String::new();
+    let mut man_wasm = String::new();
     let mut man_includes = Vector::<String>::new();
     let mut man_std = false;
     let mut man_private = false;
@@ -2302,6 +2304,7 @@ fn doc_run(
             man_lib_root = man.lib_root.clone();
             man_out = man.doc_out_dir.clone();
             man_name = man.doc_name.clone();
+            man_wasm = man.doc_wasm.clone();
             for k in 0..man.doc_include.len() {
                 man_includes.push(man.doc_include.at(k).clone());
             }
@@ -2435,6 +2438,11 @@ fn doc_run(
     opts.check_only = check_only;
     opts.jobs = jobs;
     opts.std_dir = String::from_str(std_dir);
+    if wasm_path.len() != 0 {
+        opts.wasm_path = String::from_str(wasm_path);
+    } else if man_wasm.len() != 0 {
+        opts.wasm_path = man_wasm;
+    }
     opts.target = co.target;
     opts.arch = co.arch;
     opts.ce_steps = co.ce_steps;
@@ -3499,6 +3507,7 @@ OPTIONS:
     --docs                 lint: enforce module headers, `///` placement on pub/private items, and intra-doc links
     --name=TITLE           doc: site title for generated HTML, Markdown, and llms.txt
     --include=PATH         doc: include an extra .spc/.md file or directory, e.g. --include=std (repeatable)
+    --wasm=PATH            doc: bundle super-c.wasm and std/ into play/ for the in-browser playground
     --open                 doc: open generated index.html in the default browser
     --private              doc: include non-public items and private fields
     --markdown             doc: also emit plain Markdown pages alongside HTML
@@ -3610,6 +3619,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let mut lint_docs = false;
     let mut doc_out: str = "";
     let mut doc_name: str = "";
+    let mut doc_wasm: str = "";
     let mut doc_includes = Vector::<String>::new();
     let mut doc_std = false;
     let mut doc_private = false;
@@ -4201,6 +4211,8 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     doc_out = arg[10..];
                 } else if arg.starts_with("--name=") && arg.len() > 7 {
                     doc_name = arg[7..];
+                } else if arg.starts_with("--wasm=") && arg.len() > 7 {
+                    doc_wasm = arg[7..];
                 } else if arg.starts_with("--include=") && arg.len() > 10 {
                     doc_includes.push(String::from_str(arg[10..]));
                 } else if arg == "--open" {
@@ -4538,6 +4550,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             jobs,
             doc_out,
             doc_name,
+            doc_wasm,
             doc_std,
             doc_private,
             doc_markdown,

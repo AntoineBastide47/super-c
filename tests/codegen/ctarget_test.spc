@@ -1184,3 +1184,57 @@ fn builtin_headers_class_the_simd_types_without_a_sysroot() {
     );
     assert(!lib, "no C library");
 }
+
+// Targeting WASI without an external sysroot falls back to built-in WASI libc headers matching `std::rt::libc`.
+@test
+fn wasi_falls_back_to_builtin_libc_headers() {
+    let _g1 = cli::set_env("WASI_SDK_PATH", "");
+    let _g2 = cli::set_env("WASI_SYSROOT", "");
+    let mut env = ct::CTarget::new();
+    assert(bg::header_env(3, 2, "", "", &mut env), "wasi target succeeds without WASI_SDK_PATH");
+    // Exercise the pure built-in WASI libc header set directly (independent of host-installed sysroots).
+    let mut benv = ct::CTarget::new();
+    assert(ct::wasi_builtin_target(3, 2, &mut benv), "wasi_builtin_target succeeds");
+    assert_eq(benv.sys_dirs.len(), 1usize);
+    let names: []str = ["O_CLOEXEC", "ECANCELED", "ERANGE"];
+    let fns: []str = ["write", "scalbn", "open"];
+    let none: []str = [];
+    let mut vals = Vector::<i64>::new();
+    let mut oks = Vector::<bool>::new();
+    let mut objs = Vector::<String>::new();
+    let mut sts = Vector::<bool>::new();
+    let mut sigs = Vector::<String>::new();
+    let mut cls = Vector::<u8>::new();
+    let mut lays = Vector::<String>::new();
+    let mut szs = Vector::<u64>::new();
+    let mut afacts = Vector::<String>::new();
+    let mut shapes = Vector::<String>::new();
+    let mut read = Vector::<String>::new();
+    let ok = bg::header_facts(
+        &benv,
+        "#include <fcntl.h>\n#include <errno.h>\n#include <unistd.h>\n#include <math.h>\n#include <sys/stat.h>\n#include <dirent.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <poll.h>\n#include <locale.h>\n#include <signal.h>\n#include <wasi/api.h>\n#include <wasi/libc-environ.h>\n",
+        names,
+        &mut vals,
+        &mut oks,
+        &mut objs,
+        fns,
+        &mut sts,
+        &mut sigs,
+        none,
+        &mut cls,
+        &mut lays,
+        &mut szs,
+        none,
+        &mut afacts,
+        none,
+        &mut shapes,
+        &mut read,
+    );
+    assert(ok, "built-in wasi headers preprocess cleanly together");
+    assert_eq(oks.len(), 3usize);
+    assert(oks[0] && vals[0] == 0, "O_CLOEXEC == 0");
+    assert(oks[1] && vals[1] == 11, "ECANCELED == 11");
+    assert(oks[2] && vals[2] == 68, "ERANGE == 68");
+    assert_eq(sts.len(), 3usize);
+    assert(!sts[0] && !sts[1] && !sts[2], "write, scalbn, and open resolve as non-static functions");
+}

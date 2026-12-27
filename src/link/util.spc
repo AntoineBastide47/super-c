@@ -115,9 +115,19 @@ pub(package) fn write_out(path: str, bytes: []u8, err: &mut String) bool {
     return true;
 }
 
-/// Write `bytes` to a fresh file at `path` with permissions `mode`. Unlinks any existing file first
-/// so running or macOS code-signed binaries keep their mapped pages intact.
+/// Write `bytes` to a fresh file at `path` with permissions `mode`. Creates missing parent
+/// directories and unlinks any existing file first so running or macOS code-signed binaries keep
+/// their mapped pages intact.
 pub(package) fn write(path: str, bytes: []u8, mode: u32) bool {
+    let mut slash: usize = 0;
+    for i in 0..path.len() {
+        if path[i] == b'/' || path[i] == b'\\' {
+            slash = i;
+        }
+    }
+    if slash != 0 {
+        let _ = fs::mkdir_all(path.slice(0, slash));
+    }
     let _ = fs::unlink(path);
     let opened = fs::open(path, fs::OpenOptions { write: true, create: true, truncate: true, mode: mode });
     if opened.is_err() {
