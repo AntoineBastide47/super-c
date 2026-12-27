@@ -78,3 +78,10 @@ jobs:
           path: durations-${{ inputs.target }}-${{ inputs.shard-index }}.tsv
           if-no-files-found: ignore
           retention-days: 1
+
+      # New `.prove`/`.obj`/`.prelude` entries from this shard, merged into one cache per target at end of run.
+      - uses: ./.github/actions/cache-delta
+        if: always()
+        with:
+          target: ${{ inputs.target }}
+          tag: test-${{ inputs.shard-index }}

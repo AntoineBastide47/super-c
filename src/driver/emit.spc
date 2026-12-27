@@ -12194,12 +12194,9 @@ fn nat_piece_key(
     my_part: u32,
 ) u128 {
     let wasm = nat::wasm32(os, isa);
-    let mut h = ch::Hash128 { a: base ^ 0x2545F4914F6CDD1Du64, b: compiler_id() };
+    let mut h = ch::Hash128 { a: base ^ 0x2545F4914F6CDD1Du64, b: codegen_id() };
     h.w(os as u64 << 32 | isa as u64);
     h.s(text);
-    if pk.debug {
-        h.s(&pk.comp_dir);
-    }
     if wasm && pk.debug {
         h.w(pk.files.len() as u64);
         for k in 0..pk.files.len() {
@@ -12219,6 +12216,7 @@ fn nat_piece_key(
         full.push(s);
         seen.insert(s);
     }
+    let mut rel_file = false;
     let mut refs = Vector::<u32>::new();
     let mut k: usize = 0;
     for _ in 0..pk.syms.len() + 1 {
@@ -12232,7 +12230,21 @@ fn nat_piece_key(
         refs.truncate(0);
         if y.def != lir_ir::NONE {
             if y.kind == lir_ir::SK_FUNC {
-                ch::body_hash(&mut h, pk, &pk.bodies[y.def as usize], true, pk.debug, &mut refs);
+                let fb = &pk.bodies[y.def as usize];
+                ch::body_hash(&mut h, pk, fb, true, pk.debug, &mut refs);
+                if pk.debug && !rel_file {
+                    // Entry 0 is the "no location" sentinel whose `file` field is arbitrary.
+                    for li in 1..fb.lines.len() {
+                        let fi = fb.lines[li].file as usize;
+                        if fi < pk.files.len() {
+                            let fnm = pk.spell(pk.files[fi]);
+                            if fnm.len() != 0 && !ocache::is_abs_path(fnm) {
+                                rel_file = true;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if s as usize < pk.ipra_avoid.len() && pk.ipra_avoid[s as usize] != 0 {
                     h.w(pk.ipra_avoid[s as usize]);
                 }
@@ -12285,6 +12297,9 @@ fn nat_piece_key(
                 }
             }
         }
+    }
+    if pk.debug && rel_file {
+        h.s(&pk.comp_dir);
     }
     return h.key();
 }
@@ -12567,10 +12582,13 @@ struct NatTask {
     pub(package) my_part: u32,
 }
 
-const SHARED_OBJ_MAGIC: u32 = 0x53434F31u32;
+const SHARED_OBJ_MAGIC: u32 = 0x53434F32u32;
+const SHARED_OBJ_LZ4: u32 = 1u32;
 
-fn nat_shared_obj_path(dir: str, key: u128) String {
-    let mut name = String::with_capacity(34);
+fn nat_shared_obj_path(dir: str, cgid: u64, key: u128) String {
+    let mut name = String::with_capacity(52);
+    ocache::hex64(cgid, &mut name);
+    name.push_byte(b'_');
     ocache::hex64((key >> 64) as u64, &mut name);
     ocache::hex64(key as u64, &mut name);
     name.push_str(".o");
@@ -12621,14 +12639,25 @@ fn nat_shared_obj_read(
     };
     let n_ipra = rd_u32_le(&raw, 4);
     let obj_len = rd_u32_le(&raw, 8) as usize;
+    let flags = rd_u32_le(&raw, 12);
     let obj_hash = rd_u64_le(&raw, 16);
     let hdr_end = 24usize + n_ipra as usize * 8usize;
-    if n_ipra != want_ipra || hdr_end + obj_len != raw.len() {
+    if n_ipra != want_ipra || hdr_end > raw.len() {
         return false;
     }
-    let mut obj = Vector::<u8>::with_capacity(obj_len);
-    if obj_len != 0 {
-        obj.extend_from_slice(raw[hdr_end..hdr_end + obj_len]);
+    let mut obj = Vector::<u8>::new();
+    if (flags & SHARED_OBJ_LZ4) != 0 {
+        if !ocache::lz4_decode(raw[hdr_end..raw.len()], obj_len, &mut obj) {
+            return false;
+        }
+    } else {
+        if hdr_end + obj_len != raw.len() {
+            return false;
+        }
+        obj.reserve(obj_len);
+        if obj_len != 0 {
+            obj.extend_from_slice(raw[hdr_end..hdr_end + obj_len]);
+        }
     }
     if nat_bytes_hash(&obj) != obj_hash {
         return false;
@@ -12660,11 +12689,25 @@ fn nat_shared_obj_write(
     } else {
         0u32
     };
-    let mut buf = Vector::<u8>::with_capacity(24 + n_ipra as usize * 8 + obj.len());
+    let mut comp = Vector::<u8>::new();
+    let mut flags: u32 = 0u32;
+    if obj.len() >= 64 {
+        comp.reserve(obj.len() / 2 + 16);
+        ocache::lz4_encode(obj[0..obj.len()], &mut comp);
+        if comp.len() < obj.len() {
+            flags = SHARED_OBJ_LZ4;
+        }
+    }
+    let pay_len = if flags != 0 {
+        comp.len()
+    } else {
+        obj.len()
+    };
+    let mut buf = Vector::<u8>::with_capacity(24 + n_ipra as usize * 8 + pay_len);
     wr_u32_le(&mut buf, SHARED_OBJ_MAGIC);
     wr_u32_le(&mut buf, n_ipra);
     wr_u32_le(&mut buf, obj.len() as u32);
-    wr_u32_le(&mut buf, 0u32);
+    wr_u32_le(&mut buf, flags);
     wr_u64_le(&mut buf, obj_hash);
     if ipra_ptr != null {
         for i in 0..fs.len() {
@@ -12677,7 +12720,9 @@ fn nat_shared_obj_write(
             wr_u64_le(&mut buf, mask);
         }
     }
-    if obj.len() != 0 {
+    if flags != 0 {
+        buf.extend_from_slice(comp[0..comp.len()]);
+    } else if obj.len() != 0 {
         buf.extend_from_slice(obj[0..obj.len()]);
     }
     let tmp = format("{}.{}.{}.tmp", path, process::pid().unwrap_or(0), wid);
@@ -12687,9 +12732,20 @@ fn nat_shared_obj_write(
 const fn nat_cg_base(p: &loader::Package, pk: &lir_ir::Package, use_ipra: bool) u64 {
     let mut h = p.build_cfg as u64 << 40 ^ p.features.w[0].wrapping_mul(0x9E3779B97F4A7C15) ^ p.features.w[1];
     h = h ^ p.build_target as u64 << 8 ^ p.arch as u64 ^ p.pic as u64 << 7 ^ p.lib_build as u64 << 6 ^ p.lib_exports_c as u64 << 57;
-    h = h ^ (p.opt as u64 & 0xFF) << 48 ^ p.cg.wrapping_mul(0xFF51AFD7ED558CCD);
+    h = h ^ (p.opt as u64 & 0xFF) << 48 ^ p.cg.wrapping_mul(0xFF51AFD7ED558CCD) ^ (p.simd_width as u64).wrapping_mul(
+        0xBF58476D1CE4E5B9,
+    );
     h = h ^ pk.debug as u64 << 16 ^ pk.omit_fp as u64 << 17 ^ pk.no_plt as u64 << 18 ^ use_ipra as u64 << 19;
     h = h ^ pk.protect as u64 << 20 ^ pk.split as u64 << 24 ^ pk.fmath as u64 << 32 ^ pk.ptr_bytes as u64 << 40;
+    h = h ^ (pk.vec_regs as u64 | pk.vec_max as u64 << 16 | pk.dit as u64 << 32 | pk.vops as u64 << 40 | pk.vec_mulh as u64 << 48 | pk.vec_sat as u64 << 56).wrapping_mul(
+        0x9E3779B97F4A7C15,
+    );
+    h = h ^ (pk.no_coro_migrate as u64 | pk.no_unwind as u64 << 1 | pk.tail as u64 << 2 | pk.sve_byte as u64 << 3 | pk.vfloat as u64 << 4 | pk.vround_away as u64 << 5 | pk.mul_high as u64 << 6 | pk.bswap as u64 << 7 | pk.bitrev as u64 << 8 | pk.vucmp as u64 << 9 | pk.ccmp as u64 << 10 | pk.postinc as u64 << 11 | pk.store_pairs as u64 << 12 | pk.fill_inline as u64 << 13 | pk.wide_ivs as u64 << 14 | pk.hfa_regs as u64 << 15 | pk.apairs as u64 << 16 | pk.sum_trees as u64 << 17 | pk.pairs as u64 << 18 | pk.align_loops as u64 << 19 | pk.fit_lines as u64 << 20 | pk.mask_bits as u64 << 21 | pk.cmp_bits as u64 << 22 | pk.lane_insert as u64 << 23 | pk.lane_mem as u64 << 24 | pk.sw_prefetch as u64 << 25 | pk.switch_tree as u64 << 26 | pk.switch_tables as u64 << 27 | pk.vec_absd as u64 << 32 | pk.vec_sumw as u64 << 40 | pk.vec_ld3 as u64 << 56).wrapping_mul(
+        0xD1B54A32D192ED03,
+    );
+    h = h ^ (pk.vec_reduce as u64 | pk.vminnum as u64 << 8 | pk.arg_copy as u64 << 16 | pk.ret_regs as u64 << 24 | pk.c_ret_regs as u64 << 32).wrapping_mul(
+        0x94D049BB133111EB,
+    );
     for k in 0..p.simd_levels.len() {
         let l = p.simd_levels[k];
         h = h ^ (l.w[0] ^ l.w[1].rotate_left(29) ^ k as u64 + 1).wrapping_mul(0xD1B54A32D192ED03);
@@ -12735,8 +12791,9 @@ fn nat_task(t: NatTask, syms: &NatSyms, wid: usize) {
     } else {
         ""
     };
-    let spath = if key != 0 && odir.len() != 0 {
-        nat_shared_obj_path(odir, key)
+    let cgid = codegen_id();
+    let spath = if key != 0 && cgid != 0 && odir.len() != 0 {
+        nat_shared_obj_path(odir, cgid, key)
     } else {
         String::new()
     };
@@ -20589,7 +20646,7 @@ pub(package) fn analyze_package_hotspot(
         p.opt > 0
     };
     p.cg = bman::cg_effective(p.opt, p.cg_on, p.cg_off);
-    stamp_prover_hash(p);
+    stamp_source_hashes(p);
     p.platform_filter(target);
     p.tok_scratch = Vector::<tok::Token>::new();
     p.index_append();
@@ -21215,20 +21272,22 @@ const fn is_prover_module(path: str) bool {
     return path.starts_with("prove::") || path == "ir::core" || path == "ir::chash" || path == "ir::contracts" || path == "ir::facts" || path == "ir::capture" || path == "ir::layout" || path == "ir::recursion" || path == "ir::interp" || path == "ir::inline" || path == "ir::tailcall" || path == "target::table";
 }
 
-// During self-compilation, patch `driver::util::PROVER_SOURCE_HASH`'s 16-hex-digit zero literal
-// in memory without changing byte length (preserving spans) or `Module.src_id` (matching disk).
-fn stamp_prover_hash(p: &mut loader::Package) {
-    let um = p.find("driver::util");
-    if um < 0 || p.find("prove::prove") < 0 || p.find("driver::emit") < 0 {
-        return;
-    }
-    let u = um as usize;
-    if !p.modules.at(u).has_ast {
-        return;
-    }
+// Modules whose source changes can alter native codegen, object emission, or LIR piece keying for identical LIR.
+const fn is_codegen_module(path: str) bool {
+    return path.starts_with("codegen::") || path.starts_with("target::") || path == "lir::ir" || path == "lir::chash" || path == "lir::config" || path == "lir::inline" || path == "lir::opt" || path == "lir::rebuild" || path == "lir::switches" || path == "lir::verify" || path == "ir::core" || path == "ir::cpu_features" || path == "utils::bits" || path == "utils::names";
+}
+
+// Modules whose source changes can alter checked prelude semantics or `PlainPersist` struct layouts.
+const fn is_prelude_module(path: str) bool {
+    return path.starts_with("ast::") || path.starts_with("lexer::") || path.starts_with("resolver::") || path.starts_with(
+        "typechecker::",
+    ) || path.starts_with("pattern::") || path.starts_with("hir::") || path == "module::loader" || path == "graph::items" || path == "ir::core" || path == "ir::cpu_features" || path == "ir::interp" || path == "ir::ctfe_vm" || path == "ir::layout" || path == "ir::lower" || path == "ir::recursion" || path == "ir::contracts" || path == "ir::facts" || path == "ir::capture" || path == "ir::inline" || path == "ir::tailcall" || path == "driver::prelude_image" || path == "driver::util" || path == "target::table" || path == "build_system::manifest" || path == "build_system::objcache" || path == "utils::persist" || path == "utils::bits" || path == "utils::names" || path == "utils::diag_codes" || path == "utils::errors";
+}
+
+fn hash_matching_modules(p: &loader::Package, seed: u64, pred: fn(str) bool) u64 {
     let mut ms = Vector::<usize>::new();
     for m in 0..p.modules.len() {
-        if is_prover_module(&p.modules.at(m).path) {
+        if pred(&p.modules.at(m).path) {
             ms.push(m);
         }
     }
@@ -21245,15 +21304,20 @@ fn stamp_prover_hash(p: &mut loader::Package) {
             };
         },
     );
-    let mut h: u64 = 0x50524F56455F4944u64;
+    let mut h = seed;
     for i in 0..ms.len() {
         let md = p.modules.at(ms[i]);
         h = skey_mix(fnv_cont(h, &md.path), md.src_id);
     }
     h = ch::splitmix(h);
-    if h == 0 {
-        h = 1;
-    }
+    return if h == 0 {
+        1
+    } else {
+        h
+    };
+}
+
+fn stamp_const_u64(p: &mut loader::Package, u: usize, name: str, h: u64) {
     let a = p.module_ast_const(u as ModuleId);
     let items = a.at_const(a.root).as_data.program.items;
     let src = p.modules.at(u).source.as_str();
@@ -21265,7 +21329,7 @@ fn stamp_prover_hash(p: &mut loader::Package) {
             continue;
         }
         let nsp = a.at_const(nd.as_data.const_def.name).as_data.name.text;
-        if src.slice(nsp.start as usize, nsp.end as usize) != "PROVER_SOURCE_HASH" {
+        if src.slice(nsp.start as usize, nsp.end as usize) != name {
             continue;
         }
         let vnd = a.at_const(nd.as_data.const_def.value);
@@ -21288,6 +21352,25 @@ fn stamp_prover_hash(p: &mut loader::Package) {
         let nib = (h >> ((15 - k) * 4) as u64 & 15u64) as usize;
         dst.set_byte(start + k, hex[nib]);
     }
+}
+
+// During self-compilation, patch `driver::util::{PROVER,CODEGEN,PRELUDE}_SOURCE_HASH`'s 16-hex-digit
+// zero literals in memory without changing byte length (preserving spans) or `Module.src_id` (matching disk).
+fn stamp_source_hashes(p: &mut loader::Package) {
+    let um = p.find("driver::util");
+    if um < 0 || p.find("prove::prove") < 0 || p.find("driver::emit") < 0 {
+        return;
+    }
+    let u = um as usize;
+    if !p.modules.at(u).has_ast {
+        return;
+    }
+    let hp = hash_matching_modules(p, 0x50524F56455F4944u64, is_prover_module);
+    let hc = hash_matching_modules(p, 0x434F444547454E5Fu64, is_codegen_module);
+    let hl = hash_matching_modules(p, 0x5052454C5544455Fu64, is_prelude_module);
+    stamp_const_u64(p, u, "PROVER_SOURCE_HASH", hp);
+    stamp_const_u64(p, u, "CODEGEN_SOURCE_HASH", hc);
+    stamp_const_u64(p, u, "PRELUDE_SOURCE_HASH", hl);
 }
 
 /// Compile `p` through the full pipeline into `<gen_root>`, pruning orphaned outputs.
@@ -21325,7 +21408,7 @@ pub(package) fn run_package(
         p.opt > 0
     };
     p.cg = bman::cg_effective(p.opt, p.cg_on, p.cg_off);
-    stamp_prover_hash(p);
+    stamp_source_hashes(p);
     syntax_stats_report(p, "parse");
     p.platform_filter(target);
     if !audit::check_no_trusted_code(p) || !audit::check_forbid_capabilities(p) {

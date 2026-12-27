@@ -1,0 +1,71 @@
+name: Cache keys
+description: >
+  Compute the cross-commit cache key prefixes for `.prove`, `.obj`, and `.prelude` for one target.
+  Source path lists match `driver::emit::{is_prover_module,is_codegen_module,is_prelude_module}` 1:1
+  (plus `std/**` for `.prelude`). Also sets `SC_CACHE_DIR` consistently across Unix and Windows.
+inputs:
+  target:
+    description: "linux, linux_arm64, macos, windows or wasm"
+    required: true
+outputs:
+  prove_prefix:
+    description: "key prefix for target's .prove cache"
+    value: ${{ steps.keys.outputs.prove_prefix }}
+  linux_prove_prefix:
+    description: "key prefix for linux .prove cache (dual-target wasm jobs)"
+    value: ${{ steps.keys.outputs.linux_prove_prefix }}
+  wasm_prove_prefix:
+    description: "key prefix for wasm .prove cache (wasi-enabled linux jobs)"
+    value: ${{ steps.keys.outputs.wasm_prove_prefix }}
+  obj_prefix:
+    description: "key prefix for target's .obj cache"
+    value: ${{ steps.keys.outputs.obj_prefix }}
+  prelude_prefix:
+    description: "key prefix for target's .prelude cache"
+    value: ${{ steps.keys.outputs.prelude_prefix }}
+  linux_prelude_prefix:
+    description: "key prefix for linux .prelude cache (dual-target wasm jobs)"
+    value: ${{ steps.keys.outputs.linux_prelude_prefix }}
+  wasm_prelude_prefix:
+    description: "key prefix for wasm .prelude cache (wasi-enabled linux jobs)"
+    value: ${{ steps.keys.outputs.wasm_prelude_prefix }}
+runs:
+  using: composite
+  steps:
+    - name: Set cache base (Unix)
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        echo "SC_CACHE_DIR=$HOME/.super-c/cache" >> "$GITHUB_ENV"
+        echo "SC_TEST_CACHE_DIR=$HOME/.super-c/cache" >> "$GITHUB_ENV"
+
+    - name: Set cache base (Windows)
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        b=$(cygpath -m "$RUNNER_TEMP/sc-cache")
+        echo "SC_CACHE_DIR=$b" >> "$GITHUB_ENV"
+        echo "SC_TEST_CACHE_DIR=$b" >> "$GITHUB_ENV"
+
+    - name: Compute cache key prefixes
+      id: keys
+      shell: bash
+      run: |
+        set -eu
+        t="${{ inputs.target }}"
+        hp="${{ hashFiles('src/prove/**', 'src/ir/core.spc', 'src/ir/chash.spc', 'src/ir/contracts.spc', 'src/ir/facts.spc', 'src/ir/capture.spc', 'src/ir/layout.spc', 'src/ir/recursion.spc', 'src/ir/interp.spc', 'src/ir/inline.spc', 'src/ir/tailcall.spc', 'src/target/table.spc') }}"
+        hc="${{ hashFiles('src/codegen/**', 'src/target/**', 'src/lir/ir.spc', 'src/lir/chash.spc', 'src/lir/config.spc', 'src/lir/inline.spc', 'src/lir/opt.spc', 'src/lir/rebuild.spc', 'src/lir/switches.spc', 'src/lir/verify.spc', 'src/ir/core.spc', 'src/ir/cpu_features.spc', 'src/utils/bits.spc', 'src/utils/names.spc') }}"
+        hl="${{ hashFiles('src/ast/**', 'src/lexer/**', 'src/resolver/**', 'src/typechecker/**', 'src/pattern/**', 'src/hir/**', 'src/module/loader.spc', 'src/graph/items.spc', 'src/ir/core.spc', 'src/ir/cpu_features.spc', 'src/ir/interp.spc', 'src/ir/ctfe_vm.spc', 'src/ir/layout.spc', 'src/ir/lower.spc', 'src/ir/recursion.spc', 'src/ir/contracts.spc', 'src/ir/facts.spc', 'src/ir/capture.spc', 'src/ir/inline.spc', 'src/ir/tailcall.spc', 'src/driver/prelude_image.spc', 'src/driver/util.spc', 'src/target/table.spc', 'src/build_system/manifest.spc', 'src/build_system/objcache.spc', 'src/utils/persist.spc', 'src/utils/bits.spc', 'src/utils/names.spc', 'src/utils/diag_codes.spc', 'src/utils/errors.spc', 'std/**') }}"
+        pp="sc-prove-v2-${t}-${hp}-"
+        op="sc-obj-v1-${t}-${hc}-"
+        lp="sc-prelude-v1-${t}-${hl}-"
+        echo "prove_prefix=$pp" >> "$GITHUB_OUTPUT"
+        echo "linux_prove_prefix=sc-prove-v2-linux-${hp}-" >> "$GITHUB_OUTPUT"
+        echo "wasm_prove_prefix=sc-prove-v2-wasm-${hp}-" >> "$GITHUB_OUTPUT"
+        echo "obj_prefix=$op" >> "$GITHUB_OUTPUT"
+        echo "prelude_prefix=$lp" >> "$GITHUB_OUTPUT"
+        echo "linux_prelude_prefix=sc-prelude-v1-linux-${hl}-" >> "$GITHUB_OUTPUT"
+        echo "wasm_prelude_prefix=sc-prelude-v1-wasm-${hl}-" >> "$GITHUB_OUTPUT"
+        echo "SC_PROVE_CACHE_PREFIX=$pp" >> "$GITHUB_ENV"
+        echo "SC_OBJ_CACHE_PREFIX=$op" >> "$GITHUB_ENV"
+        echo "SC_PRELUDE_CACHE_PREFIX=$lp" >> "$GITHUB_ENV"

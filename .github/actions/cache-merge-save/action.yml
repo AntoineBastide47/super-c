@@ -1,0 +1,170 @@
+name: Merge and save target caches
+description: >
+  Download all `cache-delta-<target>-*` artifacts from this run, merge new files into the latest
+  Actions cache for each changed kind (`.prove`, `.obj`, `.prelude`), save ONE merged cache per
+  `(target, kind)`, prune older caches with the same prefix on this ref, and delete the temporary
+  delta artifacts. Must run on the same OS class as the consumers of `<target>` so `actions/cache`
+  version hashes match (Linux for linux/linux_arm64/wasm; Windows for windows). Needs `actions: write`.
+inputs:
+  target:
+    description: "linux, linux_arm64, windows or wasm"
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/cache-keys
+      id: keys
+      with:
+        target: ${{ inputs.target }}
+
+    - name: Download delta artifacts (${{ inputs.target }})
+      uses: actions/download-artifact@v8
+      with:
+        pattern: cache-delta-${{ inputs.target }}-*
+        path: ${{ runner.temp }}/deltas-${{ inputs.target }}
+
+    - name: Unpack deltas into staging (${{ inputs.target }})
+      id: stage
+      shell: bash
+      run: |
+        set -eu
+        unix_path() { command -v cygpath >/dev/null 2>&1 && cygpath -u "$1" || printf '%s' "$1"; }
+        temp_u=$(unix_path "$RUNNER_TEMP")
+        cache_u=$(unix_path "$SC_CACHE_DIR")
+        deltas_u="$temp_u/deltas-${{ inputs.target }}"
+        stage_u="$temp_u/staging-${{ inputs.target }}"
+        rm -rf "$stage_u" "$cache_u/.prove" "$cache_u/.obj" "$cache_u/.prelude"
+        mkdir -p "$stage_u"
+        if [ -d "$deltas_u" ]; then
+          find "$deltas_u" -type f -name 'cache-delta.tar' | while read -r tf; do
+            tar -C "$stage_u" -xf "$tf"
+          done
+        fi
+        # Drop any stray sweep/tmp files if present.
+        find "$stage_u" -type f \( -name '.sweep' -o -name '*.tmp' \) -delete 2>/dev/null || true
+        for k in prove obj prelude; do
+          has=false
+          if [ -d "$stage_u/.$k" ]; then
+            n=$(find "$stage_u/.$k" -maxdepth 1 -type f | wc -l | tr -d ' ')
+            if [ "$n" -gt 0 ]; then
+              has=true
+              echo "cache-merge (${{ inputs.target }}/.$k): $n delta files staged"
+            fi
+          fi
+          echo "has_$k=$has" >> "$GITHUB_OUTPUT"
+        done
+
+    - name: Restore existing .prove cache (${{ inputs.target }})
+      if: steps.stage.outputs.has_prove == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ env.SC_CACHE_DIR }}/.prove
+        key: ${{ steps.keys.outputs.prove_prefix }}merged-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.keys.outputs.prove_prefix }}
+
+    - name: Restore existing .obj cache (${{ inputs.target }})
+      if: steps.stage.outputs.has_obj == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ env.SC_CACHE_DIR }}/.obj
+        key: ${{ steps.keys.outputs.obj_prefix }}merged-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.keys.outputs.obj_prefix }}
+
+    - name: Restore existing .prelude cache (${{ inputs.target }})
+      if: steps.stage.outputs.has_prelude == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ env.SC_CACHE_DIR }}/.prelude
+        key: ${{ steps.keys.outputs.prelude_prefix }}merged-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.keys.outputs.prelude_prefix }}
+
+    - name: Overlay new delta entries (${{ inputs.target }})
+      id: overlay
+      shell: bash
+      env:
+        HAS_PROVE: ${{ steps.stage.outputs.has_prove }}
+        HAS_OBJ: ${{ steps.stage.outputs.has_obj }}
+        HAS_PRELUDE: ${{ steps.stage.outputs.has_prelude }}
+      run: |
+        set -eu
+        unix_path() { command -v cygpath >/dev/null 2>&1 && cygpath -u "$1" || printf '%s' "$1"; }
+        temp_u=$(unix_path "$RUNNER_TEMP")
+        cache_u=$(unix_path "$SC_CACHE_DIR")
+        stage_u="$temp_u/staging-${{ inputs.target }}"
+        mkdir -p "$cache_u"
+        for k in prove obj prelude; do
+          case "$k" in
+            prove) en="$HAS_PROVE" ;;
+            obj) en="$HAS_OBJ" ;;
+            prelude) en="$HAS_PRELUDE" ;;
+          esac
+          save=false
+          if [ "$en" = "true" ] && [ -d "$stage_u/.$k" ]; then
+            mkdir -p "$cache_u/.$k"
+            before=$(mktemp)
+            staged=$(mktemp)
+            add=$(mktemp)
+            (cd "$cache_u" && find ".$k" -maxdepth 1 -type f ! -name '.sweep' ! -name '*.tmp' 2>/dev/null | LC_ALL=C sort) > "$before"
+            (cd "$stage_u" && find ".$k" -maxdepth 1 -type f ! -name '.sweep' ! -name '*.tmp' 2>/dev/null | LC_ALL=C sort) > "$staged"
+            comm -13 "$before" "$staged" > "$add"
+            n=$(wc -l < "$add" | tr -d ' ')
+            if [ "$n" -gt 0 ]; then
+              (cd "$stage_u" && tar -cf - -T "$add") | (cd "$cache_u" && tar -xf -)
+              save=true
+              total=$(find "$cache_u/.$k" -maxdepth 1 -type f | wc -l | tr -d ' ')
+              echo "cache-merge (${{ inputs.target }}/.$k): added $n new files (total $total)"
+            else
+              echo "cache-merge (${{ inputs.target }}/.$k): all staged files already in cache"
+            fi
+            rm -f "$before" "$staged" "$add"
+          fi
+          echo "save_$k=$save" >> "$GITHUB_OUTPUT"
+        done
+
+    - name: Save merged .prove cache (${{ inputs.target }})
+      if: steps.overlay.outputs.save_prove == 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ env.SC_CACHE_DIR }}/.prove
+        key: ${{ steps.keys.outputs.prove_prefix }}merged-${{ github.run_id }}-${{ github.run_attempt }}
+
+    - name: Save merged .obj cache (${{ inputs.target }})
+      if: steps.overlay.outputs.save_obj == 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ env.SC_CACHE_DIR }}/.obj
+        key: ${{ steps.keys.outputs.obj_prefix }}merged-${{ github.run_id }}-${{ github.run_attempt }}
+
+    - name: Save merged .prelude cache (${{ inputs.target }})
+      if: steps.overlay.outputs.save_prelude == 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ env.SC_CACHE_DIR }}/.prelude
+        key: ${{ steps.keys.outputs.prelude_prefix }}merged-${{ github.run_id }}-${{ github.run_attempt }}
+
+    - name: Prune superseded caches and delete delta artifacts (${{ inputs.target }})
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PROVE_PREFIX: ${{ steps.keys.outputs.prove_prefix }}
+        OBJ_PREFIX: ${{ steps.keys.outputs.obj_prefix }}
+        PRELUDE_PREFIX: ${{ steps.keys.outputs.prelude_prefix }}
+      run: |
+        set -eu
+        # Keep only the single newest cache per (target, kind) on this ref (prunes intermediate
+        # `-compile-` / `-build-` caches and earlier runs sharing the same source hash).
+        for prefix in "$PROVE_PREFIX" "$OBJ_PREFIX" "$PRELUDE_PREFIX"; do
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?key=$prefix&ref=$GITHUB_REF&sort=created_at&direction=desc&per_page=100" \
+            --jq '.actions_caches[] | .id' 2>/dev/null | tail -n +2 | while read -r id; do
+              [ -n "$id" ] && gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" >/dev/null 2>&1 || true
+            done || true
+        done
+        # Delete temporary delta artifacts from this run.
+        gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+          --jq ".artifacts[] | select(.name | startswith(\"cache-delta-${{ inputs.target }}-\")) | .id" 2>/dev/null | while read -r id; do
+            [ -n "$id" ] && gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" >/dev/null 2>&1 || true
+          done || true
+        # Clean workspace temp directories before the next target runs in the same job.
+        unix_path() { command -v cygpath >/dev/null 2>&1 && cygpath -u "$1" || printf '%s' "$1"; }
+        temp_u=$(unix_path "$RUNNER_TEMP")
+        rm -rf "$temp_u/deltas-${{ inputs.target }}" "$temp_u/staging-${{ inputs.target }}"

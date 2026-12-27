@@ -1,0 +1,65 @@
+name: Upload compiler cache delta
+description: >
+  Pack only newly created files in `$SC_CACHE_DIR/{.prove,.obj,.prelude}` (relative to the pre-run
+  snapshot taken by `toolchain`) into a temporary 1-day artifact `cache-delta-<target>-<tag>`, so the
+  end-of-run fan-in job merges all shards into one Actions cache per `(target, kind)`. Uploads nothing
+  when zero new entries were created.
+inputs:
+  target:
+    description: "linux, linux_arm64, windows or wasm"
+    required: true
+  tag:
+    description: "unique shard tag within this target (e.g. test-1, levels, compare)"
+    required: true
+  kinds:
+    description: "space-separated subset of 'prove obj prelude'"
+    required: false
+    default: "prove obj prelude"
+runs:
+  using: composite
+  steps:
+    - name: Pack new cache entries
+      id: pack
+      shell: bash
+      env:
+        KINDS: ${{ inputs.kinds }}
+      run: |
+        set -eu
+        unix_path() { command -v cygpath >/dev/null 2>&1 && cygpath -u "$1" || printf '%s' "$1"; }
+        cache_u=$(unix_path "$SC_CACHE_DIR")
+        temp_u=$(unix_path "$RUNNER_TEMP")
+        before_u=$(unix_path "${SC_CACHE_BEFORE:-$RUNNER_TEMP/sc-cache-before.list}")
+        [ -f "$before_u" ] || : > "$before_u"
+        cur="$temp_u/sc-cache-after.list"
+        new="$temp_u/sc-cache-new.list"
+        tar_u="$temp_u/cache-delta.tar"
+        rm -f "$cur" "$new" "$tar_u"
+        : > "$cur"
+        if [ -d "$cache_u" ]; then
+          for k in $KINDS; do
+            if [ -d "$cache_u/.$k" ]; then
+              (cd "$cache_u" && find ".$k" -maxdepth 1 -type f ! -name '.sweep' ! -name '*.tmp' 2>/dev/null) >> "$cur"
+            fi
+          done
+        fi
+        LC_ALL=C sort -u "$cur" -o "$cur"
+        comm -13 "$before_u" "$cur" > "$new"
+        n=$(wc -l < "$new" | tr -d ' ')
+        if [ "$n" -gt 0 ]; then
+          (cd "$cache_u" && tar -cf "$tar_u" -T "$new")
+          echo "has_delta=true" >> "$GITHUB_OUTPUT"
+          echo "cache-delta (${{ inputs.target }}/${{ inputs.tag }}): packed $n new files"
+        else
+          echo "has_delta=false" >> "$GITHUB_OUTPUT"
+          echo "cache-delta (${{ inputs.target }}/${{ inputs.tag }}): 0 new files"
+        fi
+
+    - name: Upload cache delta artifact
+      if: steps.pack.outputs.has_delta == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: cache-delta-${{ inputs.target }}-${{ inputs.tag }}
+        path: ${{ runner.temp }}/cache-delta.tar
+        compression-level: 1
+        if-no-files-found: ignore
+        retention-days: 1

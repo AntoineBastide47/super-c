@@ -3462,7 +3462,6 @@ pub(package) const TYPE_MAX: TypeId = 0x1FFFFFF0;
 
 /// Insertion-order type, instance, and `ConstLin` interning pool with open-addressing indexes
 /// (`0xFFFFFFFF` = empty). `open` permits serial direct appends into the package table (`Package.tt`).
-@derive(Persist)
 pub(package) struct TypePool {
     pub(package) tys: ChunkPool<Ty>,
     tix: Vector<u32>,
@@ -7434,3 +7433,40 @@ extend ConstStep as PlainPersist {}
 extend Ty as PlainPersist {}
 extend TyInstance as PlainPersist {}
 extend ConstLin as PlainPersist {}
+
+// Persist `TypePool` without its rebuildable open-addressing hash tables (`tix`/`iix`).
+extend TypePool as Persist {
+    fn save(self: &TypePool, w: &mut Writer) {
+        self.tys.save(w);
+        self.insts.save(w);
+        self.clins.save(w);
+        self.open.save(w);
+        self.simd.save(w);
+        self.mask.save(w);
+        self.simd_op.save(w);
+        self.cpu_feature.save(w);
+    }
+
+    fn load(self: &mut TypePool, r: &mut Reader) {
+        self.tys.load(r);
+        self.tix = Vector::<u32>::new();
+        self.tix_used = 0;
+        self.insts.load(r);
+        self.iix = Vector::<u32>::new();
+        self.iix_used = 0;
+        self.clins.load(r);
+        self.open.load(r);
+        self.simd.load(r);
+        self.mask.load(r);
+        self.simd_op.load(r);
+        self.cpu_feature.load(r);
+        if r.ok {
+            if self.tys.len() != 0 {
+                let _ = ix_ready(&mut self.tix, &mut self.tix_used, &self.tys);
+            }
+            if self.insts.len() != 0 {
+                let _ = ix_ready(&mut self.iix, &mut self.iix_used, &self.insts);
+            }
+        }
+    }
+}

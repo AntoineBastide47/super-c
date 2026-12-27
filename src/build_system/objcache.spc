@@ -197,3 +197,205 @@ pub(package) fn which_path(cmd: str, out: &mut String) i64 {
 pub(package) fn xcode_select_dir() String {
     return fs::readlink("/var/db/xcode_select_link").unwrap_or(String::new());
 }
+
+pub(package) const fn is_abs_path(s: str) bool {
+    if s.len() == 0 {
+        return false;
+    }
+    let c0 = s[0];
+    if c0 == b'/' || c0 == b'\\' {
+        return true;
+    }
+    return s.len() >= 3 && (c0 >= b'A' && c0 <= b'Z' || c0 >= b'a' && c0 <= b'z') && s[1] == b':' && (s[2] == b'/' || s[2] == b'\\');
+}
+
+const fn lz4_rd32(s: []u8, i: usize) u32 {
+    return s[i] as u32 | s[i + 1] as u32 << 8 | s[i + 2] as u32 << 16 | s[i + 3] as u32 << 24;
+}
+
+fn lz4_put_len(out: &mut Vector<u8>, mut extra: usize) {
+    for _ in 0..extra / 255 + 1 {
+        if extra >= 255 {
+            out.push(255u8);
+            extra -= 255;
+        } else {
+            out.push(extra as u8);
+            return;
+        }
+    }
+}
+
+/// Compress `src` into an LZ4 block appended to `out` (zero external dependencies).
+pub(package) fn lz4_encode(src: []u8, out: &mut Vector<u8>) {
+    let n = src.len();
+    if n == 0 {
+        return;
+    }
+    let mut ht = Vector::<u32>::new();
+    ht.resize_default(4096);
+    let mut anchor: usize = 0;
+    let mut i: usize = 0;
+    let limit = if n > 12 {
+        n - 12
+    } else {
+        0
+    };
+    let match_end = if n > 5 {
+        n - 5
+    } else {
+        0
+    };
+    for _ in 0..n + 1 {
+        if i >= limit {
+            break;
+        }
+        let v = lz4_rd32(src, i);
+        let h = (v.wrapping_mul(2654435761u32) >> 20) as usize;
+        let prev = ht[h];
+        ht[h] = (i + 1) as u32;
+        if prev != 0 {
+            let p = (prev - 1) as usize;
+            let dist = i - p;
+            if dist > 0 && dist <= 65535 && lz4_rd32(src, p) == v {
+                let mut ml: usize = 4;
+                while i + ml < match_end && src[p + ml] == src[i + ml] {
+                    ml += 1;
+                }
+                let lit = i - anchor;
+                let t_lit: u8 = if lit >= 15 {
+                    15u8
+                } else {
+                    lit as u8
+                };
+                let ml_ex = ml - 4;
+                let t_ml: u8 = if ml_ex >= 15 {
+                    15u8
+                } else {
+                    ml_ex as u8
+                };
+                out.push(t_lit << 4 | t_ml);
+                if lit >= 15 {
+                    lz4_put_len(out, lit - 15);
+                }
+                if lit != 0 {
+                    out.extend_from_slice(src[anchor..i]);
+                }
+                out.push((dist & 0xFF) as u8);
+                out.push((dist >> 8 & 0xFF) as u8);
+                if ml_ex >= 15 {
+                    lz4_put_len(out, ml_ex - 15);
+                }
+                i += ml;
+                anchor = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let lit = n - anchor;
+    let t_lit: u8 = if lit >= 15 {
+        15u8
+    } else {
+        lit as u8
+    };
+    out.push(t_lit << 4);
+    if lit >= 15 {
+        lz4_put_len(out, lit - 15);
+    }
+    if lit != 0 {
+        out.extend_from_slice(src[anchor..n]);
+    }
+}
+
+/// Decompress an LZ4 block `src` of expected uncompressed size `raw_len` into `out`.
+/// Returns `false` if the stream is malformed, truncated, or does not decode to exactly `raw_len` bytes.
+pub(package) fn lz4_decode(src: []u8, raw_len: usize, out: &mut Vector<u8>) bool {
+    out.truncate(0);
+    if raw_len == 0 {
+        return src.len() == 0;
+    }
+    if src.len() == 0 {
+        return false;
+    }
+    out.reserve(raw_len);
+    let mut si: usize = 0;
+    let sn = src.len();
+    for _ in 0..sn + 1 {
+        if si >= sn {
+            break;
+        }
+        let tok = src[si];
+        si += 1;
+        let mut lit = (tok >> 4) as usize;
+        if lit == 15 {
+            let mut more = true;
+            for _ in 0..sn + 1 {
+                if si >= sn {
+                    return false;
+                }
+                let b = src[si] as usize;
+                si += 1;
+                if lit > raw_len - out.len() || b > raw_len - out.len() - lit {
+                    return false;
+                }
+                lit += b;
+                if b != 255 {
+                    more = false;
+                    break;
+                }
+            }
+            if more {
+                return false;
+            }
+        }
+        if lit > sn - si || lit > raw_len - out.len() {
+            return false;
+        }
+        if lit != 0 {
+            out.extend_from_slice(src[si..si + lit]);
+            si += lit;
+        }
+        if si == sn {
+            break;
+        }
+        if sn - si < 2 {
+            return false;
+        }
+        let off = src[si] as usize | src[si + 1] as usize << 8;
+        si += 2;
+        if off == 0 || off > out.len() {
+            return false;
+        }
+        let mut ml = (tok & 15) as usize + 4;
+        if (tok & 15) == 15 {
+            let mut more = true;
+            for _ in 0..sn + 1 {
+                if si >= sn {
+                    return false;
+                }
+                let b = src[si] as usize;
+                si += 1;
+                if ml > raw_len - out.len() || b > raw_len - out.len() - ml {
+                    return false;
+                }
+                ml += b;
+                if b != 255 {
+                    more = false;
+                    break;
+                }
+            }
+            if more {
+                return false;
+            }
+        }
+        if ml > raw_len - out.len() {
+            return false;
+        }
+        let base = out.len() - off;
+        for k in 0..ml {
+            let b = out[base + k];
+            out.push(b);
+        }
+    }
+    return out.len() == raw_len && si == sn;
+}

@@ -5,7 +5,8 @@ description: >
   wasmtime. On Windows every cache, download and temporary file (`SC_CACHE_DIR`, `TMP`, `TEMP`) is placed
   on the runner's work drive (D:), which writes files several times faster than the system drive (C:). Only
   a release run on main saves (`save: true`) the installation caches (mingw-w64, wasi) so no other workflow
-  or branch evicts them.
+  or branch evicts them. Restores cross-commit `.prove`, `.obj`, and `.prelude` compiler caches and records
+  the pre-run file list for delta uploads.
 inputs:
   target:
     description: "linux, linux_arm64, macos, windows or wasm"
@@ -21,20 +22,15 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Set the cache base (Unix)
-      if: runner.os != 'Windows'
-      shell: bash
-      run: |
-        echo "SC_CACHE_DIR=$HOME/.super-c/cache" >> "$GITHUB_ENV"
-        echo "SC_TEST_CACHE_DIR=$HOME/.super-c/cache" >> "$GITHUB_ENV"
+    - uses: ./.github/actions/cache-keys
+      id: keys
+      with:
+        target: ${{ inputs.target }}
 
-    - name: Set the cache base and temporary directory (Windows)
+    - name: Set temporary directory and Defender exclusions (Windows)
       if: runner.os == 'Windows'
       shell: bash
       run: |
-        b=$(cygpath -m "$RUNNER_TEMP/sc-cache")
-        echo "SC_CACHE_DIR=$b" >> "$GITHUB_ENV"
-        echo "SC_TEST_CACHE_DIR=$b" >> "$GITHUB_ENV"
         mkdir -p "$RUNNER_TEMP/tmp"
         t=$(cygpath -w "$RUNNER_TEMP/tmp")
         echo "TMP=$t" >> "$GITHUB_ENV"
@@ -152,56 +148,84 @@ runs:
           ~/.wasmtime
         key: wasi-toolchain-sdk25-wasmtime49.0.2-v1
 
-    # Shared proof records (`$SC_CACHE_DIR/.prove`), keyed by target and the hash of the prover and
-    # its direct IR-analysis sources (matching `driver::emit::is_prover_module` and
-    # `PROVE_CACHE_VERSION`). Frontend, lowering, and driver edits keep the key stable because each
-    # module hashes its canonical lowered Core IR (`ir::chash`). `compile` and `test-build` save new
-    # records so downstream jobs and subsequent CI runs skip unchanged modules. Dual-target Linux/wasm
-    # jobs merge both `linux` and `wasm` proof caches into `$SC_CACHE_DIR/.prove`.
-    - name: Compute proof cache key
-      id: prove-key
-      shell: bash
-      run: |
-        set -eu
-        h="${{ hashFiles('src/prove/**', 'src/ir/core.spc', 'src/ir/chash.spc', 'src/ir/contracts.spc', 'src/ir/facts.spc', 'src/ir/capture.spc', 'src/ir/layout.spc', 'src/ir/recursion.spc', 'src/ir/interp.spc', 'src/ir/inline.spc', 'src/ir/tailcall.spc', 'src/target/table.spc') }}"
-        key="sc-prove-v2-${{ inputs.target }}-$h"
-        echo "prefix=$key-" >> "$GITHUB_OUTPUT"
-        echo "linux_prefix=sc-prove-v2-linux-$h-" >> "$GITHUB_OUTPUT"
-        echo "wasm_prefix=sc-prove-v2-wasm-$h-" >> "$GITHUB_OUTPUT"
-        echo "SC_PROVE_CACHE_PREFIX=$key-" >> "$GITHUB_ENV"
+    # Shared compiler caches (`$SC_CACHE_DIR/{.prove,.obj,.prelude}`), each keyed independently by
+    # target and the source hash of the compiler modules that affect it (via `cache-keys`).
+    # Skip Windows Actions-cache restore when `windows-compile` cross-builds on Linux (different OS
+    # cache version hash); `windows-compile` uploads its `.prove` delta for `caches-windows`.
 
-    # Wasm jobs also run the Linux host compiler: restore the fresh Linux proof cache from this run
-    # first so `wasm` entries merge on top instead of masking new Linux proofs behind an older wasm key.
+    # Dual-target wasm jobs restore Linux `.prove` and `.prelude` first so wasm entries overlay cleanly.
     - name: Restore Linux proof cache (for wasm jobs)
       if: inputs.target == 'wasm'
       uses: actions/cache/restore@v6
       with:
         path: ${{ env.SC_CACHE_DIR }}/.prove
-        key: ${{ steps.prove-key.outputs.linux_prefix }}${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: ${{ steps.prove-key.outputs.linux_prefix }}
+        key: ${{ steps.keys.outputs.linux_prove_prefix }}merged-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.keys.outputs.linux_prove_prefix }}
 
-    # Linux jobs with `wasi: true` (`linux-compare`) also run wasm compiles: merge the wasm proof cache.
+    - name: Restore Linux prelude cache (for wasm jobs)
+      if: inputs.target == 'wasm'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ env.SC_CACHE_DIR }}/.prelude
+        key: ${{ steps.keys.outputs.linux_prelude_prefix }}merged-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.keys.outputs.linux_prelude_prefix }}
+
+    # Linux jobs with `wasi: true` (`linux-compare`) also run wasm compiles: overlay wasm caches first.
     - name: Restore wasm proof cache (for wasi-enabled Linux jobs)
       if: inputs.target == 'linux' && inputs.wasi == 'true'
       uses: actions/cache/restore@v6
       with:
         path: ${{ env.SC_CACHE_DIR }}/.prove
-        key: ${{ steps.prove-key.outputs.wasm_prefix }}${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: ${{ steps.prove-key.outputs.wasm_prefix }}
+        key: ${{ steps.keys.outputs.wasm_prove_prefix }}merged-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.keys.outputs.wasm_prove_prefix }}
+
+    - name: Restore wasm prelude cache (for wasi-enabled Linux jobs)
+      if: inputs.target == 'linux' && inputs.wasi == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ env.SC_CACHE_DIR }}/.prelude
+        key: ${{ steps.keys.outputs.wasm_prelude_prefix }}merged-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.keys.outputs.wasm_prelude_prefix }}
 
     - name: Restore proof cache
+      if: inputs.target != 'windows' || runner.os == 'Windows'
       uses: actions/cache/restore@v6
       with:
         path: ${{ env.SC_CACHE_DIR }}/.prove
-        key: ${{ steps.prove-key.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: ${{ steps.prove-key.outputs.prefix }}
+        key: ${{ steps.keys.outputs.prove_prefix }}merged-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.keys.outputs.prove_prefix }}
 
-    - name: Record initial proof cache count
+    - name: Restore native object cache
+      if: inputs.target != 'wasm' && (inputs.target != 'windows' || runner.os == 'Windows')
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ env.SC_CACHE_DIR }}/.obj
+        key: ${{ steps.keys.outputs.obj_prefix }}merged-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.keys.outputs.obj_prefix }}
+
+    - name: Restore prelude cache
+      if: inputs.target != 'windows' || runner.os == 'Windows'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ env.SC_CACHE_DIR }}/.prelude
+        key: ${{ steps.keys.outputs.prelude_prefix }}merged-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.keys.outputs.prelude_prefix }}
+
+    - name: Record pre-run cache file list
       shell: bash
       run: |
-        if [ -d "${SC_CACHE_DIR}/.prove" ]; then
-          n=$(find "${SC_CACHE_DIR}/.prove" -maxdepth 1 -type f | wc -l | tr -d ' ')
-        else
-          n=0
+        set -eu
+        unix_path() { command -v cygpath >/dev/null 2>&1 && cygpath -u "$1" || printf '%s' "$1"; }
+        cache_u=$(unix_path "$SC_CACHE_DIR")
+        before="$RUNNER_TEMP/sc-cache-before.list"
+        before_u=$(unix_path "$before")
+        : > "$before_u"
+        if [ -d "$cache_u" ]; then
+          for k in prove obj prelude; do
+            if [ -d "$cache_u/.$k" ]; then
+              (cd "$cache_u" && find ".$k" -maxdepth 1 -type f ! -name '.sweep' ! -name '*.tmp' 2>/dev/null) >> "$before_u"
+            fi
+          done
         fi
-        echo "SC_PROVE_BEFORE=$n" >> "$GITHUB_ENV"
+        LC_ALL=C sort -u "$before_u" -o "$before_u"
+        echo "SC_CACHE_BEFORE=$before" >> "$GITHUB_ENV"

@@ -81,9 +81,11 @@ jobs:
       - uses: ./.github/actions/test-durations-plan
 
   # Caches: only this workflow on main saves installation caches (mingw-w64 on Windows, wasi-sdk + wasmtime
-  # on Linux/wasm), so no other workflow or branch evicts them. Per-commit compiler caches are intentionally
-  # local to each job because every compiler commit invalidates compiler-id keyed entries; `.prove` is
-  # Core-IR content-keyed and shared across jobs via `SC_TEST_CACHE_DIR=$SC_CACHE_DIR`.
+  # on Linux/wasm), so no other workflow or branch evicts them. `.prove`, `.obj`, and `.prelude` are
+  # independently keyed by their affecting compiler source hashes (cross-commit reuse) and shared across
+  # test subprocesses via `SC_TEST_CACHE_DIR=$SC_CACHE_DIR`. Sharded test jobs upload only their delta
+  # of new files; end-of-run `caches-linux` / `caches-windows` fan-in jobs merge deltas into ONE cache
+  # per `(target, kind)` and prune superseded entries (unsharded `macos-test` saves and prunes directly).
   #
   # Jobs share no files: `*-compile` uploads the stage-2 compiler, `*-test-build` uploads `build/test/__tests`,
   # and downstream jobs download only what they need (artifacts keep no file modes, hence the chmod).
@@ -239,6 +241,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
+      - uses: ./.github/actions/cache-delta
+        if: always()
+        with:
+          target: linux
+          tag: avx512-${{ matrix.shard_index }}
+
   linux-gate:
     needs: [resolve, linux-compile]
     if: github.actor == github.repository_owner
@@ -329,6 +337,12 @@ jobs:
 
       - name: Check emitted C under strict clang 22 warnings
         run: SC_TEST_CC=clang-22 sh ci/gate.sh --strict-c
+
+      - uses: ./.github/actions/cache-delta
+        if: always()
+        with:
+          target: linux
+          tag: compare
 
   linux-package:
     needs: [resolve, linux-compile]
@@ -561,23 +575,6 @@ jobs:
           rm -rf super-c-boot* super-c-macos-*
           test -x ./super-c
 
-      - name: Check for new proof cache entries
-        id: prove-save
-        run: |
-          if [ -d "${SC_CACHE_DIR}/.prove" ]; then
-            n=$(find "${SC_CACHE_DIR}/.prove" -maxdepth 1 -type f | wc -l | tr -d ' ')
-          else
-            n=0
-          fi
-          echo "changed=$([ "$n" -gt "${SC_PROVE_BEFORE:-0}" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-
-      - name: Save proof cache
-        if: steps.prove-save.outputs.changed == 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ env.SC_CACHE_DIR }}/.prove
-          key: ${{ env.SC_PROVE_CACHE_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
-
       - name: Run the correctness gate
         run: sh ci/gate.sh --core
 
@@ -722,6 +719,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
+      # `macos-test` runs unsharded (1/1) with stage-2 + `__tests` + all tests on one runner, so it
+      # saves the single merged macOS `.prove`/`.obj`/`.prelude` caches directly (zero extra macOS hop).
+      - uses: ./.github/actions/cache-save
+        if: always()
+        with:
+          tag: merged
+          prune: "true"
+
   # --- wasm ------------------------------------------------------------------------------------------
   # Reuses the stage-2 Linux compiler from `linux-compile` (no duplicate bootstrap or `__tests` build)
   # to cross-build `super-c.wasm`. `wasm-target` depends only on `linux-compile` + `linux-test-build`.
@@ -751,22 +756,11 @@ jobs:
           chmod +x ./super-c
           SC_LEAK_CHECK=fatal ./super-c build --target=wasm --profile=release -o super-c.wasm
 
-      - name: Check for new proof cache entries
-        id: prove-save
-        run: |
-          if [ -d "${SC_CACHE_DIR}/.prove" ]; then
-            n=$(find "${SC_CACHE_DIR}/.prove" -maxdepth 1 -type f | wc -l | tr -d ' ')
-          else
-            n=0
-          fi
-          echo "changed=$([ "$n" -gt "${SC_PROVE_BEFORE:-0}" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-
-      - name: Save proof cache
-        if: steps.prove-save.outputs.changed == 'true'
-        uses: actions/cache/save@v6
+      - name: Save wasm compiler caches
+        uses: ./.github/actions/cache-save
         with:
-          path: ${{ env.SC_CACHE_DIR }}/.prove
-          key: ${{ env.SC_PROVE_CACHE_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
+          tag: compile
+          kinds: prove prelude
 
       - uses: actions/upload-artifact@v7
         with:
@@ -855,6 +849,13 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+      - uses: ./.github/actions/cache-delta
+        if: always()
+        with:
+          target: wasm
+          tag: checks
+          kinds: prove prelude
+
   # The target lane: the native compiler runs every test reachable from `SC_TEST_TARGET=wasm` /
   # `SC_SIMD_LANE=wasm` / `WASI_SDK_PATH`, building wasm32 modules and running them under wasmtime.
   # Does not need `super-c.wasm`, so it starts as soon as `linux-test-build` finishes.
@@ -900,6 +901,13 @@ jobs:
           path: durations-wasm_target-1.tsv
           if-no-files-found: ignore
           retention-days: 1
+
+      - uses: ./.github/actions/cache-delta
+        if: always()
+        with:
+          target: wasm
+          tag: target
+          kinds: prove prelude
 
   wasm-test:
     needs: [resolve, linux-compile, linux-test-build, wasm-compile]
@@ -957,7 +965,70 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
+      - uses: ./.github/actions/cache-delta
+        if: always()
+        with:
+          target: wasm
+          tag: test-${{ matrix.shard_index }}
+          kinds: prove prelude
+
   # --- Release fan-in ---------------------------------------------------------------------------------
+  # Merge shard cache deltas into ONE Actions cache per `(target, kind)` and prune superseded entries.
+  # Split by runner OS so `actions/cache` version hashes match each target's consumers; neither blocks `release`.
+  caches-linux:
+    needs:
+      - resolve
+      - linux-compile
+      - linux-test-build
+      - linux-test
+      - linux-levels
+      - linux-avx512
+      - linux-compare
+      - linux-arm64-compile
+      - linux-arm64-test-build
+      - linux-arm64-test
+      - wasm-compile
+      - wasm-checks
+      - wasm-target
+      - wasm-test
+    if: always() && github.actor == github.repository_owner && needs.resolve.result == 'success'
+    name: caches (linux + arm64 + wasm)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - uses: ./.github/actions/cache-merge-save
+        with:
+          target: linux
+
+      - uses: ./.github/actions/cache-merge-save
+        with:
+          target: linux_arm64
+
+      - uses: ./.github/actions/cache-merge-save
+        with:
+          target: wasm
+
+  caches-windows:
+    needs:
+      - resolve
+      - windows-compile
+      - windows-test-build
+      - windows-test
+      - windows-levels
+    if: always() && github.actor == github.repository_owner && needs.resolve.result == 'success'
+    name: caches (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - uses: ./.github/actions/cache-merge-save
+        with:
+          target: windows
   # The test times every shard above recorded replace the repository's `test-durations` artifact, which
   # the next run's shards split by (.github/actions/test-durations-plan), even when a shard failed.
   durations:

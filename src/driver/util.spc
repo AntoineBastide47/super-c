@@ -55,12 +55,38 @@ pub(package) fn compiler_id() u64 {
 }
 
 /// Content hash of prover-affecting compiler sources, stamped in memory by
-/// `driver::emit::stamp_prover_hash` during self-compilation (0 under unstamped bootstrap binaries).
+/// `driver::emit::stamp_source_hashes` during self-compilation (0 under unstamped bootstrap binaries).
 pub(package) const PROVER_SOURCE_HASH: u64 = 0x0000000000000000u64;
 
 /// Return `PROVER_SOURCE_HASH`, falling back to `compiler_id()` when unstamped.
 pub(package) fn prover_id() u64 {
     let h = PROVER_SOURCE_HASH;
+    if h != 0 {
+        return h;
+    }
+    return compiler_id();
+}
+
+/// Content hash of native-codegen/object-emission compiler sources, stamped in memory by
+/// `driver::emit::stamp_source_hashes` during self-compilation (0 under unstamped bootstrap binaries).
+pub(package) const CODEGEN_SOURCE_HASH: u64 = 0x0000000000000000u64;
+
+/// Return `CODEGEN_SOURCE_HASH`, falling back to `compiler_id()` when unstamped.
+pub(package) fn codegen_id() u64 {
+    let h = CODEGEN_SOURCE_HASH;
+    if h != 0 {
+        return h;
+    }
+    return compiler_id();
+}
+
+/// Content hash of prelude-frontend/serialization compiler sources, stamped in memory by
+/// `driver::emit::stamp_source_hashes` during self-compilation (0 under unstamped bootstrap binaries).
+pub(package) const PRELUDE_SOURCE_HASH: u64 = 0x0000000000000000u64;
+
+/// Return `PRELUDE_SOURCE_HASH`, falling back to `compiler_id()` when unstamped.
+pub(package) fn prelude_id() u64 {
+    let h = PRELUDE_SOURCE_HASH;
     if h != 0 {
         return h;
     }

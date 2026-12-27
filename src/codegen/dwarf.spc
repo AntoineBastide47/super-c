@@ -272,6 +272,19 @@ extend Dwarf {
         } else {
             ""
         };
+        let mut needs_comp_dir = false;
+        for k in 0..used.len() {
+            let f = files[used[k] as usize];
+            if f.len() != 0 && !is_abs_path(f) {
+                needs_comp_dir = true;
+                break;
+            }
+        }
+        let eff_comp_dir = if needs_comp_dir {
+            comp_dir
+        } else {
+            ""
+        };
         let mut info = Vector::<u8>::new();
         let mut ranges = Vector::<u8>::new();
         ob::w32(&mut info, 0);
@@ -283,7 +296,7 @@ extend Dwarf {
         ob::w16(&mut info, DW_LANG_C11);
         cstr(&mut info, name);
         fix(&mut info, &mut fx, D_INFO, FX_SECOFF, D_LINE, 4);
-        cstr(&mut info, comp_dir);
+        cstr(&mut info, eff_comp_dir);
         info.resize_default(info.len() + ptr as usize);
         fix(&mut info, &mut fx, D_INFO, FX_SECOFF, D_RANGES, 4);
         for k in 0..funcs.len() {
@@ -536,4 +549,15 @@ pub(package) fn attach(o: &mut ob::Obj, d: &Dwarf, fmt: u8, abs: u8) {
             }
         }
     }
+}
+
+const fn is_abs_path(s: str) bool {
+    if s.len() == 0 {
+        return false;
+    }
+    let c0 = s[0];
+    if c0 == b'/' || c0 == b'\\' {
+        return true;
+    }
+    return s.len() >= 3 && (c0 >= b'A' && c0 <= b'Z' || c0 >= b'a' && c0 <= b'z') && s[1] == b':' && (s[2] == b'/' || s[2] == b'\\');
 }

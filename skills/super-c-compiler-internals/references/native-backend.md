@@ -51,9 +51,10 @@ register allocation, ABI, object format, and linker rules live in `super-c-targe
   against emission cache key xor `nat_base`) and `m__inst.o` (instances and late-named
   functions); large parts split around 60,000 LIR instructions.
 - **Content-keyed object reuse:** `__sc_native_keys` records each object's 128-bit input key
-  (`nat_piece_key`, covering config, compiler, asm, bodies/data, symbol refs, and line rows
+  (`nat_piece_key`, covering config, `codegen_id()`, asm, bodies/data, symbol refs, and line rows
   when debug is on) and output byte hash (`nat_bytes_hash`). Reused objects are verified
   against their byte hash and passed to the linker from memory. Both `std` and user-package
-  objects also share across projects and worktrees in `<cache>/.obj/` (`nat_cg_base` key, `SCO1`
-  envelope carrying IPRA clobber masks, byte hash, and object bytes; debug builds include
-  `comp_dir`, and `std` pieces remain caller-independent for IPRA).
+  objects also share across projects and worktrees in `<cache>/.obj/<codegen_id>_<key>.o`
+  (`nat_cg_base` key, `SCO2` envelope carrying IPRA clobber masks, byte hash, and optionally
+  LZ4-compressed object bytes; debug builds mix `comp_dir` only for pieces with relative file paths
+  so `std` debug pieces share across worktrees, and `std` pieces remain caller-independent for IPRA).

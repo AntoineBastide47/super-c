@@ -1,18 +1,20 @@
 // Checked std prelude serialization and `<cache>/.prelude` image cache.
 // Serializes post-prelude `Package` and `Interp` state so cached and freshly checked builds
-// continue stage 2 identically. Images key on `(settings hash, compiler_id)` and validate
+// continue stage 2 identically. Images key on `(settings hash, prelude_id)`, omit disk-backed
+// `std` sources and rebuildable hash tables, LZ4-compress the on-disk payload, and validate
 // against recorded std file hashes/mtimes and directory listings; `sweep` prunes stale entries.
 import module::loader as loader;
 import std::platform::fs;
 import ir::interp as iri;
 import ast::ast as *;
+import lexer::lexer as lexer;
 import build_system::objcache as ocache;
-import build_system::manifest as bman;
 import driver::util as *;
 import utils::persist as *;
 
-// Format version; bump whenever any persisted struct layout changes.
-const IMAGE_VER: u64 = 14;
+// Format version; bump whenever any persisted struct layout or wire format changes.
+const IMAGE_VER: u64 = 15;
+const IMAGE_LZ4: u64 = 1;
 
 // Minimum mtime age (2 s, covering FAT timestamp granularity) before load to trust mtime without rehashing.
 const SAME_SECOND: i64 = 2000000000;
@@ -30,13 +32,8 @@ pub(package) fn key(p: &loader::Package, std_dir: str, target: i32) u64 {
     h = mix_str(h, &p.simd_dispatch);
     h = skey_mix(h, p.build_cfg);
     h = skey_mix(h, p.test_build as u64);
-    h = skey_mix(h, p.cg_on & (bman::CG_BLOCK_COUNTS | bman::CG_BRANCH_HINTS | bman::CG_SAMPLE_PROFILE));
     h = skey_mix(h, p.bootstrap as u64);
     h = mix_str(h, p.profile_name());
-    h = skey_mix(h, p.profiles.len() as u64);
-    for i in 0..p.profiles.len() {
-        h = mix_str(h, p.profiles.at(i).as_str());
-    }
     // Type-table hash buckets depend on `TS_COLLIDE`.
     return skey_mix(h, (unsafe TS_COLLIDE) as u64);
 }
@@ -45,12 +42,12 @@ const fn mix_str(h: u64, s: str) u64 {
     return skey_mix(fnv_cont(h, s), s.len() as u64);
 }
 
-/// Return `compiler_id()` for cache keying, or 0 when `dir` is empty (caching disabled).
+/// Return `prelude_id()` for cache keying, or 0 when `dir` is empty (caching disabled).
 pub(package) fn cache_id(dir: str) u64 {
     if dir.len() == 0 {
         return 0;
     }
-    return compiler_id();
+    return prelude_id();
 }
 
 fn image_path(dir: str, key: u64, cid: u64) String {
@@ -82,7 +79,6 @@ const fn listing_id(st: u8, names: &Vector<String>) u64 {
 // Persisted dependency manifest stored inside a prelude image for fast staleness validation.
 @derive(Persist)
 struct Deps {
-    pub(package) exe: String, // compiler binary path that produced the image
     pub(package) files: Vector<String>,
     pub(package) file_ids: Vector<u64>, // content/stat fingerprints aligned with `files`
     pub(package) file_mts: Vector<i64>, // mtimes aligned with `files`
@@ -92,7 +88,7 @@ struct Deps {
 }
 
 fn deps_of(q: &loader::Package, std_dir: str, std_id: u64, taken: i64) Deps {
-    let mut d = Deps { exe: loader::real_path_of(exe_path().as_str()), taken: taken };
+    let mut d = Deps { taken: taken };
     for m in 0..q.modules.len() {
         // Synthesized build-constants module has no backing file; its content is hashed in `key`.
         if q.build_module == m as i32 {
@@ -120,27 +116,15 @@ fn modified_ns(path: str) i64 {
     return 0;
 }
 
-// Process-local memoization cache for file, executable, and directory fingerprints during image checks.
+// Process-local memoization cache for file and directory fingerprints during image checks.
 struct Ids {
     files: Map<String, u64>,
-    exes: Map<String, u64>,
     dirs: Map<String, u64>,
 }
 
 extend Ids {
     fn new() Ids {
-        return Ids {
-            files: Map::<String, u64>::new(),
-            exes: Map::<String, u64>::new(),
-            dirs: Map::<String, u64>::new(),
-        };
-    }
-
-    fn exe(self: &mut Ids, path: &String) u64 {
-        if !self.exes.contains_key(path) {
-            self.exes.insert(path.clone(), exe_id(path.as_str()));
-        }
-        return *self.exes.get(path).unwrap();
+        return Ids { files: Map::<String, u64>::new(), dirs: Map::<String, u64>::new() };
     }
 
     fn file(self: &mut Ids, path: &String) u64 {
@@ -186,10 +170,92 @@ pub(package) fn save(q: &loader::Package, e: &iri::Interp) String {
     return replace(&mut w.buf, String::new());
 }
 
+const fn is_disk_source(m: &loader::Module) bool {
+    let mp = m.path.as_str();
+    return m.file.len() != 0 && m.mtime != 0 && !m.implicit_index && !m.file.as_str().ends_with("/") && mp != "__std::tuple" && mp != "__std::target";
+}
+
+fn save_module(m: &loader::Module, w: &mut Writer) {
+    m.path.save(w);
+    m.file.save(w);
+    m.orig_src_len.save(w);
+    if is_disk_source(m) {
+        let base_len = if m.orig_src_len != 0xFFFFFFFF && m.orig_src_len as usize <= m.source.len() {
+            m.orig_src_len as usize
+        } else {
+            m.source.len()
+        };
+        let suf = m.source.as_str().slice(base_len, m.source.len());
+        w.u64(1);
+        w.u64(base_len as u64);
+        w.u64(suf.len() as u64);
+        w.bytes(suf.ptr(), suf.len());
+    } else {
+        w.u64(0);
+        m.source.save(w);
+    }
+    m.src_id.save(w);
+    m.mtime.save(w);
+    m.ast.save(w);
+    m.has_ast.save(w);
+    m.prelude.save(w);
+    m.backend.save(w);
+    m.pkg.save(w);
+    m.scope.save(w);
+    m.implicit_index.save(w);
+}
+
+fn load_module(r: &mut Reader) loader::Module {
+    let mut m = unsafe zeroed::<loader::Module>();
+    m.path.load(r);
+    m.file.load(r);
+    m.orig_src_len.load(r);
+    let disk = r.u64();
+    if disk == 1 {
+        let base_len = r.u64() as usize;
+        let mut tail = String::new();
+        tail.load(r);
+        if r.ok {
+            switch loader::read_file(&m.file) {
+                Some(mut base) => {
+                    if base.len() != base_len {
+                        r.ok = false;
+                    } else if tail.len() != 0 {
+                        base.push_str(&tail);
+                        base.pad_nul(lexer::SOURCE_PAD);
+                    }
+                    m.source = base;
+                },
+                None => {
+                    r.ok = false;
+                },
+            }
+        }
+    } else if disk == 0 {
+        m.source.load(r);
+        if r.ok {
+            m.source.pad_nul(lexer::SOURCE_PAD);
+        }
+    } else {
+        r.ok = false;
+    }
+    m.src_id.load(r);
+    m.mtime.load(r);
+    m.ast.load(r);
+    m.has_ast.load(r);
+    m.prelude.load(r);
+    m.backend.load(r);
+    m.pkg.load(r);
+    m.scope.load(r);
+    m.implicit_index.load(r);
+    return m;
+}
+
 fn save_into(q: &loader::Package, e: &iri::Interp, w: &mut Writer) {
-    q.modules.save(w);
-    q.mod_index.save(w);
-    q.mod_chain.save(w);
+    w.u64(q.modules.len() as u64);
+    for i in 0..q.modules.len() {
+        save_module(q.modules.at(i), w);
+    }
     q.simd_levels.save(w);
     q.simd_hwcap.save(w);
     q.build_module.save(w);
@@ -220,9 +286,24 @@ fn save_into(q: &loader::Package, e: &iri::Interp, w: &mut Writer) {
 /// Returns `false` on truncation or trailing bytes, leaving partial state in `p` for the caller to drop.
 pub(package) fn load(p: &mut loader::Package, e: &mut iri::Interp, img: str) bool {
     let mut r = Reader::new(img.ptr(), img.len());
-    p.modules.load(&mut r);
-    p.mod_index.load(&mut r);
-    p.mod_chain.load(&mut r);
+    let nm = r.u64() as usize;
+    if !r.ok || nm > r.left() {
+        return false;
+    }
+    p.modules = Vector::<loader::Module>::with_capacity(nm);
+    p.mod_index = Map::<u64, u32>::new();
+    p.mod_chain = Vector::<u32>::with_capacity(nm);
+    for id in 0..nm {
+        let m = load_module(&mut r);
+        let h = fnv(&m.path);
+        let prev = switch p.mod_index.get(&h) {
+            Some(v) => *v,
+            None => loader::SYM_NONE,
+        };
+        p.mod_chain.push(prev);
+        p.mod_index.insert(h, id as u32);
+        p.modules.push(m);
+    }
     p.simd_levels.load(&mut r);
     p.simd_hwcap.load(&mut r);
     p.build_module.load(&mut r);
@@ -255,16 +336,18 @@ pub(package) fn load(p: &mut loader::Package, e: &mut iri::Interp, img: str) boo
     return true;
 }
 
-fn header(key: u64, cid: u64, payload: &String) Writer {
+fn header(key: u64, cid: u64, raw_len: usize, flags: u64, disk_len: usize) Writer {
     let mut w = Writer::new();
     w.u64(IMAGE_VER);
     w.u64(key);
     w.u64(cid);
-    w.u64(payload.len() as u64);
+    w.u64(raw_len as u64);
+    w.u64(flags);
+    w.u64(disk_len as u64);
     return w;
 }
 
-/// Atomically store `img` and its dependency header in `dir`; write failures are silently ignored.
+/// Atomically store `img` (LZ4-compressed when smaller) and its dependency header in `dir`.
 pub(package) fn write(
     dir: str,
     key: u64,
@@ -276,14 +359,32 @@ pub(package) fn write(
     img: &String,
 ) {
     let path = image_path(dir, key, cid);
-    let mut w = header(key, cid, img);
+    let mut comp = Vector::<u8>::new();
+    let mut flags: u64 = 0;
+    if img.len() >= 64 {
+        comp.reserve(img.len() / 2 + 16);
+        ocache::lz4_encode(str_bytes(img.as_str()), &mut comp);
+        if comp.len() < img.len() {
+            flags = IMAGE_LZ4;
+        }
+    }
+    let disk_len = if flags != 0 {
+        comp.len()
+    } else {
+        img.len()
+    };
+    let mut w = header(key, cid, img.len(), flags, disk_len);
     deps_of(q, std_dir, std_id, taken).save(&mut w);
     w.align();
     mkdir_p(dir);
-    let _ = write_file_atomic_parts(&path, &w.buf, img.as_str());
+    if flags != 0 {
+        let _ = write_file_atomic_parts(&path, &w.buf, unsafe str::from_raw(comp.as_ptr(), comp.len()));
+    } else {
+        let _ = write_file_atomic_parts(&path, &w.buf, img.as_str());
+    }
 }
 
-/// Load a validated cached image from `dir`, writing its 16-byte-aligned payload offset to `*at`.
+/// Load a validated cached image from `dir`, writing its payload offset to `*at`.
 /// Touches the file mtime on hit for `sweep` LRU retention; returns `None` on miss or stale deps.
 pub(package) fn read(dir: str, key: u64, cid: u64, at: &mut usize) Option<String> {
     let path = image_path(dir, key, cid);
@@ -294,34 +395,54 @@ pub(package) fn read(dir: str, key: u64, cid: u64, at: &mut usize) Option<String
     let b = body.unwrap();
     let mut d = Deps {};
     let mut ids = Ids::new();
-    if !parse(&b, b.len(), key, cid, &mut d, at) || !deps_current(&d, &mut ids) {
+    let mut raw_len: usize = 0;
+    let mut flags: u64 = 0;
+    let mut pay_at: usize = 0;
+    if !parse(&b, b.len(), key, cid, &mut d, &mut raw_len, &mut flags, &mut pay_at) || !deps_current(&d, &mut ids) {
         return None;
     }
     let _ = fs::set_times(&path, fs::FileTime::Now, fs::FileTime::Now);
+    if (flags & IMAGE_LZ4) != 0 {
+        let mut dec = Vector::<u8>::new();
+        if !ocache::lz4_decode(str_bytes(b.as_str().slice(pay_at, b.len())), raw_len, &mut dec) {
+            return None;
+        }
+        let mut out = String::with_capacity(dec.len());
+        out.push_str(unsafe str::from_raw(dec.as_ptr(), dec.len()));
+        *at = 0;
+        return Some(out);
+    }
+    *at = pay_at;
     return Some(b);
 }
 
-fn parse(h: str, size: usize, key: u64, cid: u64, d: &mut Deps, at: &mut usize) bool {
+fn parse(h: str, size: usize, key: u64, cid: u64, d: &mut Deps, raw_len: &mut usize, flags: &mut u64, at: &mut usize) bool {
     let mut r = Reader::new(h.ptr(), h.len());
     let ver = r.u64();
     let k = r.u64();
     let c = r.u64();
-    let n = r.u64() as usize;
+    let rl = r.u64() as usize;
+    let fl = r.u64();
+    let dl = r.u64() as usize;
     d.load(&mut r);
     r.align();
+    *raw_len = rl;
+    *flags = fl;
     *at = h.len() - r.left();
-    return r.ok && ver == IMAGE_VER && k == key && c == cid && size - *at == n;
+    return r.ok && ver == IMAGE_VER && k == key && c == cid && size >= *at && size - *at == dl && ((fl & IMAGE_LZ4) != 0 || dl == rl);
 }
 
 const HEAD_READ: usize = 64 << 10;
 
 const IMAGE_KEEP: usize = 5;
 const IMAGE_IDLE: i64 = 86400;
+const PRELUDE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
 // Candidate prelude image cache file retained during LRU eviction by modification time `mt`.
 struct Kept {
     pub(package) name: String,
     pub(package) mt: i64,
+    pub(package) size: u64,
 }
 
 const fn kept_newer(a: &Kept, b: &Kept) i32 {
@@ -334,36 +455,48 @@ const fn kept_newer(a: &Kept, b: &Kept) i32 {
     return 0;
 }
 
-/// Evict stale prelude images (mismatched version/name, changed compiler or std deps),
-/// stale `.tmp` files, and images idle >= `IMAGE_IDLE` beyond the `IMAGE_KEEP` most recent.
+/// Evict stale prelude images (mismatched version/name, changed `prelude_id` or std deps),
+/// stale `.tmp` files, images idle >= `IMAGE_IDLE` beyond `IMAGE_KEEP`, and oldest entries past `PRELUDE_MAX_BYTES`.
 pub(package) fn sweep(dir: str, now: i64) {
+    sweep_cap(dir, now, PRELUDE_MAX_BYTES);
+}
+
+/// Same as `sweep`, with an explicit byte cap for live entries beyond `IMAGE_KEEP`.
+pub(package) fn sweep_cap(dir: str, now: i64, max_bytes: u64) {
     let names = list_dir(dir, false).unwrap_or(Vector::<String>::new());
     let mut ids = Ids::new();
     let mut kept = Vector::<Kept>::new();
+    let cur_pid = prelude_id();
     for i in 0..names.len() {
         let n = names.at(i).as_str();
         let p = loader::join2(dir, n);
         let mut mt: i64 = 0;
+        let mut sz: u64 = 0;
         if n.ends_with(".tmp") {
             if now - file_mtime(&p) >= ocache::TMP_IDLE {
                 let _ = fs::unlink(&p);
             }
-        } else if live(&p, n, &mut ids, &mut mt) {
-            kept.push(Kept { name: String::from_str(n), mt: mt });
+        } else if live(&p, n, cur_pid, &mut ids, &mut mt, &mut sz) {
+            kept.push(Kept { name: String::from_str(n), mt: mt, size: sz });
         } else {
             let _ = fs::unlink(&p);
         }
     }
     kept.sort_by(kept_newer);
-    for i in IMAGE_KEEP..kept.len() {
-        if now - kept[i].mt >= IMAGE_IDLE {
+    let mut total: u64 = 0;
+    for i in 0..kept.len() {
+        let over_idle = i >= IMAGE_KEEP && now - kept[i].mt >= IMAGE_IDLE;
+        let over_cap = i >= IMAGE_KEEP && total.saturating_add(kept[i].size) > max_bytes;
+        if over_idle || over_cap {
             let p = loader::join2(dir, &kept.at(i).name);
             let _ = fs::unlink(&p);
+        } else {
+            total = total.saturating_add(kept[i].size);
         }
     }
 }
 
-fn live(path: str, name: str, ids: &mut Ids, mt: &mut i64) bool {
+fn live(path: str, name: str, cur_pid: u64, ids: &mut Ids, mt: &mut i64, sz: &mut u64) bool {
     let opened = fs::open(path, fs::OpenOptions { read: true });
     if opened.is_err() {
         return false;
@@ -378,6 +511,7 @@ fn live(path: str, name: str, ids: &mut Ids, mt: &mut i64) bool {
         return false;
     }
     *mt = mtime_s(m.modified_ns);
+    *sz = m.size;
     let size = m.size as i64;
     let want = (size as usize).min(HEAD_READ);
     let mut h = String::with_capacity(want);
@@ -394,17 +528,22 @@ fn live(path: str, name: str, ids: &mut Ids, mt: &mut i64) bool {
     if !r.ok || ver != IMAGE_VER || image_name(key, cid).as_str() != name {
         return false;
     }
+    if cur_pid != 0 && cid != cur_pid {
+        return false;
+    }
     let mut d = Deps {};
+    let mut raw_len: usize = 0;
+    let mut flags: u64 = 0;
     let mut at: usize = 0;
-    if !parse(&h, size as usize, key, cid, &mut d, &mut at) {
+    if !parse(&h, size as usize, key, cid, &mut d, &mut raw_len, &mut flags, &mut at) {
         if want == size as usize {
             return false;
         }
         let b = loader::read_file(path).unwrap_or(String::new());
         d = Deps {};
-        if !parse(&b, b.len(), key, cid, &mut d, &mut at) {
+        if !parse(&b, b.len(), key, cid, &mut d, &mut raw_len, &mut flags, &mut at) {
             return false;
         }
     }
-    return ids.exe(&d.exe) == cid && deps_current(&d, ids);
+    return deps_current(&d, ids);
 }

@@ -60,22 +60,10 @@ jobs:
           fi
           test -x "./build/test/__tests${BINEXT:-}"
 
-      - name: Check for new proof cache entries
-        id: prove-save
-        run: |
-          if [ -d "${SC_CACHE_DIR}/.prove" ]; then
-            n=$(find "${SC_CACHE_DIR}/.prove" -maxdepth 1 -type f | wc -l | tr -d ' ')
-          else
-            n=0
-          fi
-          echo "changed=$([ "$n" -gt "${SC_PROVE_BEFORE:-0}" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-
-      - name: Save proof cache
-        if: steps.prove-save.outputs.changed == 'true'
-        uses: actions/cache/save@v6
+      - name: Save compiler caches for downstream test shards
+        uses: ./.github/actions/cache-save
         with:
-          path: ${{ env.SC_CACHE_DIR }}/.prove
-          key: ${{ env.SC_PROVE_CACHE_PREFIX }}test-${{ github.run_id }}-${{ github.run_attempt }}
+          tag: build
 
       - uses: actions/upload-artifact@v7
         with:

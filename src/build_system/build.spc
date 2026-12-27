@@ -68,7 +68,7 @@ const fn contains(v: &Vector<String>, s: str) bool {
 
 // Cache retention thresholds (seconds / bytes) enforced by `sweep` and `super-c clean`.
 const TREE_IDLE: i64 = 30 * 86400;
-const OBJ_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+const OBJ_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const SWEEP_EVERY: i64 = 30 * 60;
 
 fn newest_mtime(dir: str) i64 {
@@ -97,7 +97,7 @@ pub(package) fn sweep(m: *const mf::Manifest, now: i64, clean: bool) {
     }
     let odir = obj_dir();
     if odir.len() != 0 && (clean || sweep_due(&odir, now)) {
-        sweep_objs(&odir, now);
+        sweep_objs_inner(&odir, now, OBJ_CACHE_MAX_BYTES, clean);
     }
     if m != null && (clean || sweep_due(unsafe (*m).out_dir.as_str(), now)) {
         sweep_project(unsafe &*m, now);
@@ -132,12 +132,18 @@ fn sweep_proofs(dir: str, now: i64) {
     }
 }
 
-pub(package) fn sweep_objs(dir: str, now: i64) {
-    sweep_objs_cap(dir, now, OBJ_CACHE_MAX_BYTES);
+pub(package) fn sweep_objs_cap(dir: str, now: i64, max_bytes: u64) {
+    sweep_objs_inner(dir, now, max_bytes, false);
 }
 
-pub(package) fn sweep_objs_cap(dir: str, now: i64, max_bytes: u64) {
+fn sweep_objs_inner(dir: str, now: i64, max_bytes: u64, clean: bool) {
     let names = list_dir(dir, false).unwrap_or(Vector::<String>::new());
+    let mut cg_pref = String::new();
+    let cgid = codegen_id();
+    if cgid != 0 {
+        hex64(cgid, &mut cg_pref);
+        cg_pref.push_byte(b'_');
+    }
     let mut live_idx = Vector::<usize>::new();
     let mut live_sz = Vector::<u64>::new();
     let mut order = Vector::<u128>::new();
@@ -154,12 +160,9 @@ pub(package) fn sweep_objs_cap(dir: str, now: i64, max_bytes: u64) {
         }
         let meta = st.unwrap();
         let mt = meta.modified_ns / 1_000_000_000;
-        let idle = if n.ends_with(".tmp") {
-            TMP_IDLE
-        } else {
-            TREE_IDLE
-        };
-        if now - mt >= idle {
+        let is_tmp = n.ends_with(".tmp");
+        let stale_o = !is_tmp && n.ends_with(".o") && cg_pref.len() == 17 && !n.starts_with(&cg_pref);
+        if is_tmp && now - mt >= TMP_IDLE || stale_o && (clean || now - mt >= TMP_IDLE) || !is_tmp && !stale_o && now - mt >= TREE_IDLE {
             let _ = fs::unlink(&p);
             continue;
         }
@@ -167,11 +170,16 @@ pub(package) fn sweep_objs_cap(dir: str, now: i64, max_bytes: u64) {
         live_idx.push(i);
         live_sz.push(meta.size);
         let mt_u = if mt > 0 {
-            mt as u64
+            mt as u64 & 0x7FFF_FFFF_FFFF_FFFFu64
         } else {
             0u64
         };
-        order.push(mt_u as u128 << 64 | k as u64);
+        let keep_bit: u128 = if stale_o {
+            0u128
+        } else {
+            1u128 << 127
+        };
+        order.push(keep_bit | mt_u as u128 << 64 | k as u64);
         total = total.saturating_add(meta.size);
     }
     if total <= max_bytes {

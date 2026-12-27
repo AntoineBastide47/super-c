@@ -443,11 +443,35 @@ pub(package) struct ItemMeta {
 static_assert(sizeof(ItemMeta) == 28, "ItemMeta must stay 28 bytes");
 
 /// Interned symbol table mapping distinct identifier strings to dense `SymbolId`s via hash chains.
-@derive(Persist)
 pub(package) struct SymTab {
     pub(package) names: Vector<String>,
     pub(package) index: Map<u64, u32>,
     pub(package) chain: Vector<u32>,
+}
+
+// Persist `SymTab` without its rebuildable hash index and collision chains.
+extend SymTab as Persist {
+    fn save(self: &SymTab, w: &mut Writer) {
+        self.names.save(w);
+    }
+
+    fn load(self: &mut SymTab, r: &mut Reader) {
+        self.names.load(r);
+        self.index = Map::<u64, u32>::new();
+        self.chain = Vector::<u32>::with_capacity(self.names.len());
+        if !r.ok {
+            return;
+        }
+        for id in 0..self.names.len() {
+            let h = fnv(self.names.at(id).as_str());
+            let prev = switch self.index.get(&h) {
+                Some(v) => *v,
+                None => SYM_NONE,
+            };
+            self.chain.push(prev);
+            self.index.insert(h, id as u32);
+        }
+    }
 }
 
 /// Compact function signature slice into `PkgIndex.sig_types` (`start`, param count `np`, return count `nr`).

@@ -223,9 +223,9 @@ fn file_count(dir: str) usize {
 }
 
 // `super-c clean` runs the cache sweep, which deletes the prelude images no build reads again: one of an
-// older format, one under a name no image has, one whose std files changed, and one whose compiler is no
-// longer at the path it recorded. The live images stay while used within a day, and the five most
-// recently used ones stay whatever their idle time.
+// older format, one under a name no image has, one whose std files changed, and one whose `prelude_id`
+// does not match the running compiler. The live images stay while used within a day and under the byte
+// cap, and the five most recently used ones stay whatever their idle time or total size.
 @test
 fn sweep_deletes_stale_prelude_images() {
     if cli::on_wasm() {
@@ -238,7 +238,7 @@ fn sweep_deletes_stale_prelude_images() {
     let sd = format("{}/sc/std", root);
     let cache = format("{}/cache", root);
     let dir = format("{}/.prelude", cache.as_str());
-    let me = du::compiler_id();
+    let me = du::prelude_id();
     let img = String::from_str("image");
     let q = load_prelude(root, &sd);
     pimg::write(&dir, 3, me, &q, &sd, pimg::dir_id(&sd), clock::wall_ns(), &img);
@@ -253,6 +253,8 @@ fn sweep_deletes_stale_prelude_images() {
     old.u64(2);
     old.u64(4);
     old.u64(me);
+    old.u64(0);
+    old.u64(0);
     old.u64(0);
     let mut oname = String::new();
     ocache::hex64(4, &mut oname);
@@ -271,12 +273,17 @@ fn sweep_deletes_stale_prelude_images() {
     }
     pimg::sweep(&dir, time::now());
     assert(file_count(&dir) == 7, "the images used within a day stay");
+    pimg::sweep_cap(&dir, time::now(), 1);
+    assert(file_count(&dir) == 5, "byte cap keeps at least the five most recently used images");
+    for k in 20..22u64 {
+        pimg::write(&dir, k, me, &q2, &sd, pimg::dir_id(&sd), clock::wall_ns(), &img);
+    }
     pimg::sweep(&dir, time::now() + 2 * 86400);
     assert(file_count(&dir) == 5, "the five most recently used idle images stay");
 }
 
-// Projects with different binary names and standalone scripts share one `.prelude` directory below
-// `SC_CACHE_DIR`, with no per-project or `.scripts` cache roots.
+// Projects with different binary names, extra custom `[profile.*]` tables, and standalone scripts share
+// one `.prelude` directory below `SC_CACHE_DIR`, with no per-project or `.scripts` cache roots.
 @test
 fn projects_and_scripts_share_one_prelude_cache() {
     if cli::on_wasm() {
@@ -284,7 +291,7 @@ fn projects_and_scripts_share_one_prelude_cache() {
     }
     let p = cli::proj_new();
     let root = p.dir();
-    p.mkfile("a/build.toml", "bin = \"alpha\"\nroot = \"main.spc\"\n");
+    p.mkfile("a/build.toml", "bin = \"alpha\"\nroot = \"main.spc\"\n[profile.extra]\nfp-contract = \"fast\"\n");
     p.mkfile("a/main.spc", "fn main() i32 {\n    return 0;\n}\n");
     p.mkfile("b/build.toml", "bin = \"beta\"\nroot = \"main.spc\"\n");
     p.mkfile("b/main.spc", "fn main() i32 {\n    return 0;\n}\n");
@@ -360,13 +367,15 @@ fn user_packages_share_native_object_cache_across_worktrees() {
     let bin_b = cli::read_text(&exe_b);
     assert(bin_a.equals(&bin_b), "cross-worktree release binaries are byte-identical");
     assert(cli::exe_env_in(&exe_b, &db, "SC_NONE", "1", "").exit == 0, "reused binary runs");
-    // Debug builds include `comp_dir` in the object key so two worktrees never collide on DWARF paths.
+    // Debug builds include `comp_dir` only for pieces with relative paths (user modules), so `wt_b`
+    // reuses all `std` debug objects from `wt_a` while still isolating its own user debug objects.
     assert(cli::superc_env_in(&da, "SC_CACHE_DIR", &cache, "build").ok(), "wt_a debug builds");
     let n_dbg_a = file_count(&odir);
     assert(n_dbg_a > n_rel_b, "wt_a debug writes distinct debug objects");
     assert(cli::superc_env_in(&db, "SC_CACHE_DIR", &cache, "build").ok(), "wt_b debug builds");
     let n_dbg_b = file_count(&odir);
     assert(n_dbg_b > n_dbg_a, "wt_b debug writes distinct objects for its own comp_dir");
+    assert(n_dbg_b - n_dbg_a < n_dbg_a - n_rel_b, "wt_b shares std debug objects with wt_a");
     // `SC_NO_EMIT_CACHE=1` bypasses `.obj` writes even for a brand-new user function.
     p.mkfile("wt_c/build.toml", toml);
     p.mkfile("wt_c/helper.spc", "@noinline\npub fn compute(x: i32) i32 {\n    return x * 11 + 2;\n}\n");
@@ -374,6 +383,13 @@ fn user_packages_share_native_object_cache_across_worktrees() {
     let dc = format("{}/wt_c", root);
     let env_off = format("{} SC_NO_EMIT_CACHE=1", cache.as_str());
     assert(cli::superc_env_in(&dc, "SC_CACHE_DIR", &env_off, "release").ok(), "wt_c builds with emit cache off");
+    assert_eq(file_count(&odir), n_dbg_b);
+    // `super-c clean` deletes `.o` files with a stale `codegen_id` prefix while keeping live entries.
+    let stale_o = format("{}/0000000000000000_00000000000000000000000000000001.o", odir.as_str());
+    p.mkfile("cache/.obj/0000000000000000_00000000000000000000000000000001.o", "stale");
+    assert_eq(file_count(&odir), n_dbg_b + 1);
+    assert(cli::superc_env_in(&da, "SC_CACHE_DIR", &cache, "clean").ok(), "clean sweeps stale .o");
+    assert(du::file_mtime(&stale_o) == 0, "clean deletes stale codegen_id .o");
     assert_eq(file_count(&odir), n_dbg_b);
     // Size-cap eviction (`sweep_objs_cap`): removes stale `.tmp`, keeps `.sweep`, and evicts oldest first.
     let cap_dir = format("{}/cap_obj", root);
@@ -387,4 +403,94 @@ fn user_packages_share_native_object_cache_across_worktrees() {
     assert(du::file_mtime(format("{}/.sweep", cap_dir.as_str()).as_str()) != 0, "sweep keeps .sweep");
     assert(du::file_mtime(format("{}/stale.tmp", cap_dir.as_str()).as_str()) == 0, "sweep removes stale .tmp");
     assert_eq(file_count(&cap_dir), 2);
+}
+
+// Pure-Super-C LZ4 block codec (`build_system::objcache`): round-trips empty, short, repetitive, and
+// incompressible buffers, compresses repetitive data, and rejects truncated or invalid streams.
+@test
+fn lz4_block_roundtrip_and_malformed_rejection() {
+    let mut comp = Vector::<u8>::new();
+    let mut dec = Vector::<u8>::new();
+    let empty = Vector::<u8>::new();
+    ocache::lz4_encode(&empty, &mut comp);
+    assert_eq(comp.len(), 0);
+    assert(ocache::lz4_decode(&comp, 0, &mut dec), "empty decodes");
+    assert_eq(dec.len(), 0);
+
+    // Short literal-only buffer.
+    let mut short = Vector::<u8>::new();
+    for b in [b'h', b'e', b'l', b'l', b'o'] {
+        short.push(b);
+    }
+    comp.clear();
+    dec.clear();
+    ocache::lz4_encode(&short, &mut comp);
+    assert(ocache::lz4_decode(&comp, short.len(), &mut dec), "short decodes");
+    assert_eq(dec.len(), short.len());
+    for i in 0..short.len() {
+        assert_eq(dec[i], short[i]);
+    }
+
+    // Repetitive buffer with long matches (> 15-byte literal and > 19-byte match lengths).
+    let mut rep = Vector::<u8>::new();
+    for i in 0..4096usize {
+        rep.push((i % 13 * 17 + 5) as u8);
+    }
+    comp.clear();
+    dec.clear();
+    ocache::lz4_encode(&rep, &mut comp);
+    assert(comp.len() * 4 < rep.len(), "repetitive data compresses >4x");
+    assert(ocache::lz4_decode(&comp, rep.len(), &mut dec), "repetitive decodes");
+    assert_eq(dec.len(), rep.len());
+    for i in 0..rep.len() {
+        assert_eq(dec[i], rep[i]);
+    }
+
+    // Incompressible pseudo-random buffer.
+    let mut rnd = Vector::<u8>::new();
+    let mut x: u64 = 0x9E3779B97F4A7C15u64;
+    for _ in 0..1024usize {
+        x = x ^ x >> 12;
+        x = x ^ x << 25;
+        x = x ^ x >> 27;
+        rnd.push((x.wrapping_mul(0x2545F4914F6CDD1Du64) >> 56) as u8);
+    }
+    comp.clear();
+    dec.clear();
+    ocache::lz4_encode(&rnd, &mut comp);
+    assert(ocache::lz4_decode(&comp, rnd.len(), &mut dec), "random decodes");
+    assert_eq(dec.len(), rnd.len());
+    for i in 0..rnd.len() {
+        assert_eq(dec[i], rnd[i]);
+    }
+
+    // Malformed / truncated inputs fail cleanly.
+    let mut bad = Vector::<u8>::new();
+    bad.push(0x11u8); // 1 literal + match, truncated
+    bad.push(b'a');
+    assert(!ocache::lz4_decode(&bad, 10, &mut dec), "truncated match rejected");
+    bad.push(0); // zero offset
+    bad.push(0);
+    assert(!ocache::lz4_decode(&bad, 10, &mut dec), "zero offset rejected");
+    assert(!ocache::lz4_decode(&comp, rnd.len() + 1, &mut dec), "raw_len mismatch rejected");
+}
+
+// Stamped cache source hashes: `prover_id()`, `codegen_id()`, and `prelude_id()` are always non-zero,
+// and in a self-hosted compiler (`prover_id() != compiler_id()`) all three are stamped and distinct.
+@test
+fn source_hashes_are_stamped() {
+    let pid = du::prover_id();
+    let cid = du::codegen_id();
+    let lid = du::prelude_id();
+    let exe = du::compiler_id();
+    assert(pid != 0, "prover_id non-zero");
+    assert(cid != 0, "codegen_id non-zero");
+    assert(lid != 0, "prelude_id non-zero");
+    if pid != exe {
+        assert(cid != exe, "codegen hash stamped");
+        assert(lid != exe, "prelude hash stamped");
+        assert(cid != lid, "codegen and prelude hashes distinct");
+        assert(cid != pid, "codegen and prover hashes distinct");
+        assert(lid != pid, "prelude and prover hashes distinct");
+    }
 }
