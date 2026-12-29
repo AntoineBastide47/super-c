@@ -44,7 +44,7 @@ fn sweep(ops: []u8) {
     let mut i: usize = 0;
     while i < cases.len() {
         let mut part = Vector::<vec::VCase>::new();
-        while part.len() < 512 && i < cases.len() {
+        while part.len() < 1024 && i < cases.len() {
             part.push(cases.at(i).clone());
             i += 1;
         }
@@ -57,33 +57,18 @@ fn sweep(ops: []u8) {
 }
 
 @test
-fn arith_operators_match_constants_and_scalar_loops() {
-    sweep([0, 1, 2, 3, 4]);
+fn arith_shift_unary_match() {
+    sweep([0, 1, 2, 3, 4, 10, 11, 12, 13]);
 }
 
 @test
-fn bitwise_operators_match_constants_and_scalar_loops() {
-    sweep([5, 6, 7, 8, 9]);
+fn bitwise_and_comparisons_match() {
+    sweep([5, 6, 7, 8, 9, 14, 15, 16, 17, 18, 19, 20, 21, 124, 125]);
 }
 
 @test
-fn shift_unary_operators_match_constants_and_scalar_loops() {
-    sweep([10, 11, 12, 13]);
-}
-
-@test
-fn comparisons_and_choose_match_constants_and_scalar_loops() {
-    sweep([14, 15, 16, 17, 18, 19, 20, 21]);
-}
-
-@test
-fn wrapping_checked_saturating_min_max_match() {
-    sweep([22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34]);
-}
-
-@test
-fn integer_lane_functions_match() {
-    sweep([39, 41, 43, 44, 45, 46, 47, 48, 49, 50, 51]);
+fn wrapping_checked_and_int_lane_fns_match() {
+    sweep([22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 39, 41, 43, 44, 45, 46, 47, 48, 49, 50, 51]);
 }
 
 @test
@@ -92,53 +77,53 @@ fn float_lane_functions_match() {
 }
 
 @test
-fn casts_of_every_lane_type_pair_match() {
-    sweep([65, 66]);
+fn casts_widen_narrow_and_bitcast_match() {
+    sweep([65, 66, 67, 68, 69, 70, 71]);
 }
 
 @test
-fn widen_and_narrow_match() {
-    sweep([67, 68, 69]);
+fn halves_rearrangements_and_interleaves_match() {
+    sweep([72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92]);
 }
 
 @test
-fn bitcast_lanes_match() {
-    sweep([70, 71]);
-}
-
-@test
-fn halves_concat_iota_and_bits_match() {
-    sweep([72, 73, 74, 75, 76, 77]);
-}
-
-@test
-fn rearrangements_match() {
-    sweep([78, 79, 80, 81, 82, 83, 84]);
-}
-
-@test
-fn interleaves_compress_and_expand_match() {
-    sweep([85, 86, 87, 88, 89, 90, 91, 92]);
-}
-
-@test
-fn integer_reductions_match() {
-    sweep([93, 94, 95, 96, 97, 98, 103, 104, 109, 110, 111, 112, 113]);
-}
-
-@test
-fn float_reductions_and_dot_match() {
-    sweep([99, 100, 101, 102, 105, 106, 107, 108, 114, 115, 116, 117]);
-}
-
-@test
-fn masked_loads_match() {
-    sweep([118, 119]);
-}
-
-@test
-fn masked_stores_match() {
-    sweep([120, 123]);
+fn reductions_masked_and_gather_scatter_match() {
+    sweep(
+        [
+            93,
+            94,
+            95,
+            96,
+            97,
+            98,
+            99,
+            100,
+            101,
+            102,
+            103,
+            104,
+            105,
+            106,
+            107,
+            108,
+            109,
+            110,
+            111,
+            112,
+            113,
+            114,
+            115,
+            116,
+            117,
+            118,
+            119,
+            120,
+            121,
+            122,
+            123,
+            126,
+        ],
+    );
 }
 
 const OPERATIONS: str = M"(import std::simd;
@@ -410,17 +395,6 @@ fn main(args: Vector<str>) i32 {
 @test
 fn run_cases() {
     h::expect_runs("operations", OPERATIONS, ["0", "1", "2", "3", "4", "5"], ["", "", "", "", "", ""]);
-}
-
-@test
-fn gathers_and_scatters_match() {
-    sweep([121, 122, 126]);
-}
-
-// A comparison read by `count`, and by a `choose` of narrower lanes.
-@test
-fn comparison_reads_match() {
-    sweep([124, 125]);
 }
 
 // Masks read by several `choose`s, combined by every mask operator and copied; `big & lt` and `both`

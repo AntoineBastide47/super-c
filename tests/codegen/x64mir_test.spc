@@ -7622,3 +7622,164 @@ fn x64mir_post_ra_opt_diamond_cse_64bit_movi_and_symaddr() {
     assert_eq(mf.insts[dup_sym].dst, x::RDX as u32);
     assert_eq(mf.insts[dup_sym].src0, x::RCX as u32);
 }
+
+// Verify scalar FP spill slots stay 8 bytes (never padded to 16-byte XMM slots) and
+// `pre_ra_copy_prop` folds `MI_MOVZX`/`MI_MOVSX` of single-def `MI_MOVI` into direct `MI_MOVI`.
+@test
+fn mir_scalar_fp_spill_8b_and_movzx_movsx_const_fold() {
+    let mut mf = m::MirFn::new();
+    let v_src = mf.new_vreg(false);
+    let v_neg = mf.new_vreg(false);
+    let v_fp = mf.new_vreg(true);
+
+    let b0_lo = mf.insts.len() as u32;
+    let mut i0 = m::minit(m::MI_MOVI, 4);
+    i0.dst = v_src;
+    i0.imm_idx = mf.push_imm(0x120);
+    i0.disp = 0x120;
+    mf.insts.push(i0);
+
+    let mut i1 = m::minit(m::MI_MOVI, 4);
+    i1.dst = v_neg;
+    i1.imm_idx = mf.push_imm(0xFF);
+    i1.disp = 0xFF;
+    mf.insts.push(i1);
+
+    let zx_idx = mf.insts.len();
+    let mut i2 = m::minit(m::MI_MOVZX, 4);
+    i2.sub = 1;
+    i2.dst = x::RSI;
+    i2.src0 = v_src;
+    mf.insts.push(i2);
+
+    let sx32_idx = mf.insts.len();
+    let mut i3 = m::minit(m::MI_MOVSX, 4);
+    i3.sub = 1;
+    i3.dst = x::RDX;
+    i3.src0 = v_neg;
+    mf.insts.push(i3);
+
+    let sx64_idx = mf.insts.len();
+    let mut i4 = m::minit(m::MI_MOVSX, 8);
+    i4.sub = 1;
+    i4.dst = x::RCX;
+    i4.src0 = v_neg;
+    mf.insts.push(i4);
+
+    let mut i5 = m::minit(m::MI_COPY, 8);
+    i5.dst = v_fp;
+    i5.src0 = m::FP_BASE;
+    i5.fl |= m::MIF_FP;
+    mf.insts.push(i5);
+
+    let ci = mf.calls.len() as u32;
+    mf.calls.push(
+        m::MirCall {
+            sym: 0,
+            ext_kind: 0,
+            is_indirect: false,
+            is_tail: false,
+            is_noret: false,
+            has_al: false,
+            al_count: 0,
+            arg_mask: 1u64 << x::RSI as u64 | 1u64 << x::RDX as u64 | 1u64 << x::RCX as u64,
+            ret_mask: 0,
+            clob_mask: 0xFFFF_0000u64,
+        },
+    );
+    let mut i6 = m::minit(m::MI_CALL, 0);
+    i6.imm_idx = ci;
+    i6.fl |= m::MIF_WFLAGS;
+    mf.insts.push(i6);
+
+    let mut i7 = m::minit(m::MI_COPY, 8);
+    i7.dst = m::FP_BASE;
+    i7.src0 = v_fp;
+    i7.fl |= m::MIF_FP;
+    mf.insts.push(i7);
+
+    let i8 = m::minit(m::MI_RET, 8);
+    mf.insts.push(i8);
+    let b0_hi = mf.insts.len() as u32;
+    mf.blocks.push(
+        m::MBlock {
+            lo: b0_lo,
+            hi: b0_hi,
+            succ0: m::NONE_BLK,
+            succ1: m::NONE_BLK,
+            lir_blk: 0,
+            freq: 1,
+            loop_depth: 0,
+            flags: 0,
+        },
+    );
+    mf.ret_mask = 1u64 << m::FP_BASE as u64;
+
+    let mut cpu = Package::new(8).cpu;
+    cpu.vector = 16;
+    let cfg = m::MirCfg {
+        sym: 0,
+        win: false,
+        sc_self: false,
+        sc_wide_self: false,
+        pm: false,
+        omit_fp: true,
+        avx: false,
+        cpu: cpu,
+        fb: x::IN,
+        max_align: 16,
+        out_size: 0,
+        tail_ok: false,
+        opt_tail: false,
+        verify: true,
+    };
+    isel::pre_ra_opt(&mut mf, &cfg);
+    assert_eq(mf.insts[zx_idx].op, m::MI_MOVI);
+    assert_eq(mf.imm_pool[mf.insts[zx_idx].imm_idx as usize], 0x20i64);
+    assert_eq(mf.insts[sx32_idx].op, m::MI_MOVI);
+    assert_eq(mf.imm_pool[mf.insts[sx32_idx].imm_idx as usize] as u64, 0xFFFFFFFFu64);
+    assert_eq(mf.insts[sx64_idx].op, m::MI_MOVI);
+    assert_eq(mf.imm_pool[mf.insts[sx64_idx].imm_idx as usize], -1i64);
+
+    let mut ra_fn = gra::RaFunc::new();
+    let mut ra_res = gra::RaResult::new();
+    isel::build_ra_func(&mf, &mut ra_fn);
+    let ra_cfg = m::build_ra_config(&mf, &cfg);
+    assert(gra::solve(&mut ra_fn, &ra_cfg, &mut ra_res), "greedy_ra::solve succeeded");
+    assert(gra::verify(&ra_fn, &ra_res, &ra_cfg), "greedy_ra::verify succeeded");
+    assert_eq(ra_res.num_slots, 1u32);
+    assert_eq(ra_res.slot_size[0], 8u8);
+}
+
+// Pure scalar branch edge copies to a strictly-forward non-rare, non-loop block hoist before
+// `emit_cond` even when the other edge also has copies, avoiding a split edge trampoline block.
+@test
+fn test_branch_edge_copy_hoisting_x64() {
+    let src = M"(lir ptr 8
+sym @sink fn global
+sym @guard_both_copies fn global
+fn @guard_both_copies
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = iconst.i64 0
+  v3 = icmp.slt v0, v1
+  br v3, b2(v2), b1(v1, v2)
+b1(v4: i64, v5: i64):
+  v6 = call.i64 @sink(v4, v5) : (i64, i64) -> i64
+  jmp b2(v6)
+b2(v7: i64):
+  ret v7
+)";
+    let mut err = String::new();
+    let pk_opt = lparse::parse(src, &mut err);
+    assert(pk_opt.is_some(), err.as_str());
+    let pk = pk_opt.unwrap();
+    let sym = pk.find_symbol("guard_both_copies");
+    // 3 LIR blocks + at most 1 edge block (for the fallthrough `b1` copies); the hoisted `b2`
+    // edge must NOT allocate a 5th block.
+    let cf_sysv = compile_fn_mir(&pk, sym, false);
+    assert(cf_sysv.mf.blocks.len() <= 4, format("got {} blocks", cf_sysv.mf.blocks.len()).as_str());
+    let cf_win = compile_fn_mir(&pk, sym, true);
+    assert(cf_win.mf.blocks.len() <= 4, format("got {} blocks", cf_win.mf.blocks.len()).as_str());
+}

@@ -1114,6 +1114,21 @@ pub(package) struct Gen {
     last_ipra: u64, // Computed register-clobber mask of most recently finished function
 }
 
+const fn a64_cr_ref(g: &Gen) &place::Core {
+    return &g.cr;
+}
+
+const fn a64_cr_mut(g: &mut Gen) &mut place::Core {
+    return &mut g.cr;
+}
+
+fn a64_lay_call(g: &mut Gen, t: Inst) bool {
+    if t.op == O_CALL && g.cr.intrinsic(t.a).len() != 0 {
+        return false;
+    }
+    return g.lay_call(t);
+}
+
 const fn counted_vec(t: Inst) bool {
     let op = t.op;
     if op == O_VOP {
@@ -3791,8 +3806,7 @@ extend Gen {
             intrin::of_symbols(self.cr.p(), b, "aarch64", &mut self.cr.itpl);
             fill(&mut self.cr.lay_at, 2 * b.pool.len(), NONE);
             self.cr.nlay = 0;
-            self.cr.lv.relay.truncate(0);
-            self.cr.lv.relayed.truncate(0);
+            place::arg_relays_with(self, a64_cr_ref, a64_cr_mut, a64_lay_call);
             self.cr.prot = lver::protected(self.cr.p().protect, b);
             self.cr.opf = lv::op_flags(b);
             self.cr.lv.after.truncate(0);
@@ -12720,7 +12734,7 @@ extend Gen {
         }
         let mut inlined_pro = false;
         let mut ins_ra = ra;
-        if self.cjt_hdr.len() == 0 && (sw || per_csr_sw) && ra > 0 && ra < body_n && self.code.len() as u32 == body_n && self.cr.canary < 0 && self.dit < 0 && p_fin.tail && !p_fin.debug {
+        if self.cjt_hdr.len() == 0 && (sw || per_csr_sw) && ra > 0 && ra < body_n && self.code.len() as u32 == body_n && self.cr.canary < 0 && self.dit < 0 && p_fin.tail {
             let in_pro_len = if csr_sw || per_csr_sw {
                 pro_csr.len()
             } else {

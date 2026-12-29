@@ -62,6 +62,29 @@ fn image_name(key: u64, cid: u64) String {
     return name;
 }
 
+/// Acquire a per-key exclusive lock inside `dir` before building a missing prelude image so
+/// concurrent workers on a cold cache build each prelude once instead of racing.
+pub(package) fn lock_key(dir: str, key: u64, cid: u64) Option<fs::File> {
+    if PLATFORM == Platform::Wasm || dir.len() == 0 || cid == 0 {
+        return None;
+    }
+    mkdir_p(dir);
+    let mut name = String::from_str(".");
+    ocache::hex64(key, &mut name);
+    ocache::hex64(cid, &mut name);
+    name.push_str(".lock");
+    let path = loader::join2(dir, &name);
+    let opened = fs::open(&path, fs::OpenOptions { read: true, write: true, create: true, mode: 0o644 });
+    if opened.is_err() {
+        return None;
+    }
+    let mut f = opened.unwrap();
+    if f.lock_exclusive(600000000000u64).is_ok() {
+        return Some(f);
+    }
+    return None;
+}
+
 pub(package) fn dir_id(dir: str) u64 {
     let mut names = Vector::<String>::new();
     let st = loader::dir_listing(dir, &mut names);

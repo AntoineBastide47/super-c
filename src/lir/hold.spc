@@ -188,7 +188,7 @@ pub(package) fn units(pk: &Package, want: &Vector<bool>) Units {
 /// Captures per-function summaries, exact emitted ABI/liveness refs, inlinable bodies (deduped
 /// against `.opt_cache` when unchanged), unit data, and transitive unitless data closures.
 /// Borrows bodies from `pk.bodies`; callers must invoke [`Held::restore`] after [`Held::write`].
-pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize) Held {
+pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, dead: &Vector<bool>, u: usize) Held {
     let mut sv = Saver {
         rec: Rec {
             names: Vector::<String>::new(),
@@ -275,44 +275,47 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
         }
         // Record exact post-opt function references emitted by this body's object so
         // incremental replay preserves `preserve_most` ABI decisions and liveness byte-for-byte.
-        seen_emit.clear();
-        seen_pm.clear();
-        let pb = &pk.bodies[k as usize];
-        let mut has_asm = false;
-        for i in 0..pb.insts.len() {
-            let t = pb.insts[i];
-            if t.op == O_ASM {
-                has_asm = true;
-                continue;
-            }
-            if t.op != O_CALL && t.op != O_SYMADDR {
-                continue;
-            }
-            let cy = pk.syms[pb.syms[t.a as usize] as usize];
-            if cy.kind != SK_FUNC {
-                continue;
-            }
-            let nm = sv.name(cy.name);
-            if t.op == O_CALL && cy.rare_callee {
-                if !seen_pm.contains(&nm) {
-                    seen_pm.insert(nm);
-                    f.pm_calls.push(nm);
+        // Skip detached own-internal functions that will not be emitted in this unit's object.
+        if !(s as usize < dead.len() && dead[s as usize]) {
+            seen_emit.clear();
+            seen_pm.clear();
+            let pb = &pk.bodies[k as usize];
+            let mut has_asm = false;
+            for i in 0..pb.insts.len() {
+                let t = pb.insts[i];
+                if t.op == O_ASM {
+                    has_asm = true;
+                    continue;
                 }
-            } else if !seen_emit.contains(&nm) {
-                seen_emit.insert(nm);
-                f.emit_refs.push(nm);
-            }
-        }
-        if has_asm {
-            for x in 0..pb.syms.len() {
-                let cy = pk.syms[pb.syms[x] as usize];
+                if t.op != O_CALL && t.op != O_SYMADDR {
+                    continue;
+                }
+                let cy = pk.syms[pb.syms[t.a as usize] as usize];
                 if cy.kind != SK_FUNC {
                     continue;
                 }
                 let nm = sv.name(cy.name);
-                if !seen_emit.contains(&nm) {
+                if t.op == O_CALL && cy.rare_callee {
+                    if !seen_pm.contains(&nm) {
+                        seen_pm.insert(nm);
+                        f.pm_calls.push(nm);
+                    }
+                } else if !seen_emit.contains(&nm) {
                     seen_emit.insert(nm);
                     f.emit_refs.push(nm);
+                }
+            }
+            if has_asm {
+                for x in 0..pb.syms.len() {
+                    let cy = pk.syms[pb.syms[x] as usize];
+                    if cy.kind != SK_FUNC {
+                        continue;
+                    }
+                    let nm = sv.name(cy.name);
+                    if !seen_emit.contains(&nm) {
+                        seen_emit.insert(nm);
+                        f.emit_refs.push(nm);
+                    }
                 }
             }
         }
@@ -458,6 +461,7 @@ struct RecTask {
     pk: *mut Package,
     r: *mut lrun::Run,
     us: *const Units,
+    dead: *const Vector<bool>,
     u: usize,
     out: *mut String,
 }
@@ -467,9 +471,9 @@ struct RecTask {
 unsafe extend RecTask as Send {}
 
 fn rec_task(t: RecTask) {
-    // Safety: `t.pk`, `t.r`, `t.us`, and `t.out` outlive the WaitGroup and target disjoint slots per unit.
+    // Safety: `t.pk`, `t.r`, `t.us`, `t.dead`, and `t.out` outlive the WaitGroup and target disjoint slots per unit.
     let pk = unsafe &mut *t.pk;
-    let mut h = record(pk, unsafe &mut *t.r, unsafe &*t.us, t.u);
+    let mut h = record(pk, unsafe &mut *t.r, unsafe &*t.us, unsafe &*t.dead, t.u);
     let mut w = Writer::new();
     h.write(pk, &mut w);
     h.restore(pk);
@@ -482,13 +486,14 @@ pub(package) fn records(
     pk: &mut Package,
     r: &mut lrun::Run,
     us: &Units,
+    dead: &Vector<bool>,
     units: &Vector<u32>,
     outs: &mut Vector<String>,
     jobs: u32,
 ) {
     outs.truncate(0);
     outs.resize_default(units.len());
-    let t0 = RecTask { pk: pk, r: r, us: us, u: 0, out: null };
+    let t0 = RecTask { pk: pk, r: r, us: us, dead: dead, u: 0, out: null };
     let wg = psync::WaitGroup::new();
     for i in 0..units.len() {
         let mut t = t0;

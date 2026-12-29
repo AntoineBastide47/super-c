@@ -506,14 +506,21 @@ pub(package) const fn vec_words(b: &Body, v0: Value, vt: u8, out: &mut [u64; 8])
     if t.op != O_SPLAT || !is_vec(t.ty) || type_bytes(t.ty, 8) != nb {
         return false;
     }
-    let c = int_bits(b, t.a);
-    if c.is_none() {
-        return false;
+    let mut cv: u64 = 0;
+    if let Some(c) = int_bits(b, t.a) {
+        cv = c;
+    } else {
+        if (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && b.insts[t.a as usize].op == O_FCONST {
+            let fa = b.insts[t.a as usize];
+            cv = fa.b as u64 << 32 | fa.a as u64;
+        } else {
+            return false;
+        }
     }
     let bits = 8 * type_bytes(lane_type(t.ty), 8);
     let mut w: u64 = 0;
     for l in 0..64 / bits {
-        w |= trunc_bits(c.unwrap(), bits) << (l * bits) as u64;
+        w |= trunc_bits(cv, bits) << (l * bits) as u64;
     }
     for q in 0..nw {
         out[q as usize] = w;
@@ -1223,6 +1230,25 @@ pub(package) const fn sys_is_light(s: u16) bool {
     return s == SYS_TPIDRRO || s >= SYS_PREFETCH_R0 && s <= SYS_SFENCE;
 }
 
+/// True when `O_SYS` takes a pointer in `t.a` that it never captures or stores into memory.
+@always_inline
+pub(package) const fn sys_no_escape_ptr(s: u16) bool {
+    return s == SYS_CPUID || sys_is_prefetch(s);
+}
+
+/// Exact number of bytes unconditionally overwritten at `t.a` (without reading `*t.a`), or 0.
+@always_inline
+pub(package) const fn sys_write_bytes(s: u16) u32 {
+    return ast::pick(s == SYS_CPUID, 16u32, 0u32);
+}
+
+/// True for architectural CPUID leaves whose 4-register output is core- and process-invariant.
+@always_inline
+pub(package) const fn sys_cpuid_det_leaf(leaf: u64) bool {
+    let l = leaf & 0xFFFFFFFFu64;
+    return l == 0 || l == 7 || l == 0x24 || l == 0x80000000 || l == 0x80000001;
+}
+
 pub(package) const fn sys_name(s: u16) str<'static> {
     let t: [](str<'static>, u8) = SYS_NAMES;
     return t[s as usize].0;
@@ -1342,6 +1368,8 @@ pub(package) struct Sym {
     pub(package) own: bool,
     pub(package) internal: bool,
     pub(package) pkg_internal: bool,
+    /// Optimizer-synthesized unit-local clone (e.g. IPA-CP `.cp*`) with no external source references.
+    pub(package) synth: bool,
     pub(package) rare_callee: bool,
     pub(package) ext: bool,
     pub(package) sig: u32,
@@ -2433,6 +2461,7 @@ pub(package) struct Package {
     pub(package) dyn_tabs: Vector<(u32, u64)>,
     pub(package) spans: Vector<u64>,
     pub(package) ext_sums: Map<u32, BodySum>,
+    pub(package) unit_open: Vector<bool>,
     file_of: Vector<u32>,
     sym_of: Vector<u32>,
     msg_of: Vector<u32>,
@@ -2567,6 +2596,12 @@ extend Package {
         return cut;
     }
 
+    /// True when compilation unit `u` has no generics, interfaces, inline asm, or C-only fallback,
+    /// so private (`Sym.internal`) functions in `u` can only be referenced within `u`'s `own` items.
+    pub(package) const fn unit_closed(self: &Self, u: u32) bool {
+        return u != NONE && u as usize < self.unit_open.len() && !self.unit_open[u as usize];
+    }
+
     pub(package) fn name(self: &mut Self, s: str) u32 {
         let id = self.names.intern(s);
         while self.sym_of.len() <= id as usize {
@@ -2660,6 +2695,7 @@ extend Package {
                 own: false,
                 internal: false,
                 pkg_internal: false,
+                synth: false,
                 rare_callee: false,
                 hot: false,
                 ext: false,
@@ -2920,6 +2956,7 @@ extend Package {
             self.syms.index_mut(s as usize).own = os.own;
             self.syms.index_mut(s as usize).internal = os.internal;
             self.syms.index_mut(s as usize).pkg_internal = os.pkg_internal;
+            self.syms.index_mut(s as usize).synth = os.synth;
             self.syms.index_mut(s as usize).rare_callee = os.rare_callee;
             if os.sect != NONE {
                 self.syms.index_mut(s as usize).sect = self.name(other.spell(os.sect));

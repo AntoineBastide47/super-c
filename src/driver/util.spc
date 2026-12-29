@@ -38,7 +38,8 @@ pub(package) const fn fnv_cont(h: u64, s: str) u64 {
 // concurrent first callers compute and store the same value.
 static mut G_CID: u64 = 0;
 
-/// Return the memoized content hash of the running compiler executable, or 0 if unreadable.
+/// Return the memoized content hash of the running compiler executable, falling back to
+/// `COMPILER_SOURCE_HASH` when the binary path is unavailable (e.g. WASI/WebAssembly), or 0 if neither exists.
 /// Cache callers disable caching when 0 is returned.
 pub(package) fn compiler_id() u64 {
     let c = unsafe atomic::load_u64(&G_CID, 0);
@@ -46,12 +47,32 @@ pub(package) fn compiler_id() u64 {
         return c;
     }
     let exe = exe_path();
-    if exe.len() == 0 {
-        return 0;
+    let mut h: u64 = 0;
+    if exe.len() != 0 {
+        h = exe_id(&exe);
     }
-    let h = exe_id(&exe);
-    unsafe atomic::store_u64(&mut G_CID, h, 0);
+    if h == 0 {
+        h = COMPILER_SOURCE_HASH;
+    }
+    if h != 0 {
+        unsafe atomic::store_u64(&mut G_CID, h, 0);
+    }
     return h;
+}
+
+/// Content hash of all compiler sources, stamped in memory by
+/// `driver::emit::stamp_source_hashes` during self-compilation (0 under unstamped bootstrap binaries).
+pub(package) const COMPILER_SOURCE_HASH: u64 = 0x0000000000000000u64;
+
+/// Return `COMPILER_SOURCE_HASH`, falling back to `compiler_id()` when unstamped.
+/// Shared across debug, release, and Wasm compilers built from identical sources so `.tu_cache`
+/// and `.opt_cache` stay enabled on Wasm and portable across compiler profiles.
+pub(package) fn tuc_id() u64 {
+    let h = COMPILER_SOURCE_HASH;
+    if h != 0 {
+        return h;
+    }
+    return compiler_id();
 }
 
 /// Content hash of prover-affecting compiler sources, stamped in memory by

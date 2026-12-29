@@ -1,6 +1,7 @@
 // The SDK's documented examples (`docs/compiler-api/examples`) check unmodified against a vendored copy of
 // this compiler, build into one vendored binary, and run.
 import api::session as ses;
+import build_system::manifest as bman;
 import tests::cli_harness as cli;
 import std::platform::fs;
 import std::platform::process;
@@ -56,44 +57,43 @@ fn run_in(exe: str, dir: str, args: str) cli::CliResult {
     return cli::exec_env(cmd.cstr(), op.cstr(), "");
 }
 
-fn check_sdk_example_unmodified(name: str) {
+// Check all four unmodified SDK examples (both their manifests and unmodified `main.spc` sources)
+// against one vendored compiler session so `vendor/superc` is parsed and typechecked once.
+@test(timeout = 300)
+fn the_sdk_examples_check_unmodified() {
     let repo = process::current_dir().unwrap();
     let std_dir = format("{}/std", repo.as_str());
     let proj = cli::proj_new();
     cli::vendor_superc(&proj, &repo);
-    let dir = format("{}/docs/compiler-api/examples/{}", repo.as_str(), name);
-    assert(proj.copyfile("build.toml", format("{}/build.toml", dir.as_str()).as_str()), "the example's manifest");
-    assert(proj.copyfile("main.spc", format("{}/main.spc", dir.as_str()).as_str()), "the example's source");
+    let examples: [(str, str); 4] = [
+        ("diagnostics", "ex_diagnostics.spc"),
+        ("rename", "ex_rename.spc"),
+        ("lir", "ex_lir.spc"),
+        ("build-hook", "ex_build_hook.spc"),
+    ];
+    for (name, target) in examples {
+        let dir = format("{}/docs/compiler-api/examples/{}", repo.as_str(), name);
+        let man_path = format("{}/build.toml", dir.as_str());
+        let man = bman::load(&man_path, false);
+        assert(man.is_some(), name);
+        assert(man.unwrap().root.as_str() == "main.spc", name);
+        assert(proj.copyfile(target, format("{}/main.spc", dir.as_str()).as_str()), name);
+    }
+    proj.mkfile("build.toml", "bin = \"sdk-check\"\nroot = \"main.spc\"\n");
+    proj.mkfile(
+        "main.spc",
+        "import ex_diagnostics;\nimport ex_rename;\nimport ex_lir;\nimport ex_build_hook;\n\nfn main() i32 {\n    return 0;\n}\n",
+    );
     let mut s = ses::Session::open_project(proj.dir(), ses::Config::host(&std_dir)).unwrap();
-    assert(s.check().is_ok(), name);
+    assert(s.check().is_ok(), "unmodified SDK examples check");
     let mut errors: usize = 0;
     for d in s.diagnostics().unwrap() {
         if d.severity() == ses::SEV_ERROR {
-            eprintln("{}: {}:{}: {}", name, d.file(), d.start(), d.message());
+            eprintln("{}:{}: {}", d.file(), d.start(), d.message());
             errors += 1;
         }
     }
     assert_eq(errors, 0usize);
-}
-
-@test(timeout = 300)
-fn the_sdk_example_diagnostics_checks_unmodified() {
-    check_sdk_example_unmodified("diagnostics");
-}
-
-@test(timeout = 300)
-fn the_sdk_example_rename_checks_unmodified() {
-    check_sdk_example_unmodified("rename");
-}
-
-@test(timeout = 300)
-fn the_sdk_example_lir_checks_unmodified() {
-    check_sdk_example_unmodified("lir");
-}
-
-@test(timeout = 300)
-fn the_sdk_example_build_hook_checks_unmodified() {
-    check_sdk_example_unmodified("build-hook");
 }
 
 @test(timeout = 900)

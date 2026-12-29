@@ -128,7 +128,7 @@ fn exe_std_dir(argv0: *const char) String {
         base.push_str(".");
     }
     let mut cut = base.len();
-    for _up in 0..3 {
+    for _ in 0..3 {
         let mut probe = String::with_capacity(cut + 4);
         probe.push_str(unsafe str::from_raw(base.as_str().ptr(), cut));
         probe.push_str("/std");
@@ -678,14 +678,17 @@ fn lint_pass_with_cir(
     lint_settings(p);
     p.cir = cirv;
     let mut rc = 0;
+    let mut verified_clean = false;
     let mut fixes = Vector::<diag::LintFix>::new();
     let mut ftexts = Vector::<String>::new();
     if !fix {
         rc = lint_package(p, target, lint_mod, null, null, sc);
     } else {
-        lint_package(p, target, lint_mod, &mut fixes, &mut ftexts, sc);
-        if !p.ok {
+        let lrc = lint_package(p, target, lint_mod, &mut fixes, &mut ftexts, sc);
+        if lrc == 1 {
             rc = 1;
+        } else if lrc == 0 {
+            verified_clean = true;
         }
     }
     let mut written = false;
@@ -719,6 +722,9 @@ fn lint_pass_with_cir(
     }
     if written {
         return 2;
+    }
+    if verified_clean && !unsafe LINT_PROOFS {
+        return 3;
     }
     return rc;
 }
@@ -848,6 +854,9 @@ fn lint_one(path: str, root: str, std_dir: str, ce_steps: u32, ce_mem: u64, targ
         if !fix && unsafe LINT_PROOFS && p.ok {
             let r = pick(root.len() != 0, root, loader::dirname_of(path));
             return rc.max(proof_hints(&p, r, "", std_dir, ce_steps, ce_mem, target, false, jobs));
+        }
+        if rc == 3 {
+            return 0;
         }
         if rc == 1 || !fix {
             return rc;
@@ -1024,6 +1033,9 @@ fn lint_batch(
         };
         if !fix && unsafe LINT_PROOFS && p.ok {
             return rc.max(proof_hints(&p, root, alt, std_dir, ce_steps, ce_mem, target, test_build, jobs));
+        }
+        if rc == 3 {
+            return 0;
         }
         if rc == 1 || !fix {
             return rc;

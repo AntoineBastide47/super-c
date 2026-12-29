@@ -9335,6 +9335,9 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
                     cur_sp = ~0u64;
                     continue;
                 }
+                if (op.fl & pr::RF_CALL) != 0 {
+                    cur_sp |= cfg.call_bad;
+                }
                 if (op.fl & (pr::RF_PAIR | pr::RF_SPILL_LD | pr::RF_PIN)) == (pr::RF_PAIR | pr::RF_SPILL_LD) && (op.smask & bad_slots) == 0 && (cur_sp & op.smask) == 0 {
                     let mj = buf.insts[k];
                     let (pok2, pm2, pload2, d1, d2, rn2, off2) = decode_pair_ldst(mj.w);

@@ -8224,11 +8224,19 @@ extend Lower {
             self.give_fields(fl);
             return true;
         }
+        let is_uninit = Lower::p(c).is_prelude_item(rv.item, "Uninit");
+        if is_uninit && rv.b == 2 && b.oper_arg(rv.a as usize) == irc::IR_NONE && b.oper_arg((rv.a + 1) as usize) != irc::IR_NONE {
+            let mut none_v: i64 = 0;
+            if self.const_int(c, b, b.oper_arg((rv.a + 1) as usize), &mut none_v) && none_v == 0 {
+                self.give_fields(fl);
+                return true;
+            }
+        }
         let mut holes = rv.b != fl.len() as u32;
         for i in 0..rv.b {
             holes = holes || b.oper_arg((rv.a + i) as usize) == irc::IR_NONE;
         }
-        if holes {
+        if holes && !is_uninit {
             self.memset0(dst, ti.size);
         }
         self.ls.ag_ord.truncate(0);
@@ -11808,10 +11816,17 @@ extend Lower {
         let inherent = ct == NODE_NONE || a.at_const(ct).kind == NodeKind::NODE_EXTEND && a.ext(ct).extend_def.interface_type == NODE_NONE && a.ext(
             ct,
         ).extend_def.generics.len == 0;
-        if a.at_const(n).kind == NodeKind::NODE_FUNCTION && !vis_exported(a.ext(n).function.vis) && a.ext(n).function.generics.len == 0 && inherent && !y.used && y.sect == NONE && self.pkg.spell(
-            y.name,
-        ) != "main" {
-            self.pkg.syms.index_mut(s as usize).internal = true;
+        if a.at_const(n).kind == NodeKind::NODE_FUNCTION && !vis_exported(a.ext(n).function.vis) && a.ext(n).function.generics.len == 0 && inherent && !y.used && y.sect == NONE && a.attr_of(
+            n,
+            AttrKind::ATTR_TEST,
+        ) == null && a.attr_of(n, AttrKind::ATTR_TEST_INIT) == null && a.attr_of(n, AttrKind::ATTR_TEST_FREE) == null && a.attr_of(
+            n,
+            AttrKind::ATTR_BENCH,
+        ) == null {
+            let nm = self.pkg.spell(y.name);
+            if nm != "main" && nm != "__sc_user_main" && !nm.ends_with("__free") && !nm.ends_with("__free__fb") {
+                self.pkg.syms.index_mut(s as usize).internal = true;
+            }
         }
     }
 

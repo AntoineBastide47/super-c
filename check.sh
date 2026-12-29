@@ -47,64 +47,37 @@ if [ -n "$in_hook" ] && [ -z "${SC_CHECK_FORCE:-}" ] && [ -n "$hook_tree" ] && [
 fi
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-
-# 1) Formatting + 2) Full lint across all 4 targets in parallel (all read-only); any failure stops the check.
-printf 'check: formatting (fmt --check) and lint (macos, linux, windows, wasm) in parallel\n'
-(
-    SC_LEAK_CHECK=fatal ./super-c fmt --check >"$tmp/fmt.out" 2>&1
-) &
-pid_fmt=$!
-
-for target in macos linux windows wasm; do
-    (
-        SC_LEAK_CHECK=fatal ./super-c lint --target="$target" >"$tmp/lint-$target.out" 2>&1
-    ) &
-    eval "pid_lint_$target=$!"
-done
-
-if ! wait "$pid_fmt"; then
-    printf 'check: FAILED -- these files are not canonically formatted:\n' >&2
-    sed 's/^/  /' "$tmp/fmt.out" >&2
-    printf 'fix with: ./super-c fmt\n' >&2
-    for target in macos linux windows wasm; do
-        eval "p=\$pid_lint_$target"
-        wait "$p" 2>/dev/null || true
+bg_pids=""
+kill_tree() {
+    for c in $(pgrep -P "$1" 2>/dev/null || true); do
+        kill_tree "$c"
     done
-    exit 1
+    kill "$1" 2>/dev/null || true
+}
+cleanup() {
+    for p in $bg_pids; do
+        kill_tree "$p"
+    done
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+# Detect Apple Silicon efficiency cores: off-critical-path lanes run pinned to E-cores
+# (`taskpolicy -c maintenance`, ~6x lower energy/work) overlapped with the P-core test suite.
+has_ecores=0
+pcores=0
+if [ "$(uname -s)" = Darwin ] && command -v taskpolicy >/dev/null 2>&1 && [ "$(sysctl -n hw.perflevel1.physicalcpu 2>/dev/null || echo 0)" -gt 0 ]; then
+    has_ecores=1
+    pcores=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo 0)
 fi
 
-lint_failed=""
-for target in macos linux windows wasm; do
-    eval "p=\$pid_lint_$target"
-    if ! wait "$p"; then
-        cat "$tmp/lint-$target.out" >&2
-        if [ -z "$lint_failed" ]; then
-            lint_failed=$target
-        fi
+# Share the persistent keyed cache across lint, tests, concurrency exercisers, and cross-gate runs
+# unless the caller configured an explicit SC_TEST_CACHE_DIR.
+if [ -z "${SC_TEST_CACHE_DIR:-}" ] && [ -n "${HOME:-}" ]; then
+    if mkdir -p "$HOME/.super-c/cache" 2>/dev/null && [ -w "$HOME/.super-c/cache" ]; then
+        SC_TEST_CACHE_DIR="$HOME/.super-c/cache"
+        export SC_TEST_CACHE_DIR
     fi
-done
-if [ -n "$lint_failed" ]; then
-    printf 'check: FAILED -- lint warnings above (--target=%s) must be fixed (or try: ./super-c lint --fix <file>)\n' "$lint_failed" >&2
-    exit 1
-fi
-
-# 2b) Every function the const lint proves evaluable is a `const fn` (its suggestions are the same on every
-# target). The check applies the fix and goes on. Under a commit hook (git sets GIT_INDEX_FILE) git built
-# the commit already, so a change fails the check there: stage the files and commit again.
-printf 'check: const fn (lint --const --fix)\n'
-before=$(git diff | git hash-object --stdin)
-if ! SC_LEAK_CHECK=fatal ./super-c lint --const --fix >/dev/null; then
-    printf 'check: FAILED -- lint --const --fix left the warnings above\n' >&2
-    exit 1
-fi
-if [ "$(git diff | git hash-object --stdin)" != "$before" ]; then
-    if [ -n "$in_hook" ]; then
-        printf 'check: FAILED -- lint --const --fix declared functions const; stage the fixes and commit again (modified files):\n' >&2
-        git diff --name-only | sed 's/^/  /' >&2
-        exit 1
-    fi
-    printf 'check: lint --const --fix declared functions const in the working tree\n'
 fi
 
 # Auto-detect local WASI SDK when wasmtime is installed so wasm32 tests run locally too.
@@ -113,67 +86,106 @@ if [ -z "${WASI_SDK_PATH:-}" ] && command -v wasmtime >/dev/null 2>&1 && [ -x "$
     export WASI_SDK_PATH
 fi
 
-# 3) Full test suite with the current compiler (built first if stale), leak-gated: every process in
-# the run (compiler, harness, spawned servers, compiled fixtures) exits nonzero on leaks/double frees.
-# SC_LIR checks both builds (the compiler under test and the suite) with LIR: every body lowers and
-# passes the verifier (a module the per-TU cache replays passed it when recorded); the C is the same.
-# The evaluator and the text form have their own tests (tests/codegen/lir_eval_test.spc, lir_test.spc).
-printf 'check: tests\n'
-if ! SC_LEAK_CHECK=fatal SC_LIR=1 ./super-c test --quiet; then
-    printf 'check: FAILED -- test failures above\n' >&2
-    exit 1
+# 1) Fast fail: canonical formatting + host-target lint (including `--const` check in one pass).
+# Non-host targets run in parallel on P-cores on non-Apple-Silicon hosts, or overlapped on E-cores
+# alongside the test suite on Apple Silicon.
+host_target="macos"
+case "$(uname -s)" in
+    Linux) host_target="linux" ;;
+    MINGW*|MSYS*|CYGWIN*) host_target="windows" ;;
+esac
+
+if [ "$has_ecores" = 1 ]; then
+    printf 'check: formatting (fmt --check) and host lint (%s + --const)\n' "$host_target"
+else
+    printf 'check: formatting (fmt --check) and lint (macos, linux, windows, wasm + --const) in parallel\n'
 fi
 
-# 3b) The concurrency exercisers, compiled and run in parallel in isolated scratch paths: each checks its
-# counts and bounds its waits, so a lost wake or a broken count fails it with a nonzero exit.
-printf 'check: concurrency exercisers (parallel)\n'
-hunts="parallel_smoke race_hunt cancel_hunt queue_hunt io_hunt blocking_hunt mutex_hunt"
-for prog in $hunts; do
-    (
-        if ! ./super-c build "ci/$prog.spc" --out-dir="$tmp/hunt-$prog-build" -o "$tmp/hunt-$prog" >"$tmp/hunt-$prog.build.log" 2>&1; then
-            printf 'build' >"$tmp/hunt-$prog.stage"
-            exit 1
-        fi
-        if ! "$tmp/hunt-$prog" >/dev/null 2>"$tmp/hunt-$prog.run.log"; then
-            printf 'run' >"$tmp/hunt-$prog.stage"
-            exit 1
-        fi
-    ) &
-    eval "pid_hunt_$prog=$!"
-done
+(
+    SC_LEAK_CHECK=fatal ./super-c fmt --check >"$tmp/fmt.out" 2>&1
+) &
+pid_fmt=$!
 
-hunt_fail=""
-for prog in $hunts; do
-    eval "p=\$pid_hunt_$prog"
-    if ! wait "$p"; then
-        stage=$(cat "$tmp/hunt-$prog.stage" 2>/dev/null || echo run)
-        if [ "$stage" = build ]; then
-            printf 'check: FAILED -- could not build ci/%s.spc\n' "$prog" >&2
-            cat "$tmp/hunt-$prog.build.log" >&2
-        else
-            printf 'check: FAILED -- ci/%s.spc:\n' "$prog" >&2
-            cat "$tmp/hunt-$prog.run.log" >&2
-        fi
-        hunt_fail=$prog
+(
+    SC_LEAK_CHECK=fatal ./super-c lint --target="$host_target" --const >"$tmp/lint-$host_target.out" 2>&1
+) &
+pid_lint_host=$!
+
+other_targets=""
+for target in macos linux windows wasm; do
+    if [ "$target" != "$host_target" ]; then
+        other_targets="$other_targets $target"
     fi
 done
-if [ -n "$hunt_fail" ]; then
+
+if [ "$has_ecores" = 0 ]; then
+    for target in $other_targets; do
+        (
+            SC_LEAK_CHECK=fatal ./super-c lint --target="$target" >"$tmp/lint-$target.out" 2>&1
+        ) &
+        eval "pid_lint_$target=$!"
+    done
+fi
+
+if ! wait "$pid_fmt"; then
+    printf 'check: FAILED -- these files are not canonically formatted:\n' >&2
+    sed 's/^/  /' "$tmp/fmt.out" >&2
+    printf 'fix with: ./super-c fmt\n' >&2
+    wait "$pid_lint_host" 2>/dev/null || true
+    if [ "$has_ecores" = 0 ]; then
+        for target in $other_targets; do
+            eval "p=\$pid_lint_$target"
+            wait "$p" 2>/dev/null || true
+        done
+    fi
     exit 1
 fi
 
-# 3c) Cross-target release lowering + SC_CG_VERIFY=1 (linux/x86_64 + v3/v4, windows/x86_64 + v3,
-# linux/aarch64, wasm/wasm32) and local cross-platform execution (wasmtime + Rosetta 2 x86-64).
-printf 'check: cross-target lowering (SC_CG_VERIFY=1) and local execution (wasmtime / Rosetta 2)\n'
-if ! sh ci/cross_gate.sh --no-build; then
-    printf 'check: FAILED -- ci/cross_gate.sh (above)\n' >&2
-    exit 1
+if ! wait "$pid_lint_host"; then
+    if grep -q "can be declared 'const fn'" "$tmp/lint-$host_target.out"; then
+        # Auto-apply `--const --fix` (and fail under a commit hook if the working tree changes).
+        before=$(git diff | git hash-object --stdin)
+        if ! SC_LEAK_CHECK=fatal ./super-c lint --target="$host_target" --const --fix >"$tmp/lint-const-fix.out" 2>&1; then
+            cat "$tmp/lint-const-fix.out" >&2
+            printf 'check: FAILED -- lint warnings above (--target=%s) must be fixed (or try: ./super-c lint --fix <file>)\n' "$host_target" >&2
+            exit 1
+        fi
+        if [ "$(git diff | git hash-object --stdin)" != "$before" ]; then
+            if [ -n "$in_hook" ]; then
+                printf 'check: FAILED -- lint --const --fix declared functions const; stage the fixes and commit again (modified files):\n' >&2
+                git diff --name-only | sed 's/^/  /' >&2
+                exit 1
+            fi
+            printf 'check: lint --const --fix declared functions const in the working tree\n'
+        fi
+    else
+        cat "$tmp/lint-$host_target.out" >&2
+        printf 'check: FAILED -- lint warnings above (--target=%s) must be fixed (or try: ./super-c lint --fix <file>)\n' "$host_target" >&2
+        exit 1
+    fi
 fi
 
-# 4) Bootstrap from the latest release binary (cached locally per release tag so commits avoid repeated
-# network downloads and work inside a network-restricted sandbox when already cached).
-# Stage 0: the release binary builds current source (`--bootstrap-tags`, `-fno-prove`: the release's prover
-# may be weaker than the source's proofs need). Stage 0 then rebuilds itself, checking every proof: two
-# generations from current source.
+if [ "$has_ecores" = 0 ]; then
+    lint_failed=""
+    for target in $other_targets; do
+        eval "p=\$pid_lint_$target"
+        if ! wait "$p"; then
+            cat "$tmp/lint-$target.out" >&2
+            if [ -z "$lint_failed" ]; then
+                lint_failed=$target
+            fi
+        fi
+    done
+    if [ -n "$lint_failed" ]; then
+        printf 'check: FAILED -- lint warnings above (--target=%s) must be fixed (or try: ./super-c lint --fix <file>)\n' "$lint_failed" >&2
+        exit 1
+    fi
+fi
+
+# 2) Bootstrap from the latest release binary (cached locally per release tag) BEFORE running tests,
+# cross-gate, or gate.sh: every later step runs the fresh `--profile=test` binary (never a stale debug
+# `./super-c`), and `build/test-bin/super-c` reuses `build/bootstrap/test/super-c` instead of rebuilding
+# the compiler a second time inside `super-c test`.
 printf 'check: bootstrap rebuild from the latest release\n'
 bcache_write="${SC_BOOTSTRAP_CACHE:-}"
 home_cache="${XDG_CACHE_HOME:-$HOME/.cache}/super-c/bootstrap"
@@ -240,6 +252,7 @@ if [ -z "$boot_bin" ] || [ ! -x "$boot_bin" ]; then
     printf 'check: FAILED -- could not download the release bootstrap binary (gh auth / network?)\n' >&2
     exit 1
 fi
+rm -f ./super-c
 cp "$boot_bin" ./super-c
 chmod +x ./super-c
 
@@ -247,8 +260,7 @@ if ! ./super-c build --bootstrap-tags -fno-prove --out-dir="$tmp/stage0" -o stag
     printf 'check: FAILED -- the release binary cannot build the current source\n' >&2
     exit 1
 fi
-# Under the test profile (optimized, overflow checks kept), in a tree of its own (the test runner's is
-# build/test): every later step runs this compiler.
+# Under the test profile (optimized, overflow checks kept): every later step runs this compiler.
 if ! SC_LEAK_CHECK=fatal ./stage0-super-c build --profile=test --out-dir=build/bootstrap; then
     rm -f stage0-super-c
     printf 'check: FAILED -- two-stage rebuild from the release bootstrap broke (see build output above)\n' >&2
@@ -256,23 +268,176 @@ if ! SC_LEAK_CHECK=fatal ./stage0-super-c build --profile=test --out-dir=build/b
 fi
 rm -f stage0-super-c
 
-# 5) The correctness gate's own checks over the rebuilt compiler (ci/gate.sh --core): the two-generation
-# fixpoint of the binaries under the validation switches, the one-worker and every-core identity under
-# each task-delay seed (emitted C, type table, item index digest, diagnostics, native objects), and the
-# readability of the emitted C and its compile under the strict warning set, by SC_TEST_CC, else by cc. The
-# full gate runs them itself, so it skips this step.
-if [ -z "${SC_GATE_OUTER:-}" ]; then
-    printf 'check: correctness gate core (ci/gate.sh --core)\n'
-    if ! SC_TEST_CC="${SC_TEST_CC:-cc}" sh ci/gate.sh --core; then
-        printf 'check: FAILED -- ci/gate.sh --core (above)\n' >&2
+# Reuse the freshly built `build/bootstrap/test/super-c` as `build/test-bin/super-c` so `super-c test`
+# builds only `__tests` without compiling the compiler binary a second time.
+mkdir -p build/test-bin
+ln -f build/bootstrap/test/super-c build/test-bin/super-c 2>/dev/null || cp -f build/bootstrap/test/super-c build/test-bin/super-c
+
+run_hunts() {
+    hunts="parallel_smoke race_hunt cancel_hunt queue_hunt io_hunt blocking_hunt mutex_hunt"
+    for prog in $hunts; do
+        (
+            if ! ./super-c build "ci/$prog.spc" --out-dir="$tmp/hunt-$prog-build" -o "$tmp/hunt-$prog" >"$tmp/hunt-$prog.build.log" 2>&1; then
+                printf 'build' >"$tmp/hunt-$prog.stage"
+                exit 1
+            fi
+            if ! "$tmp/hunt-$prog" >/dev/null 2>"$tmp/hunt-$prog.run.log"; then
+                printf 'run' >"$tmp/hunt-$prog.stage"
+                exit 1
+            fi
+        ) &
+        eval "pid_hunt_$prog=$!"
+    done
+    hunt_fail=""
+    for prog in $hunts; do
+        eval "p=\$pid_hunt_$prog"
+        if ! wait "$p"; then
+            stage=$(cat "$tmp/hunt-$prog.stage" 2>/dev/null || echo run)
+            if [ "$stage" = build ]; then
+                printf 'check: FAILED -- could not build ci/%s.spc\n' "$prog" >&2
+                cat "$tmp/hunt-$prog.build.log" >&2
+            else
+                printf 'check: FAILED -- ci/%s.spc:\n' "$prog" >&2
+                cat "$tmp/hunt-$prog.run.log" >&2
+            fi
+            hunt_fail=$prog
+        fi
+    done
+    [ -z "$hunt_fail" ]
+}
+
+# 3) On Apple Silicon, overlap fast independent off-critical-path checks on the E-cores
+# (`taskpolicy -c maintenance`, ~6x lower energy/work, zero P-core contention) while the P-cores
+# run the test suite and remaining cross-gate lanes. The queue (non-host lints, hunts, corpus)
+# takes ~65s on 4 E-cores and finishes well inside the ~250s P-core window even under system load.
+pid_ecore=""
+if [ "$has_ecores" = 1 ]; then
+    printf 'check: launching background E-core queue (cross-target lint, concurrency exercisers, corpus)\n'
+    taskpolicy -c maintenance sh -c '
+        set -e
+        tmp="$1"
+        other_targets="$2"
+        # a) Non-host target lints in parallel on the E-cores.
+        for target in $other_targets; do
+            (
+                SC_LEAK_CHECK=fatal ./super-c lint --target="$target" >"$tmp/lint-$target.out" 2>&1
+            ) &
+            eval "pid_lint_$target=$!"
+        done
+        lint_failed=""
+        for target in $other_targets; do
+            eval "p=\$pid_lint_$target"
+            if ! wait "$p"; then
+                cat "$tmp/lint-$target.out" >&2
+                if [ -z "$lint_failed" ]; then lint_failed=$target; fi
+            fi
+        done
+        if [ -n "$lint_failed" ]; then
+            printf "check: FAILED -- lint warnings above (--target=%s) must be fixed\n" "$lint_failed" >&2
+            exit 1
+        fi
+        # b) Concurrency exercisers.
+        hunts="parallel_smoke race_hunt cancel_hunt queue_hunt io_hunt blocking_hunt mutex_hunt"
+        for prog in $hunts; do
+            (
+                if ! ./super-c build "ci/$prog.spc" --out-dir="$tmp/hunt-$prog-build" -o "$tmp/hunt-$prog" >"$tmp/hunt-$prog.build.log" 2>&1; then
+                    printf build >"$tmp/hunt-$prog.stage"; exit 1
+                fi
+                if ! "$tmp/hunt-$prog" >/dev/null 2>"$tmp/hunt-$prog.run.log"; then
+                    printf run >"$tmp/hunt-$prog.stage"; exit 1
+                fi
+            ) &
+            eval "pid_hunt_$prog=$!"
+        done
+        hunt_fail=""
+        for prog in $hunts; do
+            eval "p=\$pid_hunt_$prog"
+            if ! wait "$p"; then
+                stage=$(cat "$tmp/hunt-$prog.stage" 2>/dev/null || echo run)
+                if [ "$stage" = build ]; then
+                    printf "check: FAILED -- could not build ci/%s.spc\n" "$prog" >&2
+                    cat "$tmp/hunt-$prog.build.log" >&2
+                else
+                    printf "check: FAILED -- ci/%s.spc:\n" "$prog" >&2
+                    cat "$tmp/hunt-$prog.run.log" >&2
+                fi
+                hunt_fail=$prog
+            fi
+        done
+        [ -z "$hunt_fail" ] || exit 1
+        # c) Cross-target lowering corpus (Lane 1 of cross_gate.sh).
+        sh ci/cross_gate.sh --no-build --only-corpus
+    ' _ "$tmp" "$other_targets" >"$tmp/ecore.log" 2>&1 &
+    pid_ecore=$!
+    bg_pids="$bg_pids $pid_ecore"
+fi
+
+# 4) Full test suite (leak-gated, LIR-verified): build `__tests` reusing `build/bootstrap/test/super-c`,
+# then run `__tests` without `SC_TEST_SUPERC` so nested `super-c test` cases build their own binaries.
+# On Apple Silicon while the E-core queue is active, cap P-core test workers to `pcores` so heavy
+# tests stay on P-cores instead of competing with the E-core queue.
+test_build_jobs=""
+test_run_jobs=""
+if [ "$has_ecores" = 1 ] && [ "$pcores" -gt 0 ]; then
+    test_build_jobs="--jobs=$pcores"
+    test_run_jobs="--jobs=$pcores --test-jobs=$pcores"
+fi
+printf 'check: tests\n'
+if ! SC_LEAK_CHECK=fatal SC_LIR=1 SC_TEST_SUPERC="$PWD/build/bootstrap/test/super-c" ./super-c test --no-run --quiet $test_build_jobs; then
+    printf 'check: FAILED -- could not build test suite\n' >&2
+    exit 1
+fi
+if ! SC_LEAK_CHECK=fatal SC_LIR=1 ./super-c test --no-build --quiet $test_run_jobs; then
+    printf 'check: FAILED -- test failures above\n' >&2
+    exit 1
+fi
+
+if [ "$has_ecores" = 1 ]; then
+    # 5) Remaining cross-target lanes (win/x64, wasm-release, wasmtime-simd, rosetta-x64, c-compare).
+    printf 'check: cross-target lowering (SC_CG_VERIFY=1) and local execution (wasmtime / Rosetta 2)\n'
+    if ! sh ci/cross_gate.sh --no-build --no-corpus; then
+        printf 'check: FAILED -- ci/cross_gate.sh (above)\n' >&2
         exit 1
     fi
-    if [ -n "$stamp_file" ]; then
-        wt=$(worktree_hash)
-        sb=$(bin_sha ./super-c)
-        if [ -n "$wt" ] && [ -n "$sb" ]; then
-            printf '%s %s\n' "$wt" "$sb" >"$stamp_file" 2>/dev/null || true
+    if [ -z "${SC_GATE_OUTER:-}" ]; then
+        printf 'check: correctness gate core (ci/gate.sh --core)\n'
+        if ! SC_TEST_CC="${SC_TEST_CC:-cc}" sh ci/gate.sh --core; then
+            printf 'check: FAILED -- ci/gate.sh --core (above)\n' >&2
+            exit 1
         fi
+    fi
+    printf 'check: waiting for background E-core queue (cross-target lint, hunts, corpus)\n'
+    if ! wait "$pid_ecore"; then
+        cat "$tmp/ecore.log" >&2
+        printf 'check: FAILED -- background E-core queue (above)\n' >&2
+        exit 1
+    fi
+    bg_pids=""
+    cat "$tmp/ecore.log"
+else
+    printf 'check: concurrency exercisers (parallel)\n'
+    if ! run_hunts; then
+        exit 1
+    fi
+    printf 'check: cross-target lowering (SC_CG_VERIFY=1) and local execution (wasmtime / Rosetta 2)\n'
+    if ! sh ci/cross_gate.sh --no-build; then
+        printf 'check: FAILED -- ci/cross_gate.sh (above)\n' >&2
+        exit 1
+    fi
+    if [ -z "${SC_GATE_OUTER:-}" ]; then
+        printf 'check: correctness gate core (ci/gate.sh --core)\n'
+        if ! SC_TEST_CC="${SC_TEST_CC:-cc}" sh ci/gate.sh --core; then
+            printf 'check: FAILED -- ci/gate.sh --core (above)\n' >&2
+            exit 1
+        fi
+    fi
+fi
+
+if [ -z "${SC_GATE_OUTER:-}" ] && [ -n "$stamp_file" ]; then
+    wt=$(worktree_hash)
+    sb=$(bin_sha ./super-c)
+    if [ -n "$wt" ] && [ -n "$sb" ]; then
+        printf '%s %s\n' "$wt" "$sb" >"$stamp_file" 2>/dev/null || true
     fi
 fi
 printf 'check: OK\n'

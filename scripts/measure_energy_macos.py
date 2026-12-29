@@ -71,8 +71,10 @@ if len(sys.argv) < 2:
     raise SystemExit("usage: measure_energy_macos.py command [args ...]")
 
 libproc = ctypes.CDLL(ctypes.util.find_library("proc"), use_errno=True)
-libproc.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
-libproc.proc_listallpids.restype = ctypes.c_int
+libproc.proc_listpgrppids.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+libproc.proc_listpgrppids.restype = ctypes.c_int
+libproc.proc_listchildpids.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+libproc.proc_listchildpids.restype = ctypes.c_int
 libproc.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(RusageInfoV6)]
 libproc.proc_pid_rusage.restype = ctypes.c_int
 libproc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
@@ -82,32 +84,54 @@ libsystem = ctypes.CDLL(ctypes.util.find_library("System"), use_errno=True)
 libsystem.mach_timebase_info.argtypes = [ctypes.POINTER(ctypes.c_uint32 * 2)]
 libsystem.mach_timebase_info.restype = ctypes.c_int
 
-pid_buffer = (ctypes.c_int * 65536)()
+pid_buffer = (ctypes.c_int * 8192)()
 path_buffer = ctypes.create_string_buffer(4096)
 records = {}
 # Executable path per process, refreshed with every sample that raised its energy: a process seen
 # first as `sh` and later as the compiler it exec'd is charged to the compiler.
 names = {}
+# Live descendants from the prior sample so processes that switch process groups (e.g. test workers
+# calling setpgid(0, 0)) or outlive their direct parent remain tracked until they exit.
+active_pids = set()
 
 
-def sample_process_group(process_group):
-    count = libproc.proc_listallpids(pid_buffer, ctypes.sizeof(pid_buffer))
-    for index in range(max(0, count)):
-        pid = pid_buffer[index]
-        try:
-            if os.getpgid(pid) != process_group:
-                continue
-        except (PermissionError, ProcessLookupError):
+def sample_process_tree(root_pid, process_group):
+    frontier = list(active_pids)
+    frontier.append(root_pid)
+    pgrp_count = libproc.proc_listpgrppids(process_group, pid_buffer, ctypes.sizeof(pid_buffer))
+    if pgrp_count > 0:
+        for index in range(pgrp_count):
+            frontier.append(pid_buffer[index])
+
+    seen = set()
+    next_active = set()
+    queue = collections.deque(frontier)
+    while queue:
+        pid = queue.popleft()
+        if pid <= 1 or pid in seen:
             continue
+        seen.add(pid)
         usage = RusageInfoV6()
         if libproc.proc_pid_rusage(pid, 6, ctypes.byref(usage)) != 0:
             continue
+        next_active.add(pid)
         key = (pid, usage.proc_start_abstime)
         old = records.get(key)
-        if old is None or usage.energy_nj > old.energy_nj:
+        if old is None or usage.energy_nj > old.energy_nj or (
+            usage.user_time + usage.system_time > old.user_time + old.system_time
+        ):
             records[key] = usage
             if libproc.proc_pidpath(pid, path_buffer, 4096) > 0:
                 names[key] = path_buffer.value.decode(errors="replace")
+        child_count = libproc.proc_listchildpids(pid, pid_buffer, ctypes.sizeof(pid_buffer))
+        if child_count > 0:
+            for index in range(child_count):
+                child_pid = pid_buffer[index]
+                if child_pid > 1 and child_pid not in seen:
+                    queue.append(child_pid)
+
+    active_pids.clear()
+    active_pids.update(next_active)
 
 
 before = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -115,9 +139,9 @@ started = time.monotonic()
 process = subprocess.Popen(sys.argv[1:], start_new_session=True)
 process_group = os.getpgid(process.pid)
 while process.poll() is None:
-    sample_process_group(process_group)
+    sample_process_tree(process.pid, process_group)
     time.sleep(0.001)
-sample_process_group(process_group)
+sample_process_tree(process.pid, process_group)
 ended = time.monotonic()
 after = resource.getrusage(resource.RUSAGE_CHILDREN)
 

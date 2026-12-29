@@ -9,8 +9,10 @@ extern "C" {
     fn memcpy(dst: *mut void, src: *const void, n: usize) *mut void;
     fn memmove(dst: *mut void, src: *const void, n: usize) *mut void;
     fn memcmp(a: *const void, b: *const void, n: usize) i32;
+    fn memset(dst: *mut void, c: i32, n: usize) *mut void;
     fn strlen(s: *const char) usize;
     fn putchar(c: i32) i32;
+    fn puts(s: *const char) i32;
     fn snprintf(buf: *mut char, n: usize, fmt: *const char, ...) i32;
     type FILE;
     fn fputc(c: i32, f: *mut FILE) i32;
@@ -1036,7 +1038,6 @@ extend<A: Allocator> String<A> {
     }
 
     /// Appends all bytes of `src` to the end of `self`.
-    @noinline
     pub fn push_bytes(self: &mut String<A>, src: Slice<u8>)
         panics if self.view().len() + src.view().len() >= LARGE_BIT as int
         ensures self.view() == old(self.view()).concat(src.view())
@@ -1215,6 +1216,7 @@ extend<A: Allocator> String<A> {
     }
 
     /// Appends the base-10 decimal representation of `value`.
+    @noinline
     pub fn push_u64(self: &mut String<A>, value: u64)
         panics if self.view().len() + dec_len(value) >= LARGE_BIT as int
         ensures self.view().len() == old(self.view()).len() + dec_len(value)
@@ -1229,24 +1231,26 @@ extend<A: Allocator> String<A> {
     }
 
     /// Appends the base-10 decimal representation of `value` with leading `-` for negatives.
+    @noinline
     pub fn push_i64(self: &mut String<A>, value: i64)
         panics if self.view().len() + 21 >= LARGE_BIT as int
         ensures self.view().len() > old(self.view()).len() && self.view().len() <= old(self.view()).len() + 21
         ensures utf8_valid_from(old(self.view()), 0) ==> utf8_valid_from(self.view(), 0)
     {
-        if value < 0 {
-            let mag = (value as u64).wrapping_neg();
-            dec_len_bounds(mag);
-            let n = dec_digits_u64(mag);
-            self.reserve(n + 1);
-            self.append_dec_u64(mag, n, true);
+        let neg = value < 0;
+        let mag = if neg {
+            (value as u64).wrapping_neg()
         } else {
-            dec_len_bounds(value as u64);
-            self.push_u64(value as u64);
-        }
+            value as u64
+        };
+        dec_len_bounds(mag);
+        let n = dec_digits_u64(mag);
+        self.reserve(n + neg as usize);
+        self.append_dec_u64(mag, n, neg);
     }
 
     /// Appends base-16 digits of `value` without a `0x` prefix (`upper` selects `A-F` vs `a-f`).
+    @noinline
     pub fn push_hex(self: &mut String<A>, value: u64, upper: bool)
         panics if self.view().len() + hex_len(value) >= LARGE_BIT as int
         ensures self.view().len() == old(self.view()).len() + hex_len(value)
@@ -1269,6 +1273,7 @@ extend<A: Allocator> String<A> {
     }
 
     /// Appends a signed integer in base-16 with leading `-` for negatives (no `0x` prefix).
+    @noinline
     pub fn push_hex_i64(self: &mut String<A>, value: i64, upper: bool)
         panics if self.view().len() + 17 >= LARGE_BIT as int
         ensures self.view().len() > old(self.view()).len() && self.view().len() <= old(self.view()).len() + 17
@@ -1286,6 +1291,7 @@ extend<A: Allocator> String<A> {
     }
 
     /// Appends base-2 digits of `value` without a `0b` prefix.
+    @noinline
     pub fn push_bin(self: &mut String<A>, value: u64)
         panics if self.view().len() + bin_len(value) >= LARGE_BIT as int
         ensures self.view().len() == old(self.view()).len() + bin_len(value)
@@ -1299,6 +1305,7 @@ extend<A: Allocator> String<A> {
     }
 
     /// Appends `value` formatted with `prec` digits after the decimal point.
+    @noinline
     pub fn push_f64_prec(self: &mut String<A>, value: f64, prec: u32)
         panics if true
         ensures self.len() >= old(self.len())
@@ -1333,6 +1340,7 @@ extend<A: Allocator> String<A> {
     /// Appends `s` padded with `fill` to at least `width` bytes (`align`: `0` left, `1` right, `2` center).
     ///
     /// Right-aligned zero padding (`fill == b'0'`) keeps a leading `-` before the zeros.
+    @noinline
     pub fn push_padded(self: &mut String<A>, s: str, width: usize, fill: u8, align: u8)
         panics if self.view().len() + if width > s.len() {
             width as nat
@@ -1562,6 +1570,7 @@ extend<A: Allocator> String<A> {
     }
 
     /// Appends `value` formatted compactly using C `%g`.
+    @noinline
     pub fn push_f64(self: &mut String<A>, value: f64)
         panics if true
         ensures self.len() >= old(self.len())
@@ -2807,6 +2816,46 @@ pub fn sugar_eprint(f: String) {
 pub fn sugar_eprintln(f: String) {
     f.eprintln();
 }
+/// Compiler desugaring shim for literal `print`: writes `s` directly to stdout without allocating a `String`.
+pub fn sugar_print_str(s: str)
+    ensures true
+{
+    if s.len() != 0 {
+        unsafe fwrite(s.ptr(), 1, s.len(), std_out());
+    }
+}
+/// Compiler desugaring shim for literal `println` without interior NUL bytes: writes `s` plus newline via `puts`.
+pub fn sugar_println_cstr(s: str)
+    ensures true
+{
+    unsafe puts(s.ptr() as *const char);
+}
+/// Compiler desugaring shim for literal `println`: writes `s` plus newline directly to stdout without allocating a `String`.
+pub fn sugar_println_str(s: str)
+    ensures true
+{
+    if s.len() != 0 {
+        unsafe fwrite(s.ptr(), 1, s.len(), std_out());
+    }
+    unsafe putchar(10);
+}
+/// Compiler desugaring shim for literal `eprint`: writes `s` directly to stderr without allocating a `String`.
+pub fn sugar_eprint_str(s: str)
+    ensures true
+{
+    if s.len() != 0 {
+        unsafe fwrite(s.ptr(), 1, s.len(), std_err());
+    }
+}
+/// Compiler desugaring shim for literal `eprintln`: writes `s` plus newline directly to stderr without allocating a `String`.
+pub fn sugar_eprintln_str(s: str)
+    ensures true
+{
+    if s.len() != 0 {
+        unsafe fwrite(s.ptr(), 1, s.len(), std_err());
+    }
+    unsafe fputc(10, std_err());
+}
 /// Compiler desugaring shim for `format_into`: appends `f` into `dst` and consumes `f`.
 pub fn sugar_format_into(dst: &mut String, f: String)
     panics if dst.view().len() + f.view().len() >= LARGE_BIT as int
@@ -3188,6 +3237,968 @@ const fn sugar_fill_byte(fill: str) u8
         return b' ';
     }
     return fill.byte_at(0);
+}
+
+/// Compiler `format`/`format_into` shim: appends a single raw byte `b` directly into `s`.
+@noinline
+pub fn sugar_fmt_byte_in(s: &mut String, b: u8)
+    panics if s.view().len() + 1 >= LARGE_BIT as int
+    ensures s.view() == old(s.view()).push(b)
+    ensures utf8_valid_from(old(s.view()), 0) && b < 0x80 ==> utf8_valid_from(s.view(), 0)
+{
+    s.push_byte(b);
+}
+/// Compiler `format`/`format_into` shim: appends literal segment `v` directly into `s`.
+/// Uses `sugar_fmt_byte_in` for 1-byte segments so call sites need no `.rodata` slice.
+pub fn sugar_fmt_lit_in(s: &mut String, v: str)
+    panics if s.view().len() + v.view().len() >= LARGE_BIT as int
+    ensures s.view() == old(s.view()).concat(v.view())
+    ensures utf8_valid_from(old(s.view()), 0) && utf8_valid_from(v.view(), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    if v.len() == 1 {
+        let b = v.byte_at(0);
+        ghost let v0 = s.view();
+        sugar_fmt_byte_in(s, b);
+        assert v.view() == Seq::<u8>::empty().push(b) by {
+            assert v.view().len() == 1 by {};
+            assert v.view()[0] == b by {};
+        };
+        assert v0.push(b) == v0.concat(v.view()) by {};
+        assert utf8_valid_from(v0, 0) && utf8_valid_from(v.view(), 0) ==> utf8_valid_from(s.view(), 0) by {
+            if utf8_valid_from(v0, 0) && utf8_valid_from(v.view(), 0) {
+                utf8_valid_concat(v0, v.view());
+            }
+        };
+    } else {
+        s.push_str(v);
+    }
+}
+/// Compiler `format`/`format_into` shim: appends `str` `v` directly into `s`.
+pub fn sugar_fmt_str_in(s: &mut String, v: str)
+    panics if s.view().len() + v.view().len() >= LARGE_BIT as int
+    ensures s.view() == old(s.view()).concat(v.view())
+    ensures utf8_valid_from(old(s.view()), 0) && utf8_valid_from(v.view(), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    s.push_str(v);
+}
+/// Compiler `format`/`format_into` shim: appends borrowed `&String` `v` directly into `s`.
+pub fn sugar_fmt_string_in(s: &mut String, v: &String)
+    panics if s.view().len() + v.view().len() >= LARGE_BIT as int
+    ensures s.view() == old(s.view()).concat(v.view())
+    ensures utf8_valid_from(old(s.view()), 0) && utf8_valid_from(v.view(), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    s.push_string(v);
+}
+/// Compiler `format`/`format_into` shim: appends owned `String` `v` directly into `s` and consumes it.
+pub fn sugar_fmt_owned_in(s: &mut String, v: String)
+    panics if s.view().len() + v.view().len() >= LARGE_BIT as int
+    ensures s.view() == old(s.view()).concat(old(v.view()))
+    ensures utf8_valid_from(old(s.view()), 0) && utf8_valid_from(old(v.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    s.push_string(&v);
+}
+/// Compiler `format`/`format_into` shim: appends signed integer `v` in decimal directly into `s`.
+pub fn sugar_fmt_i64_in(s: &mut String, v: i64)
+    panics if s.view().len() + 21 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    s.push_i64(v);
+}
+/// Compiler `format`/`format_into` shim: appends unsigned integer `v` in decimal directly into `s`.
+pub fn sugar_fmt_u64_in(s: &mut String, v: u64)
+    panics if s.view().len() + 20 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    dec_len_bounds(v);
+    s.push_u64(v);
+}
+/// Compiler `format`/`format_into` shim: appends `isize` `v` in decimal directly into `s`.
+pub fn sugar_fmt_isize_in(s: &mut String, v: isize)
+    panics if s.view().len() + 21 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    s.push_i64(v as i64);
+}
+/// Compiler `format`/`format_into` shim: appends `usize` `v` in decimal directly into `s`.
+pub fn sugar_fmt_usize_in(s: &mut String, v: usize)
+    panics if s.view().len() + 20 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    dec_len_bounds(v as u64);
+    s.push_u64(v as u64);
+}
+/// Compiler `format`/`format_into` shim: appends `f64` `v` with default precision directly into `s`.
+pub fn sugar_fmt_f64_in(s: &mut String, v: f64)
+    panics if true
+    ensures s.len() >= old(s.len())
+{
+    s.push_f64(v);
+}
+/// Compiler `format`/`format_into` shim: appends `f64` `v` with `prec` fractional digits directly into `s`.
+pub fn sugar_fmt_f64_prec_in(s: &mut String, v: f64, prec: u32)
+    panics if true
+    ensures s.len() >= old(s.len())
+{
+    s.push_f64_prec(v, prec);
+}
+/// Compiler `format`/`format_into` shim: appends `"true"` or `"false"` directly into `s`.
+pub fn sugar_fmt_bool_in(s: &mut String, v: bool)
+    panics if s.view().len() + 5 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    if v {
+        s.push_byte(b't');
+        s.push_byte(b'r');
+        s.push_byte(b'u');
+        s.push_byte(b'e');
+    } else {
+        s.push_byte(b'f');
+        s.push_byte(b'a');
+        s.push_byte(b'l');
+        s.push_byte(b's');
+        s.push_byte(b'e');
+    }
+}
+/// Compiler `format`/`format_into` shim: appends `char` `v` as one byte directly into `s`.
+pub fn sugar_fmt_char_in(s: &mut String, v: char)
+    panics if s.view().len() + 1 >= LARGE_BIT as int
+    ensures s.view() == old(s.view()).push(v as u8)
+{
+    s.push_byte(v as u8);
+}
+/// Compiler `format`/`format_into` shim: appends `i64` `v` in lowercase hexadecimal directly into `s`.
+pub fn sugar_fmt_hex_i_in(s: &mut String, v: i64)
+    panics if s.view().len() + 17 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    s.push_hex_i64(v, false);
+}
+/// Compiler `format`/`format_into` shim: appends `i64` `v` in uppercase hexadecimal directly into `s`.
+pub fn sugar_fmt_hex_i_up_in(s: &mut String, v: i64)
+    panics if s.view().len() + 17 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    s.push_hex_i64(v, true);
+}
+/// Compiler `format`/`format_into` shim: appends `u64` `v` in lowercase hexadecimal directly into `s`.
+pub fn sugar_fmt_hex_u_in(s: &mut String, v: u64)
+    panics if s.view().len() + 16 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    hex_len_bounds(v);
+    s.push_hex(v, false);
+}
+/// Compiler `format`/`format_into` shim: appends `u64` `v` in uppercase hexadecimal directly into `s`.
+pub fn sugar_fmt_hex_u_up_in(s: &mut String, v: u64)
+    panics if s.view().len() + 16 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    hex_len_bounds(v);
+    s.push_hex(v, true);
+}
+/// Compiler `format`/`format_into` shim: appends `char` `v` in lowercase hexadecimal directly into `s`.
+pub fn sugar_fmt_hex_c_in(s: &mut String, v: char)
+    panics if s.view().len() + 16 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    hex_len_bounds(v as u64);
+    s.push_hex(v as u64, false);
+}
+/// Compiler `format`/`format_into` shim: appends `char` `v` in uppercase hexadecimal directly into `s`.
+pub fn sugar_fmt_hex_c_up_in(s: &mut String, v: char)
+    panics if s.view().len() + 16 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    hex_len_bounds(v as u64);
+    s.push_hex(v as u64, true);
+}
+/// Compiler `format`/`format_into` shim: appends `isize` `v` in lowercase hexadecimal directly into `s`.
+pub fn sugar_fmt_hex_is_in(s: &mut String, v: isize)
+    panics if s.view().len() + 17 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    s.push_hex_i64(v as i64, false);
+}
+/// Compiler `format`/`format_into` shim: appends `isize` `v` in uppercase hexadecimal directly into `s`.
+pub fn sugar_fmt_hex_is_up_in(s: &mut String, v: isize)
+    panics if s.view().len() + 17 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    s.push_hex_i64(v as i64, true);
+}
+/// Compiler `format`/`format_into` shim: appends `usize` `v` in lowercase hexadecimal directly into `s`.
+pub fn sugar_fmt_hex_us_in(s: &mut String, v: usize)
+    panics if s.view().len() + 16 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    hex_len_bounds(v as u64);
+    s.push_hex(v as u64, false);
+}
+/// Compiler `format`/`format_into` shim: appends `usize` `v` in uppercase hexadecimal directly into `s`.
+pub fn sugar_fmt_hex_us_up_in(s: &mut String, v: usize)
+    panics if s.view().len() + 16 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    hex_len_bounds(v as u64);
+    s.push_hex(v as u64, true);
+}
+/// Compiler `format`/`format_into` shim: appends low 8 bits of `v` in binary directly into `s`.
+pub fn sugar_fmt_bin8_in(s: &mut String, v: i64)
+    panics if s.view().len() + 64 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    let x = (v & 0xFF) as u64;
+    bin_len_bounds(x);
+    s.push_bin(x);
+}
+/// Compiler `format`/`format_into` shim: appends low 16 bits of `v` in binary directly into `s`.
+pub fn sugar_fmt_bin16_in(s: &mut String, v: i64)
+    panics if s.view().len() + 64 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    let x = (v & 0xFFFF) as u64;
+    bin_len_bounds(x);
+    s.push_bin(x);
+}
+/// Compiler `format`/`format_into` shim: appends low 32 bits of `v` in binary directly into `s`.
+pub fn sugar_fmt_bin32_in(s: &mut String, v: i64)
+    panics if s.view().len() + 64 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    let x = (v & 0xFFFFFFFF) as u64;
+    bin_len_bounds(x);
+    s.push_bin(x);
+}
+/// Compiler `format`/`format_into` shim: appends signed 64-bit `v` in binary directly into `s`.
+pub fn sugar_fmt_bin64i_in(s: &mut String, v: i64)
+    panics if s.view().len() + 64 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    bin_len_bounds(v as u64);
+    s.push_bin(v as u64);
+}
+/// Compiler `format`/`format_into` shim: appends unsigned 64-bit `v` in binary directly into `s`.
+pub fn sugar_fmt_bin64u_in(s: &mut String, v: u64)
+    panics if s.view().len() + 64 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    bin_len_bounds(v);
+    s.push_bin(v);
+}
+/// Compiler `format`/`format_into` shim: appends `char` `v` in binary directly into `s`.
+pub fn sugar_fmt_bin_c_in(s: &mut String, v: char)
+    panics if s.view().len() + 64 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    bin_len_bounds(v as u64);
+    s.push_bin(v as u64);
+}
+/// Compiler `format`/`format_into` shim: appends `isize` `v` in binary directly into `s`.
+pub fn sugar_fmt_bin_is_in(s: &mut String, v: isize)
+    panics if s.view().len() + 64 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    let x = (v as i64) as u64;
+    bin_len_bounds(x);
+    s.push_bin(x);
+}
+/// Compiler `format`/`format_into` shim: appends `usize` `v` in binary directly into `s`.
+pub fn sugar_fmt_bin_us_in(s: &mut String, v: usize)
+    panics if s.view().len() + 64 >= LARGE_BIT as int
+    ensures utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    bin_len_bounds(v as u64);
+    s.push_bin(v as u64);
+}
+/// Compiler `format`/`format_into` shim: appends a borrowed `Format` value directly into `s`.
+pub fn sugar_fmt_val_in<T: Format>(s: &mut String, v: &T)
+    panics if true
+    ensures s.len() >= old(s.len())
+{
+    let r = v.fmt();
+    s.push_string(&r);
+}
+/// Compiler `format`/`format_into` shim: appends an owned `Format` value directly into `s` and consumes it.
+pub fn sugar_fmt_val_owned_in<T: Format>(s: &mut String, v: T)
+    panics if true
+    ensures s.len() >= old(s.len())
+{
+    let r = v.fmt();
+    s.push_string(&r);
+}
+/// Compiler `format`/`format_into` shim: appends `piece` left-aligned in `width` bytes padded with `fill`.
+pub fn sugar_fmt_pad_l_in(s: &mut String, piece: String, width: usize, fill: str)
+    panics if true
+    ensures s.len() >= old(s.len())
+{
+    let from = s.len();
+    s.push_string(&piece);
+    s.pad_at(from, width, sugar_fill_byte(fill), 0u8);
+}
+/// Compiler `format`/`format_into` shim: appends `piece` right-aligned in `width` bytes padded with `fill`.
+pub fn sugar_fmt_pad_r_in(s: &mut String, piece: String, width: usize, fill: str)
+    panics if true
+    ensures s.len() >= old(s.len())
+{
+    let from = s.len();
+    s.push_string(&piece);
+    s.pad_at(from, width, sugar_fill_byte(fill), 1u8);
+}
+/// Compiler `format`/`format_into` shim: appends `piece` centered in `width` bytes padded with `fill`.
+pub fn sugar_fmt_pad_c_in(s: &mut String, piece: String, width: usize, fill: str)
+    panics if true
+    ensures s.len() >= old(s.len())
+{
+    let from = s.len();
+    s.push_string(&piece);
+    s.pad_at(from, width, sugar_fill_byte(fill), 2u8);
+}
+/// Compiler matchertext interpolation shim: appends `piece` into `s` after verifying balanced ASCII `()`, `[]`, `{}`.
+pub fn sugar_mt_splice_in(s: &mut String, piece: String)
+    panics if true
+    ensures s.view() == old(s.view()).concat(old(piece.view()))
+    ensures utf8_valid_from(old(s.view()), 0) && utf8_valid_from(old(piece.view()), 0) ==> utf8_valid_from(s.view(), 0)
+{
+    let v = piece.as_str();
+    let mut st = Vector::<u8>::new();
+    let mut ok = true;
+    for i in 0..v.len() {
+        let b = v[i];
+        if b == b'(' || b == b'[' || b == b'{' {
+            st.push(b);
+        } else if b == b')' || b == b']' || b == b'}' {
+            let need = if b == b')' {
+                b'('
+            } else if b == b']' {
+                b'['
+            } else {
+                b'{'
+            };
+            if st.len() == 0 || st.pop().unwrap() != need {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if !ok || st.len() != 0 {
+        panic("matchertext interpolation: value is not matchertext (unmatched ASCII matcher)");
+    }
+    s.push_string(&piece);
+}
+
+const PW_CAP: usize = 256;
+
+/// Stack-buffered formatted writer used by `print`/`println`/`eprint`/`eprintln`.
+/// Accumulates up to `PW_CAP` bytes inline and flushes directly to stdout/stderr on overflow or
+/// completion, avoiding heap allocation, SSO checks, and `String` drop paths.
+pub struct SugarPrintBuf
+    invariant self.len <= PW_CAP
+{
+    buf: Uninit<[u8; 256]>,
+    len: usize,
+    err: bool,
+}
+
+extend SugarPrintBuf {
+    @always_inline
+    const fn buf_ptr(self: &SugarPrintBuf) *const u8 {
+        return ((&self.buf) as *const Uninit<[u8; 256]>) as *const u8;
+    }
+
+    @always_inline
+    const fn buf_mut(self: &mut SugarPrintBuf) *mut u8 {
+        return ((&mut self.buf) as *mut Uninit<[u8; 256]>) as *mut u8;
+    }
+
+    @noinline
+    fn flush(self: &mut SugarPrintBuf)
+        ensures self.len == 0
+    {
+        if self.len != 0 {
+            if self.err {
+                sugar_write_err(self.buf_ptr(), self.len);
+            } else {
+                sugar_write_out(self.buf_ptr(), self.len);
+            }
+            self.len = 0;
+        }
+    }
+
+    @noinline
+    fn push_bytes(self: &mut SugarPrintBuf, src: *const u8, n: usize)
+        ensures true
+    {
+        if n == 0 {
+            return;
+        }
+        let len = self.len;
+        if len <= PW_CAP && n <= PW_CAP - len {
+            unsafe memcpy(self.buf_mut() + len, src, n);
+            self.len = len + n;
+            return;
+        }
+        self.flush();
+        if n >= PW_CAP {
+            if self.err {
+                sugar_write_err(src, n);
+            } else {
+                sugar_write_out(src, n);
+            }
+        } else {
+            unsafe memcpy(self.buf_mut(), src, n);
+            self.len = n;
+        }
+    }
+
+    fn push_str(self: &mut SugarPrintBuf, s: str)
+        ensures true
+    {
+        self.push_bytes(s.ptr(), s.len());
+    }
+
+    @noinline
+    fn push_byte(self: &mut SugarPrintBuf, b: u8)
+        ensures true
+    {
+        if self.len >= PW_CAP {
+            self.flush();
+        }
+        let len = self.len;
+        unsafe *(self.buf_mut() + len) = b;
+        self.len = len + 1;
+    }
+
+    fn push_repeat(self: &mut SugarPrintBuf, b: u8, mut count: usize)
+        ensures true
+    {
+        while count > 0 {
+            if self.len >= PW_CAP {
+                self.flush();
+            }
+            let len = self.len;
+            let room = PW_CAP - len;
+            let chunk = if count < room {
+                count
+            } else {
+                room
+            };
+            let dst = unsafe (self.buf_mut() + len);
+            unsafe memset(dst, b, chunk);
+            self.len = len + chunk;
+            count = count - chunk;
+        }
+    }
+
+    @noinline
+    fn push_u64(self: &mut SugarPrintBuf, value: u64)
+        ensures true
+    {
+        dec_len_bounds(value);
+        let n = dec_digits_u64(value);
+        if self.len > PW_CAP - n {
+            self.flush();
+        }
+        let len = self.len;
+        unsafe dec_write_u64_end(self.buf_mut() + (len + n), value);
+        self.len = len + n;
+    }
+
+    @noinline
+    fn push_i64(self: &mut SugarPrintBuf, value: i64)
+        ensures true
+    {
+        let neg = value < 0;
+        let mag = if neg {
+            (value as u64).wrapping_neg()
+        } else {
+            value as u64
+        };
+        dec_len_bounds(mag);
+        let n = dec_digits_u64(mag);
+        let total = n + neg as usize;
+        if self.len > PW_CAP - total {
+            self.flush();
+        }
+        let len = self.len;
+        let p = unsafe (self.buf_mut() + len);
+        if neg {
+            unsafe p[0] = b'-';
+        }
+        unsafe dec_write_u64_end(p + total, mag);
+        self.len = len + total;
+    }
+
+    @noinline
+    fn push_hex(self: &mut SugarPrintBuf, value: u64, upper: bool)
+        ensures true
+    {
+        let mut tmp: [u8; 16] = [0u8; 16];
+        let mut i: usize = 15;
+        let mut v = value;
+        let base: u8 = if upper {
+            55u8
+        } else {
+            87u8
+        };
+        for k in 0usize..16usize
+            invariant i < 16
+        {
+            let idx = 15usize - k;
+            i = idx;
+            let d = (v & 15u64) as u8;
+            tmp[idx] = if d < 10u8 {
+                48u8 + d
+            } else {
+                base + d
+            };
+            v = v >> 4;
+            if v == 0u64 {
+                break;
+            }
+        }
+        self.push_bytes(&tmp[i], 16 - i);
+    }
+
+    @noinline
+    fn push_hex_i64(self: &mut SugarPrintBuf, value: i64, upper: bool)
+        ensures true
+    {
+        if value < 0 {
+            let mag = (value as u64).wrapping_neg();
+            self.push_byte(45);
+            self.push_hex(mag, upper);
+        } else {
+            self.push_hex(value as u64, upper);
+        }
+    }
+
+    @noinline
+    fn push_bin(self: &mut SugarPrintBuf, value: u64)
+        ensures true
+    {
+        let mut tmp: [u8; 64] = [0u8; 64];
+        let mut i: usize = 63;
+        let mut v = value;
+        for k in 0usize..64usize
+            invariant i < 64
+        {
+            let idx = 63usize - k;
+            i = idx;
+            tmp[idx] = (48u64 + (v & 1u64)) as u8;
+            v = v >> 1;
+            if v == 0u64 {
+                break;
+            }
+        }
+        self.push_bytes(&tmp[i], 64 - i);
+    }
+
+    @noinline
+    fn push_f64(self: &mut SugarPrintBuf, value: f64)
+        panics if true
+        ensures true
+    {
+        if value != value {
+            self.push_str("nan");
+            return;
+        }
+        if self.len > PW_CAP - 32 {
+            self.flush();
+        }
+        let len = self.len;
+        let room = PW_CAP - len;
+        let n = unsafe snprintf((self.buf_mut() + len) as *mut char, room, "%g", value);
+        if n <= 0 {
+            self.len = len;
+            return;
+        }
+        if n as usize >= room {
+            self.len = len;
+            self.flush();
+            let n2 = unsafe snprintf(self.buf_mut() as *mut char, PW_CAP, "%g", value);
+            if n2 > 0 && n2 as usize < PW_CAP {
+                self.len = n2 as usize;
+            } else if n2 > 0 {
+                self.len = 0;
+                let mut tmp = String::<Global>::new();
+                tmp.push_f64(value);
+                self.push_str(&tmp);
+            } else {
+                self.len = 0;
+            }
+            return;
+        }
+        self.len = len + n as usize;
+    }
+
+    @noinline
+    fn push_f64_prec(self: &mut SugarPrintBuf, value: f64, prec: u32)
+        panics if true
+        ensures true
+    {
+        if value != value {
+            self.push_str("nan");
+            return;
+        }
+        if self.len > PW_CAP - 32 {
+            self.flush();
+        }
+        let len = self.len;
+        let room = PW_CAP - len;
+        let n = unsafe snprintf((self.buf_mut() + len) as *mut char, room, "%.*f", prec as i32, value);
+        if n <= 0 {
+            self.len = len;
+            return;
+        }
+        if n as usize >= room {
+            self.len = len;
+            if n as usize >= PW_CAP {
+                let mut tmp = String::<Global>::new();
+                tmp.push_f64_prec(value, prec);
+                self.push_str(&tmp);
+                return;
+            }
+            self.flush();
+            let n2 = unsafe snprintf(self.buf_mut() as *mut char, PW_CAP, "%.*f", prec as i32, value);
+            if n2 > 0 && n2 as usize < PW_CAP {
+                self.len = n2 as usize;
+            } else {
+                self.len = 0;
+            }
+            return;
+        }
+        self.len = len + n as usize;
+    }
+
+    @noinline
+    fn push_pad(self: &mut SugarPrintBuf, piece: str, width: usize, fill: u8, align: u8)
+        ensures true
+    {
+        let n = piece.len();
+        if width <= n {
+            self.push_str(piece);
+            return;
+        }
+        let pad = width - n;
+        let (lead, sign) = pad_layout(n, pad, fill, align, n > 0 && piece.byte_at(0) == 45);
+        if sign > 0 {
+            self.push_bytes(piece.ptr(), sign);
+        }
+        if lead > 0 {
+            self.push_repeat(fill, lead);
+        }
+        if n > sign {
+            self.push_bytes(unsafe (piece.ptr() + sign), n - sign);
+        }
+        if pad > lead {
+            self.push_repeat(fill, pad - lead);
+        }
+    }
+}
+
+/// Compiler desugaring shim: starts a stack-buffered stdout writer for `print`/`println`.
+pub const fn sugar_pw_new_out() SugarPrintBuf
+    ensures true
+{
+    return SugarPrintBuf { buf: Uninit::<[u8; 256]> { none: 0 }, len: 0, err: false };
+}
+/// Compiler desugaring shim: starts a stack-buffered stderr writer for `eprint`/`eprintln`.
+pub const fn sugar_pw_new_err() SugarPrintBuf
+    ensures true
+{
+    return SugarPrintBuf { buf: Uninit::<[u8; 256]> { none: 0 }, len: 0, err: true };
+}
+/// Compiler desugaring shim: writes `n` bytes from `src` directly to stdout.
+@noinline
+pub fn sugar_write_out(src: *const u8, n: usize)
+    ensures true
+{
+    if n != 0 {
+        unsafe fwrite(src, 1, n, std_out());
+    }
+}
+/// Compiler desugaring shim: writes `n` bytes from `src` directly to stderr.
+@noinline
+pub fn sugar_write_err(src: *const u8, n: usize)
+    ensures true
+{
+    if n != 0 {
+        unsafe fwrite(src, 1, n, std_err());
+    }
+}
+/// Compiler desugaring shim: writes `n` bytes from `src` plus a trailing newline to stdout.
+@noinline
+pub fn sugar_write_out_ln(src: *const u8, n: usize)
+    ensures true
+{
+    if n < PW_CAP {
+        let mut buf = Uninit::<[u8; 256]> { none: 0 };
+        let dst = ((&mut buf) as *mut Uninit<[u8; 256]>) as *mut u8;
+        if n != 0 {
+            unsafe memcpy(dst, src, n);
+        }
+        unsafe *(dst + n) = 10u8;
+        unsafe fwrite(dst, 1, n + 1, std_out());
+    } else {
+        unsafe fwrite(src, 1, n, std_out());
+        unsafe fputc(10, std_out());
+    }
+}
+/// Compiler desugaring shim: writes `n` bytes from `src` plus a trailing newline to stderr.
+@noinline
+pub fn sugar_write_err_ln(src: *const u8, n: usize)
+    ensures true
+{
+    if n < PW_CAP {
+        let mut buf = Uninit::<[u8; 256]> { none: 0 };
+        let dst = ((&mut buf) as *mut Uninit<[u8; 256]>) as *mut u8;
+        if n != 0 {
+            unsafe memcpy(dst, src, n);
+        }
+        unsafe *(dst + n) = 10u8;
+        unsafe fwrite(dst, 1, n + 1, std_err());
+    } else {
+        unsafe fwrite(src, 1, n, std_err());
+        unsafe fputc(10, std_err());
+    }
+}
+/// Compiler desugaring shim: flushes a stack-buffered writer without a trailing newline.
+@noinline
+pub fn sugar_pw_finish(w: &mut SugarPrintBuf)
+    ensures true
+{
+    w.flush();
+}
+/// Compiler desugaring shim: appends `\n` and flushes a stack-buffered writer in one `fwrite`.
+@noinline
+pub fn sugar_pw_finish_ln(w: &mut SugarPrintBuf)
+    ensures true
+{
+    if w.len < PW_CAP {
+        w.push_byte(10u8);
+        sugar_pw_finish(w);
+    } else {
+        if w.err {
+            sugar_write_err_ln(w.buf_ptr(), w.len);
+        } else {
+            sugar_write_out_ln(w.buf_ptr(), w.len);
+        }
+        w.len = 0;
+    }
+}
+/// Compiler print shim: writes `str` `v` into `w`.
+pub fn sugar_pw_str(w: &mut SugarPrintBuf, v: str)
+    ensures true
+{
+    w.push_str(v);
+}
+/// Compiler print shim: writes `&String` `v` into `w`.
+pub fn sugar_pw_string(w: &mut SugarPrintBuf, v: &String)
+    ensures true
+{
+    w.push_str(v.as_str());
+}
+/// Compiler print shim: writes owned `String` `v` into `w` and consumes it.
+pub fn sugar_pw_owned(w: &mut SugarPrintBuf, v: String)
+    ensures true
+{
+    w.push_str(&v);
+}
+/// Compiler print shim: writes signed decimal `v` into `w`.
+pub fn sugar_pw_i64(w: &mut SugarPrintBuf, v: i64)
+    ensures true
+{
+    w.push_i64(v);
+}
+/// Compiler print shim: writes unsigned decimal `v` into `w`.
+pub fn sugar_pw_u64(w: &mut SugarPrintBuf, v: u64)
+    ensures true
+{
+    w.push_u64(v);
+}
+/// Compiler print shim: writes `isize` `v` in decimal into `w`.
+pub fn sugar_pw_isize(w: &mut SugarPrintBuf, v: isize)
+    ensures true
+{
+    w.push_i64(v as i64);
+}
+/// Compiler print shim: writes `usize` `v` in decimal into `w`.
+pub fn sugar_pw_usize(w: &mut SugarPrintBuf, v: usize)
+    ensures true
+{
+    w.push_u64(v as u64);
+}
+/// Compiler print shim: writes `f64` `v` with default precision into `w`.
+pub fn sugar_pw_f64(w: &mut SugarPrintBuf, v: f64)
+    panics if true
+    ensures true
+{
+    w.push_f64(v);
+}
+/// Compiler print shim: writes `f64` `v` with `prec` fractional digits into `w`.
+pub fn sugar_pw_f64_prec(w: &mut SugarPrintBuf, v: f64, prec: u32)
+    panics if true
+    ensures true
+{
+    w.push_f64_prec(v, prec);
+}
+/// Compiler print shim: writes `"true"` or `"false"` into `w`.
+pub fn sugar_pw_bool(w: &mut SugarPrintBuf, v: bool)
+    ensures true
+{
+    if v {
+        w.push_str("true");
+    } else {
+        w.push_str("false");
+    }
+}
+/// Compiler print shim: writes `char` `v` as one byte into `w`.
+pub fn sugar_pw_char(w: &mut SugarPrintBuf, v: char)
+    ensures true
+{
+    w.push_byte(v as u8);
+}
+/// Compiler print shim: writes `i64` `v` in lowercase hexadecimal into `w`.
+pub fn sugar_pw_hex_i(w: &mut SugarPrintBuf, v: i64)
+    ensures true
+{
+    w.push_hex_i64(v, false);
+}
+/// Compiler print shim: writes `i64` `v` in uppercase hexadecimal into `w`.
+pub fn sugar_pw_hex_i_up(w: &mut SugarPrintBuf, v: i64)
+    ensures true
+{
+    w.push_hex_i64(v, true);
+}
+/// Compiler print shim: writes `u64` `v` in lowercase hexadecimal into `w`.
+pub fn sugar_pw_hex_u(w: &mut SugarPrintBuf, v: u64)
+    ensures true
+{
+    w.push_hex(v, false);
+}
+/// Compiler print shim: writes `u64` `v` in uppercase hexadecimal into `w`.
+pub fn sugar_pw_hex_u_up(w: &mut SugarPrintBuf, v: u64)
+    ensures true
+{
+    w.push_hex(v, true);
+}
+/// Compiler print shim: writes `char` `v` in lowercase hexadecimal into `w`.
+pub fn sugar_pw_hex_c(w: &mut SugarPrintBuf, v: char)
+    ensures true
+{
+    w.push_hex(v as u64, false);
+}
+/// Compiler print shim: writes `char` `v` in uppercase hexadecimal into `w`.
+pub fn sugar_pw_hex_c_up(w: &mut SugarPrintBuf, v: char)
+    ensures true
+{
+    w.push_hex(v as u64, true);
+}
+/// Compiler print shim: writes `isize` `v` in lowercase hexadecimal into `w`.
+pub fn sugar_pw_hex_is(w: &mut SugarPrintBuf, v: isize)
+    ensures true
+{
+    w.push_hex_i64(v as i64, false);
+}
+/// Compiler print shim: writes `isize` `v` in uppercase hexadecimal into `w`.
+pub fn sugar_pw_hex_is_up(w: &mut SugarPrintBuf, v: isize)
+    ensures true
+{
+    w.push_hex_i64(v as i64, true);
+}
+/// Compiler print shim: writes `usize` `v` in lowercase hexadecimal into `w`.
+pub fn sugar_pw_hex_us(w: &mut SugarPrintBuf, v: usize)
+    ensures true
+{
+    w.push_hex(v as u64, false);
+}
+/// Compiler print shim: writes `usize` `v` in uppercase hexadecimal into `w`.
+pub fn sugar_pw_hex_us_up(w: &mut SugarPrintBuf, v: usize)
+    ensures true
+{
+    w.push_hex(v as u64, true);
+}
+/// Compiler print shim: writes low 8 bits of `v` in binary into `w`.
+pub fn sugar_pw_bin8(w: &mut SugarPrintBuf, v: i64)
+    ensures true
+{
+    w.push_bin((v & 0xFF) as u64);
+}
+/// Compiler print shim: writes low 16 bits of `v` in binary into `w`.
+pub fn sugar_pw_bin16(w: &mut SugarPrintBuf, v: i64)
+    ensures true
+{
+    w.push_bin((v & 0xFFFF) as u64);
+}
+/// Compiler print shim: writes low 32 bits of `v` in binary into `w`.
+pub fn sugar_pw_bin32(w: &mut SugarPrintBuf, v: i64)
+    ensures true
+{
+    w.push_bin((v & 0xFFFFFFFF) as u64);
+}
+/// Compiler print shim: writes signed 64-bit `v` in binary into `w`.
+pub fn sugar_pw_bin64i(w: &mut SugarPrintBuf, v: i64)
+    ensures true
+{
+    w.push_bin(v as u64);
+}
+/// Compiler print shim: writes unsigned 64-bit `v` in binary into `w`.
+pub fn sugar_pw_bin64u(w: &mut SugarPrintBuf, v: u64)
+    ensures true
+{
+    w.push_bin(v);
+}
+/// Compiler print shim: writes `char` `v` in binary into `w`.
+pub fn sugar_pw_bin_c(w: &mut SugarPrintBuf, v: char)
+    ensures true
+{
+    w.push_bin(v as u64);
+}
+/// Compiler print shim: writes `isize` `v` in binary into `w`.
+pub fn sugar_pw_bin_is(w: &mut SugarPrintBuf, v: isize)
+    ensures true
+{
+    w.push_bin((v as i64) as u64);
+}
+/// Compiler print shim: writes `usize` `v` in binary into `w`.
+pub fn sugar_pw_bin_us(w: &mut SugarPrintBuf, v: usize)
+    ensures true
+{
+    w.push_bin(v as u64);
+}
+/// Compiler print shim: writes a borrowed `Format` value into `w`.
+pub fn sugar_pw_val<T: Format>(w: &mut SugarPrintBuf, v: &T)
+    panics if true
+    ensures true
+{
+    let r = v.fmt();
+    w.push_str(&r);
+}
+/// Compiler print shim: writes an owned `Format` value into `w` and consumes it.
+pub fn sugar_pw_val_owned<T: Format>(w: &mut SugarPrintBuf, v: T)
+    panics if true
+    ensures true
+{
+    let r = v.fmt();
+    w.push_str(&r);
+}
+/// Compiler print shim: writes `piece` left-aligned in `width` bytes padded with `fill` into `w`.
+pub fn sugar_pw_pad_l(w: &mut SugarPrintBuf, piece: String, width: usize, fill: str)
+    ensures true
+{
+    w.push_pad(&piece, width, sugar_fill_byte(fill), 0u8);
+}
+/// Compiler print shim: writes `piece` right-aligned in `width` bytes padded with `fill` into `w`.
+pub fn sugar_pw_pad_r(w: &mut SugarPrintBuf, piece: String, width: usize, fill: str)
+    ensures true
+{
+    w.push_pad(&piece, width, sugar_fill_byte(fill), 1u8);
+}
+/// Compiler print shim: writes `piece` centered in `width` bytes padded with `fill` into `w`.
+pub fn sugar_pw_pad_c(w: &mut SugarPrintBuf, piece: String, width: usize, fill: str)
+    ensures true
+{
+    w.push_pad(&piece, width, sugar_fill_byte(fill), 2u8);
 }
 
 extend<A: Allocator> String<A> as AsStr {

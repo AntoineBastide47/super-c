@@ -105,7 +105,7 @@ pub(package) struct Tuc {
 }
 
 fn header_hash(p: &loader::Package, target: i32) u64 {
-    let cid = compiler_id();
+    let cid = tuc_id();
     if cid == 0 {
         return 0;
     }

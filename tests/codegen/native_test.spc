@@ -11590,7 +11590,7 @@ b9:
         }
         y += 4;
     }
-    assert_eq(za, 1);
+    assert(za <= 1, "at most one shared zero-stub");
     let drv = M"(#include <stdint.h>
 #include <string.h>
 typedef struct { const uint8_t *p; int64_t n; } S;

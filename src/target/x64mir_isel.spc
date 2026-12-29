@@ -1804,6 +1804,92 @@ extend Isel {
         }
     }
 
+    // Returns true when `edge` carries 1..=2 pure scalar copies/immediates to a strictly-forward,
+    // non-rare, non-loop block in the same shrink-wrap region whose destinations do not collide
+    // with `other_edge` or `cond`, so `edge`'s copies can be hoisted before `emit_cond`.
+    const fn edge_can_hoist(
+        self: &Self,
+        cr: &place::Core,
+        cfg: &m::MirCfg,
+        b: &Body,
+        cur_blk: u32,
+        edge: u32,
+        other_edge: u32,
+        cond: Value,
+        depth: u16,
+    ) bool {
+        if depth != 0 {
+            return false;
+        }
+        let tgt = b.edge_target(edge);
+        let other_tgt = b.edge_target(other_edge);
+        if tgt == other_tgt || tgt as usize < cr.lv.rare.len() && cr.lv.rare[tgt as usize] {
+            return false;
+        }
+        let cur_sb = self.sblks[self.lir_to_sb[cur_blk as usize] as usize];
+        let tgt_sb = self.sblks[self.lir_to_sb[tgt as usize] as usize];
+        if tgt_sb.parent_ord <= cur_sb.parent_ord || tgt_sb.loop_depth != 0 || (tgt_sb.flags & m::MBF_AFTER) != (cur_sb.flags & m::MBF_AFTER) {
+            return false;
+        }
+        let nargs = b.edge_nargs(edge);
+        if nargs == 0 {
+            return false;
+        }
+        let tb = b.blocks[tgt as usize];
+        let cond_r = if cond != VNONE && (cond & VFLAG) == 0 {
+            self.use_vreg(cond)
+        } else {
+            m::NO_REG
+        };
+        let mut n_moves: u32 = 0;
+        let mut dsts: [u32; 2] = [m::NO_REG; 2];
+        for k in 0..nargs {
+            let p_idx = (tb.param_start + k) as usize;
+            let ty = b.params[p_idx];
+            if vec_in_mem(cfg.cpu, ty) || ty == T_I128 || vec_is_pair(cfg.cpu, ty) {
+                return false;
+            }
+            let arg = b.edge_arg(edge, k);
+            let dst = self.param_vreg[p_idx];
+            let is_fp = is_xmm_ty(ty);
+            let mut ck: u64 = 0;
+            let is_imm = !is_fp && lv::const_of(b, arg, &mut ck);
+            let src = if is_imm {
+                m::NO_REG
+            } else {
+                self.use_vreg(arg)
+            };
+            if !is_imm && dst == src {
+                continue;
+            }
+            if dst == m::NO_REG || !is_vreg(dst) || dst == cond_r || n_moves >= 2 {
+                return false;
+            }
+            dsts[n_moves as usize] = dst;
+            n_moves += 1;
+        }
+        if n_moves == 0 {
+            return false;
+        }
+        let onargs = b.edge_nargs(other_edge);
+        let otb = b.blocks[other_tgt as usize];
+        for k in 0..onargs {
+            let op_idx = (otb.param_start + k) as usize;
+            let od = self.param_vreg[op_idx];
+            let odh = self.param_vreg_hi[op_idx];
+            let oarg = b.edge_arg(other_edge, k);
+            let os = self.use_vreg(oarg);
+            let osh = self.use_vreg_hi(oarg);
+            for di in 0..n_moves as usize {
+                let d = dsts[di];
+                if d == od || d == odh || d == os || d == osh {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     const fn edge_has_copies(self: &Self, cfg: &m::MirCfg, b: &Body, edge: u32) bool {
         let nargs = b.edge_nargs(edge);
         if nargs == 0 {
@@ -14068,8 +14154,8 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 continue;
             }
             if op == O_BR {
-                let has_t = cx.edge_has_copies(cfg, b, t.b);
-                let has_f = cx.edge_has_copies(cfg, b, t.c);
+                let mut has_t = cx.edge_has_copies(cfg, b, t.b);
+                let mut has_f = cx.edge_has_copies(cfg, b, t.c);
                 let real_t = cx.lir_to_sb[b.edge_target(t.b) as usize];
                 let real_f = cx.lir_to_sb[b.edge_target(t.c) as usize];
                 let is_single_bt = (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && cx.skip_inst[t.a as usize] && b.insts[t.a as usize].op == O_AND && {
@@ -14199,6 +14285,23 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                         cx.end_sb(real_f, m::NONE_BLK);
                     }
                     continue;
+                }
+                if has_t && cx.edge_can_hoist(cr, cfg, b, k, t.b, t.c, t.a, depth) {
+                    cx.emit_edge_copies(cr, cfg, b, mf, t.b);
+                    has_t = false;
+                }
+                if has_f && cx.sblks[real_f as usize].parent_ord != cx.sblks[cx.lir_to_sb[k as usize] as usize].parent_ord + 1 && cx.edge_can_hoist(
+                    cr,
+                    cfg,
+                    b,
+                    k,
+                    t.c,
+                    t.b,
+                    t.a,
+                    depth,
+                ) {
+                    cx.emit_edge_copies(cr, cfg, b, mf, t.c);
+                    has_f = false;
                 }
                 let tgt_t = if has_t {
                     cx.alloc_sb(m::NONE_BLK, (freq / 2).max(1), depth, 0, cx.cur_ord)
@@ -16148,12 +16251,65 @@ fn pre_ra_copy_prop(mf: &mut m::MirFn) {
     let mut alias = Vector::<u32>::new();
     fill(&mut alias, nv, m::NO_REG);
     let mut any = false;
+    let mut folded_ext = false;
     for b in 0..mf.blocks.len() {
         let bk = mf.blocks[b];
         let bu = b as u32;
         for i in bk.lo as usize..bk.hi as usize {
             let ins = mf.insts[i];
-            if (ins.fl & m::MIF_DEAD) != 0 || ins.op != m::MI_COPY || (ins.fl & m::MIF_NO_COALESCE) != 0 {
+            if (ins.fl & m::MIF_DEAD) != 0 {
+                continue;
+            }
+            if (ins.op == m::MI_MOVZX || ins.op == m::MI_MOVSX) && is_vreg(ins.src0) && (ins.sub == 1 || ins.sub == 2 || ins.sub == 4) {
+                let vs = (ins.src0 - m::VREG_BASE) as usize;
+                if def_cnt[vs] == 1 && def_idx[vs] != m::NO_REG {
+                    let di = mf.insts[def_idx[vs] as usize];
+                    if di.op == m::MI_MOVI && di.imm_idx as usize < mf.imm_pool.len() {
+                        let raw = mf.imm_pool[di.imm_idx as usize] as u64;
+                        let ext_u64 = if ins.op == m::MI_MOVZX {
+                            if ins.sub == 1 {
+                                raw & 0xFFu64
+                            } else if ins.sub == 2 {
+                                raw & 0xFFFFu64
+                            } else {
+                                raw & 0xFFFFFFFFu64
+                            }
+                        } else {
+                            let se: i64 = if ins.sub == 1 {
+                                raw as i8
+                            } else if ins.sub == 2 {
+                                raw as i16
+                            } else {
+                                raw as i32
+                            };
+                            if ins.sz <= 4 {
+                                (se as u32) as u64
+                            } else {
+                                se as u64
+                            }
+                        };
+                        let ext_i64 = ext_u64 as i64;
+                        let mut mi = m::minit(m::MI_MOVI, ast::pick(ins.sz <= 4, 4u8, 8u8));
+                        mi.dst = ins.dst;
+                        mi.imm_idx = mf.push_imm(ext_i64);
+                        if ext_i64 >= -2147483648 && ext_i64 <= 2147483647 {
+                            mi.disp = ext_i64 as i32;
+                        }
+                        mi.line_idx = ins.line_idx;
+                        if is_vreg(ins.dst) {
+                            let dv = (ins.dst - m::VREG_BASE) as usize;
+                            if def_cnt[dv] == 1 {
+                                mi.fl |= m::MIF_REMAT;
+                                mf.vreg_remat[dv] = true;
+                            }
+                        }
+                        mf.insts[i] = mi;
+                        folded_ext = true;
+                        continue;
+                    }
+                }
+            }
+            if ins.op != m::MI_COPY || (ins.fl & m::MIF_NO_COALESCE) != 0 {
                 continue;
             }
             if !is_vreg(ins.dst) || !is_vreg(ins.src0) || ins.dst == ins.src0 {
@@ -16202,6 +16358,9 @@ fn pre_ra_copy_prop(mf: &mut m::MirFn) {
         }
     }
     if !any {
+        if folded_ext {
+            pre_ra_dce(mf);
+        }
         return;
     }
     for v in 0..nv {
@@ -16246,6 +16405,9 @@ fn pre_ra_copy_prop(mf: &mut m::MirFn) {
         if chg {
             mf.insts[i] = ins;
         }
+    }
+    if folded_ext {
+        pre_ra_dce(mf);
     }
     rebuild_vreg_defs(mf);
 }
@@ -16886,20 +17048,80 @@ pub(package) fn build_ra_func(mf: &m::MirFn, ra: &mut gra::RaFunc) {
     ra.vreg_fp.extend_copy(&mf.vreg_fp);
     ra.vreg_remat.extend_copy(&mf.vreg_remat);
     ra.vreg_def.extend_copy(&mf.vreg_def);
-    if mf.uses_ymm && mf.vreg_vec_sz.len() == mf.nvregs as usize {
-        ra.vreg_size.reserve(mf.nvregs as usize);
-        for v in 0..mf.nvregs as usize {
+    if mf.has_fp && mf.nvregs > 0 {
+        let nv_sz = mf.nvregs as usize;
+        let has_vs = mf.vreg_vec_sz.len() == nv_sz;
+        ra.vreg_size.reserve(nv_sz);
+        for v in 0..nv_sz {
             if mf.vreg_fp[v] {
-                let vs = mf.vreg_vec_sz[v];
+                let vs = if has_vs {
+                    mf.vreg_vec_sz[v]
+                } else {
+                    0u8
+                };
                 ra.vreg_size.push(
-                    if vs > 16 {
+                    if vs > 8 {
                         vs
                     } else {
-                        16u8
+                        8u8
                     },
                 );
             } else {
                 ra.vreg_size.push(8u8);
+            }
+        }
+        // Promote any FP vreg touched by a vector/128-bit/asm instruction to >= 16 bytes
+        // so scalar f32/f64 vregs safely spill at 8 bytes (`movq`) while vectors keep 16/32/64 B.
+        for i in 0..mf.insts.len() {
+            let ins = mf.insts[i];
+            if (ins.fl & m::MIF_DEAD) != 0 {
+                continue;
+            }
+            let wide_op = ins.op == m::MI_SIMD || ins.op == m::MI_ASM || ins.sz == 0 || ins.sz > 8 || (ins.op == m::MI_FP_ALU_RR || ins.op == m::MI_FP_ALU_RM) && ins.sub >= m::FP_PCMPEQB || ins.op == m::MI_FP_CVT && ins.sub == m::CVT_SPLAT_FP;
+            if !wide_op {
+                continue;
+            }
+            let req = if ins.sz > 16 {
+                ins.sz
+            } else {
+                16u8
+            };
+            let ops: [u32; 5] = [ins.dst, ins.src0, ins.src1, ins.base, ins.idx];
+            for oi in 0..5 {
+                let r = ops[oi];
+                if is_vreg(r) {
+                    let v = (r - m::VREG_BASE) as usize;
+                    if v < nv_sz && mf.vreg_fp[v] && ra.vreg_size[v] < req {
+                        ra.vreg_size[v] = req;
+                    }
+                }
+            }
+        }
+        for _ in 0..4 {
+            let mut chg = false;
+            for i in 0..mf.insts.len() {
+                let ins = mf.insts[i];
+                if (ins.fl & m::MIF_DEAD) != 0 || ins.op != m::MI_COPY {
+                    continue;
+                }
+                if is_vreg(ins.dst) && is_vreg(ins.src0) {
+                    let vd = (ins.dst - m::VREG_BASE) as usize;
+                    let vs = (ins.src0 - m::VREG_BASE) as usize;
+                    if vd < nv_sz && vs < nv_sz && mf.vreg_fp[vd] && mf.vreg_fp[vs] {
+                        let mx = ra.vreg_size[vd].max(ra.vreg_size[vs]);
+                        if ra.vreg_size[vd] != mx {
+                            ra.vreg_size[vd] = mx;
+                            chg = true;
+                        }
+                        if ra.vreg_size[vs] != mx {
+                            ra.vreg_size[vs] = mx;
+                            chg = true;
+                        }
+                    }
+                }
+            }
+            if !chg {
+                break;
             }
         }
     }

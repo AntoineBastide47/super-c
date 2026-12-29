@@ -6691,3 +6691,502 @@ fn release_runtime_cases() {
     assert(r.built, r.diag.as_str());
     assert_eq(h::diff_run(&r, "").exit, 0);
 }
+
+@test
+fn buffered_print_writer_all_types_and_overflow() {
+    // Exercises stack-buffered `print`/`println`/`eprint`/`eprintln` across all primitive formats,
+    // `T: Format`, owned `String`, padding, >256-byte string overflow, and >256-byte `:.N` float
+    // precision overflow, checking exact output and C/native parity.
+    let src = M"(struct Pair { pub x: i32, pub y: i32 }
+extend Pair as Format {
+    pub fn fmt(self: &Pair) String {
+        return format("({},{})", self.x, self.y);
+    }
+}
+fn main() i32 {
+    let p = Pair { x: 3, y: -4 };
+    let owned = String::from_str("own");
+    let mut big = String::new();
+    for _ in 0..300 {
+        big.push_byte(b'A');
+    }
+    print("ints={},{},{:x},{:X},{:b};", -42i32, 99u64, 255u32, 255u32, 10u8);
+    println("misc={},{},{},{},{:>5},{:04}", true, 'Z', p, owned, "hi", -7i32);
+    println("flt={},{:.2}", 12.5f64, 3.14159f64);
+    println("big_len={}:{}", big.len(), big.as_str());
+    println("prec={:.270}", 1.5f64);
+    eprint("err={}", 7i32);
+    eprintln("!{}", "ok");
+    return 0;
+}
+)";
+    let r = h::compile_and_run(src);
+    assert(r.built, "buffered print writer program builds");
+    assert_eq(r.exit, 0);
+    let out = unsafe str::from_cstr(r.out);
+    assert(out.contains("ints=-42,99,ff,FF,1010;misc=true,Z,(3,-4),own,   hi,-007\n"), out);
+    assert(out.contains("flt=12.5,3.14\n"), out);
+    let mut want_big = String::from_str("big_len=300:");
+    for _ in 0..300 {
+        want_big.push_byte(b'A');
+    }
+    want_big.push_byte(b'\n');
+    assert(out.contains(&want_big), out);
+    let mut want_prec = String::from_str("prec=1.5");
+    for _ in 0..269 {
+        want_prec.push_byte(b'0');
+    }
+    want_prec.push_byte(b'\n');
+    assert(out.contains(&want_prec), out);
+    assert(out.contains("err=7!ok\n"), out);
+    if cli::has_cc() {
+        let rc = h::compile_and_run_c(src);
+        assert(rc.built && rc.exit == 0, "buffered print writer through C");
+        let cout = unsafe str::from_cstr(rc.out);
+        assert(cout == out, "C and native buffered print writer output match");
+    }
+    // Also verify `--profile=release` compile-time print folding & mixed runtime+const merging.
+    let ro = h::diff_build(src, ["--profile=release"]);
+    assert(ro.built, ro.diag.as_str());
+    let rr = h::diff_run(&ro, "");
+    assert_eq(rr.exit, 0);
+    assert_eq(rr.err.as_str(), "err=7!ok\n");
+    assert(rr.out.as_str().contains("ints=-42,99,ff,FF,1010;misc=true,Z,(3,-4),own,   hi,-007\n"), rr.out.as_str());
+    assert(rr.out.as_str().contains("flt=12.5,3.14\n"), rr.out.as_str());
+    assert(rr.out.as_str().contains(&want_big), rr.out.as_str());
+    assert(rr.out.as_str().contains(&want_prec), rr.out.as_str());
+}
+
+@test
+fn format_into_direct_and_local_vector_sort_release() {
+    // Exercises direct `&mut String` `format_into` (local, struct field, `&mut String` param,
+    // aliasing self-reference fallback), local `Vector<i64>` insertion sort, and single-slice
+    // `println`/`eprintln` both below and above the 256-byte stack-buffer threshold.
+    let src = M"(struct Pair { pub a: i32, pub b: i32 }
+extend Pair as Format {
+    pub fn fmt(self: &Pair) String {
+        return format("[{},{}]", self.a, self.b);
+    }
+}
+struct BoxBuf { pub out: String }
+fn append_via_ref(dst: &mut String, x: i64, p: Pair) {
+    dst.format_into(" ref={} {:x}/{:X}/{:b} {:.2} {:>4} {}", x, 255u32, 255u32, 5u8, 1.25f64, "ok", p);
+}
+fn main() i32 {
+    let mut nums = Vector::<i64>::new();
+    for x in [42, 7, 19, 3, 25, 11] {
+        nums.push(x);
+    }
+    for i in 1..nums.len() {
+        let key = nums[i];
+        let mut j = i;
+        while j > 0 && nums[j - 1] > key {
+            nums[j] = nums[j - 1];
+            j -= 1;
+        }
+        nums[j] = key;
+    }
+    let mut line = String::from_str("sorted:");
+    for i in 0..nums.len() {
+        line.format_into(" {}", nums[i]);
+    }
+    println("{}", line.as_str());
+    eprintln("{}", line.as_str());
+
+    let mut box_buf = BoxBuf { out: String::from_str("box:") };
+    box_buf.out.format_into(" n={}", nums.len());
+    append_via_ref(&mut box_buf.out, -9i64, Pair { a: 1, b: 2 });
+    println("{}", box_buf.out.as_str());
+
+    // Aliasing fallback: format arguments read the receiver `s` itself.
+    let mut s = String::from_str("abc");
+    s.format_into(" len={} copy={}", s.len(), s.as_str());
+    println("{}", s.as_str());
+
+    // >= 256-byte single-slice output exercises the large-slice path of sugar_write_out_ln/err_ln.
+    let mut big = String::new();
+    for _ in 0..270 {
+        big.push_byte(b'Z');
+    }
+    println("{}", big.as_str());
+    eprintln("{}", big.as_str());
+    return 0;
+}
+)";
+    let mut want_big = String::new();
+    for _ in 0..270 {
+        want_big.push_byte(b'Z');
+    }
+    want_big.push_byte(b'\n');
+
+    let ro = h::diff_build(src, ["--profile=release"]);
+    assert(ro.built, ro.diag.as_str());
+    let rr = h::diff_run(&ro, "");
+    assert_eq(rr.exit, 0);
+    assert(rr.out.as_str().contains("sorted: 3 7 11 19 25 42\n"), rr.out.as_str());
+    assert(rr.out.as_str().contains("box: n=6 ref=-9 ff/FF/101 1.25   ok [1,2]\n"), rr.out.as_str());
+    assert(rr.out.as_str().contains("abc len=3 copy=abc\n"), rr.out.as_str());
+    assert(rr.out.as_str().contains(&want_big), rr.out.as_str());
+    assert(rr.err.as_str().contains("sorted: 3 7 11 19 25 42\n"), rr.err.as_str());
+    assert(rr.err.as_str().contains(&want_big), rr.err.as_str());
+
+    let rd = h::compile_and_run(src);
+    assert(rd.built && rd.exit == 0, "debug build runs");
+    let dout = unsafe str::from_cstr(rd.out);
+    assert(dout.contains("sorted: 3 7 11 19 25 42\n"), dout);
+    assert(dout.contains("abc len=3 copy=abc\n"), dout);
+    if cli::has_cc() {
+        let rc = h::compile_and_run_c(src);
+        assert(rc.built && rc.exit == 0, "C build runs");
+        let cout = unsafe str::from_cstr(rc.out);
+        assert(cout == dout, "C and native output match");
+    }
+}
+
+// End-to-end parity across release, debug, and C for constant-peeled and runtime-slice enum loops
+// (exercising warm-call peeling, FP spill width/remat, and 1-byte vs multi-byte format chunks).
+@test
+fn shape_enum_loop_and_byte_fmt_release_parity() {
+    let src = M"(
+pub enum Shape {
+    Circle(f64),
+    Rect { w: f64, h: f64 },
+}
+
+extend Shape {
+    fn area(self: &Shape) f64 {
+        return switch *self {
+            Shape::Circle(r) => 3.141592653589793 * r * r,
+            Shape::Rect { w, h } => w * h,
+        };
+    }
+}
+
+@noinline
+fn sum_shapes(shapes: []Shape) f64 {
+    let mut total: f64 = 0.0;
+    for i in 0..shapes.len() {
+        let a = shapes[i].area();
+        println("rt {} = {:.2}", i, a);
+        total += a;
+    }
+    return total;
+}
+
+pub fn main() i32 {
+    let shapes = [Shape::Circle(3.0), Shape::Rect { w: 4.0, h: 6.0 }];
+    let mut total: f64 = 0.0;
+    for i in 0..2usize {
+        let a = shapes[i].area();
+        println("shape {} area = {:.2}", i, a);
+        total += a;
+    }
+    println("total area = {:.2}", total);
+    let rt_total = sum_shapes(shapes[0..2]);
+    println("rt total = {:.2}", rt_total);
+    let mut buf = String::new();
+    for i in 1..4i64 {
+        buf.format_into(" {}", i);
+        buf.format_into("!");
+    }
+    println("fmt:{}", buf.as_str());
+    return 0;
+}
+)";
+    let want = "shape 0 area = 28.27\nshape 1 area = 24.00\ntotal area = 52.27\nrt 0 = 28.27\nrt 1 = 24.00\nrt total = 52.27\nfmt: 1! 2! 3!\n";
+    let ro = h::diff_build(src, ["--profile=release"]);
+    assert(ro.built, ro.diag.as_str());
+    let rr = h::diff_run(&ro, "");
+    assert_eq(rr.exit, 0);
+    assert_eq(rr.out.as_str(), want);
+
+    let rd = h::compile_and_run(src);
+    assert(rd.built && rd.exit == 0, "debug build runs");
+    let dout = unsafe str::from_cstr(rd.out);
+    assert_eq(dout, want);
+    if cli::has_cc() {
+        let rc = h::compile_and_run_c(src);
+        assert(rc.built && rc.exit == 0, "C build runs");
+        let cout = unsafe str::from_cstr(rc.out);
+        assert_eq(cout, want);
+    }
+}
+
+// End-to-end parity across release, debug, and C for compile-time stack-slot loop evaluation
+// (insertion sort) and local String builder folding (Mode A short & >24B heap-sized, multi-block
+// conditional separator loop, Mode B SSO prefix + runtime push, and clear()-before-len()).
+@test
+fn const_loop_and_string_builder_release_parity() {
+    let src = M"(
+@noinline
+fn rt_val() i64 {
+    return 99;
+}
+
+@noinline
+fn sort_rt(a: []mut i64) {
+    for i in 1..a.len() {
+        let key = a[i];
+        let mut j = i;
+        while j > 0 && a[j - 1] > key {
+            a[j] = a[j - 1];
+            j -= 1;
+        }
+        a[j] = key;
+    }
+}
+
+pub fn main() i32 {
+    let mut nums = Vector::<i64>::new();
+    for x in [42, 7, 19, 3, 25, 11] {
+        nums.push(x);
+    }
+    for i in 1..nums.len() {
+        let key = nums[i];
+        let mut j = i;
+        while j > 0 && nums[j - 1] > key {
+            nums[j] = nums[j - 1];
+            j -= 1;
+        }
+        nums[j] = key;
+    }
+    let mut line = String::from_str("sorted:");
+    for i in 0..nums.len() {
+        line.format_into(" {}", nums[i]);
+    }
+    println("{}", line.as_str());
+
+    // Multi-block conditional separator loop producing > 32 bytes (exceeds 23B SSO cap).
+    let mut long_s = String::from_str("items=|");
+    for i in 0..10i64 {
+        if i > 0 {
+            long_s.push_str(", ");
+        }
+        long_s.push_i64(i * 10);
+    }
+    long_s.push_byte(b'|');
+    println("{} (len={})", long_s.as_str(), long_s.len());
+
+    // Mode B: constant prefix + loop followed by runtime push.
+    let mut dyn_s = String::from_str("dyn:");
+    for i in 0..3i64 {
+        dyn_s.format_into("{},", i);
+    }
+    dyn_s.push_i64(rt_val());
+    println("{}", dyn_s.as_str());
+
+    // clear() before len() must not be folded away as a drop.
+    let mut clr = String::from_str("abc");
+    clr.clear();
+    println("clr={}", clr.len());
+
+    // Runtime slice sort preserves exact behavior.
+    let mut rt = [9i64, 2, 7, 1];
+    sort_rt(rt[0..4]);
+    println("rt={} {} {} {}", rt[0], rt[1], rt[2], rt[3]);
+    return 0;
+}
+)";
+    let want = "sorted: 3 7 11 19 25 42\nitems=|0, 10, 20, 30, 40, 50, 60, 70, 80, 90| (len=45)\ndyn:0,1,2,99\nclr=0\nrt=1 2 7 9\n";
+    let ro = h::diff_build(src, ["--profile=release"]);
+    assert(ro.built, ro.diag.as_str());
+    let rr = h::diff_run(&ro, "");
+    assert_eq(rr.exit, 0);
+    assert_eq(rr.out.as_str(), want);
+
+    let rd = h::compile_and_run(src);
+    assert(rd.built && rd.exit == 0, "debug build runs");
+    let dout = unsafe str::from_cstr(rd.out);
+    assert_eq(dout, want);
+    if cli::has_cc() {
+        let rc = h::compile_and_run_c(src);
+        assert(rc.built && rc.exit == 0, "C build runs");
+        let cout = unsafe str::from_cstr(rc.out);
+        assert_eq(cout, want);
+    }
+}
+
+// End-to-end release/debug/C parity for closed-form checked arithmetic loops (including exact
+// overflow trap boundary at n = 2^32 - 1 vs 2^32), narrow-IV bounded loops, and live inclusive loops.
+@test
+fn test_checked_loop_closed_form_and_overflow_parity() {
+    let src = M"(
+@noinline
+fn sum_i64_incl(n: i64) i64 {
+    let mut sum: i64 = 0;
+    for i in 1..=n {
+        sum += i;
+    }
+    return sum;
+}
+
+@noinline
+fn sum_i32_excl(n: i32) i64 {
+    let mut sum: i64 = 0;
+    for i in 1..n {
+        sum += i as i64;
+    }
+    return sum;
+}
+
+@noinline
+fn sum_u32_excl(n: u32) u64 {
+    let mut sum: u64 = 0;
+    for i in 1..n {
+        sum += i as u64;
+    }
+    return sum;
+}
+
+@noinline
+fn sum_init_incl(init: i64, n: i64) i64 {
+    let mut sum: i64 = init;
+    for i in 1..=n {
+        sum += i;
+    }
+    return sum;
+}
+
+@noinline
+fn sub_const_loop(init: i64, n: i64) i64 {
+    let mut sum: i64 = init;
+    for _ in 0..n {
+        sum -= 7;
+    }
+    return sum;
+}
+
+@noinline
+fn live_incl_side_effect(n: i64, out: &mut i64) i64 {
+    let mut sum: i64 = 0;
+    for i in 1..=n {
+        *out += 1;
+        sum += i;
+    }
+    return sum;
+}
+
+pub fn main() i32 {
+    println("{} {} {} {}", sum_i64_incl(-5), sum_i64_incl(0), sum_i64_incl(1), sum_i64_incl(100));
+    println("{} {} {}", sum_i32_excl(-3), sum_i32_excl(1), sum_i32_excl(100));
+    println("{} {} {}", sum_u32_excl(0), sum_u32_excl(1), sum_u32_excl(100));
+    println("{} {}", sum_init_incl(-100, 10), sub_const_loop(50, 10));
+    let mut cnt: i64 = 0;
+    let ls = live_incl_side_effect(5, &mut cnt);
+    println("{} {}", ls, cnt);
+    return 0;
+}
+)";
+    let want = "0 0 1 5050\n0 0 4950\n0 0 4950\n-45 -20\n15 5\n";
+    let ro = h::diff_build(src, ["--profile=release"]);
+    assert(ro.built, ro.diag.as_str());
+    let rr = h::diff_run(&ro, "");
+    assert_eq(rr.exit, 0);
+    assert_eq(rr.out.as_str(), want);
+
+    let rd = h::compile_and_run(src);
+    assert(rd.built && rd.exit == 0, "debug build runs");
+    assert_eq(unsafe str::from_cstr(rd.out), want);
+    if cli::has_cc() {
+        let rc = h::compile_and_run_c(src);
+        assert(rc.built && rc.exit == 0, "C build runs");
+        assert_eq(unsafe str::from_cstr(rc.out), want);
+    }
+
+    // Verify exact O(1) overflow boundary in release mode: n = 2^32 - 1 succeeds, n = 2^32 traps.
+    let ovf_ok_src = M"(
+@noinline
+fn sum_i64_incl(n: i64) i64 {
+    let mut sum: i64 = 0;
+    for i in 1..=n {
+        sum += i;
+    }
+    return sum;
+}
+pub fn main() i32 {
+    let s = sum_i64_incl(4294967295);
+    println("{}", s);
+    return 0;
+}
+)";
+    let bo = h::diff_build(ovf_ok_src, ["--profile=release"]);
+    assert(bo.built, bo.diag.as_str());
+    let rbo = h::diff_run(&bo, "");
+    assert_eq(rbo.exit, 0);
+    assert_eq(rbo.out.as_str(), "9223372034707292160\n");
+
+    let ovf_trap_src = M"(
+@noinline
+fn sum_i64_incl(n: i64) i64 {
+    let mut sum: i64 = 0;
+    for i in 1..=n {
+        sum += i;
+    }
+    return sum;
+}
+pub fn main() i32 {
+    let s = sum_i64_incl(4294967296);
+    println("{}", s);
+    return 0;
+}
+)";
+    let bt = h::diff_build(ovf_trap_src, ["--profile=release"]);
+    assert(bt.built, bt.diag.as_str());
+    let rbt = h::diff_run(&bt, "");
+    assert(rbt.exit != 0, "n = 2^32 must trap on signed i64 overflow");
+}
+
+@test
+fn from_coercion_in_block_if_switch_tuple() {
+    let src = M"(
+@noinline
+fn pick_if(cond: bool, signed: bool, v: i64) i128 {
+    let x: i128 = if cond {
+        if signed {
+            v
+        } else {
+            i128::from_i64(v + 1)
+        }
+    } else {
+        0
+    };
+    return x;
+}
+
+@noinline
+fn pick_blocks(cond: bool) i128 {
+    let a: i128 = { 0 };
+    let b: i128 = { -1 };
+    let c: i128 = switch cond {
+        true => { 0 },
+        false => 7,
+    };
+    let d: i128 = switch cond {
+        true => 5,
+        false => panic("unreachable"),
+    };
+    let t: (i128, i128) = (2, { 3 });
+    return a + b + c + d + t.0 + t.1;
+}
+
+pub fn main() i32 {
+    let r1 = pick_if(false, true, 99);
+    let r2 = pick_if(true, true, -4);
+    let r3 = pick_if(true, false, 10);
+    let r4 = pick_blocks(true);
+    let mut bad = 0;
+    if r1 != i128::from_i64(0) { bad |= 1; }
+    if r2 != i128::from_i64(-4) { bad |= 2; }
+    if r3 != i128::from_i64(11) { bad |= 4; }
+    if r4 != i128::from_i64(9) { bad |= 8; }
+    return bad;
+}
+)";
+    let ro = h::diff_build(src, ["--profile=release"]);
+    assert(ro.built, ro.diag.as_str());
+    let rr = h::diff_run(&ro, "");
+    assert_eq(rr.exit, 0);
+
+    let rd = h::compile_and_run(src);
+    assert(rd.built && rd.exit == 0, "debug build runs");
+}

@@ -116,10 +116,9 @@ fn the_math_lir_text_round_trips() {
     if cli::on_wasm() {
         return;
     }
-    let p0 = cli::proj_new();
-    read_back(&p0, 0);
-    let p1 = cli::proj_new();
-    read_back(&p1, 1);
+    let p = cli::proj_new();
+    read_back(&p, 0);
+    read_back(&p, 1);
 }
 
 const LIR_HEADS: str = M"(// A closure a generic function takes is called directly: its type names its body, so the call needs no

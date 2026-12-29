@@ -57,10 +57,11 @@ one tree with matching library roots; never normalize or exclude path diffs.
 Disable build-record, emit-stamp, and per-TU caches with the three variables above, and start
 each generation without a `build/` directory. `touch` does not invalidate content-hash caches.
 
-The per-TU cache header hashes the running compiler (`header_hash` in `src/driver/tuc.spc`,
-`compiler_id` in `src/driver/util.spc`), and `.opt_cache` hashes optimizer settings, so both
-differ between gen-1 and gen-2 by construction. Setting `SC_NO_TU_CACHE=1` prevents writing
-them so the diff needs no exclusions.
+The per-TU cache header and `.opt_cache` hash `tuc_id()` (`header_hash` in `src/driver/tuc.spc`,
+`COMPILER_SOURCE_HASH` in `src/driver/util.spc`, falling back to `compiler_id()` when unstamped;
+`compiler_id()` also falls back to `COMPILER_SOURCE_HASH` on Wasm where `exe_path()` is unavailable),
+and `.opt_cache` hashes optimizer settings. Setting `SC_NO_TU_CACHE=1` prevents writing them so the
+diff needs no exclusions.
 
 ## Common Breakages and Prevention
 

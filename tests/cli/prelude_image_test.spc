@@ -475,20 +475,27 @@ fn lz4_block_roundtrip_and_malformed_rejection() {
     assert(!ocache::lz4_decode(&comp, rnd.len() + 1, &mut dec), "raw_len mismatch rejected");
 }
 
-// Stamped cache source hashes: `prover_id()`, `codegen_id()`, and `prelude_id()` are always non-zero,
-// and in a self-hosted compiler (`prover_id() != compiler_id()`) all three are stamped and distinct.
+// Stamped cache source hashes: `tuc_id()`, `prover_id()`, `codegen_id()`, and `prelude_id()` are
+// always non-zero, and in a self-hosted compiler (`prover_id() != compiler_id()`) all four are
+// stamped and distinct.
 @test
 fn source_hashes_are_stamped() {
+    let tid = du::tuc_id();
     let pid = du::prover_id();
     let cid = du::codegen_id();
     let lid = du::prelude_id();
     let exe = du::compiler_id();
+    assert(tid != 0, "tuc_id non-zero");
     assert(pid != 0, "prover_id non-zero");
     assert(cid != 0, "codegen_id non-zero");
     assert(lid != 0, "prelude_id non-zero");
     if pid != exe {
+        assert(tid != exe, "compiler hash stamped");
         assert(cid != exe, "codegen hash stamped");
         assert(lid != exe, "prelude hash stamped");
+        assert(tid != pid, "compiler and prover hashes distinct");
+        assert(tid != cid, "compiler and codegen hashes distinct");
+        assert(tid != lid, "compiler and prelude hashes distinct");
         assert(cid != lid, "codegen and prelude hashes distinct");
         assert(cid != pid, "codegen and prover hashes distinct");
         assert(lid != pid, "prelude and prover hashes distinct");

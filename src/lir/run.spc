@@ -74,7 +74,7 @@ pub(package) struct Run {
 }
 
 // `Run::use_cache` hashes every optimizer-relevant setting on `Package`; update it if size changes.
-static_assert(sizeof(usize) != 8 || sizeof(Package) == 1224, "use_cache hashes every setting of a package");
+static_assert(sizeof(usize) != 8 || sizeof(Package) == 1248, "use_cache hashes every setting of a package");
 
 // Decoded `.opt_cache` entry for one body: post-opt `main` body, optional pre-vectorization
 // `fin` body (when `main` was split for inlining), inlinability facts, `BodySum`, and output hash.
@@ -139,6 +139,36 @@ extend Run {
                     let y = pk.syms.index_mut(s);
                     y.fx = FX_READ | FX_STALL;
                     y.esc = 1;
+                    y.wargs = 0;
+                } else if nm == "fwrite" {
+                    let y = pk.syms.index_mut(s);
+                    y.fx = FX_READ | FX_WRITE | FX_STALL;
+                    y.esc = 1u64 << 3;
+                    y.wargs = 1u64 << 3;
+                } else if nm == "puts" || nm == "putchar" {
+                    let y = pk.syms.index_mut(s);
+                    y.fx = FX_READ | FX_WRITE | FX_STALL;
+                    y.esc = 0;
+                    y.wargs = 0;
+                } else if nm == "fputc" {
+                    let y = pk.syms.index_mut(s);
+                    y.fx = FX_READ | FX_WRITE | FX_STALL;
+                    y.esc = 1u64 << 1;
+                    y.wargs = 1u64 << 1;
+                } else if nm == "snprintf" || nm == "vsnprintf" || nm == "sprintf" {
+                    let y = pk.syms.index_mut(s);
+                    y.fx = FX_READ | FX_WRITE | FX_STALL;
+                    y.esc = 0;
+                    y.wargs = ~0u64;
+                } else if nm == "read" || nm == "pread" {
+                    let y = pk.syms.index_mut(s);
+                    y.fx = FX_READ | FX_WRITE | FX_STALL;
+                    y.esc = 0;
+                    y.wargs = 1u64 << 1;
+                } else if nm == "write" || nm == "pwrite" {
+                    let y = pk.syms.index_mut(s);
+                    y.fx = FX_READ | FX_WRITE | FX_STALL;
+                    y.esc = 0;
                     y.wargs = 0;
                 }
             }
@@ -575,7 +605,11 @@ extend Run {
         };
         sc.il.events.truncate(0);
         let cold_fn = r.pre_rare[j as usize];
-        let inl_bu = r.cf.inline;
+        let inl_bu = if cold_fn && r.cf.inline.warm > il::SIZE.warm {
+            il::SIZE
+        } else {
+            r.cf.inline
+        };
         let c_always = r.bsym[j as usize] != NONE && p.syms[r.bsym[j as usize] as usize].always;
         let acyc1 = sc.o.known_acyclic();
         let inlined = sc.il.run(p, &rd, &r.level, &r.unit, j, r.sole[j as usize], c_always, acyc1, inl_bu, b);
@@ -647,7 +681,9 @@ extend Run {
         if returned {
             let _ = sc.o.run(p, b, true);
         }
-        let _ = sc.o.results_in_place(p, b);
+        if sc.o.results_in_place(p, b) {
+            let _ = sc.o.run(p, b, false);
+        }
         if sc.o.forward_tail_enum(p, b) {
             let _ = sc.o.run(p, b, true);
         }
@@ -661,13 +697,13 @@ extend Run {
         let bu = if cold_fn {
             lu::Budgets {
                 peel: 0,
-                partial: r.cf.loops.partial,
-                version: r.cf.loops.version,
-                version_checks: r.cf.loops.version_checks,
-                unswitch: r.cf.loops.unswitch,
+                partial: 0,
+                version: 0,
+                version_checks: 0,
+                unswitch: 0,
                 rotate: r.cf.loops.rotate,
-                vector: r.cf.loops.vector,
-                interleave: r.cf.loops.interleave,
+                vector: 0,
+                interleave: 0,
                 fin: r.cf.loops.fin,
             }
         } else {
@@ -756,6 +792,22 @@ extend Run {
             let _ = sc.o.run(p, b, true);
         } else if exposed_any {
             let _ = sc.o.post_loop_cleanup(p, b);
+        }
+        if exposed_any && r.inline && warm_copies(b, &mut sc.il.only) {
+            r.await_marked(p, j, b, &sc.il.only);
+            let acyc3 = sc.o.known_acyclic();
+            let more = sc.il.run(p, &rd, &r.level, &r.unit, j, r.sole[j as usize], c_always, acyc3, inl_bu, b);
+            if rep_on {
+                drain_inline(p, fn_name, &mut sc.il.events, &mut rep_batch);
+            }
+            sc.il.only.truncate(0);
+            if more {
+                r.await_lower_syms(p, j, b);
+                r.load_sums(p, j, b, &rd, &mut sc.o);
+                sc.o.forget();
+                let _ = sc.o.run(p, b, true);
+                let _ = sc.o.run(p, b, false);
+            }
         }
         let rotated = bu.rotate != 0 && sc.o.rotate(p, b, bu.rotate);
         if rotated && bu.fin != 0 {
@@ -1463,7 +1515,12 @@ extend Run {
             }
             self.oc.commit();
         }
+        sc.o.has_csum.truncate(0);
+        sc.o.csums.truncate(0);
+        eval_const_loops(pk, finals, &mut sc.o);
         const_slots(pk, finals, self.cf.jobs);
+        fold_string_builders(pk, finals, &mut sc.o);
+        fold_print_bufs(pk, finals, &mut sc.o);
         symbol_tables(pk, finals);
         zero_fill_bodies(pk, finals, &mut sc.o, self.cf.jobs);
         direct_calls(pk);
@@ -1507,6 +1564,12 @@ extend Run {
         }
         mark_rare_callees(pk, self.held);
         self.pools.free.give(sc);
+    }
+
+    /// Read-only view of pre-final inlinable bodies (`finals`) still referenced by `lhold::record`
+    /// after [`finish`] swaps final bodies into `Package.bodies`.
+    pub(package) const fn finals_ref(self: &Self) &Vector<Option<Box<Body>>> {
+        return self.finals.get_ref();
     }
 
     /// After [`finish`], move out body `k`'s caller-inlinable form (`(body, borrowed_from_pk)`).
@@ -1937,6 +2000,14 @@ fn sync_switch_counts(b: &mut Body, nb0: usize) {
     }
 }
 
+const fn is_init_fini_section(s: str) bool {
+    return s.starts_with(".init_array") || s.starts_with(".fini_array") || s.starts_with(".CRT$XC") || s.starts_with(
+        ".CRT$XT",
+    ) || s.starts_with(".ctors") || s.starts_with(".dtors") || s.find("__mod_init_func") >= 0 || s.find(
+        "mod_init_funcs",
+    ) >= 0 || s.find("__mod_term_func") >= 0 || s.find("mod_term_funcs") >= 0;
+}
+
 fn pre_rare_callees(
     pk: &Package,
     bodies: &Vector<Body>,
@@ -1952,12 +2023,46 @@ fn pre_rare_callees(
     if nb == 0 || ns == 0 {
         return;
     }
+    let nd = pk.data.len();
+    let mut data_init = Vector::<bool>::new();
+    let mut data_unit = Vector::<u32>::new();
+    fill(&mut data_init, nd, false);
+    fill(&mut data_unit, nd, NONE);
+    for s in 0..ns {
+        let y = pk.syms[s];
+        if y.kind != SK_FUNC && y.def != NONE && y.def as usize < nd {
+            data_unit[y.def as usize] = y.unit;
+            if y.sect != NONE && is_init_fini_section(pk.spell(y.sect)) {
+                data_init[y.def as usize] = true;
+            }
+        }
+    }
     let mut bad = Vector::<bool>::new();
+    let mut init_root = Vector::<bool>::new();
+    let mut own_data_bad = Vector::<bool>::new();
     fill(&mut bad, ns, false);
-    for d in 0..pk.data.len() {
+    fill(&mut init_root, ns, false);
+    fill(&mut own_data_bad, ns, false);
+    for d in 0..nd {
         let dt = pk.data[d];
-        for r in dt.relocs..dt.relocs + dt.nrelocs {
-            bad[pk.relocs[r as usize].sym as usize] = true;
+        let du = data_unit[d];
+        if data_init[d] {
+            for r in dt.relocs..dt.relocs + dt.nrelocs {
+                let rs = pk.relocs[r as usize].sym as usize;
+                if rs < ns && (!pk.syms[rs].own || du == pk.syms[rs].unit) {
+                    init_root[rs] = true;
+                }
+            }
+        } else {
+            for r in dt.relocs..dt.relocs + dt.nrelocs {
+                let rs = pk.relocs[r as usize].sym as usize;
+                if rs < ns {
+                    bad[rs] = true;
+                    if pk.syms[rs].own && du == pk.syms[rs].unit {
+                        own_data_bad[rs] = true;
+                    }
+                }
+            }
         }
     }
     for c in 0..pk.held.calls.len() {
@@ -1965,14 +2070,22 @@ fn pre_rare_callees(
     }
     for k in 0..nb {
         let s = bsym[k];
-        if s != NONE && pk.syms[s as usize].cold {
-            pre_rare[k] = true;
+        if s != NONE {
+            let y = pk.syms[s as usize];
+            if y.cold || init_root[s as usize] && !y.hot && ast::pick(
+                y.own,
+                !own_data_bad[s as usize],
+                !bad[s as usize],
+            ) {
+                pre_rare[k] = true;
+            }
         }
     }
     let mut disp = Vector::<u64>::new();
     for s in 0..ns {
         let y = pk.syms[s];
-        if y.kind != SK_FUNC || y.def == NONE || y.def >= held || y.own && y.linkage != SL_LOCAL {
+        let own_priv = y.own && (y.linkage == SL_LOCAL || y.internal && pk.unit_closed(y.unit));
+        if y.kind != SK_FUNC || y.def == NONE || y.def >= held || y.own && !own_priv {
             bad[s] = true;
             continue;
         }
@@ -2010,7 +2123,13 @@ fn pre_rare_callees(
         if b.syms.len() == 0 {
             continue;
         }
-        let caller_own = bsym[bi] != NONE && pk.syms[bsym[bi] as usize].own;
+        let caller_sym = bsym[bi];
+        let caller_own = caller_sym != NONE && pk.syms[caller_sym as usize].own;
+        let caller_unit = if caller_sym != NONE {
+            pk.syms[caller_sym as usize].unit
+        } else {
+            NONE
+        };
         let caller_cold = pre_rare[bi];
         let nbl = b.blocks.len();
         for k in 0..nbl {
@@ -2023,7 +2142,11 @@ fn pre_rare_callees(
                     bad[b.syms[t.a as usize] as usize] = true;
                 } else if t.op == O_CALL {
                     let cs = b.syms[t.a as usize] as usize;
-                    if caller_own && !(pk.syms[cs].own && pk.syms[cs].linkage == SL_LOCAL) {
+                    let csy = pk.syms[cs];
+                    let cs_same_priv = csy.own && (csy.linkage == SL_LOCAL || csy.internal && csy.unit == caller_unit && pk.unit_closed(
+                        caller_unit,
+                    ));
+                    if caller_own && !cs_same_priv || !caller_own && csy.own {
                         bad[cs] = true;
                     } else {
                         seen_call[cs] = true;

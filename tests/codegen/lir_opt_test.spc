@@ -20573,7 +20573,7 @@ b0:
   v6 = load.ptr v3 align 3
   v7 = iconst.i32 1
   store v7, v6 align 2
-  v8 = load.i32 v0 align 2
+  v8 = call.i32 @sum(v3) : (l0) -> i32
   v9 = add.i32 v5, v8
   ret v9
 fn @chained
@@ -20659,7 +20659,7 @@ fn a_constant_array_a_read_only_view_passes_is_data() {
     let none: []u64 = [];
     same_result(&b, &a, "site", none, 11 + 52 + 94);
     same_result(&b, &a, "written", none, 11 + 7);
-    same_result(&b, &a, "peek", none, 11 + 52 + 94 + 1);
+    same_result(&b, &a, "peek", none, 11 + 52 + 94 + 1 + 52 + 94);
     same_result(&b, &a, "chained", none, 42);
     same_result(&b, &a, "chained_ro", none, 99);
     let one: []u64 = [1];
@@ -26724,7 +26724,8 @@ b2:
     want.push(true);
     want.push(false);
     let us = lhold::units(&clean, &want);
-    let mut held0 = lhold::record(&mut clean, &mut r0, &us, 0);
+    let no_dead = Vector::<bool>::new();
+    let mut held0 = lhold::record(&mut clean, &mut r0, &us, &no_dead, 0);
     let mut w = Writer::new();
     held0.write(&clean, &mut w);
     held0.restore(&mut clean);
@@ -30113,7 +30114,8 @@ b0(v0: i64):
     let mut want = Vector::<bool>::new();
     want.push(true);
     let us = lhold::units(&clean, &want);
-    let mut held0 = lhold::record(&mut clean, &mut r0, &us, 0);
+    let no_dead = Vector::<bool>::new();
+    let mut held0 = lhold::record(&mut clean, &mut r0, &us, &no_dead, 0);
     let mut w = Writer::new();
     held0.write(&clean, &mut w);
     held0.restore(&mut clean);
@@ -30303,7 +30305,8 @@ b2:
     let mut want = Vector::<bool>::new();
     want.push(true);
     let us = lhold::units(&clean, &want);
-    let mut held0 = lhold::record(&mut clean, &mut r0, &us, 0);
+    let no_dead = Vector::<bool>::new();
+    let mut held0 = lhold::record(&mut clean, &mut r0, &us, &no_dead, 0);
     let mut w = Writer::new();
     held0.write(&clean, &mut w);
     held0.restore(&mut clean);
@@ -32642,4 +32645,1281 @@ b0(v0: i32):
     let x: []u64 = [3];
     // m*v = [3, 2, 2, 6]; wrap_hfa adds 1 to each -> [4, 3, 3, 7] -> sum = 17.
     same_result(&before, &after, "drive", x, 17);
+}
+
+@test
+fn simd_float_const_fold_and_quiet_extract() {
+    // Float vector construction (`vinsert`), `splat` of `fconst`, float vector `fmul`/`fadd`/`fneg`/
+    // `vcmp`/`vsel`, and ordered reduction with `-0.0` fold away completely at compile time; on
+    // runtime vectors, `quiet()` looks through `vextract` so `-0.0 + extract(a * b, 0)` drops `-0.0`.
+    let src = M"(lir ptr 8
+sym @const_dot fn global
+sym @rt_dot fn global
+sym @drive fn global
+fn @const_dot
+  sig () -> i32
+b0:
+  v0 = wconst.v4f32 0x0, 0x0
+  v1 = fconst.f32 0x3f800000
+  v2 = fconst.f32 0x40000000
+  v3 = fconst.f32 0x40400000
+  v4 = fconst.f32 0x40800000
+  v5 = vinsert.0.v4f32 v0, v1
+  v6 = vinsert.1.v4f32 v5, v2
+  v7 = vinsert.2.v4f32 v6, v3
+  v8 = vinsert.3.v4f32 v7, v4
+  v9 = fconst.f32 0x41200000
+  v10 = splat.v4f32 v9
+  v11 = fmul.v4f32 v8, v10
+  v12 = vcmp.ogt.v4i32 v11, v8
+  v13 = fneg.v4f32 v11
+  v14 = vsel.v4f32 v12, v11, v13
+  v15 = fconst.f32 0x80000000
+  v16 = vextract.0.f32 v14
+  v17 = fadd.f32 v15, v16
+  v18 = vextract.1.f32 v14
+  v19 = fadd.f32 v17, v18
+  v20 = vextract.2.f32 v14
+  v21 = fadd.f32 v19, v20
+  v22 = vextract.3.f32 v14
+  v23 = fadd.f32 v21, v22
+  v24 = fptosi.i32 v23
+  v25 = iconst.i32 100
+  v26 = sub.i32 v24, v25
+  ret v26
+fn @rt_dot
+  sig (v4f32, v4f32) -> f32
+b0(v0: v4f32, v1: v4f32):
+  v2 = fmul.v4f32 v0, v1
+  v3 = fconst.f32 0x80000000
+  v4 = vextract.0.f32 v2
+  v5 = fadd.f32 v3, v4
+  v6 = vextract.1.f32 v2
+  v7 = fadd.f32 v5, v6
+  ret v7
+fn @drive
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = call.i32 @const_dot() : () -> i32
+  v2 = sext.i64 v1
+  ret v2
+)";
+    let (before, after) = optimized(src);
+    let tc = text_of(&after, "const_dot");
+    assert(
+        !tc.contains("vinsert") && !tc.contains("fmul") && !tc.contains("vsel") && !tc.contains("fptosi"),
+        tc.as_str(),
+    );
+    let tr = text_of(&after, "rt_dot");
+    assert(!tr.contains("0x80000000"), tr.as_str());
+    let x: []u64 = [0];
+    same_result(&before, &after, "drive", x, 0);
+}
+
+@test
+fn agg_slot_copy_coalescing_and_select_nonescape() {
+    // A generic 24-byte struct copied word-by-word to a temporary slot around a non-escaping
+    // `&mut` call whose body passes a `select`-chosen pointer to an extern `esc == 0` callee
+    // (`snprintf`) must keep the parameter non-escaping and coalesce the temp-slot round-trip.
+    let src = M"(lir ptr 8
+sym @snprintf fn global
+sym @bump fn global
+sym @use_struct fn global
+fn @bump
+  sig (ptr, i64, ptr) -> void
+b0(v0: ptr, v1: i64, v2: ptr):
+  v3 = load.i64 v0 align 3
+  v4 = add.i64 v3, v1
+  store v4, v0 align 3
+  v5 = iconst.i64 0
+  v6 = icmp.sgt v1, v5
+  v7 = select.ptr v6, v0, v2
+  v8 = iconst.i64 8
+  v9 = call.i32 @snprintf(v7, v8, v2) : (ptr, i64, ptr) -> i32
+  ret
+fn @use_struct
+  sig (i64, ptr) -> i64
+  slot s0 size 24 align 3
+  slot s1 size 24 align 3
+b0(v0: i64, v1: ptr):
+  v2 = slotaddr s0
+  v3 = slotaddr s1
+  v4 = iconst.i64 10
+  v5 = iconst.i64 20
+  v6 = iconst.i64 30
+  store v4, v2 align 3
+  store v5, v2+8 align 3
+  store v6, v2+16 align 3
+  v7 = load.i64 v2 align 3
+  v8 = load.i64 v2+8 align 3
+  v9 = load.i64 v2+16 align 3
+  store v7, v3 align 3
+  store v8, v3+8 align 3
+  store v9, v3+16 align 3
+  call @bump(v3, v0, v1) : (ptr, i64, ptr) -> void
+  v10 = load.i64 v3 align 3
+  v11 = load.i64 v3+8 align 3
+  v12 = load.i64 v3+16 align 3
+  store v10, v2 align 3
+  store v11, v2+8 align 3
+  store v12, v2+16 align 3
+  v13 = load.i64 v2 align 3
+  v14 = load.i64 v2+8 align 3
+  v15 = add.i64 v13, v14
+  ret v15
+)";
+    let bu = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 0,
+        interleave: 0,
+        fin: 0,
+    };
+    let (_, after) = optimized_cfg(src, 0, false, il::NONE_INLINES, bu);
+    let bs = after.find_symbol("bump");
+    assert_eq(after.syms[bs as usize].esc & 1u64, 0u64);
+    let tu = text_of(&after, "use_struct");
+    assert(!tu.contains("slot s1"), tu.as_str());
+}
+
+@test
+fn result_into_respects_gvn_replaced_slotaddr_uses() {
+    // When a duplicate `slotaddr s0` is GVN-replaced during `Opt::walk`, `Opt::result_into`
+    // must resolve `self.val(use)` so a later call using the duplicate `slotaddr` still blocks
+    // redirecting `@make`'s `sret` away from `s0`.
+    let src = M"(lir ptr 8
+sym @make fn global noinline
+sym @read_sum fn global noinline
+sym @caller fn global
+fn @make
+  layout l0 size 24 align 3 [0 i64, 8 i64, 16 i64]
+  sig (i64) -> l0
+b0(v0: i64, v1: ptr):
+  v2 = iconst.i64 1
+  v3 = add.i64 v0, v2
+  v4 = iconst.i64 2
+  v5 = add.i64 v0, v4
+  store v0, v1 align 3
+  store v3, v1+8 align 3
+  store v5, v1+16 align 3
+  ret
+fn @read_sum
+  sig (ptr, ptr) -> i64
+b0(v0: ptr, v1: ptr):
+  v2 = load.i64 v0 align 3
+  v3 = load.i64 v1 align 3
+  v4 = load.i64 v1+8 align 3
+  v5 = add.i64 v2, v3
+  v6 = add.i64 v5, v4
+  ret v6
+fn @caller
+  layout l0 size 24 align 3 [0 i64, 8 i64, 16 i64]
+  sig (i64) -> i64
+  slot s0 size 24 align 3
+  slot s1 size 24 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  call @make(v0, v1) : (i64) -> l0
+  v2 = slotaddr s0
+  v3 = slotaddr s1
+  v4 = iconst.i64 24
+  memcpy v3, v1, v4
+  v5 = iconst.i64 100
+  store v5, v3 align 3
+  v6 = call.i64 @read_sum(v3, v2) : (ptr, ptr) -> i64
+  ret v6
+)";
+    let bu = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 0,
+        interleave: 0,
+        fin: 0,
+    };
+    let (before, after) = optimized_cfg(src, 0, false, il::NONE_INLINES, bu);
+    let x: []u64 = [7];
+    same_result(&before, &after, "caller", x, 115);
+}
+
+@test
+fn test_ptr32_packed_store_and_const_slot_fold() {
+    // On 32-bit targets (WASM), an 8-byte `{ ptr, len }` struct stored as a packed `i64` must
+    // forward `load.ptr` directly to `symaddr` without leaving `.constN` globals or `load.ptr`.
+    let src = M"(lir ptr 4
+sym @msg data global
+data @msg size 6 align 0 ro bytes 68656c6c6f00
+sym @sink fn global
+sym @caller fn global
+fn @caller
+  sig () -> void
+  slot s0 size 8 align 2
+b0:
+  v0 = slotaddr s0
+  v1 = symaddr @msg
+  v2 = ptrtoint.i32 v1
+  v3 = zext.i64 v2
+  v4 = iconst.i64 21474836480
+  v5 = or.i64 v3, v4
+  store v5, v0 align 2
+  v6 = load.ptr v0 align 2
+  v7 = load.i32 v0+4 align 2
+  call @sink(v6, v7) : (ptr, i32) -> void
+  ret
+)";
+    let bu = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 0,
+        interleave: 0,
+        fin: 0,
+    };
+    let (_, after) = optimized_cfg(src, 0, false, il::NONE_INLINES, bu);
+    let b = &after.bodies[after.syms[after.find_symbol("caller") as usize].def as usize];
+    for i in 0..b.insts.len() {
+        assert(b.insts[i].op != O_LOAD, "32-bit packed ptr load must fold away");
+    }
+    for s in 0..after.syms.len() {
+        let nm = after.spell(after.syms[s].name);
+        assert(!nm.contains(".const"), "must not emit dead .constN global");
+    }
+}
+
+@test
+fn test_fold_print_bufs_full_and_mixed() {
+    let src = M"(lir ptr 8
+sym @s_pre data global
+data @s_pre size 5 align 0 ro bytes 76616c3d00
+sym @s_comma data global
+data @s_comma size 2 align 0 ro bytes 2c00
+sym @s_end data global
+data @s_end size 2 align 0 ro bytes 2100
+sym @SugarPrintBuf__push_bytes fn global
+sym @SugarPrintBuf__push_byte fn global
+sym @SugarPrintBuf__push_i64 fn global
+sym @SugarPrintBuf__push_f64 fn global
+sym @sugar_pw_finish fn global
+sym @sugar_pw_finish_ln fn global
+sym @sugar_write_out fn global
+sym @const_only fn global
+sym @mixed_rt fn global
+fn @const_only
+  sig () -> void
+  slot s0 size 272 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i64 0
+  v2 = iconst.i8 0
+  store v1, v0 align 3
+  store v2, v0+264 align 0
+  v3 = symaddr @s_pre
+  v4 = iconst.i64 4
+  call @SugarPrintBuf__push_bytes(v0, v3, v4) : (ptr, ptr, i64) -> void
+  v5 = iconst.i64 42
+  call @SugarPrintBuf__push_i64(v0, v5) : (ptr, i64) -> void
+  v6 = symaddr @s_comma
+  v7 = iconst.i64 1
+  call @SugarPrintBuf__push_bytes(v0, v6, v7) : (ptr, ptr, i64) -> void
+  v8 = fconst.f64 0x4024000000000000
+  call @SugarPrintBuf__push_f64(v0, v8) : (ptr, f64) -> void
+  call @sugar_pw_finish_ln(v0) : (ptr) -> void
+  ret
+fn @mixed_rt
+  sig (i64) -> void
+  slot s0 size 272 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 0
+  v3 = iconst.i8 0
+  store v2, v1 align 3
+  store v3, v1+264 align 0
+  v4 = symaddr @s_pre
+  v5 = iconst.i64 4
+  call @SugarPrintBuf__push_bytes(v1, v4, v5) : (ptr, ptr, i64) -> void
+  call @SugarPrintBuf__push_i64(v1, v0) : (ptr, i64) -> void
+  v6 = symaddr @s_comma
+  v7 = iconst.i64 1
+  call @SugarPrintBuf__push_bytes(v1, v6, v7) : (ptr, ptr, i64) -> void
+  call @SugarPrintBuf__push_i64(v1, v0) : (ptr, i64) -> void
+  v8 = symaddr @s_end
+  call @SugarPrintBuf__push_bytes(v1, v8, v7) : (ptr, ptr, i64) -> void
+  call @sugar_pw_finish_ln(v1) : (ptr) -> void
+  ret
+)";
+    let bu = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 0,
+        interleave: 0,
+        fin: 0,
+    };
+    let (_, after) = optimized_cfg(src, 0, false, il::NONE_INLINES, bu);
+
+    // 1. `const_only` collapses to a single `sugar_write_out("val=42,10\n", 10)` with zero stack slots.
+    let bc = &after.bodies[after.syms[after.find_symbol("const_only") as usize].def as usize];
+    assert_eq(bc.slots.len(), 0);
+    let mut write_calls: u32 = 0;
+    let mut wrote_len: u64 = 0;
+    for i in 0..bc.insts.len() {
+        let t = bc.insts[i];
+        if t.op == O_CALL {
+            let nm = after.spell(after.syms[bc.syms[t.a as usize] as usize].name);
+            assert_eq(nm, "sugar_write_out");
+            write_calls += 1;
+            let lv = bc.insts[bc.pool[(t.c + 1) as usize] as usize];
+            wrote_len = lv.b as u64 << 32 | lv.a as u64;
+        }
+    }
+    assert_eq(write_calls, 1u32);
+    assert_eq(wrote_len, 10u64);
+
+    // 2. `mixed_rt` lowers mid-line 1-byte `push_bytes(",")` to `push_byte(',')` and merges
+    // trailing `"]"` + `sugar_pw_finish_ln` into `"]\n"` + `sugar_pw_finish`.
+    let bm = &after.bodies[after.syms[after.find_symbol("mixed_rt") as usize].def as usize];
+    let mut has_push_byte = false;
+    let mut has_finish = false;
+    let mut has_finish_ln = false;
+    for i in 0..bm.insts.len() {
+        let t = bm.insts[i];
+        if t.op == O_CALL {
+            let nm = after.spell(after.syms[bm.syms[t.a as usize] as usize].name);
+            if nm == "SugarPrintBuf__push_byte" {
+                has_push_byte = true;
+            } else if nm == "sugar_pw_finish" {
+                has_finish = true;
+            } else if nm == "sugar_pw_finish_ln" {
+                has_finish_ln = true;
+            }
+        }
+    }
+    assert(has_push_byte, "1-byte push_bytes should lower to push_byte");
+    assert(has_finish && !has_finish_ln, "trailing literal + finish_ln should merge into finish");
+}
+
+@test
+fn codegen_bloat_fixes_unit() {
+    // 1. Constant-interval icmp folding: (x != 0) & (x >=u 7), (x == 0) | (x <u 7),
+    // contradictions, tautologies, and equality collapse.
+    let icmp_src = M"(lir ptr 8
+sym @sub_and fn global
+sym @sub_or fn global
+sym @contra fn global
+sym @eq_collapse fn global
+sym @taut fn global
+fn @sub_and
+  sig (i32) -> i8
+b0(v0: i32):
+  v1 = iconst.i32 0
+  v2 = iconst.i32 7
+  v3 = icmp.ne v0, v1
+  v4 = icmp.uge v0, v2
+  v5 = and.i8 v3, v4
+  ret v5
+fn @sub_or
+  sig (i32) -> i8
+b0(v0: i32):
+  v1 = iconst.i32 0
+  v2 = iconst.i32 7
+  v3 = icmp.eq v0, v1
+  v4 = icmp.ult v0, v2
+  v5 = or.i8 v3, v4
+  ret v5
+fn @contra
+  sig (i32) -> i8
+b0(v0: i32):
+  v1 = iconst.i32 5
+  v2 = icmp.ult v0, v1
+  v3 = icmp.uge v0, v1
+  v4 = and.i8 v2, v3
+  ret v4
+fn @eq_collapse
+  sig (i32) -> i8
+b0(v0: i32):
+  v1 = iconst.i32 5
+  v2 = icmp.sge v0, v1
+  v3 = icmp.sle v0, v1
+  v4 = and.i8 v2, v3
+  ret v4
+fn @taut
+  sig (i32) -> i8
+b0(v0: i32):
+  v1 = iconst.i32 0
+  v2 = icmp.slt v0, v1
+  v3 = icmp.sge v0, v1
+  v4 = or.i8 v2, v3
+  ret v4
+)";
+    let (_, ia) = optimized(icmp_src);
+    let check_single = |pk: &Package, nm: str, want_op: u8, want_aux: u16| {
+        let b = &pk.bodies[pk.syms[pk.find_symbol(nm) as usize].def as usize];
+        let mut saw = false;
+        for i in 0..b.insts.len() {
+            let t = b.insts[i];
+            assert(t.op != O_AND && t.op != O_OR, "compound logic op should fold away");
+            if t.op == want_op && t.aux == want_aux {
+                saw = true;
+            }
+        }
+        assert(saw, "expected folded icmp/const");
+    };
+    check_single(&ia, "sub_and", O_ICMP, C_UGE);
+    check_single(&ia, "sub_or", O_ICMP, C_ULT);
+    check_single(&ia, "eq_collapse", O_ICMP, C_EQ);
+    let bc = &ia.bodies[ia.syms[ia.find_symbol("contra") as usize].def as usize];
+    let rc = bc.insts[(bc.blocks[0].start + bc.blocks[0].len - 1) as usize];
+    assert_eq(rc.op, O_RET);
+    assert_eq(bc.insts[rc.a as usize].op, O_ICONST);
+    assert_eq(bc.insts[rc.a as usize].a, 0u32);
+    let bt = &ia.bodies[ia.syms[ia.find_symbol("taut") as usize].def as usize];
+    let rt = bt.insts[(bt.blocks[0].start + bt.blocks[0].len - 1) as usize];
+    assert_eq(rt.op, O_RET);
+    assert_eq(bt.insts[rt.a as usize].op, O_ICONST);
+    assert_eq(bt.insts[rt.a as usize].a, 1u32);
+
+    // 2. O_SYS metadata: dead pre-cpuid memset elimination + dominating deterministic cpuid(0, 0) CSE.
+    let cpuid_src = M"(lir ptr 8
+sym @two_cpuid0 fn global
+fn @two_cpuid0
+  sig () -> i32
+  slot s0 size 16 align 2
+  slot s1 size 16 align 2
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i8 0
+  v2 = iconst.i64 16
+  v3 = iconst.i32 0
+  memset v0, v1, v2
+  sys.cpuid v0, v3, v3
+  v4 = load.i32 v0 align 2
+  v5 = slotaddr s1
+  memset v5, v1, v2
+  sys.cpuid v5, v3, v3
+  v6 = load.i32 v5 align 2
+  v7 = add.i32 v4, v6
+  ret v7
+)";
+    let (_, ca) = optimized(cpuid_src);
+    let bcp = &ca.bodies[ca.syms[ca.find_symbol("two_cpuid0") as usize].def as usize];
+    let mut n_memset: u32 = 0;
+    let mut n_cpuid: u32 = 0;
+    for i in 0..bcp.insts.len() {
+        let t = bcp.insts[i];
+        if t.op == O_MEMSET {
+            n_memset += 1;
+        } else if t.op == O_SYS && t.aux == SYS_CPUID {
+            n_cpuid += 1;
+        }
+    }
+    assert_eq(n_memset, 0u32);
+    assert_eq(n_cpuid, 1u32);
+
+    // 3. prune_own_internal detaches unreachable own+internal functions in closed units
+    // while keeping own+internal callees referenced from non-own (instantiated) callers.
+    let prune_src = M"(lir ptr 8
+sym @pub_root fn global
+sym @priv_dead fn global
+sym @priv_used fn global
+sym @inst_caller fn global
+fn @pub_root
+  sig () -> i32
+b0:
+  v0 = iconst.i32 7
+  ret v0
+fn @priv_dead
+  sig () -> i32
+b0:
+  v0 = iconst.i32 9
+  ret v0
+fn @priv_used
+  sig () -> i32
+b0:
+  v0 = iconst.i32 11
+  ret v0
+fn @inst_caller
+  sig () -> i32
+b0:
+  v0 = call.i32 @priv_used() : () -> i32
+  ret v0
+)";
+    let mut perr = String::new();
+    let mut pk = lparse::parse(prune_src, &mut perr).unwrap();
+    pk.unit_open.push(false);
+    let sr = pk.find_symbol("pub_root") as usize;
+    let sd = pk.find_symbol("priv_dead") as usize;
+    let su = pk.find_symbol("priv_used") as usize;
+    let si = pk.find_symbol("inst_caller") as usize;
+    pk.syms.index_mut(sr).unit = 0;
+    pk.syms.index_mut(sr).own = true;
+    pk.syms.index_mut(sd).unit = 0;
+    pk.syms.index_mut(sd).own = true;
+    pk.syms.index_mut(sd).internal = true;
+    pk.syms.index_mut(su).unit = 0;
+    pk.syms.index_mut(su).own = true;
+    pk.syms.index_mut(su).internal = true;
+    pk.syms.index_mut(si).unit = NONE;
+    pk.syms.index_mut(si).own = false;
+    let empty_finals = Vector::<Option<Box<Body>>>::new();
+    lopt::prune_own_internal(&mut pk, &empty_finals, false);
+    assert_eq(pk.syms[sr].unit, 0u32);
+    assert_eq(pk.syms[su].unit, 0u32);
+    assert_eq(pk.syms[sd].unit, NONE);
+    assert_eq(pk.syms[sd].linkage, SL_LOCAL);
+
+    // Also keep own+internal callees referenced only from a root's pre-final inlinable body (`finals`).
+    let mut pk_fin = lparse::parse(prune_src, &mut perr).unwrap();
+    pk_fin.unit_open.push(false);
+    let fr = pk_fin.find_symbol("pub_root") as usize;
+    let fd = pk_fin.find_symbol("priv_dead") as usize;
+    let fu = pk_fin.find_symbol("priv_used") as usize;
+    let fi = pk_fin.find_symbol("inst_caller") as usize;
+    pk_fin.syms.index_mut(fr).unit = 0;
+    pk_fin.syms.index_mut(fr).own = true;
+    pk_fin.syms.index_mut(fd).unit = 0;
+    pk_fin.syms.index_mut(fd).own = true;
+    pk_fin.syms.index_mut(fd).internal = true;
+    pk_fin.syms.index_mut(fu).unit = 0;
+    pk_fin.syms.index_mut(fu).own = true;
+    pk_fin.syms.index_mut(fu).internal = true;
+    pk_fin.syms.index_mut(fi).unit = NONE;
+    pk_fin.syms.index_mut(fi).own = false;
+    let mut finals = Vector::<Option<Box<Body>>>::new();
+    finals.resize_default(pk_fin.bodies.len());
+    // Put a body calling `priv_dead` into `finals[pub_root.def]` (simulating an exported inlinable form).
+    let mut fin_body = pk_fin.bodies[pk_fin.syms[fi].def as usize].compact();
+    fin_body.syms[0] = fd as u32;
+    finals.set(pk_fin.syms[fr].def as usize, Some(Box::new(fin_body)));
+    lopt::prune_own_internal(&mut pk_fin, &finals, false);
+    assert_eq(pk_fin.syms[fd].unit, 0u32);
+
+    // 4. Bounded loop unswitching: 3 invariant branches must not clone a loop into 8 copies.
+    let unswitch_src = M"(lir ptr 8
+sym @three_guards fn global
+fn @three_guards
+  sig (ptr, i64, i8, i8, i8) -> i64
+b0(v0: ptr, v1: i64, v2: i8, v3: i8, v4: i8):
+  v5 = iconst.i64 0
+  v6 = iconst.i64 1
+  v7 = iconst.i64 8
+  v8 = icmp.slt v5, v1
+  br v8, b1(v5, v5), b8(v5)
+b1(v9: i64, v10: i64):
+  v11 = mul.i64 v9, v7
+  v12 = ptradd v0, v11 * 1
+  v13 = load.i64 v12 align 3
+  br v2, b2, b3(v10)
+b2:
+  v14 = add.i64 v10, v13
+  store v14, v12 align 3
+  jmp b3(v14)
+b3(v15: i64):
+  br v3, b4, b5(v15)
+b4:
+  v16 = xor.i64 v15, v13
+  store v16, v12 align 3
+  jmp b5(v16)
+b5(v17: i64):
+  br v4, b6, b7(v17)
+b6:
+  v18 = sub.i64 v17, v13
+  store v18, v12 align 3
+  jmp b7(v18)
+b7(v19: i64):
+  v20 = add.i64 v9, v6
+  v21 = icmp.slt v20, v1
+  br v21, b1(v20, v19), b8(v19)
+b8(v22: i64):
+  ret v22
+)";
+    let (_, ua) = optimized_loops(
+        unswitch_src,
+        0,
+        false,
+        lu::Budgets {
+            peel: 0,
+            partial: 0,
+            version: 0,
+            version_checks: u32::MAX,
+            unswitch: 80,
+            rotate: 0,
+            vector: 0,
+            interleave: 0,
+            fin: 0,
+        },
+    );
+    let bu = &ua.bodies[ua.syms[ua.find_symbol("three_guards") as usize].def as usize];
+    let mut n_loads: u32 = 0;
+    for i in 0..bu.insts.len() {
+        if bu.insts[i].op == O_LOAD {
+            n_loads += 1;
+        }
+    }
+    assert(n_loads <= 4, "bounded unswitching should cap loop clones at <= 4 copies");
+}
+
+// Small `.rodata` `memcpy` folds to constant stores, single-slice `SugarPrintBuf` collapses to
+// `sugar_write_out_ln` with no 272-byte slot, and `store.i64 0 -> load.ptr` + `recall_back`
+// forwards a slot field across a disjoint `OBJ_FRESH` heap store and a sibling field store.
+@test
+fn rodata_memcpy_print_collapse_and_disjoint_forward() {
+    // 1. Small non-power-of-two `.rodata` `memcpy` (7 bytes) folds into constant stores.
+    let copy_src = M"(lir ptr 8
+sym @hello data local
+sym @copy7 fn global noinline
+sym @drive_copy7 fn global
+data @hello size 7 align 0 ro bytes 736f727465643a
+fn @copy7
+  sig (ptr) -> void
+b0(v0: ptr):
+  v1 = symaddr @hello
+  v2 = iconst.i64 7
+  memcpy v0, v1, v2
+  ret
+fn @drive_copy7
+  sig () -> i64
+  slot s0 size 8 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i64 0
+  store v1, v0 align 3
+  call @copy7(v0) : (ptr) -> void
+  v2 = load.i64 v0 align 3
+  ret v2
+)";
+    let (cb, ca) = optimized(copy_src);
+    let bc = &ca.bodies[ca.syms[ca.find_symbol("copy7") as usize].def as usize];
+    let mut n_memcpy: u32 = 0;
+    for i in 0..bc.insts.len() {
+        if bc.insts[i].op == O_MEMCPY {
+            n_memcpy += 1;
+        }
+    }
+    assert_eq(n_memcpy, 0u32);
+    let no_args: []u64 = [];
+    same_result(&cb, &ca, "drive_copy7", no_args, 0x003a646574726f73u64);
+
+    // 2. Single-slice runtime `SugarPrintBuf` collapses to `sugar_write_out_ln` with no 272 B slot.
+    let print_src = M"(lir ptr 8
+sym @SugarPrintBuf__push_bytes fn global
+sym @sugar_pw_finish_ln fn global
+sym @sugar_write_out_ln fn global
+sym @print_one fn global
+fn @print_one
+  sig (ptr, i64) -> void
+  slot s0 size 272 align 3
+b0(v0: ptr, v1: i64):
+  v2 = slotaddr s0
+  v3 = iconst.i64 0
+  v4 = iconst.i8 0
+  store v3, v2 align 3
+  store v4, v2+8 align 0
+  store v4, v2+264 align 0
+  call @SugarPrintBuf__push_bytes(v2, v0, v1) : (ptr, ptr, i64) -> void
+  call @sugar_pw_finish_ln(v2) : (ptr) -> void
+  ret
+)";
+    let pa = optimized_only(print_src);
+    let pt = text_of(&pa, "print_one");
+    assert(pt.contains("call @sugar_write_out_ln"), pt.as_str());
+    assert(!pt.contains("SugarPrintBuf__push_bytes"), pt.as_str());
+    assert(!pt.contains("sugar_pw_finish_ln"), pt.as_str());
+    let bp = &pa.bodies[pa.syms[pa.find_symbol("print_one") as usize].def as usize];
+    assert_eq(bp.slots.len(), 0usize);
+
+    // 3. `store.i64 0 -> load.ptr` forwards null to `sc_lk_realloc` (marking result `OBJ_FRESH`),
+    // and `recall_back` forwards `s0+16` across a store to the fresh heap buffer and `s0+8`.
+    let fwd_src = M"(lir ptr 8
+sym @sc_lk_realloc fn global
+sym @sc_lk_free_sized fn global
+sym @vec_cap_forward fn global
+fn @vec_cap_forward
+  sig () -> i64
+  slot s0 size 24 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i64 0
+  v2 = iconst.i64 64
+  v3 = iconst.i64 8
+  v4 = iconst.i64 42
+  v5 = iconst.i64 1
+  store v1, v0 align 3
+  v6 = load.ptr v0 align 3
+  v7 = call.ptr @sc_lk_realloc(v6, v2) : (ptr, i64) -> ptr
+  store v7, v0 align 3
+  store v3, v0+16 align 3
+  store v4, v7 align 3
+  store v5, v0+8 align 3
+  v8 = load.i64 v0+16 align 3
+  call @sc_lk_free_sized(v7, v2) : (ptr, i64) -> void
+  ret v8
+)";
+    let fa = optimized_only(fwd_src);
+    let ft = text_of(&fa, "vec_cap_forward");
+    assert(!ft.contains("load.i64") && !ft.contains("load.ptr"), ft.as_str());
+    assert(ft.contains("iconst.i64 8"), ft.as_str());
+}
+
+// Leaked local stack slots: trailing non-volatile stores after the last observable read/call
+// before `ret` are dead and removed by `dse_slots`, while stores before an observable call stay.
+// Monotone loop-header IVs starting in `[1, bound)` with non-wrapping positive step prove
+// `iv != 0` and fold entry guards, while `start = 0` or wrapping loops keep the check.
+@test
+fn leaked_slot_exit_dse_and_iv_nonzero() {
+    let no_args: []u64 = [];
+
+    let dse_src = M"(lir ptr 8
+sym @read_byte fn global noinline
+sym @drop_dead_store fn global
+sym @live_before_call fn global
+fn @read_byte
+  sig (ptr) -> i64
+b0(v0: ptr):
+  v1 = load.i8 v0+23 align 0
+  v2 = zext.i64 v1
+  ret v2
+fn @drop_dead_store
+  sig () -> i64
+  slot s0 size 24 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i8 7
+  v2 = iconst.i8 0
+  store v1, v0+23 align 0
+  v3 = call.i64 @read_byte(v0) : (ptr) -> i64
+  store v2, v0+23 align 0
+  ret v3
+fn @live_before_call
+  sig () -> i64
+  slot s0 size 24 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i8 7
+  v2 = iconst.i8 9
+  store v1, v0+23 align 0
+  v3 = call.i64 @read_byte(v0) : (ptr) -> i64
+  store v2, v0+23 align 0
+  v4 = call.i64 @read_byte(v0) : (ptr) -> i64
+  v5 = add.i64 v3, v4
+  ret v5
+)";
+    let (db, da) = optimized(dse_src);
+    let dt = text_of(&da, "drop_dead_store");
+    assert_eq(count_of(&dt, "store "), 1u32);
+    same_result(&db, &da, "drop_dead_store", no_args, 7);
+    let lt = text_of(&da, "live_before_call");
+    assert_eq(count_of(&lt, "store "), 2u32);
+    same_result(&db, &da, "live_before_call", no_args, 16);
+
+    let iv_src = M"(lir ptr 8
+sym @sink fn global noinline
+sym @bounded_nonzero fn global
+sym @starts_zero fn global
+sym @may_wrap_zero fn global
+sym @sink_g data global
+data @sink_g size 8 align 3
+fn @sink
+  sig (i64) -> void
+b0(v0: i64):
+  v1 = symaddr @sink_g
+  store v0, v1 align 3
+  ret
+fn @bounded_nonzero
+  sig () -> i64
+b0:
+  v0 = iconst.i64 1
+  v1 = iconst.i64 0
+  v2 = iconst.i64 6
+  jmp b1(v0, v1)
+b1(v3: i64, v4: i64):
+  call @sink(v3) : (i64) -> void
+  v5 = icmp.ne v3, v1
+  v6 = zext.i64 v5
+  v7 = add.i64 v4, v6
+  v8 = add.i64 v3, v0
+  v9 = icmp.ult v8, v2
+  br v9, b1(v8, v7), b2(v7)
+b2(v10: i64):
+  ret v10
+fn @starts_zero
+  sig () -> i64
+b0:
+  v0 = iconst.i64 0
+  v1 = iconst.i64 1
+  v2 = iconst.i64 6
+  jmp b1(v0, v0)
+b1(v3: i64, v4: i64):
+  call @sink(v3) : (i64) -> void
+  v5 = icmp.ne v3, v0
+  v6 = zext.i64 v5
+  v7 = add.i64 v4, v6
+  v8 = add.i64 v3, v1
+  v9 = icmp.ult v8, v2
+  br v9, b1(v8, v7), b2(v7)
+b2(v10: i64):
+  ret v10
+fn @may_wrap_zero
+  sig () -> i64
+b0:
+  v0 = iconst.i8 -2
+  v1 = iconst.i8 1
+  v2 = iconst.i8 0
+  v3 = iconst.i8 2
+  v4 = iconst.i64 0
+  jmp b1(v0, v4)
+b1(v5: i8, v6: i64):
+  v7 = zext.i64 v5
+  call @sink(v7) : (i64) -> void
+  v8 = icmp.ne v5, v2
+  v9 = zext.i64 v8
+  v10 = add.i64 v6, v9
+  v11 = add.i8 v5, v1
+  v12 = icmp.ne v11, v3
+  br v12, b1(v11, v10), b2(v10)
+b2(v13: i64):
+  ret v13
+)";
+    let (ib, ia) = optimized(iv_src);
+    let bt = text_of(&ia, "bounded_nonzero");
+    assert(!bt.contains("icmp.ne"), bt.as_str());
+    same_result(&ib, &ia, "bounded_nonzero", no_args, 5);
+    let zt = text_of(&ia, "starts_zero");
+    assert(zt.contains("icmp.ne"), zt.as_str());
+    same_result(&ib, &ia, "starts_zero", no_args, 5);
+    let wt = text_of(&ia, "may_wrap_zero");
+    assert(wt.contains("icmp.ne"), wt.as_str());
+    same_result(&ib, &ia, "may_wrap_zero", no_args, 3);
+}
+
+@test
+fn eval_const_loops_and_string_builders() {
+    let no_args: []u64 = [];
+
+    // 1. Bounded constant-loop evaluator: nested insertion sort over a mutable stack slot folds
+    // completely, while a trapping loop and a runtime-bounded loop are preserved intact.
+    let loop_src = M"(lir ptr 8
+sym @sort_slot fn global
+sym @trap_loop fn global
+sym @rt_loop fn global
+sym @edge_ext_const fn global
+sym @cond_dirty_pre fn global
+fn @sort_slot
+  sig () -> i64
+  slot s0 size 32 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i64 30
+  v2 = iconst.i64 10
+  v3 = iconst.i64 40
+  v4 = iconst.i64 20
+  v5 = iconst.i64 1
+  v6 = iconst.i64 4
+  v7 = iconst.i64 0
+  store v1, v0 align 3
+  store v2, v0+8 align 3
+  store v3, v0+16 align 3
+  store v4, v0+24 align 3
+  jmp b1(v5)
+b1(v8: i64):
+  v9 = ptradd v0, v8 * 8 inbounds nonnull
+  v10 = load.i64 v9 align 3
+  jmp b2(v8)
+b2(v11: i64):
+  v12 = sub.i64 v11, v5
+  v13 = ptradd v0, v11 * 8
+  v14 = load.i64 v13-8 align 3
+  v15 = icmp.sgt v14, v10
+  br v15, b3, b5
+b3:
+  store v14, v13 align 3
+  v16 = icmp.ne v12, v7
+  br v16, b2(v12), b4(v12)
+b4(v17: i64):
+  v18 = ptradd v0, v17 * 8 inbounds nonnull
+  store v10, v18 align 3
+  v19 = add.i64 v8, v5
+  v20 = icmp.ult v19, v6
+  br v20, b1(v19), b6
+b5:
+  jmp b4(v11)
+b6:
+  v21 = load.i64 v0 align 3
+  v22 = load.i64 v0+8 align 3
+  v23 = load.i64 v0+16 align 3
+  v24 = load.i64 v0+24 align 3
+  v25 = iconst.i64 1000
+  v26 = iconst.i64 100
+  v27 = iconst.i64 10
+  v28 = mul.i64 v21, v25
+  v29 = mul.i64 v22, v26
+  v30 = mul.i64 v23, v27
+  v31 = add.i64 v28, v29
+  v32 = add.i64 v31, v30
+  v33 = add.i64 v32, v24
+  ret v33
+fn @trap_loop
+  sig () -> i64
+b0:
+  v0 = iconst.i64 2
+  v1 = iconst.i64 1
+  v2 = iconst.i64 0
+  v3 = iconst.i64 100
+  jmp b1(v0, v2)
+b1(v4: i64, v5: i64):
+  v6 = sdiv.i64 v3, v4
+  v7 = add.i64 v5, v6
+  v8 = sub.i64 v4, v1
+  v9 = icmp.sge v8, v2
+  br v9, b1(v8, v7), b2(v7)
+b2(v10: i64):
+  ret v10
+fn @rt_loop
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = iconst.i64 1
+  jmp b1(v1, v1)
+b1(v3: i64, v4: i64):
+  v5 = icmp.ult v3, v0
+  br v5, b2, b3(v4)
+b2:
+  v6 = add.i64 v4, v3
+  v7 = add.i64 v3, v2
+  jmp b1(v7, v6)
+b3(v8: i64):
+  ret v8
+fn @edge_ext_const
+  sig () -> i64
+  slot s0 size 2 align 0
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i8 1
+  v2 = iconst.i64 0
+  v3 = iconst.i64 2
+  v4 = iconst.i64 3
+  v5 = iconst.i64 1
+  store v1, v0 align 0
+  store v1, v0+1 align 0
+  jmp b1(v2)
+b1(v6: i64):
+  v7 = icmp.ult v6, v3
+  br v7, b3(v2, v1), b2
+b2:
+  v8 = load.i16 v0 align 0
+  v9 = zext.i64 v8
+  ret v9
+b3(v10: i64, v11: i8):
+  v12 = icmp.ult v10, v4
+  br v12, b5, b4
+b4:
+  v13 = ptradd v0, v10 * 1
+  v14 = ptradd v0, v6 * 1
+  store v11, v14 align 0
+  v15 = add.i64 v6, v5
+  jmp b1(v15)
+b5:
+  v16 = add.i64 v10, v5
+  jmp b3(v16, v11)
+fn @cond_dirty_pre
+  sig (i64) -> i64
+  slot s0 size 8 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 7
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i64 4
+  store v2, v1 align 3
+  v6 = icmp.ne v0, v3
+  br v6, b1(v3), b2
+b1(v7: i64):
+  v8 = load.i64 v1 align 3
+  v9 = add.i64 v8, v4
+  store v9, v1 align 3
+  v10 = add.i64 v7, v4
+  v11 = icmp.ult v10, v5
+  br v11, b1(v10), b2
+b2:
+  v12 = load.i64 v1 align 3
+  ret v12
+)";
+    let (lb, la) = optimized(loop_src);
+    let st = text_of(&la, "sort_slot");
+    assert_eq(count_of(&st, "br "), 0u32);
+    assert_eq(count_of(&st, "slot s"), 0u32);
+    same_result(&lb, &la, "sort_slot", no_args, 12340);
+    let tt = text_of(&la, "trap_loop");
+    assert(tt.contains("div.i64") && tt.contains("br "), tt.as_str());
+    let rt_args: [u64; 1] = [5];
+    same_result(&lb, &la, "rt_loop", rt_args, 10);
+    let eet = text_of(&la, "edge_ext_const");
+    assert_eq(count_of(&eet, "br "), 0u32);
+    same_result(&lb, &la, "edge_ext_const", no_args, 257);
+    let zero_arg: [u64; 1] = [0];
+    let one_arg: [u64; 1] = [1];
+    same_result(&lb, &la, "cond_dirty_pre", zero_arg, 7);
+    same_result(&lb, &la, "cond_dirty_pre", one_arg, 11);
+
+    // 2. Compile-time String builder folding (Mode A rodata + sugar_write_out_ln -> sugar_write_out,
+    // Mode B SSO prefix before runtime push, and clear()-before-len() safety).
+    let str_src = M"(lir ptr 8
+sym @sugar_fmt_byte_in fn global
+sym @String__push_i64 fn global
+sym @sugar_write_out fn global
+sym @sugar_write_out_ln fn global
+sym @sc_lk_free_sized fn global
+sym @use_str fn global
+sym @nums data local
+data @nums size 32 align 3 ro bytes 0a0000000000000014000000000000001e000000000000002800000000000000
+sym @str_loop_ro fn global
+sym @str_mode_b fn global
+sym @str_clear_safe fn global
+fn @str_loop_ro
+  sig () -> i32
+  slot s0 size 24 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i64 3828591
+  v2 = iconst.i64 0
+  v3 = iconst.i64 216172782113783808
+  store v1, v0 align 3
+  store v2, v0+8 align 3
+  store v3, v0+16 align 3
+  v4 = iconst.i8 32
+  v5 = iconst.i64 1
+  v6 = iconst.i64 4
+  v7 = symaddr @nums
+  jmp b1(v2)
+b1(v8: i64):
+  call @sugar_fmt_byte_in(v0, v4) : (ptr, i8) -> void
+  v9 = ptradd v7, v8 * 8 inbounds nonnull
+  v10 = load.i64 v9 align 3
+  call @String__push_i64(v0, v10) : (ptr, i64) -> void
+  v11 = add.i64 v8, v5
+  v12 = icmp.ult v11, v6
+  br v12, b1(v11), b2
+b2:
+  v13 = iconst.i8 -128
+  v14 = iconst.i64 -9223372036854775808
+  v15 = load.i8 v0+23 align 0
+  v16 = load.ptr v0 align 3
+  v17 = icmp.uge v15, v13
+  v18 = select.ptr v17, v16, v0
+  v19 = load.i64 v0+8 align 3
+  v20 = zext.i64 v15
+  v21 = select.i64 v17, v19, v20
+  call @sugar_write_out_ln(v18, v21) : (ptr, i64) -> void
+  v22 = load.i8 v0+23 align 0
+  v23 = icmp.uge v22, v13
+  br v23, b3, b4
+b3: unlikely
+  v24 = load.i64 v0+16 align 3
+  v25 = xor.i64 v24, v14
+  v26 = load.ptr v0 align 3
+  call @sc_lk_free_sized(v26, v25) : (ptr, i64) -> void
+  jmp b4
+b4:
+  v27 = iconst.i32 0
+  ret v27
+fn @str_mode_b
+  sig (i64) -> i32
+  slot s0 size 24 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 15734
+  v3 = iconst.i64 0
+  v4 = iconst.i64 144115188075855872
+  store v2, v1 align 3
+  store v3, v1+8 align 3
+  store v4, v1+16 align 3
+  v5 = iconst.i8 44
+  v6 = iconst.i64 1
+  v7 = iconst.i64 2
+  jmp b1(v3)
+b1(v8: i64):
+  call @String__push_i64(v1, v8) : (ptr, i64) -> void
+  call @sugar_fmt_byte_in(v1, v5) : (ptr, i8) -> void
+  v9 = add.i64 v8, v6
+  v10 = icmp.ult v9, v7
+  br v10, b1(v9), b2
+b2:
+  call @String__push_i64(v1, v0) : (ptr, i64) -> void
+  call @use_str(v1) : (ptr) -> void
+  v11 = iconst.i32 0
+  ret v11
+fn @str_clear_safe
+  sig () -> i64
+  slot s0 size 24 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i64 6513249
+  v2 = iconst.i64 0
+  v3 = iconst.i64 216172782113783808
+  v4 = iconst.i8 0
+  v5 = iconst.i8 -128
+  store v1, v0 align 3
+  store v2, v0+8 align 3
+  store v3, v0+16 align 3
+  store v4, v0+23 align 0
+  v6 = load.i8 v0+23 align 0
+  v7 = icmp.uge v6, v5
+  v8 = load.i64 v0+8 align 3
+  v9 = zext.i64 v6
+  v10 = select.i64 v7, v8, v9
+  ret v10
+)";
+    let (sb, sa) = optimized(str_src);
+    let rot = text_of(&sa, "str_loop_ro");
+    assert_eq(count_of(&rot, "br "), 0u32);
+    assert_eq(count_of(&rot, "select"), 0u32);
+    assert_eq(count_of(&rot, "slot s"), 0u32);
+    assert_eq(count_of(&rot, "String__push_i64"), 0u32);
+    assert_eq(count_of(&rot, "sugar_fmt_byte_in"), 0u32);
+    assert_eq(count_of(&rot, "sc_lk_free_sized"), 0u32);
+    assert(rot.contains("@sugar_write_out("), rot.as_str());
+    assert(!rot.contains("@sugar_write_out_ln("), rot.as_str());
+    assert(rot.contains("iconst.i64 16"), rot.as_str());
+
+    let mbt = text_of(&sa, "str_mode_b");
+    assert_eq(count_of(&mbt, "br "), 0u32);
+    assert_eq(count_of(&mbt, "sugar_fmt_byte_in"), 0u32);
+    assert_eq(count_of(&mbt, "String__push_i64"), 1u32);
+
+    same_result(&sb, &sa, "str_clear_safe", no_args, 0);
+}
+
+// Signed relational facts (`srel`) and exact 2's-complement unit-offset implications (`x < y ==>
+// x + 1 <= y`, `y < x ==> y <= x - 1`) fold redundant comparisons across all signed/unsigned widths
+// without requiring non-negativity, while preserving boundary behavior when `x == y` or at `SMAX`.
+@test
+fn srel_signed_and_unit_offset_deduction() {
+    let src = M"(lir ptr 8
+sym @mark fn global noinline
+sym @s_inc_le fn global
+sym @s_dec_ge fn global
+sym @s_le_ne_lt fn global
+sym @s_le_no_fold fn global
+sym @u_dec_ge fn global
+fn @mark
+  sig () -> void
+b0:
+  ret
+fn @s_inc_le
+  sig (i8, i8) -> i32
+b0(v0: i8, v1: i8):
+  v2 = icmp.slt v0, v1
+  br v2, b1, b2
+b1:
+  call @mark() : () -> void
+  v3 = iconst.i8 1
+  v4 = add.i8 v0, v3
+  v5 = icmp.sle v4, v1
+  v6 = zext.i32 v5
+  ret v6
+b2:
+  v7 = iconst.i32 0
+  ret v7
+fn @s_dec_ge
+  sig (i64, i64) -> i32
+b0(v0: i64, v1: i64):
+  v2 = icmp.slt v1, v0
+  br v2, b1, b2
+b1:
+  call @mark() : () -> void
+  v3 = iconst.i64 1
+  v4 = sub.i64 v0, v3
+  v5 = icmp.sge v4, v1
+  v6 = zext.i32 v5
+  ret v6
+b2:
+  v7 = iconst.i32 0
+  ret v7
+fn @s_le_ne_lt
+  sig (i64, i64) -> i32
+b0(v0: i64, v1: i64):
+  v2 = icmp.sle v0, v1
+  br v2, b1, b3
+b1:
+  call @mark() : () -> void
+  v3 = icmp.ne v0, v1
+  br v3, b2, b3
+b2:
+  call @mark() : () -> void
+  v4 = icmp.slt v0, v1
+  v5 = zext.i32 v4
+  ret v5
+b3:
+  v6 = iconst.i32 0
+  ret v6
+fn @s_le_no_fold
+  sig (i8, i8) -> i32
+b0(v0: i8, v1: i8):
+  v2 = icmp.sle v0, v1
+  br v2, b1, b2
+b1:
+  call @mark() : () -> void
+  v3 = iconst.i8 1
+  v4 = add.i8 v0, v3
+  v5 = icmp.sle v4, v1
+  v6 = zext.i32 v5
+  ret v6
+b2:
+  v7 = iconst.i32 2
+  ret v7
+fn @u_dec_ge
+  sig (i32, i32) -> i32
+b0(v0: i32, v1: i32):
+  v2 = icmp.ult v1, v0
+  br v2, b1, b2
+b1:
+  call @mark() : () -> void
+  v3 = iconst.i32 1
+  v4 = sub.i32 v0, v3
+  v5 = icmp.uge v4, v1
+  v6 = zext.i32 v5
+  ret v6
+b2:
+  v7 = iconst.i32 0
+  ret v7
+)";
+    let (sb, sa) = optimized(src);
+
+    let t1 = text_of(&sa, "s_inc_le");
+    assert(!t1.contains("icmp.sle"), t1.as_str());
+    same_result(&sb, &sa, "s_inc_le", [0x80u64, 0x9Cu64], 1); // -128 < -100
+    same_result(&sb, &sa, "s_inc_le", [0xFEu64, 0xFFu64], 1); // -2 < -1
+    same_result(&sb, &sa, "s_inc_le", [0x7Fu64, 0x7Fu64], 0); // 127 < 127 false
+
+    let t2 = text_of(&sa, "s_dec_ge");
+    assert(!t2.contains("icmp.sge"), t2.as_str());
+    same_result(&sb, &sa, "s_dec_ge", [(-5i64) as u64, (-10i64) as u64], 1);
+    same_result(&sb, &sa, "s_dec_ge", [(-10i64) as u64, (-10i64) as u64], 0);
+
+    let t3 = text_of(&sa, "s_le_ne_lt");
+    assert(!t3.contains("icmp.slt"), t3.as_str());
+    same_result(&sb, &sa, "s_le_ne_lt", [(-100i64) as u64, (-1i64) as u64], 1);
+    same_result(&sb, &sa, "s_le_ne_lt", [(-100i64) as u64, (-100i64) as u64], 0);
+
+    // Soundness: `x <=s y` must NOT fold `(x + 1) <=s y` (fails at x == y == 5 and wraps at 127).
+    same_result(&sb, &sa, "s_le_no_fold", [5u64, 5u64], 0);
+    same_result(&sb, &sa, "s_le_no_fold", [0x7Fu64, 0x7Fu64], 1); // 127 + 1 wraps to -128 <= 127
+    same_result(&sb, &sa, "s_le_no_fold", [4u64, 5u64], 1);
+
+    let t5 = text_of(&sa, "u_dec_ge");
+    assert(!t5.contains("icmp.uge"), t5.as_str());
+    same_result(&sb, &sa, "u_dec_ge", [10u64, 5u64], 1);
+    same_result(&sb, &sa, "u_dec_ge", [0u64, 0u64], 0);
 }

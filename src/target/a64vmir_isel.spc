@@ -549,6 +549,10 @@ struct Isel {
     pc: u16,
     pa: Value,
     pb: Value,
+    live_cmp: u32,
+    live_cmp_cc: u32,
+    live_cmp_at: u32,
+    live_cmp_mblk: u32,
     ni: u32,
 }
 
@@ -594,6 +598,10 @@ extend Isel {
             pc: 0,
             pa: VNONE,
             pb: VNONE,
+            live_cmp: NONE,
+            live_cmp_cc: 0,
+            live_cmp_at: 0,
+            live_cmp_mblk: m::NONE_BLK,
             ni: ni,
         };
         fill(&mut s.vmap, nv, m::NO_REG);
@@ -1037,7 +1045,7 @@ extend Isel {
 
     // Emit a 32->64 zero-extending move (`mov wD, wS`) unless `src_val` is already zero-extended to 64 bits.
     fn emit_zext32_to_64(self: &Self, cr: &place::Core, mf: &mut m::MirFn, dst: u32, src_val: Value, rn: u32) {
-        if cr.is_clean_z(src_val, true) || (src_val & (VPARAM | VFLAG)) == 0 && self.clean[src_val as usize] {
+        if type_bits(cr.vt(src_val), 8) <= 32 && (cr.is_clean_z(src_val, true) || (src_val & (VPARAM | VFLAG)) == 0 && self.clean[src_val as usize]) {
             self.emit_copy(mf, dst, rn, false, 8);
             return;
         }
@@ -4695,6 +4703,60 @@ extend Isel {
         }
     }
 
+    fn try_relay_agg_arg(
+        self: &mut Self,
+        cr: &mut place::Core,
+        cfg: &m::MirCfg,
+        mf: &mut m::MirFn,
+        i: u32,
+        v: Value,
+        loc: ab::ALoc,
+        arg_mask: &mut u64,
+    ) bool {
+        let b = cr.b();
+        if cr.lv.relay.len() == 0 || (v & (VPARAM | VFLAG)) != 0 || v == VNONE || b.insts[v as usize].op != O_SLOTADDR {
+            return false;
+        }
+        let s = b.insts[v as usize].a;
+        let (rlo, rhi) = cr.lv.relayed_of(i);
+        let mut relayed = false;
+        for rq_i in rlo..rhi {
+            let rq = cr.lv.relayed[rq_i as usize];
+            let st = b.insts[(rq & 0xFFFFFFFF) as usize];
+            if b.insts[st.a as usize].a != s {
+                continue;
+            }
+            let pq = place::arg_part(b, &cr.lay, cr.ptr, loc, st);
+            if pq == NONE {
+                continue;
+            }
+            relayed = true;
+            let pa = cr.lay.parts[(loc.p0 + pq) as usize];
+            let pr = if pa.v {
+                m::FP_BASE + pa.reg as u32
+            } else {
+                pa.reg as u32
+            };
+            let sty = cr.vt(st.b);
+            let sbytes = type_bytes(sty, 8);
+            let sv = if !pa.v && sbytes < 4 {
+                self.val_zext(cr, cfg, mf, st.b, sty)
+            } else {
+                self.val_reg(cr, cfg, mf, st.b)
+            };
+            let sz: u8 = if pa.v {
+                pa.size
+            } else if sbytes == 8 {
+                8u8
+            } else {
+                4u8
+            };
+            self.emit_copy(mf, pr, sv, pa.v, sz);
+            *arg_mask |= bit(pr);
+        }
+        return relayed;
+    }
+
     fn lower_store(
         self: &mut Self,
         cr: &mut place::Core,
@@ -4705,6 +4767,9 @@ extend Isel {
         t: Inst,
     ) u32 {
         if i == self.into_store {
+            return 0;
+        }
+        if i as usize < cr.lv.relay.len() && cr.lv.relay[i as usize] != NONE {
             return 0;
         }
         if (t.a & (VPARAM | VFLAG)) == 0 && cr.b().insts[t.a as usize].op == O_SLOTADDR {
@@ -5979,11 +6044,42 @@ extend Isel {
         return (a64_fcond(t.aux), 0u8);
     }
 
+    const fn set_live_cmp(self: &mut Self, mf: &m::MirFn, cond_v: u32, cc: u32) {
+        self.live_cmp = cond_v;
+        self.live_cmp_cc = cc;
+        self.live_cmp_at = mf.insts.len() as u32;
+        self.live_cmp_mblk = self.cur_mblk;
+    }
+
+    const fn live_cmp_valid(self: &mut Self, mf: &m::MirFn, cond_v: Value) bool {
+        if self.live_cmp == NONE || (cond_v & (VPARAM | VFLAG)) != 0 || self.live_cmp != cond_v || self.live_cmp_mblk != self.cur_mblk {
+            return false;
+        }
+        let n = mf.insts.len() as u32;
+        if self.live_cmp_at > n {
+            self.live_cmp = NONE;
+            return false;
+        }
+        for k in self.live_cmp_at..n {
+            let ins = mf.insts[k as usize];
+            if (ins.fl & m::AIF_DEAD) != 0 {
+                continue;
+            }
+            if Isel::is_flag_clobber(&ins) {
+                self.live_cmp = NONE;
+                return false;
+            }
+        }
+        self.live_cmp_at = n;
+        return true;
+    }
+
     fn lower_icmp(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn, i: u32, t: Inst) {
         let dst = self.ensure_vreg(mf, i, T_I8);
         let cc = self.emit_icmp_flags(cr, cfg, mf, t);
         self.emit_raw(mf, a::cset(false, 0, cc), m::RAW_RD, dst, m::NO_REG, m::NO_REG, m::NO_REG, m::AIF_RFLAGS);
         self.clean[i as usize] = true;
+        self.set_live_cmp(mf, i, cc);
     }
 
     fn lower_fcmp(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn, i: u32, t: Inst) {
@@ -5991,6 +6087,7 @@ extend Isel {
         let (cc, mode) = self.emit_fcmp_flags(cr, cfg, mf, t);
         if mode == 0 {
             self.emit_raw(mf, a::cset(false, 0, cc), m::RAW_RD, dst, m::NO_REG, m::NO_REG, m::NO_REG, m::AIF_RFLAGS);
+            self.set_live_cmp(mf, i, cc);
         } else if mode == 1 {
             // `ONE` = `NE && VC` (ordered and not equal = `MI || GT`).
             let t0 = mf.new_vreg(false, 8);
@@ -6009,11 +6106,16 @@ extend Isel {
         self.clean[i as usize] = true;
     }
 
-    // Emit condition flags for a boolean SSA value `cond_v` (folding single-use `O_ICMP`/`O_FCMP`/`conj`).
+    // Emit condition flags for a boolean SSA value `cond_v` (reusing live NZCV or folding `O_ICMP`/`O_FCMP`/`conj`).
     fn emit_cond_flags(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn, cond_v: Value) u32 {
+        if self.live_cmp_valid(mf, cond_v) {
+            return self.live_cmp_cc;
+        }
         if (cond_v & (VPARAM | VFLAG)) == 0 {
             if cr.lv.conj[cond_v as usize] != 0 && (self.folded[cond_v as usize] || cr.lv.pfold[cond_v as usize]) {
-                return self.emit_conj_flags(cr, cfg, mf, cond_v);
+                let cc = self.emit_conj_flags(cr, cfg, mf, cond_v);
+                self.set_live_cmp(mf, cond_v, cc);
+                return cc;
             }
             if self.folded[cond_v as usize] {
                 if cr.lv.carry[cond_v as usize] == lv::CARRY_JOIN {
@@ -6027,11 +6129,14 @@ extend Isel {
                 }
                 let ct = cr.b().insts[cond_v as usize];
                 if ct.op == O_ICMP {
-                    return self.emit_icmp_flags(cr, cfg, mf, ct);
+                    let cc = self.emit_icmp_flags(cr, cfg, mf, ct);
+                    self.set_live_cmp(mf, cond_v, cc);
+                    return cc;
                 }
                 if ct.op == O_FCMP {
                     let (cc, mode) = self.emit_fcmp_flags(cr, cfg, mf, ct);
                     if mode == 0 {
+                        self.set_live_cmp(mf, cond_v, cc);
                         return cc;
                     }
                 }
@@ -6762,6 +6867,59 @@ extend Isel {
         return eb_id;
     }
 
+    const fn is_pure_edge_copy(ins: m::MInst) bool {
+        return (ins.op == m::AI_COPY || ins.op == m::AI_MOVI || ins.op == m::AI_FMOVI) && ins.dst != m::NO_REG && m::is_vreg(
+            ins.dst,
+        );
+    }
+
+    const fn same_pure_copy(mf: &m::MirFn, a: m::MInst, b: m::MInst) bool {
+        if !Isel::is_pure_edge_copy(a) || a.op != b.op || a.sub != b.sub || a.sz != b.sz || a.dst != b.dst || a.src0 != b.src0 || (a.fl & ~m::AIF_REMAT) != (b.fl & ~m::AIF_REMAT) {
+            return false;
+        }
+        if a.op == m::AI_MOVI {
+            return a.imm_idx == b.imm_idx || a.imm_idx != m::NO_REG && b.imm_idx != m::NO_REG && mf.imm_pool[a.imm_idx as usize] == mf.imm_pool[b.imm_idx as usize];
+        }
+        if a.op == m::AI_FMOVI {
+            return a.imm_idx == b.imm_idx || a.imm_idx != m::NO_REG && b.imm_idx != m::NO_REG && mf.imm_pool[a.imm_idx as usize] == mf.imm_pool[b.imm_idx as usize] && (a.sz != 16 || mf.imm_pool[a.imm_idx as usize + 1] == mf.imm_pool[b.imm_idx as usize + 1]);
+        }
+        return true;
+    }
+
+    const fn copy_touches_reg(ins: m::MInst, reg: u32) bool {
+        return ins.dst == reg || ins.dst2 == reg || ins.src0 == reg || ins.src1 == reg || ins.src2 == reg || ins.base == reg || ins.idx == reg;
+    }
+
+    const fn can_hoist_edge(
+        self: &Self,
+        cr: &place::Core,
+        mf: &m::MirFn,
+        tgt: u32,
+        other_tgt: u32,
+        copies: &Vector<m::MInst>,
+        other: &Vector<m::MInst>,
+    ) bool {
+        if mf.blocks[self.cur_mblk as usize].loop_depth != 0 || copies.len() == 0 || copies.len() > 2 || tgt == other_tgt || tgt <= self.cur_mblk || tgt as usize >= mf.blocks.len() || mf.blocks[tgt as usize].loop_depth != 0 || (mf.blocks[tgt as usize].flags & m::MBF_AFTER) != (mf.blocks[self.cur_mblk as usize].flags & m::MBF_AFTER) {
+            return false;
+        }
+        let orig_lir = mf.blocks[tgt as usize].lir_blk;
+        if orig_lir == NONE || orig_lir as usize >= cr.lv.rare.len() || cr.lv.rare[orig_lir as usize] {
+            return false;
+        }
+        for k in 0..copies.len() {
+            let tc = copies[k];
+            if !Isel::is_pure_edge_copy(tc) {
+                return false;
+            }
+            for j in 0..other.len() {
+                if Isel::copy_touches_reg(other[j], tc.dst) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     fn lower_br(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn, t: Inst) {
         let b = cr.b();
         let t_ed = t.b;
@@ -6790,29 +6948,74 @@ extend Isel {
             t_copies = f_copies;
             f_copies = tmp_c;
         }
-        // When only the taken edge has <= 2 pure moves to a strictly-forward non-rare, non-loop target block
-        // in the same shrink-wrap region, hoist those moves before the branch to eliminate an
-        // out-of-line stub and its unconditional jump (`T` cannot dominate `F`, so `T`'s block params
-        // are dead along the fallthrough edge).
-        let mut hoist_t = false;
-        if mf.blocks[self.cur_mblk as usize].loop_depth == 0 && t_copies.len() > 0 && t_copies.len() <= 2 && f_copies.len() == 0 && t_tgt != f_tgt && t_tgt > self.cur_mblk && t_tgt as usize < mf.blocks.len() && mf.blocks[t_tgt as usize].loop_depth == 0 && (mf.blocks[t_tgt as usize].flags & m::MBF_AFTER) == (mf.blocks[self.cur_mblk as usize].flags & m::MBF_AFTER) {
-            let t_orig_lir = mf.blocks[t_tgt as usize].lir_blk;
-            if t_orig_lir != NONE && t_orig_lir as usize < cr.lv.rare.len() && !cr.lv.rare[t_orig_lir as usize] {
-                hoist_t = true;
-                for k in 0..t_copies.len() {
-                    let opk = t_copies[k].op;
-                    if opk != m::AI_COPY && opk != m::AI_MOVI && opk != m::AI_FMOVI {
-                        hoist_t = false;
+        // Factor identical pure copies common to both branch edges above the branch when their destination
+        // is not referenced by any other copy on either edge.
+        if t_copies.len() > 0 && f_copies.len() > 0 {
+            let mut ti: usize = 0;
+            while ti < t_copies.len() {
+                let tc = t_copies[ti];
+                if !Isel::is_pure_edge_copy(tc) {
+                    ti += 1;
+                    continue;
+                }
+                let mut fi: usize = f_copies.len();
+                for j in 0..f_copies.len() {
+                    if Isel::same_pure_copy(mf, tc, f_copies[j]) {
+                        fi = j;
                         break;
                     }
                 }
+                if fi >= f_copies.len() {
+                    ti += 1;
+                    continue;
+                }
+                let mut safe = true;
+                for j in 0..t_copies.len() {
+                    if j != ti && Isel::copy_touches_reg(t_copies[j], tc.dst) {
+                        safe = false;
+                        break;
+                    }
+                }
+                if safe {
+                    for j in 0..f_copies.len() {
+                        if j != fi && Isel::copy_touches_reg(f_copies[j], tc.dst) {
+                            safe = false;
+                            break;
+                        }
+                    }
+                }
+                if safe {
+                    mf.insts.push(tc);
+                    let _ = t_copies.remove(ti);
+                    let _ = f_copies.remove(fi);
+                } else {
+                    ti += 1;
+                }
             }
         }
-        if hoist_t {
+        // Collapse `AI_MOVI tmp, #k; AI_COPY dst, tmp` pairs before checking the hoist cap.
+        if t_copies.len() == 2 && t_copies[0].op == m::AI_MOVI && t_copies[1].op == m::AI_COPY && (t_copies[1].fl & m::AIF_FP) == 0 && t_copies[1].src0 == t_copies[0].dst {
+            let mut m0 = t_copies[0];
+            m0.dst = t_copies[1].dst;
+            m0.sz = t_copies[1].sz;
+            t_copies[0] = m0;
+            let _ = t_copies.remove(1);
+        }
+        // When a non-fallthrough edge has <= 2 pure moves to a strictly-forward non-rare, non-loop
+        // target in the same shrink-wrap region whose destinations do not collide with the other
+        // edge's copies, hoist those moves before the branch to eliminate an out-of-line stub and
+        // its unconditional jump (`T` cannot dominate `F`, so `T`'s params are dead along `F`).
+        if self.can_hoist_edge(cr, mf, t_tgt, f_tgt, &t_copies, &f_copies) {
             for k in 0..t_copies.len() {
                 mf.insts.push(t_copies[k]);
             }
             t_copies.truncate(0);
+        }
+        if f_tgt != next_mblk && self.can_hoist_edge(cr, mf, f_tgt, t_tgt, &f_copies, &t_copies) {
+            for k in 0..f_copies.len() {
+                mf.insts.push(f_copies[k]);
+            }
+            f_copies.truncate(0);
         }
         // Any remaining non-empty copies on either edge go in a split edge block so every MIR block
         // remains strictly single-exit (no instructions between conditional branch and jump).
@@ -6908,7 +7111,8 @@ extend Isel {
             }
         }
         if !emitted {
-            let is_folded_cmp = (t.a & (VPARAM | VFLAG)) == 0 && (self.folded[t.a as usize] || cr.lv.conj[t.a as usize] != 0) && (b.insts[t.a as usize].op == O_ICMP || b.insts[t.a as usize].op == O_FCMP || cr.lv.conj[t.a as usize] != 0 || cr.lv.carry[t.a as usize] == lv::CARRY_JOIN);
+            let live_ok = self.live_cmp_valid(mf, t.a);
+            let is_folded_cmp = (t.a & (VPARAM | VFLAG)) == 0 && (live_ok || self.folded[t.a as usize] || cr.lv.conj[t.a as usize] != 0) && (b.insts[t.a as usize].op == O_ICMP || b.insts[t.a as usize].op == O_FCMP || cr.lv.conj[t.a as usize] != 0 || cr.lv.carry[t.a as usize] == lv::CARRY_JOIN);
             if !is_folded_cmp {
                 let cbits = if (t.a & VFLAG) != 0 {
                     8u32
@@ -7911,16 +8115,21 @@ extend Isel {
                 let vty = cr.vt(v);
                 if loc.kind == ab::L_REG {
                     if agg {
-                        let ad = self.resolve_addr(cr, cfg, mf, v, 0, 8, false, false);
-                        for q in 0..loc.n as u32 {
-                            let pa = cr.lay.parts[(loc.p0 + q) as usize];
-                            let pr = if pa.v {
-                                m::FP_BASE + pa.reg as u32
-                            } else {
-                                pa.reg as u32
-                            };
-                            self.emit_load_part(mf, pr, ad.base, ad.disp + pa.off as i32, pa);
-                            arg_mask |= bit(pr);
+                        let mut rmask: u64 = 0;
+                        if self.try_relay_agg_arg(cr, cfg, mf, i, v, loc, &mut rmask) {
+                            arg_mask |= rmask;
+                        } else {
+                            let ad = self.resolve_addr(cr, cfg, mf, v, 0, 8, false, false);
+                            for q in 0..loc.n as u32 {
+                                let pa = cr.lay.parts[(loc.p0 + q) as usize];
+                                let pr = if pa.v {
+                                    m::FP_BASE + pa.reg as u32
+                                } else {
+                                    pa.reg as u32
+                                };
+                                self.emit_load_part(mf, pr, ad.base, ad.disp + pa.off as i32, pa);
+                                arg_mask |= bit(pr);
+                            }
                         }
                     } else if vty == T_I128 && loc.n == 2 {
                         let (vlo, vhi) = self.val_i128(cr, mf, v);
@@ -8284,16 +8493,21 @@ extend Isel {
                 arg_mask |= bit(pr);
             } else if loc.kind == ab::L_REG {
                 if agg {
-                    let ad = self.resolve_addr(cr, cfg, mf, v, 0, 8, false, false);
-                    for q in 0..loc.n as u32 {
-                        let pa = cr.lay.parts[(loc.p0 + q) as usize];
-                        let pr = if pa.v {
-                            m::FP_BASE + pa.reg as u32
-                        } else {
-                            pa.reg as u32
-                        };
-                        self.emit_load_part(mf, pr, ad.base, ad.disp + pa.off as i32, pa);
-                        arg_mask |= bit(pr);
+                    let mut rmask: u64 = 0;
+                    if self.try_relay_agg_arg(cr, cfg, mf, i, v, loc, &mut rmask) {
+                        arg_mask |= rmask;
+                    } else {
+                        let ad = self.resolve_addr(cr, cfg, mf, v, 0, 8, false, false);
+                        for q in 0..loc.n as u32 {
+                            let pa = cr.lay.parts[(loc.p0 + q) as usize];
+                            let pr = if pa.v {
+                                m::FP_BASE + pa.reg as u32
+                            } else {
+                                pa.reg as u32
+                            };
+                            self.emit_load_part(mf, pr, ad.base, ad.disp + pa.off as i32, pa);
+                            arg_mask |= bit(pr);
+                        }
                     }
                 } else if vty == T_I128 {
                     let (vlo, vhi) = self.val_i128(cr, mf, v);
@@ -11766,6 +11980,39 @@ extend Isel {
                     }
                 }
             }
+            // Multi-use `O_ICMP` / single-flag `O_FCMP` in the same block whose every use is a
+            // direct condition consumer (`cr.lv.pfold[i]`) with no intervening call/asm/sys:
+            // emit the comparison once at the first consumer and share live NZCV across the rest.
+            if (t.op == O_ICMP || t.op == O_FCMP) && cr.lv.pfold[i] && cr.lv.count[i] >= 2 && use_blk[i] == cr.lv.def_blk[i] {
+                let mut can_multi = !(t.op == O_FCMP && (t.aux == C_ONE || t.aux == C_UEQ));
+                if t.op == O_ICMP && (t.a & (VPARAM | VFLAG)) == 0 {
+                    if cr.lv.carry[t.a as usize] == lv::CARRY_JOIN || cr.lv.pfold[t.a as usize] && b.insts[t.a as usize].op == O_VOP {
+                        can_multi = false;
+                    }
+                }
+                if can_multi {
+                    let blk_i = cr.lv.def_blk[i];
+                    let bk = b.blocks[blk_i as usize];
+                    let mut seen: u32 = 0;
+                    for j in i as u32 + 1..bk.start + bk.len {
+                        let u = b.insts[j as usize];
+                        if (u.op == O_BR || u.op == O_SELECT) && u.a == i as u32 {
+                            seen += 1;
+                            if seen == cr.lv.count[i] {
+                                break;
+                            }
+                            continue;
+                        }
+                        if u.op == O_CALL || u.op == O_CALLIND || u.op == O_ASM || u.op == O_SYS {
+                            can_multi = false;
+                            break;
+                        }
+                    }
+                    if can_multi && seen == cr.lv.count[i] {
+                        self.folded[i] = true;
+                    }
+                }
+            }
         }
         // Fold single-use `CARRY_JOIN` directly into a following `O_BR`/`O_SELECT` or folded `O_ICMP eq/ne 0`
         // when no intervening instruction can clobber NZCV flags.
@@ -11782,7 +12029,7 @@ extend Isel {
                     break;
                 }
                 let mut kv: u64 = 1;
-                if u.op == O_ICMP && self.folded[j as usize] && (u.aux == C_EQ || u.aux == C_NE) && u.a == i as u32 && cr.const_of(
+                if u.op == O_ICMP && self.folded[j as usize] && cr.lv.count[j as usize] == 1 && (u.aux == C_EQ || u.aux == C_NE) && u.a == i as u32 && cr.const_of(
                     u.b,
                     &mut kv,
                 ) && (kv & mask_of(type_bits(cr.vt(u.a), 8))) == 0 {
@@ -11804,6 +12051,7 @@ extend Isel {
         self.ret_part_vreg = [m::NO_REG; 4];
         self.pv = VNONE;
         self.pa = VNONE;
+        self.live_cmp = NONE;
         let lo = mf.insts.len() as u32;
         mf.blocks.index_mut(mblk as usize).lo = lo;
 

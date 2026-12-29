@@ -1273,13 +1273,43 @@ pub(package) fn expect_runs(label: str, src: str, args: []str, msgs: []str) {
     }
 }
 
+/// Precompile a wasm32 `DiffBuild` once into `<root>/prog.cwasm` so repeated `diff_run` calls
+/// (such as trap-restarting sweeps) reuse AOT code instead of re-JITting on every invocation.
+pub(package) fn diff_precompile(b: &DiffBuild) {
+    if !b.wasm || !b.built {
+        return;
+    }
+    let root = b.proj.dir();
+    let cwasm = format("{}/prog.cwasm", root);
+    if fs::stat(&cwasm).is_ok() {
+        return;
+    }
+    let mut cmd = format("wasmtime compile -W relaxed-simd-deterministic=y -o \"{}\" \"{}/prog\"", cwasm.as_str(), root);
+    let _ = cli::run_with(cmd.cstr(), null, null, null, "");
+}
+
 /// Run the program `b` built with `args` (a command-line fragment) and capture its output.
 pub(package) fn diff_run(b: &DiffBuild, args: str) DiffRun {
     let root = b.proj.dir();
     let mut cmd = String::new();
     if b.wasm {
-        // Relaxed SIMD runs deterministically: a result never depends on the host.
-        cmd.format_into("wasmtime run -W relaxed-simd-deterministic=y --dir=\"{}\" \"{}/prog\" {}", root, root, args);
+        let cwasm = format("{}/prog.cwasm", root);
+        if fs::stat(&cwasm).is_ok() {
+            cmd.format_into(
+                "wasmtime run --allow-precompiled -W relaxed-simd-deterministic=y --dir=\"{}\" \"{}\" {}",
+                root,
+                cwasm.as_str(),
+                args,
+            );
+        } else {
+            // Relaxed SIMD runs deterministically: a result never depends on the host.
+            cmd.format_into(
+                "wasmtime run -W relaxed-simd-deterministic=y --dir=\"{}\" \"{}/prog\" {}",
+                root,
+                root,
+                args,
+            );
+        }
     } else {
         // `SC_SDE`: an emulator command the program runs under (Intel SDE, as CI's AVX-512 lane sets it:
         // the programs are built for a level the runner's processor may lack, `SC_SIMD_FEATURES`).

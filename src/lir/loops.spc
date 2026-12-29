@@ -237,6 +237,7 @@ pub(package) struct LoopOpt {
     pub(package) bce_versioned: Vector<Loc>,
     rkept: Vector<bool>,
     pub(package) wide: bool,
+    unswitches: u32,
     vbytes: u32,
     vstrided: bool,
     vgroups: bool,
@@ -374,6 +375,7 @@ pub(package) struct LoopOpt {
     cf_signed: bool,
     cf_w: u32,
     cf_guard: bool,
+    cf_allow_ov: bool,
     cf_limit: u64,
     cf_at: u32,
     cf_base: u32,
@@ -785,7 +787,132 @@ extend LoopOpt {
                     n = self.trip(b, ptr, h, p, u, u);
                     last = 0;
                 }
-                if n != 0 && (n - last) * self.residual(b) + last <= peel_bu {
+                let mut warm_calls: u32 = 0;
+                let mut has_cold_call = false;
+                if n != 0 && n - last > 1 {
+                    for j in 0..self.lblocks.len() {
+                        let lk = self.lblocks[j];
+                        let bk = b.blocks[lk as usize];
+                        let te = b.insts[(bk.start + bk.len - 1) as usize].op;
+                        let rare = (bk.flags & BLOCK_RARE) != 0 || te == O_PANIC || te == O_UNREACHABLE;
+                        for i in bk.start..bk.start + bk.len - 1 {
+                            let op = b.insts[i as usize].op;
+                            if op == O_CALL || op == O_CALLIND || op == O_ASM {
+                                if rare {
+                                    has_cold_call = true;
+                                } else {
+                                    warm_calls += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut res_cost: u32 = 0;
+                let mut warm_ok = warm_calls == 0;
+                if n != 0 && (!has_cold_call || n - last <= 8) {
+                    res_cost = self.residual(b);
+                    if !warm_ok && n - last <= 4 && warm_calls * (n - last) <= 12 {
+                        // Allow tiny warm-call loops to peel only when fixing the counter
+                        // resolves a read-only indexed load or a non-exit branch/select.
+                        let mut specializes = false;
+                        for j in 0..self.lblocks.len() {
+                            let lk = self.lblocks[j];
+                            let bk = b.blocks[lk as usize];
+                            for i in bk.start..bk.start + bk.len - 1 {
+                                let ti = b.insts[i as usize];
+                                if ti.op == O_SELECT && self.decided(b, ti.a) {
+                                    specializes = true;
+                                    break;
+                                }
+                                if ti.op == O_LOAD && (ti.aux & MEM_VOLATILE) == 0 && (ti.a & (VPARAM | VFLAG)) == 0 && self.fixed[ti.a as usize] {
+                                    // Follow `O_PTRADD` chain to base; require invariant local slot or symbol not written in loop.
+                                    let mut base = ti.a;
+                                    for _ in 0..4 {
+                                        if is_op(b, base, O_PTRADD) {
+                                            base = b.insts[base as usize].a;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    if is_op(b, base, O_SLOTADDR) || is_op(b, base, O_SYMADDR) {
+                                        let mut written = false;
+                                        for j2 in 0..self.lblocks.len() {
+                                            let bk2 = b.blocks[self.lblocks[j2] as usize];
+                                            for i2 in bk2.start..bk2.start + bk2.len - 1 {
+                                                let w = b.insts[i2 as usize];
+                                                if w.op == O_STORE || w.op == O_MEMSET || w.op == O_MEMCPY {
+                                                    let mut wb = w.a;
+                                                    for _ in 0..4 {
+                                                        if is_op(b, wb, O_PTRADD) {
+                                                            wb = b.insts[wb as usize].a;
+                                                        } else {
+                                                            break;
+                                                        }
+                                                    }
+                                                    if wb == base || !is_op(b, wb, O_SLOTADDR) && !is_op(
+                                                        b,
+                                                        base,
+                                                        O_SLOTADDR,
+                                                    ) {
+                                                        written = true;
+                                                        break;
+                                                    }
+                                                } else if w.op == O_CALL || w.op == O_CALLIND || w.op == O_ASM {
+                                                    if is_op(b, base, O_SYMADDR) {
+                                                        written = true;
+                                                        break;
+                                                    }
+                                                    for qa in 0..w.aux {
+                                                        let mut av = b.pool[(w.c + qa) as usize];
+                                                        for _ in 0..4 {
+                                                            if is_op(b, av, O_PTRADD) {
+                                                                av = b.insts[av as usize].a;
+                                                            } else {
+                                                                break;
+                                                            }
+                                                        }
+                                                        if av == base {
+                                                            written = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                    if written {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if written {
+                                                break;
+                                            }
+                                        }
+                                        if !written {
+                                            specializes = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if specializes {
+                                break;
+                            }
+                            let term = b.insts[(bk.start + bk.len - 1) as usize];
+                            if lk != h && lk != u && (term.op == O_BR || term.op == O_SWITCH) && self.decided(b, term.a) {
+                                specializes = true;
+                                break;
+                            }
+                        }
+                        if specializes {
+                            warm_ok = true;
+                            let disc = warm_calls * 8;
+                            res_cost = if res_cost > disc {
+                                (res_cost - disc).max(1)
+                            } else {
+                                1
+                            };
+                        }
+                    }
+                }
+                if n != 0 && warm_ok && (!has_cold_call || n - last <= 8) && (n - last) * res_cost + last <= peel_bu {
                     let vok = bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && (b.blocks[h as usize].flags & (BLOCK_EPI | BLOCK_NOVEC)) == 0;
                     if vok && self.vplan(b, ptr, fmath, h, p, u, cl, false) && !self.vone && n - last >= 2 * self.vlanes {
                         let jam_res = self.try_jam_vord(
@@ -1053,10 +1180,16 @@ extend LoopOpt {
                     }
                 }
             }
-            if !pgo_low_trip && size <= bu.unswitch {
-                let g = self.invariant_branch(b);
+            let ubu = if self.unswitches == 0 {
+                bu.unswitch
+            } else {
+                bu.unswitch / 2
+            };
+            if !pgo_low_trip && self.unswitches < 2 && size <= ubu {
+                let g = self.unswitch_branch(b, h, dpre, dpost);
                 if g != VNONE && self.close(b, h, dpre, dpost) {
                     self.version(b, h, p, g);
+                    self.unswitches += 1;
                     self.exposed = true;
                     nt += 1;
                     continue;
@@ -1125,9 +1258,37 @@ extend LoopOpt {
             let mut ok = true;
             for j in 0..self.lblocks.len() {
                 let k = self.lblocks[j];
-                if inner[k as usize] == k && k != h && self.ot_has_inner[k as usize] {
-                    ok = false;
-                    break;
+                if inner[k as usize] == k && k != h {
+                    if self.ot_has_inner[k as usize] {
+                        ok = false;
+                        break;
+                    }
+                    // Skip outer peeling when an inner loop has multiple non-cold exits (e.g. a
+                    // data-dependent early break): peeling both loops creates O(n^2) branch ladders
+                    // and edge-split trampoline stubs.
+                    let mut inner_exits: u32 = 0;
+                    for m in 0..self.lblocks.len() {
+                        let mk = self.lblocks[m];
+                        if inner[mk as usize] != k {
+                            continue;
+                        }
+                        b.succ_edges(term(b, mk), &mut self.edges);
+                        for ei in 0..self.edges.len() {
+                            let tg = b.edge_target(self.edges[ei]);
+                            if inner[tg as usize] == k {
+                                continue;
+                            }
+                            let tb = b.blocks[tg as usize];
+                            let top = b.insts[(tb.start + tb.len - 1) as usize].op;
+                            if (tb.flags & BLOCK_COLD) == 0 && top != O_PANIC && top != O_UNREACHABLE {
+                                inner_exits += 1;
+                            }
+                        }
+                    }
+                    if inner_exits > 1 {
+                        ok = false;
+                        break;
+                    }
                 }
                 let bk = b.blocks[k as usize];
                 for i in bk.start..bk.start + bk.len {
@@ -3247,8 +3408,11 @@ extend LoopOpt {
         }
         let mut eb = NONE;
         let mut pure = true;
+        let mut other_impure = false;
+        let mut panic_blk = NONE;
         let mut sts = StaticVector::<u32, MR_PAIRS>::new();
         let mut lds = StaticVector::<u32, MR_PAIRS>::new();
+        let mut ck_ops = StaticVector::<u32, 8>::new();
         for j in 0..self.lblocks.len() {
             let k = self.lblocks[j];
             let bk = b.blocks[k as usize];
@@ -3261,8 +3425,12 @@ extend LoopOpt {
                     sts.push(i);
                 } else if u.op == O_LOAD && lds.len() < MR_PAIRS {
                     lds.push(i);
+                } else if (u.op == O_ADDO || u.op == O_SUBO) && !is_vec(u.ty) && ck_ops.len() < 8 {
+                    pure = false;
+                    ck_ops.push(i);
                 } else {
                     pure = false;
+                    other_impure = true;
                 }
             }
             let t = term(b, k);
@@ -3271,6 +3439,7 @@ extend LoopOpt {
                     return false;
                 }
                 pure = false;
+                other_impure = true;
             }
             b.succ_edges(t, &mut self.edges);
             for e in 0..self.edges.len() {
@@ -3281,6 +3450,15 @@ extend LoopOpt {
                 let op = term(b, x).op;
                 if op == O_PANIC || op == O_UNREACHABLE {
                     pure = false;
+                    if op == O_PANIC && b.blocks[x as usize].param_len == 0 && b.edge_nargs(self.edges[e]) == 0 {
+                        if panic_blk == NONE {
+                            panic_blk = x;
+                        } else if panic_blk != x {
+                            other_impure = true;
+                        }
+                    } else {
+                        other_impure = true;
+                    }
                     continue;
                 }
                 if eb != NONE {
@@ -3289,8 +3467,15 @@ extend LoopOpt {
                 eb = k;
             }
         }
-        if eb != h && eb != self.latch || !self.cf_test(b, ptr, h, p, eb) {
+        if eb == NONE || !self.pure_latch_suffix(b, h, eb, dpre, dpost) || !self.cf_test(b, ptr, h, p, eb) {
             return false;
+        }
+        let mut ck_guards = StaticVector::<CkGuard, 8>::new();
+        let mut ck_mode = false;
+        if !pure && !other_impure && sts.len() == 0 && lds.len() == 0 && ck_ops.len() > 0 && panic_blk != NONE {
+            if self.analyze_ck_ops(b, ptr, h, eb, panic_blk, &ck_ops, &mut ck_guards) {
+                ck_mode = true;
+            }
         }
         let mut run = Option::<MemRun>::None;
         let st = if sts.len() == 1 {
@@ -3321,7 +3506,8 @@ extend LoopOpt {
         if (sts.len() != 0 || lds.len() != 0) && run.is_none() {
             pure = false;
         }
-        if !pure && self.cf_guard || !self.close_plan(b, h, dpre, dpost) {
+        let eff_pure = pure || ck_mode;
+        if !eff_pure && self.cf_guard || !self.close_plan(b, h, dpre, dpost) {
             return false;
         }
         let t0 = term(b, eb);
@@ -3346,6 +3532,7 @@ extend LoopOpt {
             }
         }
         // Analyze loop-carried polynomial facts for exit values and verify closed-form cost fits `budget`.
+        self.cf_allow_ov = ck_mode;
         self.cf_resolve(b, ptr);
         let na = self.cf_leave.len() as u32;
         fill(&mut self.cf_poly, na as usize, false);
@@ -3356,14 +3543,15 @@ extend LoopOpt {
         let known = is_const(b, self.cf_init[qi]) && (self.cf_bound == VNONE || is_const(b, self.cf_bound));
         for q in 0..na {
             let v = self.cf_leave[q as usize];
-            if !pure && !known && (v == self.cf_q || v == self.cf_x || v == qn) {
+            if !eff_pure && !known && (v == self.cf_q || v == self.cf_x || v == qn) {
                 continue;
             }
             if self.defined_in(v) {
                 let f = self.fact(b, ptr, v);
                 let w = type_bits(b.type_of(v), ptr);
                 if f.st != PS_YES || !f.rng && f.m < w || f.deg >= 2 && w.max(self.cf_w) + factorial_twos(f.deg) > 128 {
-                    if pure {
+                    if eff_pure {
+                        self.cf_allow_ov = false;
                         return false;
                     }
                     continue;
@@ -3373,21 +3561,25 @@ extend LoopOpt {
                 d = d.max(f.deg);
             }
         }
-        if !pure && !any {
+        if !eff_pure && !any {
+            self.cf_allow_ov = false;
             return false;
         }
         fill(&mut self.cf_idx, b.insts.len(), NONE);
         fill(&mut self.cf_need, self.cf_init.len(), false);
         self.cf_order.truncate(0);
         if !self.cf_visit(b, self.cf_x) {
+            self.cf_allow_ov = false;
             return false;
         }
         for q in 0..na {
             if self.cf_poly[q as usize] && !self.cf_visit(b, self.cf_leave[q as usize]) {
+                self.cf_allow_ov = false;
                 return false;
             }
         }
         if self.cf_order.len() as u32 * (d + 1) > budget {
+            self.cf_allow_ov = false;
             return false;
         }
         self.close_apply(b);
@@ -3423,6 +3615,10 @@ extend LoopOpt {
             for o in 0..n {
                 let i = self.cf_order[o];
                 let mut c = b.insts[i as usize];
+                if ck_mode && (c.op == O_ADDO || c.op == O_SUBO) {
+                    c.op = ast::pick(c.op == O_ADDO, O_ADD, O_SUB);
+                    c.aux = 0;
+                }
                 let f = op_form(c.op);
                 if lv::operand_a(f) {
                     c.a = self.cf_of(b, c.a, k);
@@ -3438,6 +3634,41 @@ extend LoopOpt {
         }
         let x0 = self.cf_of(b, self.cf_x, 0);
         let count = self.cf_count(b, x0);
+        let mut did_ck_split = false;
+        let mut ok_blk: u32 = NONE;
+        let mut ok_start: u32 = 0;
+        let pb = b.blocks[p as usize];
+        let target = b.edge_target(out);
+        if ck_mode {
+            let ovf = self.emit_ck_guards(b, ptr, count, &ck_guards, at);
+            if ovf != VNONE {
+                ok_blk = xb + 1;
+                let e_panic = b.edge(panic_blk, []);
+                let e_ok = b.edge(ok_blk, []);
+                let _ = b.push_at(Inst { op: O_BR, ty: T_NONE, aux: 0, a: ovf, b: e_panic, c: e_ok }, at);
+                b.blocks.push(
+                    Block {
+                        start: start,
+                        len: b.insts.len() as u32 - start,
+                        param_start: ps,
+                        param_len: np2,
+                        flags: pb.flags,
+                    },
+                );
+                if b.counts.len() + 1 == b.blocks.len() {
+                    b.counts.push(b.counts[p as usize]);
+                }
+                self.inl.push(false);
+                while self.powner.len() < b.params.len() {
+                    self.powner.push(xb);
+                }
+                while self.owner.len() < b.insts.len() {
+                    self.owner.push(xb);
+                }
+                ok_start = b.insts.len() as u32;
+                did_ck_split = true;
+            }
+        }
         self.args.truncate(0);
         let mut kept: u32 = 0;
         for q in 0..na {
@@ -3452,6 +3683,7 @@ extend LoopOpt {
             };
             self.args.push(r);
         }
+        self.cf_allow_ov = false;
         let mut did_mb = false;
         let mut mstart: u32 = 0;
         let mut mb: u32 = NONE;
@@ -3472,26 +3704,47 @@ extend LoopOpt {
                 self.mem_put(b, ptr, m, count);
             }
         }
-        let target = b.edge_target(out);
         if !did_mb {
             let e = b.edge(target, &self.args);
             let _ = b.push_at(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e, b: 0, c: 0 }, at);
         }
-        let pb = b.blocks[p as usize];
-        b.blocks.push(
-            Block { start: start, len: b.insts.len() as u32 - start, param_start: ps, param_len: np2, flags: pb.flags },
-        );
-        if b.counts.len() + 1 == b.blocks.len() {
-            let xc = if pure {
-                b.counts[p as usize]
-            } else {
-                b.counts[eb as usize].min(b.counts[target as usize])
-            };
-            b.counts.push(xc);
-        }
-        self.inl.push(false);
-        while self.powner.len() < b.params.len() {
-            self.powner.push(xb);
+        if did_ck_split {
+            b.blocks.push(
+                Block {
+                    start: ok_start,
+                    len: b.insts.len() as u32 - ok_start,
+                    param_start: b.params.len() as u32,
+                    param_len: 0,
+                    flags: pb.flags,
+                },
+            );
+            push_count(b, p);
+            self.inl.push(false);
+            while self.owner.len() < b.insts.len() {
+                self.owner.push(ok_blk);
+            }
+        } else {
+            b.blocks.push(
+                Block {
+                    start: start,
+                    len: b.insts.len() as u32 - start,
+                    param_start: ps,
+                    param_len: np2,
+                    flags: pb.flags,
+                },
+            );
+            if b.counts.len() + 1 == b.blocks.len() {
+                let xc = if eff_pure {
+                    b.counts[p as usize]
+                } else {
+                    b.counts[eb as usize].min(b.counts[target as usize])
+                };
+                b.counts.push(xc);
+            }
+            self.inl.push(false);
+            while self.powner.len() < b.params.len() {
+                self.powner.push(xb);
+            }
         }
         if did_mb {
             while self.owner.len() < b.insts.len() {
@@ -3518,7 +3771,7 @@ extend LoopOpt {
                 self.owner.push(mb);
             }
         }
-        if !pure {
+        if !eff_pure {
             self.proxy.push(target);
             self.args.truncate(0);
             for q in 0..na {
@@ -3542,11 +3795,13 @@ extend LoopOpt {
             return true;
         }
         self.proxy.push(p);
-        if did_mb {
+        if did_mb || did_ck_split {
             self.proxy.push(p);
         }
-        while self.owner.len() < b.insts.len() {
-            self.owner.push(xb);
+        if !did_ck_split {
+            while self.owner.len() < b.insts.len() {
+                self.owner.push(xb);
+            }
         }
         let mut to = xb;
         if self.cf_guard {
@@ -3581,6 +3836,491 @@ extend LoopOpt {
             self.owner.push(to);
         }
         return true;
+    }
+
+    const fn pure_latch_suffix(self: &Self, b: &Body, h: u32, eb: u32, dpre: []u32, dpost: []u32) bool {
+        if eb == h || eb == self.latch {
+            return true;
+        }
+        let t = term(b, eb);
+        if t.op != O_BR {
+            return false;
+        }
+        let stay_e = if self.inl[b.edge_target(t.b) as usize] {
+            t.b
+        } else if self.inl[b.edge_target(t.c) as usize] {
+            t.c
+        } else {
+            return false;
+        };
+        if b.edge_nargs(stay_e) != 0 {
+            return false;
+        }
+        let mut cur = b.edge_target(stay_e);
+        let mut steps: usize = 0;
+        while steps < self.lblocks.len() {
+            steps += 1;
+            if !self.inl[cur as usize] || cur == h || b.blocks[cur as usize].param_len != 0 || dpre[eb as usize] > dpre[cur as usize] || dpost[cur as usize] > dpost[eb as usize] {
+                return false;
+            }
+            let bk = b.blocks[cur as usize];
+            for i in bk.start..bk.start + bk.len - 1 {
+                if !cf_pure(b, b.insts[i as usize]) {
+                    return false;
+                }
+            }
+            let tc = term(b, cur);
+            if tc.op != O_JMP {
+                return false;
+            }
+            if cur == self.latch {
+                return b.edge_target(tc.a) == h;
+            }
+            if b.edge_nargs(tc.a) != 0 {
+                return false;
+            }
+            cur = b.edge_target(tc.a);
+        }
+        return false;
+    }
+
+    fn analyze_ck_ops(
+        self: &mut Self,
+        b: &Body,
+        ptr: u32,
+        h: u32,
+        eb: u32,
+        panic_blk: u32,
+        ck_ops: &StaticVector<u32, 8>,
+        out: &mut StaticVector<CkGuard, 8>,
+    ) bool {
+        if self.cf_ne || self.cf_bits != CB_NONE {
+            return false;
+        }
+        // Verify linear body chain `h -> ... -> eb` (with only checked-op overflow branches to `panic_blk`)
+        // and no checked ops in the post-`eb` latch suffix.
+        self.uchain.truncate(0);
+        let mut cur = h;
+        let mut reached_eb = false;
+        for _ in 0..self.lblocks.len() {
+            if !self.inl[cur as usize] || cur != h && b.blocks[cur as usize].param_len != 0 || self.uchain.contains(
+                &cur,
+            ) {
+                return false;
+            }
+            self.uchain.push(cur);
+            if cur == eb {
+                reached_eb = true;
+                break;
+            }
+            let tc = term(b, cur);
+            if tc.op == O_JMP {
+                let nxt = b.edge_target(tc.a);
+                if b.edge_nargs(tc.a) != 0 || !self.inl[nxt as usize] || nxt == h {
+                    return false;
+                }
+                cur = nxt;
+            } else if tc.op == O_BR && (tc.a & VFLAG) != 0 {
+                let fop = tc.a & ~VFLAG;
+                let mut in_ck = false;
+                for ci in 0..ck_ops.len() {
+                    if ck_ops[ci] == fop {
+                        in_ck = true;
+                        break;
+                    }
+                }
+                if !in_ck || b.edge_target(tc.b) != panic_blk || b.edge_nargs(tc.b) != 0 || b.edge_nargs(tc.c) != 0 {
+                    return false;
+                }
+                let nxt = b.edge_target(tc.c);
+                if !self.inl[nxt as usize] || nxt == h {
+                    return false;
+                }
+                cur = nxt;
+            } else {
+                return false;
+            }
+        }
+        if !reached_eb {
+            return false;
+        }
+        // If `eb == h` (top-tested), also walk the body chain after `h` down to `self.latch` so all
+        // checked ops execute unconditionally `count` times; if `eb != h`, checked ops before `eb` execute `count + 1` times.
+        let has_plus1 = eb != h;
+        if eb == h {
+            let th = term(b, h);
+            let body_e = ast::pick(self.inl[b.edge_target(th.b) as usize], th.b, th.c);
+            if b.edge_nargs(body_e) != 0 {
+                return false;
+            }
+            let mut bcur = b.edge_target(body_e);
+            for _ in 1..self.lblocks.len() {
+                if !self.inl[bcur as usize] || b.blocks[bcur as usize].param_len != 0 || self.uchain.contains(&bcur) {
+                    return false;
+                }
+                self.uchain.push(bcur);
+                let tc = term(b, bcur);
+                if bcur == self.latch {
+                    if tc.op != O_JMP || b.edge_target(tc.a) != h {
+                        return false;
+                    }
+                    break;
+                }
+                if tc.op == O_JMP {
+                    if b.edge_nargs(tc.a) != 0 {
+                        return false;
+                    }
+                    bcur = b.edge_target(tc.a);
+                } else if tc.op == O_BR && (tc.a & VFLAG) != 0 {
+                    let fop = tc.a & ~VFLAG;
+                    let mut in_ck = false;
+                    for ci in 0..ck_ops.len() {
+                        if ck_ops[ci] == fop {
+                            in_ck = true;
+                            break;
+                        }
+                    }
+                    if !in_ck || b.edge_target(tc.b) != panic_blk || b.edge_nargs(tc.b) != 0 || b.edge_nargs(tc.c) != 0 {
+                        return false;
+                    }
+                    bcur = b.edge_target(tc.c);
+                } else {
+                    return false;
+                }
+            }
+            if self.uchain.len() != self.lblocks.len() {
+                return false;
+            }
+        }
+        let hb = b.blocks[h as usize];
+        let qi = ((self.cf_q & ~VPARAM) - hb.param_start) as usize;
+        let iv_init = self.cf_init[qi];
+        let iv_has_const = is_const(b, iv_init);
+        let iv0_s: i128 = if iv_has_const {
+            if self.cf_signed {
+                sign_extend(raw_const(b, iv_init), self.cf_w)
+            } else {
+                u64_to_i128(raw_const(b, iv_init) & mask_of(self.cf_w))
+            }
+        } else {
+            0
+        };
+        let iv_d_s: i128 = if self.cf_up {
+            u64_to_i128(self.cf_c)
+        } else {
+            0i128 - u64_to_i128(self.cf_c)
+        };
+        for ci in 0..ck_ops.len() {
+            let op_i = ck_ops[ci];
+            let ob = self.owner[op_i as usize];
+            if !self.uchain.contains(&ob) {
+                return false;
+            }
+            // Verify `VFLAG | op_i` is only used by `O_BR` targeting `panic_blk`.
+            let flag = VFLAG | op_i;
+            let mut saw_br = false;
+            for bk_i in 0..b.blocks.len() {
+                let bk = b.blocks[bk_i];
+                for ii in bk.start..bk.start + bk.len {
+                    let ti = b.insts[ii as usize];
+                    let fm = op_form(ti.op);
+                    if ti.op == O_BR && ti.a == flag {
+                        if !self.inl[bk_i] || b.edge_target(ti.b) != panic_blk || !self.inl[b.edge_target(ti.c) as usize] {
+                            return false;
+                        }
+                        saw_br = true;
+                        continue;
+                    }
+                    if lv::operand_a(fm) && ti.a == flag || lv::operand_b(fm) && ti.b == flag || lv::operand_c(fm) && ti.c == flag {
+                        return false;
+                    }
+                    if fm == F_CALL || fm == F_CALLIND {
+                        for ai in 0..ti.aux as u32 {
+                            if b.pool[(ti.c + ai) as usize] == flag {
+                                return false;
+                            }
+                        }
+                    } else if fm == F_VOP || fm == F_ASM {
+                        for ai in 0..ti.b {
+                            if b.pool[(ti.a + ai) as usize] == flag {
+                                return false;
+                            }
+                        }
+                    }
+                    if fm == F_JMP || fm == F_BR || fm == F_SWITCH {
+                        self.edges.truncate(0);
+                        b.succ_edges(ti, &mut self.edges);
+                        for ei in 0..self.edges.len() {
+                            for ai in 0..b.edge_nargs(self.edges[ei]) {
+                                if b.edge_arg(self.edges[ei], ai) == flag {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !saw_br {
+                return false;
+            }
+            let u = b.insts[op_i as usize];
+            let acc_ty = u.ty;
+            if !is_int(acc_ty) || acc_ty == T_I128 || is_vec(acc_ty) {
+                return false;
+            }
+            let acc_bits = type_bits(acc_ty, ptr);
+            let mut qa: usize = self.cf_next.len();
+            for j in 0..self.cf_next.len() {
+                if self.cf_next[j] == op_i {
+                    qa = j;
+                    break;
+                }
+            }
+            if qa >= self.cf_next.len() {
+                return false;
+            }
+            let acc = VPARAM | hb.param_start + qa as u32;
+            let is_sub = u.op == O_SUBO;
+            let step = if !is_sub {
+                if u.a == acc {
+                    u.b
+                } else if u.b == acc {
+                    u.a
+                } else {
+                    VNONE
+                }
+            } else if u.a == acc {
+                u.b
+            } else {
+                VNONE
+            };
+            if step == VNONE {
+                return false;
+            }
+            let is_signed = (u.aux & OV_SIGNED) != 0;
+            let lo_lim: i128 = if is_signed {
+                smin(acc_bits)
+            } else {
+                0i128
+            };
+            let hi_lim: i128 = if is_signed {
+                smax(acc_bits)
+            } else {
+                u64_to_i128(mask_of(acc_bits))
+            };
+            let span_room: u128 = (hi_lim - lo_lim) as u128;
+            let mut eff_t0: i128 = 0;
+            let mut eff_td: i128 = 0;
+            let mut need_iv_sign_cap = false;
+            if is_const(b, step) {
+                let c_raw: i128 = if is_signed {
+                    sign_extend(raw_const(b, step), acc_bits)
+                } else {
+                    u64_to_i128(raw_const(b, step) & mask_of(acc_bits))
+                };
+                eff_t0 = if is_sub {
+                    0i128 - c_raw
+                } else {
+                    c_raw
+                };
+            } else if iv_has_const {
+                let mut ok_iv = false;
+                if step == self.cf_q {
+                    if self.cf_signed == is_signed || self.cf_signed && iv0_s >= 0 && self.cf_up {
+                        ok_iv = true;
+                    } else if !self.cf_signed && is_signed && self.cf_up {
+                        ok_iv = true;
+                        need_iv_sign_cap = true;
+                    }
+                } else if (step & (VPARAM | VFLAG)) == 0 {
+                    let st = b.insts[step as usize];
+                    if st.op == O_SEXT && st.a == self.cf_q && self.cf_signed {
+                        ok_iv = true;
+                    } else if st.op == O_ZEXT && st.a == self.cf_q && (!self.cf_signed || iv0_s >= 0 && self.cf_up) {
+                        ok_iv = true;
+                    }
+                }
+                if !ok_iv {
+                    return false;
+                }
+                eff_t0 = if is_sub {
+                    0i128 - iv0_s
+                } else {
+                    iv0_s
+                };
+                eff_td = if is_sub {
+                    0i128 - iv_d_s
+                } else {
+                    iv_d_s
+                };
+            } else {
+                return false;
+            }
+            let pos = eff_t0 >= 0 && eff_td >= 0;
+            let neg_m = eff_t0 <= 0 && eff_td <= 0;
+            if !pos && !neg_m {
+                return false;
+            }
+            let a_t0: u128 = if eff_t0 < 0 {
+                (0i128 - eff_t0) as u128
+            } else {
+                eff_t0 as u128
+            };
+            let a_td: u128 = if eff_td < 0 {
+                (0i128 - eff_td) as u128
+            } else {
+                eff_td as u128
+            };
+            let acc0 = self.cf_init[qa];
+            let const_acc0 = is_const(b, acc0);
+            let k_max = if const_acc0 {
+                let a0_s: i128 = if is_signed {
+                    sign_extend(raw_const(b, acc0), acc_bits)
+                } else {
+                    u64_to_i128(raw_const(b, acc0) & mask_of(acc_bits))
+                };
+                let room: u128 = if pos {
+                    (hi_lim - a0_s) as u128
+                } else {
+                    (a0_s - lo_lim) as u128
+                };
+                mono_poly_kmax(room, a_t0, a_td)
+            } else {
+                mono_poly_kmax(span_room, a_t0, a_td)
+            };
+            if need_iv_sign_cap {
+                if k_max > i128_max_u() {
+                    return false;
+                }
+                let ok_cap = if let Some(sp) = (k_max as i128).checked_mul(&iv_d_s) {
+                    if let Some(end_v) = iv0_s.checked_add(&sp) {
+                        end_v <= smax(self.cf_w)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !ok_cap {
+                    return false;
+                }
+            }
+            out.push(
+                CkGuard {
+                    acc_ty: acc_ty,
+                    acc_bits: acc_bits,
+                    acc0: acc0,
+                    is_signed: is_signed,
+                    pos: pos,
+                    const_acc0: const_acc0,
+                    deg2: a_td > 0,
+                    k_max: k_max,
+                    a_t0: a_t0,
+                    a_td: a_td,
+                    has_plus1: has_plus1,
+                },
+            );
+        }
+        return out.len() > 0;
+    }
+
+    fn emit_ck_guards(self: &Self, b: &mut Body, ptr: u32, count: Value, guards: &StaticVector<CkGuard, 8>, at: u32) Value {
+        let cty = b.type_of(count);
+        let cw = type_bits(cty, ptr);
+        let c_max = mask_of(cw) as u128;
+        let mut ovf = VNONE;
+        for gi in 0..guards.len() {
+            let g = guards[gi];
+            let mut g_ovf = VNONE;
+            if g.k_max > u64::MAX {
+                continue;
+            }
+            let too_big: Value = if g.has_plus1 && g.k_max == 0 {
+                b.push_at(iconst(T_I8, 1), at)
+            } else {
+                let lim_cnt: u128 = if g.has_plus1 {
+                    g.k_max - 1
+                } else {
+                    g.k_max
+                };
+                if lim_cnt >= c_max {
+                    VNONE
+                } else {
+                    let lc = b.push_at(iconst_of(cty, lim_cnt as u64), at);
+                    b.push_at(Inst { op: O_ICMP, ty: T_I8, aux: C_UGT, a: count, b: lc, c: VNONE }, at)
+                }
+            };
+            if g.const_acc0 {
+                g_ovf = too_big;
+            } else if g.has_plus1 && g.k_max == 0 {
+                g_ovf = too_big;
+            } else {
+                let ew_ty = ast::pick(cw >= g.acc_bits, cty, g.acc_ty);
+                let ew_bits = type_bits(ew_ty, ptr);
+                let mut e_w = cf_conv(b, count, cw, ew_ty, ptr, at);
+                if g.has_plus1 {
+                    let one = b.push_at(iconst_of(ew_ty, 1), at);
+                    e_w = b.push_at(bin(O_ADD, ew_ty, e_w, one), at);
+                }
+                let e_acc = cf_conv(b, e_w, ew_bits, g.acc_ty, ptr, at);
+                let mut delta = if g.a_t0 == 0 {
+                    b.push_at(iconst_of(g.acc_ty, 0), at)
+                } else if g.a_t0 == 1 {
+                    e_acc
+                } else {
+                    let c0 = b.push_at(iconst_of(g.acc_ty, g.a_t0 as u64), at);
+                    b.push_at(bin(O_MUL, g.acc_ty, e_acc, c0), at)
+                };
+                if g.deg2 {
+                    let one = b.push_at(iconst_of(g.acc_ty, 1), at);
+                    let zero = b.push_at(iconst_of(g.acc_ty, 0), at);
+                    let em1 = b.push_at(bin(O_SUB, g.acc_ty, e_acc, one), at);
+                    let lsb = b.push_at(bin(O_AND, g.acc_ty, e_acc, one), at);
+                    let even = b.push_at(Inst { op: O_ICMP, ty: T_I8, aux: C_EQ, a: lsb, b: zero, c: VNONE }, at);
+                    let half_e = b.push_at(bin(O_LSHR, g.acc_ty, e_acc, one), at);
+                    let half_m = b.push_at(bin(O_LSHR, g.acc_ty, em1, one), at);
+                    let fe = b.push_at(Inst { op: O_SELECT, ty: g.acc_ty, aux: 0, a: even, b: half_e, c: e_acc }, at);
+                    let fm = b.push_at(Inst { op: O_SELECT, ty: g.acc_ty, aux: 0, a: even, b: em1, c: half_m }, at);
+                    let tri = b.push_at(bin(O_MUL, g.acc_ty, fe, fm), at);
+                    let t2 = if g.a_td == 1 {
+                        tri
+                    } else {
+                        let cd = b.push_at(iconst_of(g.acc_ty, g.a_td as u64), at);
+                        b.push_at(bin(O_MUL, g.acc_ty, tri, cd), at)
+                    };
+                    delta = if g.a_t0 == 0 {
+                        t2
+                    } else {
+                        b.push_at(bin(O_ADD, g.acc_ty, delta, t2), at)
+                    };
+                }
+                let lim_u: u64 = if g.pos {
+                    type_max(g.acc_bits, g.is_signed)
+                } else {
+                    type_min(g.acc_bits, g.is_signed)
+                };
+                let lim_v = b.push_at(iconst_of(g.acc_ty, lim_u), at);
+                let room = if g.pos {
+                    b.push_at(bin(O_SUB, g.acc_ty, lim_v, g.acc0), at)
+                } else {
+                    b.push_at(bin(O_SUB, g.acc_ty, g.acc0, lim_v), at)
+                };
+                let over_room = b.push_at(Inst { op: O_ICMP, ty: T_I8, aux: C_UGT, a: delta, b: room, c: VNONE }, at);
+                g_ovf = if too_big == VNONE {
+                    over_room
+                } else {
+                    b.push_at(bin(O_OR, T_I8, too_big, over_room), at)
+                };
+            }
+            if g_ovf != VNONE {
+                ovf = if ovf == VNONE {
+                    g_ovf
+                } else {
+                    b.push_at(bin(O_OR, T_I8, ovf, g_ovf), at)
+                };
+            }
+        }
+        return ovf;
     }
 
     fn mem_run(self: &mut Self, b: &Body, ptr: u32, cl: Classes, h: u32, eb: u32, st: u32, ld: u32) Option<MemRun> {
@@ -4129,7 +4869,7 @@ extend LoopOpt {
                         if deg == 0 {
                             f.m = w as u8;
                         }
-                        if q == self.cf_q && q == self.cf_x {
+                        if q == self.cf_q && (q == self.cf_x || self.cf_x == self.cf_next[j]) {
                             self.counter_range(b, &mut f, w);
                         }
                     }
@@ -4184,11 +4924,24 @@ extend LoopOpt {
         };
         let start = if is_const(b, x0) {
             int_value(raw_const(b, x0), w, self.cf_signed)
+        } else if self.cf_q != self.cf_x {
+            return;
         } else if self.cf_up {
             tmin
         } else {
             tmax
         };
+        if self.cf_q != self.cf_x {
+            let start_128: i128 = start;
+            let ok_step = if self.cf_up {
+                start_128 + c <= tmax
+            } else {
+                start_128 - c >= tmin
+            };
+            if !ok_step {
+                return;
+            }
+        }
         let mut far = ast::pick(self.cf_up, tmax, tmin);
         if is_const(b, self.cf_bound) {
             let bv = int_value(raw_const(b, self.cf_bound), w, self.cf_signed);
@@ -4231,7 +4984,7 @@ extend LoopOpt {
             return self.cf_fv[ix];
         }
         let t = b.insts[v as usize];
-        if !cf_pure(b, t) {
+        if !cf_pure(b, t) && !(self.cf_allow_ov && (t.op == O_ADDO || t.op == O_SUBO)) {
             return p_of(PS_NO);
         }
         let w = type_bits(t.ty, ptr);
@@ -4334,13 +5087,20 @@ extend LoopOpt {
         let t = b.insts[v as usize];
         let w = type_bits(t.ty, ptr);
         let mut r = Lin { coef: 0, rest: p_of(PS_NO) };
-        if t.op == O_ADD || t.op == O_SUB || t.op == O_MUL {
+        let eff_op = if self.cf_allow_ov && t.op == O_ADDO {
+            O_ADD
+        } else if self.cf_allow_ov && t.op == O_SUBO {
+            O_SUB
+        } else {
+            t.op
+        };
+        if eff_op == O_ADD || eff_op == O_SUB || eff_op == O_MUL {
             let x = self.lin(b, ptr, t.a, q);
             let y = self.lin(b, ptr, t.b, q);
             let mut ok = true;
-            let coef = if t.op == O_ADD {
+            let coef = if eff_op == O_ADD {
                 ck(x.coef.checked_add(y.coef), &mut ok)
-            } else if t.op == O_SUB {
+            } else if eff_op == O_SUB {
                 ck(x.coef.checked_sub(y.coef), &mut ok)
             } else if x.coef == 0 && y.coef == 0 {
                 0i64
@@ -4352,7 +5112,7 @@ extend LoopOpt {
                 ck(Option::<i64>::None, &mut ok)
             };
             if ok {
-                r = Lin { coef: coef, rest: arith_fact(t.op, x.rest, y.rest, w) };
+                r = Lin { coef: coef, rest: arith_fact(eff_op, x.rest, y.rest, w) };
             }
         } else if t.op == O_NEG {
             let x = self.lin(b, ptr, t.a, q);
@@ -4428,7 +5188,7 @@ extend LoopOpt {
         }
         self.cf_idx[v as usize] = NONE - 1;
         let t = b.insts[v as usize];
-        if !cf_pure(b, t) {
+        if !cf_pure(b, t) && !(self.cf_allow_ov && (t.op == O_ADDO || t.op == O_SUBO)) {
             return false;
         }
         let f = op_form(t.op);
@@ -4663,6 +5423,7 @@ extend LoopOpt {
         self.rkept.truncate(0);
         self.vectorized.truncate(0);
         self.bce_versioned.truncate(0);
+        self.unswitches = 0;
     }
 
     const fn refusal(self: &Self, l: Loc) u32 {
@@ -18154,6 +18915,100 @@ extend LoopOpt {
         return VNONE;
     }
 
+    // Score a loop-invariant branch for duplicating unswitching: always accept loop-exiting
+    // (trivial) branches, and require non-trivial cloning to eliminate either heavy work
+    // (memory, call, panic, div, atomic, SIMD), multi-block control flow, a two-sided body,
+    // or > 6 scalar instructions. Rejects tiny short-circuit boolean steps better left to cmov.
+    fn unswitch_branch(self: &mut Self, b: &Body, h: u32, dpre: []u32, dpost: []u32) Value {
+        self.fixes.truncate(0);
+        self.fside.truncate(0);
+        self.gx.truncate(0);
+        self.gy.truncate(0);
+        let nl = self.lblocks.len();
+        for j in 0..nl {
+            let k = self.lblocks[j];
+            let t = term(b, k);
+            if t.op != O_BR || t.a == VNONE || self.defined_in(t.a) || is_const(b, t.a) {
+                continue;
+            }
+            let bt = b.edge_target(t.b);
+            let bf = b.edge_target(t.c);
+            let trivial = !self.inl[bt as usize] || !self.inl[bf as usize];
+            if !trivial {
+                let mut bt_excl = bt != h && bt != k && bt as usize < dpre.len();
+                let mut bf_excl = bf != h && bf != k && bf as usize < dpre.len();
+                if bt_excl || bf_excl {
+                    for p in 0..nl {
+                        let pb = self.lblocks[p];
+                        if pb == k {
+                            continue;
+                        }
+                        let pt = term(b, pb);
+                        let nec = edge_count(pt);
+                        for e in 0..nec {
+                            let tgt = b.edge_target(edge_of(b, pt, e));
+                            if tgt == bt {
+                                bt_excl = false;
+                            }
+                            if tgt == bf {
+                                bf_excl = false;
+                            }
+                        }
+                    }
+                }
+                let mut bt_blks: u32 = 0;
+                let mut bt_insts: u32 = 0;
+                let mut bt_heavy = false;
+                let mut bf_blks: u32 = 0;
+                let mut bf_insts: u32 = 0;
+                let mut bf_heavy = false;
+                for p in 0..nl {
+                    let u = self.lblocks[p];
+                    if u as usize >= dpre.len() {
+                        continue;
+                    }
+                    let in_t = bt_excl && dpre[bt as usize] <= dpre[u as usize] && dpost[u as usize] <= dpost[bt as usize];
+                    let in_f = bf_excl && dpre[bf as usize] <= dpre[u as usize] && dpost[u as usize] <= dpost[bf as usize];
+                    if !in_t && !in_f {
+                        continue;
+                    }
+                    let ub = b.blocks[u as usize];
+                    let n_op = if ub.len > 0 {
+                        ub.len - 1
+                    } else {
+                        0
+                    };
+                    let mut hvy = false;
+                    for ii in ub.start..ub.start + ub.len {
+                        let op = b.insts[ii as usize].op;
+                        if op == O_LOAD || op == O_STORE || op == O_MEMCPY || op == O_MEMSET || op == O_CALL || op == O_CALLIND || op == O_PANIC || op == O_ASM || op == O_SYS || op >= O_SDIV && op <= O_UREM || op == O_FDIV || op == O_FSQRT || op >= O_ALOAD && op <= O_FENCE || op == O_VOP {
+                            hvy = true;
+                            break;
+                        }
+                    }
+                    if in_t {
+                        bt_blks += 1;
+                        bt_insts += n_op;
+                        bt_heavy = bt_heavy || hvy;
+                    }
+                    if in_f {
+                        bf_blks += 1;
+                        bf_insts += n_op;
+                        bf_heavy = bf_heavy || hvy;
+                    }
+                }
+                let worth = bt_heavy || bf_heavy || bt_blks >= 2 || bf_blks >= 2 || bt_insts + bf_insts > 6 || bt_excl && bf_excl && bt_insts >= 2 && bf_insts >= 2;
+                if !worth {
+                    continue;
+                }
+            }
+            self.fixes.push(k);
+            self.fside.push(0);
+            return t.a;
+        }
+        return VNONE;
+    }
+
     const fn clip_ok(self: &Self, b: &Body, h: u32, u: u32, dpre: []u32, dpost: []u32) bool {
         if b.blocks[h as usize].param_len < 2 || !self.gplain || self.gcmp != C_ULT || self.grev || self.hn.len() != 0 || self.gq != NONE || self.gn == VNONE {
             return false;
@@ -18919,7 +19774,12 @@ extend LoopOpt {
             let bk = b.blocks[self.lblocks[j] as usize];
             for i in bk.start..bk.start + bk.len - 1 {
                 if !self.fixed[i as usize] {
-                    n += 1;
+                    let op = b.insts[i as usize].op;
+                    n += if op == O_CALL || op == O_CALLIND || op == O_ASM {
+                        16u32
+                    } else {
+                        1u32
+                    };
                 }
             }
             let t = b.insts[(bk.start + bk.len - 1) as usize];
@@ -23239,30 +24099,113 @@ extend LoopOpt {
         return true;
     }
 
-    // Proves unsigned `O_ADDO` accumulators in a bounded counted loop cannot overflow using 128-bit
-    // arithmetic over the worst-case trip-count sum (constant step, linear IV sum, or `iv % m`),
-    // replacing `O_ADDO` with `O_ADD` (`ARITH_NUW`) and folding overflow trap branches away.
+    // Proves signed or unsigned `O_ADDO`/`O_SUBO` accumulators in a bounded counted loop cannot
+    // overflow using 128-bit interval arithmetic over the worst-case trip-count prefix sum (constant
+    // step, linear IV/extension sum, `iv % m`, or bounded step), replacing `O_ADDO`/`O_SUBO` with
+    // `O_ADD`/`O_SUB` (`ARITH_NUW`/`ARITH_NSW`) and folding overflow trap branches away.
     fn prove_bounded_addo(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32) bool {
-        let (ok, is_top, entry_ed, back_ed, back_is_b, _) = self.linear_trap_chain(b, h, p, u, false);
+        let (mut ok, mut is_top, mut entry_ed, mut back_ed, mut back_is_b, _) = self.linear_trap_chain(
+            b,
+            h,
+            p,
+            u,
+            false,
+        );
+        let mut cmp_blk = ast::pick(is_top, h, u);
+        if !ok && p != NONE && self.lblocks.len() > 0 && self.lblocks.len() <= 16 && u != h {
+            let tp = term(b, p);
+            let tu = term(b, u);
+            if tp.op == O_JMP && b.edge_target(tp.a) == h && tu.op == O_JMP && b.edge_target(tu.a) == h && LoopOpt::header_in_two(
+                b,
+                h,
+            ) {
+                self.uchain.truncate(0);
+                let mut cur = h;
+                let mut eb = NONE;
+                let mut stay_b = false;
+                let mut valid = true;
+                for _ in 0..self.lblocks.len() {
+                    if !self.inl[cur as usize] || cur != h && b.blocks[cur as usize].param_len != 0 || self.uchain.contains(
+                        &cur,
+                    ) {
+                        valid = false;
+                        break;
+                    }
+                    self.uchain.push(cur);
+                    if cur == u {
+                        break;
+                    }
+                    let tc = term(b, cur);
+                    if tc.op == O_JMP {
+                        let nxt = b.edge_target(tc.a);
+                        if b.edge_nargs(tc.a) != 0 || !self.inl[nxt as usize] || nxt == h {
+                            valid = false;
+                            break;
+                        }
+                        cur = nxt;
+                    } else if tc.op == O_BR && tc.a != VNONE {
+                        let tb = b.edge_target(tc.b);
+                        let tc2 = b.edge_target(tc.c);
+                        if self.inl[tb as usize] && tb != h && b.edge_nargs(tc.b) == 0 && self.cold_trap_ok(b, tc2) {
+                            cur = tb;
+                        } else if self.inl[tc2 as usize] && tc2 != h && b.edge_nargs(tc.c) == 0 && self.cold_trap_ok(
+                            b,
+                            tb,
+                        ) {
+                            cur = tc2;
+                        } else if eb == NONE && self.inl[tb as usize] && tb != h && b.edge_nargs(tc.b) == 0 && !self.inl[tc2 as usize] {
+                            eb = cur;
+                            stay_b = true;
+                            cur = tb;
+                        } else if eb == NONE && self.inl[tc2 as usize] && tc2 != h && b.edge_nargs(tc.c) == 0 && !self.inl[tb as usize] {
+                            eb = cur;
+                            stay_b = false;
+                            cur = tc2;
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid && eb != NONE && self.uchain.len() == self.lblocks.len() && self.uchain[self.uchain.len() - 1] == u {
+                    ok = true;
+                    is_top = false;
+                    entry_ed = tp.a;
+                    back_ed = tu.a;
+                    back_is_b = stay_b;
+                    cmp_blk = eb;
+                }
+            }
+        }
         if !ok {
             return false;
         }
         let hb = b.blocks[h as usize];
         let old_ps = hb.param_start;
         let old_np = hb.param_len as u32;
-        let cmp_blk = ast::pick(is_top, h, u);
         let tcmp = term(b, cmp_blk);
         if (tcmp.a & (VPARAM | VFLAG)) != 0 || b.insts[tcmp.a as usize].op != O_ICMP {
             return false;
         }
         let cmp = b.insts[tcmp.a as usize];
         let mut iv = VNONE;
-        let mut j0: u64 = 0;
-        let mut trips: u64 = 0;
+        let mut iv_bits: u32 = 0;
+        let mut iv_signed = false;
+        let mut iv_step: u64 = 1;
+        let mut j0_s: i128 = 0;
+        let mut trips: u128 = 0;
+        let cc = if back_is_b {
+            cmp.aux
+        } else {
+            opposite(cmp.aux)
+        };
         for q in 0..old_np {
             let pv = VPARAM | old_ps + q;
             let ty = b.params[(old_ps + q) as usize];
-            if ty != T_I32 && ty != T_I64 {
+            if !is_int(ty) || ty == T_I128 || is_vec(ty) {
                 continue;
             }
             let nx = b.edge_arg(back_ed, q);
@@ -23270,62 +24213,200 @@ extend LoopOpt {
                 continue;
             }
             let nt = b.insts[nx as usize];
-            let is_inc = (nt.op == O_ADD || nt.op == O_ADDO) && (nt.a == pv && is_const(b, nt.b) && raw_const(b, nt.b) == 1 || nt.b == pv && is_const(
-                b,
-                nt.a,
-            ) && raw_const(b, nt.a) == 1);
+            let bits = type_bits(ty, 8);
+            let max_v = mask_of(bits);
+            let smax_v = smax(bits);
+            let mut step_c: u64 = 0;
+            if nt.op == O_ADD || nt.op == O_ADDO {
+                if nt.a == pv && is_const(b, nt.b) {
+                    step_c = raw_const(b, nt.b) & max_v;
+                } else if nt.b == pv && is_const(b, nt.a) {
+                    step_c = raw_const(b, nt.a) & max_v;
+                }
+            }
             let ji = b.edge_arg(entry_ed, q);
-            if !is_inc || ji == VNONE || !is_const(b, ji) {
+            if step_c == 0 || step_c > max_v >> 1 || ji == VNONE || !is_const(b, ji) {
                 continue;
             }
-            let max_v = mask_of(type_bits(ty, 8));
-            let start = raw_const(b, ji) & max_v;
-            let cmp_lhs = ast::pick(is_top, pv, nx);
-            let cc = if back_is_b {
-                cmp.aux
-            } else {
-                opposite(cmp.aux)
-            };
+            let mut cmp_lhs = VNONE;
             let mut bound_v = VNONE;
-            let mut is_ne = false;
-            if cmp.a == cmp_lhs && (cc == C_ULT || cc == C_NE) {
-                bound_v = cmp.b;
-                is_ne = cc == C_NE;
-            } else if cmp.b == cmp_lhs && (cc == C_UGT || cc == C_NE) {
-                bound_v = cmp.a;
-                is_ne = cc == C_NE;
+            let mut stay_cc: u16 = 0;
+            let cands: [Value; 2] = if is_top {
+                [pv, VNONE]
+            } else {
+                [nx, pv]
+            };
+            for ci in 0..2usize {
+                let cand = cands[ci];
+                if cand == VNONE {
+                    continue;
+                }
+                if cmp.a == cand {
+                    cmp_lhs = cand;
+                    bound_v = cmp.b;
+                    stay_cc = cc;
+                    break;
+                }
+                if cmp.b == cand {
+                    cmp_lhs = cand;
+                    bound_v = cmp.a;
+                    stay_cc = mirror(cc);
+                    break;
+                }
             }
             if bound_v == VNONE {
                 continue;
             }
-            let nb_val = if is_const(b, bound_v) {
-                raw_const(b, bound_v) & max_v
-            } else if !is_ne || is_top && start == 0 {
-                let ub = Self::value_ubound(b, p, bound_v, 4);
-                if ub >= max_v {
+            let pre_inc_bottom = !is_top && cmp_lhs == pv;
+            let is_s = stay_cc == C_SLT || stay_cc == C_SLE;
+            let is_u = stay_cc == C_ULT || stay_cc == C_ULE || stay_cc == C_NE;
+            if !is_s && !is_u {
+                continue;
+            }
+            let is_ne = stay_cc == C_NE;
+            if is_ne && step_c != 1 {
+                continue;
+            }
+            let strict = stay_cc == C_SLT || stay_cc == C_ULT || is_ne;
+            if is_u {
+                let start_u = raw_const(b, ji) & max_v;
+                let nb_u = if is_const(b, bound_v) {
+                    raw_const(b, bound_v) & max_v
+                } else if !is_ne || is_top && start_u == 0 {
+                    let ub = Self::value_ubound(b, p, bound_v, 4);
+                    if ub < max_v {
+                        ub
+                    } else if !is_ne {
+                        max_v
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                };
+                let nb_u128: u128 = nb_u;
+                let step_u128: u128 = step_c;
+                if !strict {
+                    if nb_u128 + step_u128 > max_v {
+                        continue;
+                    }
+                } else if step_c > 1 && nb_u128 + step_u128 - 1 > max_v {
                     continue;
                 }
-                ub
+                let tr: u128 = if pre_inc_bottom {
+                    if nb_u < start_u {
+                        continue;
+                    }
+                    let diff: u128 = nb_u - start_u;
+                    let span = if strict {
+                        diff
+                    } else {
+                        diff + 1
+                    };
+                    (span + step_u128 - 1) / step_u128 + 1
+                } else {
+                    if nb_u < start_u || strict && nb_u == start_u {
+                        continue;
+                    }
+                    let diff: u128 = nb_u - start_u;
+                    let span = if strict {
+                        diff
+                    } else {
+                        diff + 1
+                    };
+                    (span + step_u128 - 1) / step_u128
+                };
+                if tr > 0 {
+                    iv = pv;
+                    iv_bits = bits;
+                    iv_signed = false;
+                    iv_step = step_c;
+                    j0_s = u64_to_i128(start_u);
+                    trips = tr;
+                    break;
+                }
             } else {
-                continue;
-            };
-            if nb_val > start {
-                iv = pv;
-                j0 = start;
-                trips = nb_val - start;
-                break;
+                let start_s = sign_extend(raw_const(b, ji), bits);
+                let nb_s = if is_const(b, bound_v) {
+                    sign_extend(raw_const(b, bound_v), bits)
+                } else {
+                    let ub = Self::value_ubound(b, p, bound_v, 4);
+                    if ub <= smax_v as u64 {
+                        ub as i64
+                    } else {
+                        smax_v
+                    }
+                };
+                let nb_s128: i128 = nb_s;
+                let start_s128: i128 = start_s;
+                let step_s128: i128 = u64_to_i128(step_c);
+                let step_u128: u128 = step_c;
+                if !strict {
+                    if nb_s128 + step_s128 > smax_v {
+                        continue;
+                    }
+                } else if step_c > 1 && nb_s128 + step_s128 - 1 > smax_v {
+                    continue;
+                }
+                let tr: u128 = if pre_inc_bottom {
+                    if nb_s < start_s {
+                        continue;
+                    }
+                    let diff = (nb_s128 - start_s128) as u128;
+                    let span = if strict {
+                        diff
+                    } else {
+                        diff + 1
+                    };
+                    (span + step_u128 - 1) / step_u128 + 1
+                } else {
+                    if nb_s < start_s || strict && nb_s == start_s {
+                        continue;
+                    }
+                    let diff = (nb_s128 - start_s128) as u128;
+                    let span = if strict {
+                        diff
+                    } else {
+                        diff + 1
+                    };
+                    (span + step_u128 - 1) / step_u128
+                };
+                if tr > 0 {
+                    iv = pv;
+                    iv_bits = bits;
+                    iv_signed = true;
+                    iv_step = step_c;
+                    j0_s = start_s;
+                    trips = tr;
+                    break;
+                }
             }
         }
         if iv == VNONE || trips == 0 {
             return false;
         }
         let mut changed = false;
-        let t128 = trips as u128;
-        let tri = t128 * (t128 - 1) / 2;
+        let t128 = trips;
+        let tri_opt = tri_u128(t128);
+        let iv_step_128: u128 = iv_step;
+        let iv_last_s: i128 = if let Some(dspan) = (t128 - 1).checked_mul(&iv_step_128) {
+            if dspan <= i128_max_u() {
+                let dspan_s = dspan as i128;
+                if let Some(lv) = j0_s.checked_add(&dspan_s) {
+                    lv
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        };
         for q in 0..old_np {
             let acc = VPARAM | old_ps + q;
             let ty = b.params[(old_ps + q) as usize];
-            if ty != T_I32 && ty != T_I64 {
+            if !is_int(ty) || ty == T_I128 || is_vec(ty) {
                 continue;
             }
             let init_v = b.edge_arg(entry_ed, q);
@@ -23334,106 +24415,254 @@ extend LoopOpt {
                 continue;
             }
             let nt = b.insts[nx as usize];
-            if nt.op != O_ADDO || nt.ty != ty || (nt.aux & OV_SIGNED) != 0 {
+            if nt.op != O_ADDO && nt.op != O_SUBO || nt.ty != ty {
                 continue;
             }
-            if nt.a != acc && nt.b != acc {
-                continue;
-            }
-            let step = ast::pick(nt.a == acc, nt.b, nt.a);
-            let max_v = mask_of(type_bits(ty, 8));
-            let acc0_u64 = if is_const(b, init_v) {
-                raw_const(b, init_v) & max_v
+            let step = if nt.op == O_ADDO {
+                if nt.a == acc {
+                    nt.b
+                } else if nt.b == acc {
+                    nt.a
+                } else {
+                    VNONE
+                }
+            } else if nt.a == acc {
+                nt.b
             } else {
-                Self::value_ubound(b, p, init_v, 4)
+                VNONE
             };
-            if acc0_u64 > max_v {
+            if step == VNONE {
                 continue;
             }
-            let acc0 = acc0_u64 as u128;
-            let max_u128 = max_v as u128;
-            let mut bound_ok = false;
-            let mut max_sum: u128 = 0;
-            if is_const(b, step) {
-                let c = (raw_const(b, step) & max_v) as u128;
-                if c == 0 || t128 <= (max_u128 - acc0) / c {
-                    max_sum = t128 * c;
-                    bound_ok = true;
+            let acc_bits = type_bits(ty, 8);
+            let max_v = mask_of(acc_bits);
+            let max_u128: u128 = max_v;
+            let is_signed = (nt.aux & OV_SIGNED) != 0;
+            let mut safe = false;
+            let mut new_flags: u16 = 0;
+            if !is_signed {
+                let acc0_u64 = if is_const(b, init_v) {
+                    raw_const(b, init_v) & max_v
+                } else if nt.op == O_ADDO {
+                    Self::value_ubound(b, p, init_v, 4)
+                } else {
+                    u64::MAX
+                };
+                if acc0_u64 > max_v {
+                    continue;
                 }
-            } else if step == iv || (step & (VPARAM | VFLAG)) == 0 && b.insts[step as usize].op == O_ZEXT && b.insts[step as usize].a == iv {
-                let j0_128 = j0 as u128;
-                if j0_128 == 0 || t128 <= max_u128 / j0_128 {
-                    let s0 = t128 * j0_128;
-                    if tri <= max_u128 && s0 <= max_u128 - tri {
-                        max_sum = s0 + tri;
+                let acc0: u128 = acc0_u64;
+                let room = if nt.op == O_ADDO {
+                    max_u128 - acc0
+                } else {
+                    acc0
+                };
+                let mut bound_ok = false;
+                let mut max_sum: u128 = 0;
+                let iv_nonneg = j0_s >= 0;
+                let iv_smax: i128 = smax(iv_bits);
+                let is_iv_u = step == iv && iv_nonneg || (step & (VPARAM | VFLAG)) == 0 && (b.insts[step as usize].op == O_ZEXT && b.insts[step as usize].a == iv && (!iv_signed || iv_nonneg) || b.insts[step as usize].op == O_SEXT && b.insts[step as usize].a == iv && iv_nonneg && iv_last_s <= iv_smax || b.insts[step as usize].op == O_UREM && b.insts[step as usize].a == iv && (!iv_signed || iv_nonneg));
+                if is_const(b, step) {
+                    let c: u128 = raw_const(b, step) & max_v;
+                    if c == 0 || t128 <= room / c {
+                        max_sum = t128 * c;
                         bound_ok = true;
                     }
-                }
-            } else if (step & (VPARAM | VFLAG)) == 0 && b.insts[step as usize].op == O_UREM && b.insts[step as usize].a == iv {
-                let j0_128 = j0 as u128;
-                if j0_128 == 0 || t128 <= max_u128 / j0_128 {
-                    let s0 = t128 * j0_128;
-                    if tri <= max_u128 && s0 <= max_u128 - tri {
-                        max_sum = s0 + tri;
-                        bound_ok = true;
-                    }
-                }
-            } else if (step & VPARAM) != 0 && (step & VFLAG) == 0 {
-                let rq = param_in_block(hb, step);
-                if rq != NONE && b.params[(old_ps + rq) as usize] == ty {
-                    let ri = b.edge_arg(entry_ed, rq);
-                    let rnx = b.edge_arg(back_ed, rq);
-                    let mut have_r0 = false;
-                    let mut r0_max: u128 = 0;
-                    if is_const(b, ri) {
-                        have_r0 = true;
-                        r0_max = raw_const(b, ri) & max_v;
-                    } else if ri != VNONE && (ri & (VPARAM | VFLAG)) == 0 && b.insts[ri as usize].op == O_UREM && is_const(
-                        b,
-                        b.insts[ri as usize].a,
-                    ) {
-                        have_r0 = true;
-                        r0_max = raw_const(b, b.insts[ri as usize].a) & max_v;
-                    }
-                    if have_r0 && rnx != VNONE && (rnx & (VPARAM | VFLAG)) == 0 && b.insts[rnx as usize].op == O_SELECT {
-                        let rs = b.insts[rnx as usize];
-                        let (z_arm, inc_arm) = if is_const(b, rs.b) && raw_const(b, rs.b) == 0 {
-                            (rs.b, rs.c)
-                        } else if is_const(b, rs.c) && raw_const(b, rs.c) == 0 {
-                            (rs.c, rs.b)
-                        } else {
-                            (VNONE, VNONE)
-                        };
-                        if z_arm != VNONE && inc_arm != VNONE && (inc_arm & (VPARAM | VFLAG)) == 0 {
-                            let rt = b.insts[inc_arm as usize];
-                            let r_inc = (rt.op == O_ADD || rt.op == O_ADDO) && (rt.a == step && is_const(b, rt.b) && raw_const(
-                                b,
-                                rt.b,
-                            ) == 1 || rt.b == step && is_const(b, rt.a) && raw_const(b, rt.a) == 1);
-                            if r_inc && t128 - 1 <= max_u128 && r0_max <= max_u128 - (t128 - 1) {
-                                if r0_max == 0 || t128 <= max_u128 / r0_max {
-                                    let s0 = t128 * r0_max;
-                                    if tri <= max_u128 && s0 <= max_u128 - tri {
-                                        max_sum = s0 + tri;
+                } else if is_iv_u {
+                    let j0_u = j0_s as u128;
+                    if let Some(tr) = tri_opt {
+                        if let Some(dt) = tr.checked_mul(&iv_step_128) {
+                            if let Some(s0) = t128.checked_mul(&j0_u) {
+                                if let Some(tot) = s0.checked_add(&dt) {
+                                    if tot <= room {
+                                        max_sum = tot;
                                         bound_ok = true;
                                     }
                                 }
                             }
                         }
                     }
+                } else if (step & VPARAM) != 0 && (step & VFLAG) == 0 {
+                    let rq = param_in_block(hb, step);
+                    if rq != NONE && b.params[(old_ps + rq) as usize] == ty {
+                        let ri = b.edge_arg(entry_ed, rq);
+                        let rnx = b.edge_arg(back_ed, rq);
+                        let mut have_r0 = false;
+                        let mut r0_max: u128 = 0;
+                        if is_const(b, ri) {
+                            have_r0 = true;
+                            r0_max = raw_const(b, ri) & max_v;
+                        } else if ri != VNONE && (ri & (VPARAM | VFLAG)) == 0 && b.insts[ri as usize].op == O_UREM && is_const(
+                            b,
+                            b.insts[ri as usize].a,
+                        ) {
+                            have_r0 = true;
+                            r0_max = raw_const(b, b.insts[ri as usize].a) & max_v;
+                        }
+                        if have_r0 && rnx != VNONE && (rnx & (VPARAM | VFLAG)) == 0 && b.insts[rnx as usize].op == O_SELECT {
+                            let rs = b.insts[rnx as usize];
+                            let (z_arm, inc_arm) = if is_const(b, rs.b) && raw_const(b, rs.b) == 0 {
+                                (rs.b, rs.c)
+                            } else if is_const(b, rs.c) && raw_const(b, rs.c) == 0 {
+                                (rs.c, rs.b)
+                            } else {
+                                (VNONE, VNONE)
+                            };
+                            if z_arm != VNONE && inc_arm != VNONE && (inc_arm & (VPARAM | VFLAG)) == 0 {
+                                let rt = b.insts[inc_arm as usize];
+                                let r_inc = (rt.op == O_ADD || rt.op == O_ADDO) && (rt.a == step && is_const(b, rt.b) && raw_const(
+                                    b,
+                                    rt.b,
+                                ) == 1 || rt.b == step && is_const(b, rt.a) && raw_const(b, rt.a) == 1);
+                                if r_inc && t128 - 1 <= max_u128 && r0_max <= max_u128 - (t128 - 1) {
+                                    if let Some(tr) = tri_opt {
+                                        if let Some(s0) = t128.checked_mul(&r0_max) {
+                                            if let Some(tot) = s0.checked_add(&tr) {
+                                                if tot <= room {
+                                                    max_sum = tot;
+                                                    bound_ok = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-            if !bound_ok {
-                let s_ub = Self::value_ubound(b, p, step, 4);
-                if s_ub < max_v {
-                    let c = s_ub as u128;
-                    if c == 0 || t128 <= (max_u128 - acc0) / c {
-                        max_sum = t128 * c;
+                if !bound_ok {
+                    let s_ub = Self::value_ubound(b, p, step, 4);
+                    if s_ub < max_v {
+                        let c: u128 = s_ub;
+                        if c == 0 || t128 <= room / c {
+                            max_sum = t128 * c;
+                            bound_ok = true;
+                        }
+                    }
+                }
+                if bound_ok && max_sum <= room {
+                    safe = true;
+                    new_flags = ARITH_NUW;
+                }
+            } else {
+                let acc_min: i128 = smin(acc_bits);
+                let acc_max: i128 = smax(acc_bits);
+                let (a0_lo, a0_hi): (i128, i128) = if is_const(b, init_v) {
+                    let v: i128 = sign_extend(raw_const(b, init_v), acc_bits);
+                    (v, v)
+                } else {
+                    let ub = Self::value_ubound(b, p, init_v, 4);
+                    if ub <= smax(acc_bits) as u64 {
+                        (0i128, u64_to_i128(ub))
+                    } else {
+                        continue;
+                    }
+                };
+                let mut bound_ok = false;
+                let mut min_delta: i128 = 0;
+                let mut max_delta: i128 = 0;
+                let mut iv_as_signed = false;
+                if step == iv {
+                    iv_as_signed = iv_signed || iv_last_s <= acc_max;
+                } else if (step & (VPARAM | VFLAG)) == 0 {
+                    let st = b.insts[step as usize];
+                    if st.op == O_SEXT && st.a == iv {
+                        let iv_smax: i128 = smax(iv_bits);
+                        iv_as_signed = iv_signed || iv_last_s <= iv_smax;
+                    } else if st.op == O_ZEXT && st.a == iv {
+                        iv_as_signed = (!iv_signed || j0_s >= 0) && iv_last_s <= acc_max;
+                    }
+                }
+                if is_const(b, step) {
+                    let c: i128 = sign_extend(raw_const(b, step), acc_bits);
+                    if t128 <= i128_max_u() {
+                        if let Some(tot) = (t128 as i128).checked_mul(&c) {
+                            min_delta = if tot < 0 {
+                                tot
+                            } else {
+                                0
+                            };
+                            max_delta = if tot > 0 {
+                                tot
+                            } else {
+                                0
+                            };
+                            bound_ok = true;
+                        }
+                    }
+                } else if iv_as_signed {
+                    let d = u64_to_i128(iv_step);
+                    if let Some(tot) = lin_sum_i128(t128, j0_s, d) {
+                        if j0_s >= 0 {
+                            min_delta = 0;
+                            max_delta = tot;
+                            bound_ok = true;
+                        } else if iv_last_s <= 0 {
+                            min_delta = tot;
+                            max_delta = 0;
+                            bound_ok = true;
+                        } else {
+                            let m_neg = ((0i128 - j0_s) / d + 1) as u128;
+                            if m_neg <= t128 {
+                                if let Some(neg_sum) = lin_sum_i128(m_neg, j0_s, d) {
+                                    min_delta = neg_sum;
+                                    max_delta = if tot > 0 {
+                                        tot
+                                    } else {
+                                        0
+                                    };
+                                    bound_ok = true;
+                                }
+                            }
+                        }
+                    }
+                } else if (step & (VPARAM | VFLAG)) == 0 && b.insts[step as usize].op == O_UREM && b.insts[step as usize].a == iv && (!iv_signed || j0_s >= 0) && iv_last_s <= acc_max {
+                    if let Some(tot) = lin_sum_i128(t128, j0_s, u64_to_i128(iv_step)) {
+                        min_delta = 0;
+                        max_delta = tot;
                         bound_ok = true;
                     }
                 }
+                if !bound_ok {
+                    let s_ub = Self::value_ubound(b, p, step, 4);
+                    if s_ub <= smax(acc_bits) as u64 && t128 <= i128_max_u() {
+                        let c_s = u64_to_i128(s_ub);
+                        if let Some(tot) = (t128 as i128).checked_mul(&c_s) {
+                            min_delta = 0;
+                            max_delta = tot;
+                            bound_ok = true;
+                        }
+                    }
+                }
+                if bound_ok {
+                    if nt.op == O_SUBO {
+                        if let Some(nlo) = max_delta.checked_neg() {
+                            if let Some(nhi) = min_delta.checked_neg() {
+                                min_delta = nlo;
+                                max_delta = nhi;
+                            } else {
+                                bound_ok = false;
+                            }
+                        } else {
+                            bound_ok = false;
+                        }
+                    }
+                }
+                if bound_ok {
+                    if let Some(lo_sum) = a0_lo.checked_add(&min_delta) {
+                        if let Some(hi_sum) = a0_hi.checked_add(&max_delta) {
+                            if lo_sum >= acc_min && hi_sum <= acc_max {
+                                safe = true;
+                                new_flags = ARITH_NSW;
+                                if nt.op == O_ADDO && a0_lo >= 0 && min_delta >= 0 {
+                                    new_flags |= ARITH_NUW;
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            if !bound_ok || max_sum > max_u128 - acc0 {
+            if !safe {
                 continue;
             }
             let flag = VFLAG | nx;
@@ -23496,7 +24725,8 @@ extend LoopOpt {
             if !flag_ok {
                 continue;
             }
-            b.insts[nx as usize] = Inst { op: O_ADD, ty: ty, aux: ARITH_NUW, a: nt.a, b: nt.b, c: 0 };
+            let new_op = ast::pick(nt.op == O_ADDO, O_ADD, O_SUB);
+            b.insts[nx as usize] = Inst { op: new_op, ty: ty, aux: new_flags, a: nt.a, b: nt.b, c: 0 };
             for bi in 0..br_insts.len() {
                 let ii = br_insts[bi];
                 let false_e = b.insts[ii as usize].c;
@@ -28611,7 +29841,13 @@ const fn products(x: Poly, y: Poly, ok: &mut bool) (i64, i64) {
 }
 
 const fn op_fact(b: &Body, ptr: u32, t: Inst, fa: Poly, fb: Poly, w: u32) Poly {
-    let op = t.op;
+    let op = if t.op == O_ADDO {
+        O_ADD
+    } else if t.op == O_SUBO {
+        O_SUB
+    } else {
+        t.op
+    };
     if op == O_ADD || op == O_SUB || op == O_MUL {
         return arith_fact(op, fa, fb, w);
     }
@@ -28664,6 +29900,100 @@ const fn op_fact(b: &Body, ptr: u32, t: Inst, fa: Poly, fb: Poly, w: u32) Poly {
         return scaled(fa, w);
     }
     return p_of(PS_NO);
+}
+
+struct CkGuard {
+    acc_ty: u8,
+    acc_bits: u32,
+    acc0: Value,
+    is_signed: bool,
+    pos: bool,
+    const_acc0: bool,
+    deg2: bool,
+    k_max: u128,
+    a_t0: u128,
+    a_td: u128,
+    has_plus1: bool,
+}
+
+extend CkGuard as Copy {}
+
+const fn i128_max_u() u128 {
+    return (1u128 << 127) - 1;
+}
+
+const fn u64_to_i128(v: u64) i128 {
+    let w: u128 = v;
+    return w as i128;
+}
+
+const fn tri_u128(n: u128) Option<u128> {
+    if n <= 1 {
+        return Some(0);
+    }
+    return if (n & 1) == 0 {
+        let m = n - 1;
+        (n >> 1).checked_mul(&m)
+    } else {
+        let m = n - 1 >> 1;
+        n.checked_mul(&m)
+    };
+}
+
+const fn lin_sum_i128(m: u128, a0: i128, d: i128) Option<i128> {
+    if m == 0 {
+        return Some(0);
+    }
+    if m > i128_max_u() {
+        return None;
+    }
+    let tr = tri_u128(m);
+    if tr.is_none() || tr.unwrap() > i128_max_u() {
+        return None;
+    }
+    let p1 = (m as i128).checked_mul(&a0);
+    let p2 = (tr.unwrap() as i128).checked_mul(&d);
+    if p1.is_none() || p2.is_none() {
+        return None;
+    }
+    let v2 = p2.unwrap();
+    return p1.unwrap().checked_add(&v2);
+}
+
+const fn mono_poly_kmax(room: u128, a_t0: u128, a_td: u128) u128 {
+    let inf: u128 = u64::MAX as u128 + 1;
+    if a_t0 == 0 && a_td == 0 {
+        return inf;
+    }
+    if a_td == 0 {
+        let q = room / a_t0;
+        return if q < inf {
+            q
+        } else {
+            inf
+        };
+    }
+    let mut lo: u128 = 0;
+    let mut hi: u128 = inf;
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        let mut ok = false;
+        if let Some(p1) = mid.checked_mul(&a_t0) {
+            if let Some(tr) = tri_u128(mid) {
+                if let Some(p2) = tr.checked_mul(&a_td) {
+                    if let Some(tot) = p1.checked_add(&p2) {
+                        ok = tot <= room;
+                    }
+                }
+            }
+        }
+        if ok {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
 }
 
 pub(package) const MR_PAIRS: usize = 8;

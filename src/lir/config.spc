@@ -334,6 +334,7 @@ pub(package) fn optimize_package(
     r.finish(pkg);
     let held_ref = Vector::<bool>::new();
     if whole_program {
+        lopt::prune_own_internal(pkg, r.finals_ref(), false);
         lopt::internalize_and_prune(pkg, &held_ref, false);
     }
     lopt::outline_cold_jobs(pkg, nworkers);

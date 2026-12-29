@@ -2137,7 +2137,11 @@ fn promote_and_color_spills(
     let has_vsz = f.vreg_size.len() == f.nvregs as usize;
     for c in 0..total_slots {
         let mut sz: u8 = if c < n_fp_colors {
-            16
+            if has_vsz {
+                0
+            } else {
+                16
+            }
         } else {
             8
         };
@@ -2153,6 +2157,9 @@ fn promote_and_color_spills(
                 if orig < f.nvregs && f.vreg_size[orig as usize] > sz {
                     sz = f.vreg_size[orig as usize];
                 }
+            }
+            if sz == 0 {
+                sz = 16;
             }
         }
         let align = sz as u32;
@@ -2985,8 +2992,13 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 occs.push(Occ { inst: i as u32, is_wr: false, op_idx: k as u8, next: vregs[c].occ_head });
                 vregs[c].occ_head = idx;
                 let foldable = cfg.allow_fold && inst.fold_idx == k as i8 && !((inst.fl & RAF_TIED) != 0 && k == 0);
+                let copy_to_phys = (inst.fl & RAF_COPY) != 0 && inst.nwr == 1 && inst.wr[0] < VREG_BASE;
                 let add_c = if vregs[c].is_remat {
-                    (ref_cost / 2).max(1)
+                    if cfg.allow_remat && copy_to_phys {
+                        1u64
+                    } else {
+                        (ref_cost / 2).max(1)
+                    }
                 } else if foldable {
                     (ref_cost / 3 * 2).max(1)
                 } else {
@@ -5295,7 +5307,7 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
             }
             let ssz = res.slot_size[e.slot as usize];
             let ok_sz = if e.is_fp {
-                ssz == 16 || ssz == 32 || ssz == 64
+                ssz == 8 || ssz == 16 || ssz == 32 || ssz == 64
             } else {
                 ssz == 8
             };

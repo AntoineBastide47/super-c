@@ -548,3 +548,376 @@ b0(v0: ptr, v1: i64, v2: i64):
     }
     assert_eq(add_count, 2u32);
 }
+
+@test
+fn a64_multi_select_flags_arg_relays_slot_color_and_inline_sw_debug() {
+    // 1. Multi-use `O_ICMP` and `O_FCMP` feeding two `O_SELECT`s share live NZCV without `cset`.
+    // 2. Register-passed 16-byte aggregate call arg uses `arg_relays` without stack `stp`/`ldp`.
+    // 3. Single-entry shrink-wrap cold prologue inlines even when `pk.debug = true` (no backward `b`).
+    // 4. Two sequential field-initialized 24-byte non-escaping structs in a multi-block function
+    //    color onto one 24-byte slot (`wmask` full-kill) and pass `cg_verify`.
+    let src = M"(lir ptr 8
+sym @sink fn global
+sym @use_rec fn global
+sym @multi_sel fn global
+sym @relay_agg fn global
+sym @sub_chk fn global
+sym @color_two fn global
+fn @multi_sel
+  sig (i32, i64, i64, f64, f64) -> i64
+b0(v0: i32, v1: i64, v2: i64, v3: f64, v4: f64):
+  v5 = iconst.i32 128
+  v6 = icmp.uge v0, v5
+  v7 = select.i64 v6, v1, v2
+  v8 = select.i64 v6, v2, v1
+  v9 = fcmp.olt v3, v4
+  v10 = select.f64 v9, v3, v4
+  v11 = select.f64 v9, v4, v3
+  v12 = fadd.f64 v10, v11
+  v13 = fptosi.i64 v12
+  v14 = add.i64 v7, v8
+  v15 = add.i64 v14, v13
+  ret v15
+fn @relay_agg
+  sig (i64, i64) -> i64
+  layout l0 size 16 align 3 [0 i64, 8 i64]
+  slot s0 size 16 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  store v0, v2 align 3
+  store v1, v2+8 align 3
+  v3 = call.i64 @sink(v2) : (l0) -> i64
+  ret v3
+fn @sub_chk
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 300
+  v2, v3 = subo.s.i32 v0, v1
+  br v3, b1, b2
+b1:
+  panic "ovf"
+b2:
+  ret v2
+fn @color_two
+  sig (i32, i64, i64, i64) -> i64
+  slot s0 size 24 align 3
+  slot s1 size 24 align 3
+b0(v0: i32, v1: i64, v2: i64, v3: i64):
+  v4 = slotaddr s0
+  v5 = slotaddr s1
+  store v1, v4 align 3
+  store v2, v4+8 align 3
+  store v3, v4+16 align 3
+  v6 = iconst.i32 0
+  v7 = icmp.ne v0, v6
+  br v7, b1, b2
+b1:
+  call @use_rec(v4) : (ptr) -> void
+  jmp b2
+b2:
+  store v2, v5 align 3
+  store v3, v5+8 align 3
+  store v1, v5+16 align 3
+  call @use_rec(v5) : (ptr) -> void
+  v8 = load.i64 v5 align 3
+  ret v8
+)";
+    let mut err = String::new();
+    let pk_opt = lparse::parse(src, &mut err);
+    assert(pk_opt.is_some(), err.as_str());
+    let mut pk = pk_opt.unwrap();
+    pk.tail = true;
+    pk.omit_fp = true;
+    pk.debug = true;
+    // Mark `@use_rec` param 0 non-escaping so `s0`/`s1` enter multi-block coloring.
+    let ur = pk.find_symbol("use_rec");
+    pk.syms.index_mut(ur as usize).esc = 0;
+
+    // 1. Multi-select flag sharing: zero `cset` (`csinc rd, wzr, wzr, cc`).
+    let mut obj1 = ob::Obj::new();
+    let mut g1 = a64gen::Gen::new(&pk, &mut obj1, true, false);
+    g1.cr.cg_verify = true;
+    assert(g1.func(pk.find_symbol("multi_sel"), false), g1.cr.err.as_str());
+    let b1 = obj1.secs[ob::S_TEXT as usize].bytes.as_slice();
+    let mut cset_cnt: u32 = 0;
+    let mut csel_cnt: u32 = 0;
+    let mut fcsel_cnt: u32 = 0;
+    for k in 0..b1.len() / 4 {
+        let o = k * 4;
+        let w = b1[o] as u32 | b1[o + 1] as u32 << 8 | b1[o + 2] as u32 << 16 | b1[o + 3] as u32 << 24;
+        if (w & 0x7FE00FE0) == 0x1A9F07E0 {
+            cset_cnt += 1;
+        }
+        if (w & 0x7FE00C00) == 0x1A800000 {
+            csel_cnt += 1;
+        }
+        if (w & 0xFF200C00) == 0x1E200C00 {
+            fcsel_cnt += 1;
+        }
+    }
+    assert_eq(cset_cnt, 0u32);
+    assert(csel_cnt >= 2u32, "expected shared-flag csel pair");
+    assert(fcsel_cnt >= 2u32, "expected shared-flag fcsel pair");
+
+    // 2. AArch64 `arg_relays`: 16-byte arg passed in x0/x1 without stack frame allocation.
+    let mut obj2 = ob::Obj::new();
+    let mut g2 = a64gen::Gen::new(&pk, &mut obj2, true, false);
+    g2.cr.cg_verify = true;
+    assert(g2.func(pk.find_symbol("relay_agg"), false), g2.cr.err.as_str());
+    let b2 = obj2.secs[ob::S_TEXT as usize].bytes.as_slice();
+    assert(b2.len() <= 24, "relay_agg should pass aggregate in x0/x1 without stack spill");
+
+    // 3. Inline single-entry shrink-wrap cold prologue even when `pk.debug = true`.
+    let mut obj3 = ob::Obj::new();
+    let mut g3 = a64gen::Gen::new(&pk, &mut obj3, true, false);
+    g3.cr.cg_verify = true;
+    assert(g3.func(pk.find_symbol("sub_chk"), false), g3.cr.err.as_str());
+    let b3 = obj3.secs[ob::S_TEXT as usize].bytes.as_slice();
+    let mut uncond_b: u32 = 0;
+    for k in 0..b3.len() / 4 {
+        let o = k * 4;
+        let w = b3[o] as u32 | b3[o + 1] as u32 << 8 | b3[o + 2] as u32 << 16 | b3[o + 3] as u32 << 24;
+        if (w & 0xFC000000) == 0x14000000 {
+            uncond_b += 1;
+        }
+    }
+    assert_eq(uncond_b, 0u32);
+
+    // 4. Multi-block `wmask` full-kill colors `s0` and `s1` onto the same 24-byte slot.
+    let mut obj4 = ob::Obj::new();
+    let mut g4 = a64gen::Gen::new(&pk, &mut obj4, true, false);
+    g4.cr.cg_verify = true;
+    assert(g4.func(pk.find_symbol("color_two"), false), g4.cr.err.as_str());
+    assert_eq(g4.cr.slot_off[0], g4.cr.slot_off[1]);
+}
+
+@test
+fn a64_relay_subword_zext_and_postreg_pair_bounce_call_bad() {
+    // 1. `try_relay_agg_arg` zero-extends sub-32-bit GPR aggregate fields (`i8` -> `and w, w, #0xff`).
+    // 2. `a64mir::pass3_postreg` pair-bounce preserves `stp d, d, [sp]` across a non-escaping call
+    //    (`call_bad`) even when a second colored slot overwrites `[sp]` after the call.
+    let src = M"(lir ptr 8
+sym @sink_u8 fn global
+sym @make_dw fn global
+sym @use_dw fn global
+sym @relay_u8 fn global
+sym @hfa_call_color fn global
+sym @mask_i64_const fn global
+fn @relay_u8
+  layout l0 size 1 align 0 [0 i8]
+  sig (i32) -> i32
+  slot s0 size 1 align 0
+b0(v0: i32):
+  v1 = trunc.i8 v0
+  v2 = slotaddr s0
+  store v1, v2 align 0
+  v3 = call.i32 @sink_u8(v2) : (l0) -> i32
+  ret v3
+fn @hfa_call_color
+  layout l0 size 16 align 3 [0 f64, 8 f64]
+  sig () -> f64
+  slot s0 size 16 align 3
+  slot s1 size 16 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = slotaddr s1
+  call @make_dw(v0) : () -> l0
+  v2 = load.f64 v0 align 3
+  v3 = load.f64 v0+8 align 3
+  call @use_dw(v0) : (ptr) -> void
+  store v2, v1 align 3
+  store v3, v1+8 align 3
+  call @use_dw(v1) : (ptr) -> void
+  v4 = fadd.f64 v2, v3
+  ret v4
+fn @mask_i64_const
+  sig () -> i64
+b0:
+  v0 = iconst.i64 9178991868523372827
+  v1 = iconst.i64 4294967295
+  v2 = and.i64 v0, v1
+  ret v2
+)";
+    let mut err = String::new();
+    let pk_opt = lparse::parse(src, &mut err);
+    assert(pk_opt.is_some(), err.as_str());
+    let mut pk = pk_opt.unwrap();
+    pk.tail = true;
+    pk.omit_fp = true;
+    let ud = pk.find_symbol("use_dw");
+    pk.syms.index_mut(ud as usize).esc = 0;
+
+    // 1. Sub-word aggregate relay must emit `uxtb wd, wn` (`ubfm wd, wn, #0, #7` = `0x53001C00`).
+    let mut obj1 = ob::Obj::new();
+    let mut g1 = a64gen::Gen::new(&pk, &mut obj1, true, false);
+    g1.cr.cg_verify = true;
+    assert(g1.func(pk.find_symbol("relay_u8"), false), g1.cr.err.as_str());
+    let b1 = obj1.secs[ob::S_TEXT as usize].bytes.as_slice();
+    let mut has_zext_u8 = false;
+    for k in 0..b1.len() / 4 {
+        let o = k * 4;
+        let w = b1[o] as u32 | b1[o + 1] as u32 << 8 | b1[o + 2] as u32 << 16 | b1[o + 3] as u32 << 24;
+        if (w & 0xFFFFFC00) == 0x53001C00 {
+            has_zext_u8 = true;
+        }
+    }
+    assert(has_zext_u8, "relay_u8 must zero-extend i8 field before call");
+
+    // 2. Colored HFA slots across non-escaping call must keep both `stp d, d, [sp]` stores live.
+    let mut obj2 = ob::Obj::new();
+    let mut g2 = a64gen::Gen::new(&pk, &mut obj2, true, false);
+    g2.cr.cg_verify = true;
+    assert(g2.func(pk.find_symbol("hfa_call_color"), false), g2.cr.err.as_str());
+    assert_eq(g2.cr.slot_off[0], g2.cr.slot_off[1]);
+    let b2 = obj2.secs[ob::S_TEXT as usize].bytes.as_slice();
+    let mut stp_d_sp: u32 = 0;
+    for k in 0..b2.len() / 4 {
+        let o = k * 4;
+        let w = b2[o] as u32 | b2[o + 1] as u32 << 8 | b2[o + 2] as u32 << 16 | b2[o + 3] as u32 << 24;
+        // STP Dt1, Dt2, [SP, #imm] (signed offset: opc=01, V=1, L=0, Rn=31).
+        if (w & 0xFFC003E0) == 0x6D0003E0 {
+            stp_d_sp += 1;
+        }
+    }
+    assert(stp_d_sp >= 2u32, "expected both stp d, d, [sp] stores preserved across call_bad");
+
+    // 3. `and.i64 iconst(hi!=0), 0xFFFFFFFF` must emit a 32-bit zero-extending `mov wD, wS`.
+    let mut obj3 = ob::Obj::new();
+    let mut g3 = a64gen::Gen::new(&pk, &mut obj3, true, false);
+    g3.cr.cg_verify = true;
+    assert(g3.func(pk.find_symbol("mask_i64_const"), false), g3.cr.err.as_str());
+    let b3 = obj3.secs[ob::S_TEXT as usize].bytes.as_slice();
+    let mut has_mov_w = false;
+    for k in 0..b3.len() / 4 {
+        let o = k * 4;
+        let w = b3[o] as u32 | b3[o + 1] as u32 << 8 | b3[o + 2] as u32 << 16 | b3[o + 3] as u32 << 24;
+        // ORR Wd, WZR, Wm (`mov wd, wm`): 0x2A0003E0 with Rm in [20:16], Rd in [4:0].
+        if (w & 0xFFE0FFE0) == 0x2A0003E0 {
+            has_mov_w = true;
+        }
+    }
+    assert(has_mov_w, "mask_i64_const must not elide 32-bit mask on 64-bit iconst");
+}
+
+@test
+fn test_post_ra_copy_retarget_and_f64_pool() {
+    let src = M"(lir ptr 8
+sym @s0 data global
+data @s0 size 3 align 0 ro bytes 2c2000
+sym @sink fn global
+sym @remat_calls fn global
+sym @add_pi fn global
+fn @remat_calls
+  sig (ptr) -> void
+b0(v0: ptr):
+  v1 = symaddr @s0
+  v2 = iconst.i64 2
+  call @sink(v0, v1, v2) : (ptr, ptr, i64) -> void
+  call @sink(v0, v1, v2) : (ptr, ptr, i64) -> void
+  ret
+fn @add_pi
+  sig (f64) -> f64
+b0(v0: f64):
+  v1 = fconst.f64 0x400921fb54442d18
+  v2 = fadd.f64 v0, v1
+  ret v2
+)";
+    let mut err = String::new();
+    let pk_opt = lparse::parse(src, &mut err);
+    assert(pk_opt.is_some(), err.as_str());
+    let mut pk = pk_opt.unwrap();
+    pk.tail = true;
+    pk.omit_fp = true;
+
+    // 1. Rematerialized `symaddr` passed in `x1` across calls must target `x1` directly (no `mov x1, xK`).
+    let mut obj1 = ob::Obj::new();
+    let mut g1 = a64gen::Gen::new(&pk, &mut obj1, true, false);
+    g1.cr.cg_verify = true;
+    assert(g1.func(pk.find_symbol("remat_calls"), false), g1.cr.err.as_str());
+    let b1 = obj1.secs[ob::S_TEXT as usize].bytes.as_slice();
+    let mut mov_to_x1: u32 = 0;
+    for k in 0..b1.len() / 4 {
+        let o = k * 4;
+        let w = b1[o] as u32 | b1[o + 1] as u32 << 8 | b1[o + 2] as u32 << 16 | b1[o + 3] as u32 << 24;
+        // ORR X1, XZR, Xm (`mov x1, xm`): 0xAA0003E1 with Rm in [20:16].
+        if (w & 0xFFE0FFFF) == 0xAA0003E1 {
+            mov_to_x1 += 1;
+        }
+    }
+    assert_eq(mov_to_x1, 0u32);
+
+    // 2. Complex 64-bit `f64` constant (`pi`) must load from `.rodata` (`__sc_fc.`) via `adrp + ldr d` (4 insns total).
+    let mut obj2 = ob::Obj::new();
+    let mut g2 = a64gen::Gen::new(&pk, &mut obj2, true, false);
+    g2.cr.cg_verify = true;
+    assert(g2.func(pk.find_symbol("add_pi"), false), g2.cr.err.as_str());
+    let b2 = obj2.secs[ob::S_TEXT as usize].bytes.as_slice();
+    assert_eq(b2.len(), 16usize);
+    let mut has_fc_sym = false;
+    for s in 0..obj2.syms.len() {
+        if obj2.names.spell(obj2.syms[s].name).starts_with("__sc_fc.") {
+            has_fc_sym = true;
+        }
+    }
+    assert(has_fc_sym, "complex f64 constant should emit __sc_fc. rodata pool entry");
+}
+
+// Non-fallthrough pure branch edge copies hoist above the branch even when the fallthrough edge
+// also carries copies, eliminating the out-of-line trampoline stub and unconditional `b` jump.
+@test
+fn test_branch_edge_copy_hoisting_both_edges() {
+    let src = M"(lir ptr 8
+sym @sink fn global
+sym @guard_both_leaf fn global
+sym @guard_both_calls fn global
+fn @guard_both_leaf
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = iconst.i64 0
+  v3 = icmp.slt v0, v1
+  br v3, b2(v2), b1(v1, v0)
+b1(v4: i64, v5: i64):
+  v6 = add.i64 v4, v5
+  jmp b2(v6)
+b2(v7: i64):
+  ret v7
+fn @guard_both_calls
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = iconst.i64 0
+  v3 = call.i64 @sink(v0, v1) : (i64, i64) -> i64
+  v4 = icmp.slt v3, v1
+  br v4, b2(v2), b1(v1, v3)
+b1(v5: i64, v6: i64):
+  v7 = call.i64 @sink(v5, v6) : (i64, i64) -> i64
+  jmp b2(v7)
+b2(v8: i64):
+  ret v8
+)";
+    let mut err = String::new();
+    let pk_opt = lparse::parse(src, &mut err);
+    assert(pk_opt.is_some(), err.as_str());
+    let mut pk = pk_opt.unwrap();
+    pk.tail = true;
+    pk.omit_fp = true;
+
+    for nm in ["guard_both_leaf", "guard_both_calls"] {
+        let mut obj = ob::Obj::new();
+        let mut g = a64gen::Gen::new(&pk, &mut obj, true, false);
+        g.cr.cg_verify = true;
+        assert(g.func(pk.find_symbol(nm), false), g.cr.err.as_str());
+        let bytes = obj.secs[ob::S_TEXT as usize].bytes.as_slice();
+        let mut uncond_b: u32 = 0;
+        for k in 0..bytes.len() / 4 {
+            let o = k * 4;
+            let w = bytes[o] as u32 | bytes[o + 1] as u32 << 8 | bytes[o + 2] as u32 << 16 | bytes[o + 3] as u32 << 24;
+            // Unconditional B imm26: top 6 bits == 0b000101 (0x14000000).
+            if (w & 0xFC000000) == 0x14000000 {
+                uncond_b += 1;
+            }
+        }
+        assert_eq(uncond_b, 0u32);
+    }
+}

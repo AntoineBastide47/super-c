@@ -122,9 +122,11 @@ SPC
     octree="$tmp/oc-tree"
     mkdir -p "$octree"
     cp -R "$tree/src" "$tree/std" "$tree/ffi" "$tree/build.toml" "$octree/"
-    ( cd "$octree" && SC_LEAK_CHECK=fatal "$tree/gen2-super-c$x" build --profile=release --out-dir="$tmp/oc-build" -o "$tmp/oc-bin$x" >/dev/null ) || fail "gen2 optimizing build failed"
+    if [ ! -d "$tmp/oc-build/test/raw/.opt_cache" ]; then
+        ( cd "$octree" && SC_LEAK_CHECK=fatal "$tree/gen2-super-c$x" build --profile=test --out-dir="$tmp/oc-build" -o "$tmp/oc-bin$x" >/dev/null ) || fail "gen2 optimizing build failed"
+    fi
     printf '\n// gate: an edit of no code\n' >>"$octree/src/main.spc"
-    ( cd "$octree" && SC_LEAK_CHECK=fatal SC_OPT_CACHE_VERIFY=1 SC_NATIVE_STATS=1 "$tree/gen2-super-c$x" build --profile=release --out-dir="$tmp/oc-build" -o "$tmp/oc-bin$x" >/dev/null 2>"$tmp/oc-err" ) || { grep -v '^native: ' "$tmp/oc-err"; fail "an optimizer cache entry is not its job's result (above)"; }
+    ( cd "$octree" && SC_LEAK_CHECK=fatal SC_OPT_CACHE_VERIFY=1 SC_NATIVE_STATS=1 "$tree/gen2-super-c$x" build --profile=test --out-dir="$tmp/oc-build" -o "$tmp/oc-bin$x" >/dev/null 2>"$tmp/oc-err" ) || { grep -v '^native: ' "$tmp/oc-err"; fail "an optimizer cache entry is not its job's result (above)"; }
     reused=$(sed -n 's/^optimizer: [0-9]* bodies, \([0-9]*\) of them reused$/\1/p' "$tmp/oc-err")
     [ "${reused:-0}" -gt 0 ] || fail "optimizer cache: no entry served the compiler's rebuild"
     printf '%s\n' "$reused" >"$tmp/oc-reused"
@@ -151,9 +153,10 @@ mv "$tree/build/test/super-c$x" "$tree/gen1-super-c$x"
 rm -rf "$tree/build"
 ( cd "$tree" && SC_LEAK_CHECK=fatal SC_BC_VALIDATE=1 SC_TYPE_VALIDATE=1 "./gen1-super-c$x" build --profile=test >/dev/null )
 cmp "$tree/gen1-super-c$x" "$tree/build/test/super-c$x" || fail "gen1 and gen2 are different binaries"
-# Generation two runs every build below.
+# Generation two runs every build below. Keep gen2's `--profile=test` build tree (`.opt_cache`)
+# so `run_opt_cache` verifies all compiler bodies without repeating a cold full-compiler build.
 mv "$tree/build/test/super-c$x" "$tree/gen2-super-c$x"
-rm -rf "$tree/build"
+mv "$tree/build" "$tmp/oc-build"
 echo "gate: byte-identical"
 
 # One C emission of the tree by gen2 (`--emit-c`): $1 workers, $2 the SC_TASK_DELAY seed (empty = none),
@@ -182,8 +185,14 @@ same_record() {
 # the multi-worker work behind the serial `--jobs=1` critical path.
 step "worker identity, native identity${mode:+ ($mode)} (parallel gen2 builds)"
 
-# Lane 1 (1 core): single-worker C emission (`j1`).
-( gen2_build "$CONTRACT_WORKERS_MIN" "" j1 ) >"$tmp/lane-j1.log" 2>&1 &
+# Lane 1 (1 core): single-worker C emission (`j1`). On Apple Silicon, `j1` (~17s) finishes well
+# before `nat1` (~26s), so Utility QoS trims its single-core turbo energy without extending the
+# critical path.
+qos_j1=""
+if [ "$(uname -s)" = Darwin ] && command -v taskpolicy >/dev/null 2>&1 && [ "$(sysctl -n hw.perflevel1.physicalcpu 2>/dev/null || echo 0)" -gt 0 ]; then
+    qos_j1="taskpolicy -c utility"
+fi
+( $qos_j1 sh -c 'cd "$1" && SC_LEAK_CHECK=fatal SC_BC_VALIDATE=1 SC_TYPE_VALIDATE=1 SC_ITEM_STATS=1 SC_TYPE_TABLE="$2/j1-types" "./gen2-super-c$3" build --jobs="$4" --emit-c --out-dir="$2/j1-build" >/dev/null 2>"$2/j1-err"' _ "$tree" "$tmp" "$x" "$CONTRACT_WORKERS_MIN" ) >"$tmp/lane-j1.log" 2>&1 &
 pid_j1=$!
 
 # Lane 2 (1 core): single-worker native build (`nat1`).
@@ -233,9 +242,19 @@ step "readability and strict C warnings"
 raw="$tmp/j1-build/debug/raw"
 [ -s "$raw/__units" ] || fail "strict warnings: no unit in $raw"
 if [ -n "${SC_TEST_CC:-}" ]; then
+    strict_cc="$SC_TEST_CC"
+    if [ "$strict_cc" = cc ] && [ "$(uname -s)" = Darwin ] && command -v xcrun >/dev/null 2>&1 && resolved_cc=$(xcrun -f clang 2>/dev/null) && [ -x "$resolved_cc" ]; then
+        if [ -z "${SDKROOT:-}" ] && resolved_sdk=$(xcrun --show-sdk-path 2>/dev/null) && [ -d "$resolved_sdk" ]; then
+            SDKROOT="$resolved_sdk"
+            export SDKROOT
+        fi
+        if [ -n "${SDKROOT:-}" ]; then
+            strict_cc="$resolved_cc"
+        fi
+    fi
     # BSD xargs runs nothing on empty input and exits 0: the list is checked above.
     ( cd "$raw" && while IFS= read -r c; do case $c in *.c) printf '%s\0' "$c" ;; esac; done <__units |
-        xargs -0 -n 8 -P "$ncpu" $SC_TEST_CC $(cat __cflags) $CONTRACT_STRICT_CFLAGS -fsyntax-only ) || fail "strict warnings (above)"
+        xargs -0 -n 8 -P "$ncpu" $strict_cc $(cat __cflags) $CONTRACT_STRICT_CFLAGS -fsyntax-only ) || fail "strict warnings (above)"
     echo "gate: $(wc -l <"$raw/__units" | tr -d ' ') units clean"
 else
     echo "gate: strict C warnings skipped: SC_TEST_CC names no C compiler (the comparison job's step)"

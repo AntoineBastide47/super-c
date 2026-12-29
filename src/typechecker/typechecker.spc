@@ -24648,8 +24648,39 @@ extend TypeChecker {
         return letf;
     }
 
+    fn pw_open(self: &mut Self, kw: tok::Span, is_err: bool) NodeId {
+        let newc = self.tc_shim_call(pick(is_err, "sugar_pw_new_err", "sugar_pw_new_out"), kw, null, 0);
+        let letf = self.tc_add_node(
+            Node {
+                kind: NODE_LET,
+                span: kw,
+                as_data: NodeAs {
+                    let_stmt: LetData { name: self.tc_ident(kw), ty: NODE_NONE, value: newc, is_mutable: true },
+                },
+            },
+        );
+        self.ast_mut().push(letf);
+        return letf;
+    }
+
+    fn fmt_open_ref(self: &mut Self, kw: tok::Span, rref: NodeId) NodeId {
+        let letf = self.tc_add_node(
+            Node {
+                kind: NODE_LET,
+                span: kw,
+                as_data: NodeAs {
+                    let_stmt: LetData { name: self.tc_ident(kw), ty: NODE_NONE, value: rref, is_mutable: false },
+                },
+            },
+        );
+        self.ast_mut().push(letf);
+        return letf;
+    }
+
     fn fmt_close(self: &mut Self, id: NodeId, mark: u32, tail: NodeId) TypeId {
-        self.ast_mut().push(tail);
+        if tail != NODE_NONE {
+            self.ast_mut().push(tail);
+        }
         let stmts = self.ast_mut().commit(mark);
         self.ast_mut().at(id).kind = NODE_BLOCK;
         self.ast_mut().at(id).as_data = NodeAs { block: BlockData { statements: stmts } };
@@ -24691,20 +24722,196 @@ extend TypeChecker {
         }
         return self.tc_shim_call(shim, kw, &sa[0], n);
     }
-    fn tc_fmt_assign(self: &mut Self, letf: NodeId, kw: tok::Span, call: NodeId) {
-        let asg = self.tc_add_node(
-            Node {
-                kind: NODE_ASSIGNMENT,
-                span: kw,
-                as_data: NodeAs { binary: BinaryData { left: self.tc_local_use(kw, letf), op: Equal, right: call } },
-            },
-        );
-        let stmt = self.tc_expr_stmt(asg, kw);
+    fn tc_fmt_dst(self: &mut Self, letf: NodeId, kw: tok::Span, direct_ref: bool) NodeId {
+        let u = self.tc_local_use(kw, letf);
+        if direct_ref {
+            return self.tc_ref_of(self.tc_deref_of(u), true);
+        }
+        return self.tc_ref_of(u, true);
+    }
+    fn tc_fmt_push(self: &mut Self, letf: NodeId, kw: tok::Span, shim: str, v: NodeId, extra: NodeId, direct_ref: bool) {
+        let dst = self.tc_fmt_dst(letf, kw, direct_ref);
+        let call = self.tc_fmt_call(shim, kw, dst, v, extra);
+        let stmt = self.tc_expr_stmt(call, kw);
         self.ast_mut().push(stmt);
     }
-    fn tc_fmt_push(self: &mut Self, letf: NodeId, kw: tok::Span, shim: str, v: NodeId, extra: NodeId) {
-        let call = self.tc_fmt_call(shim, kw, self.tc_local_use(kw, letf), v, extra);
-        self.tc_fmt_assign(letf, kw, call);
+    fn tc_pw_push(self: &mut Self, letf: NodeId, kw: tok::Span, shim: str, v: NodeId, extra: NodeId) {
+        let wref = self.tc_ref_of(self.tc_local_use(kw, letf), true);
+        let call = self.tc_fmt_call(shim, kw, wref, v, extra);
+        let stmt = self.tc_expr_stmt(call, kw);
+        self.ast_mut().push(stmt);
+    }
+    fn tc_fmt_arg_may_alias(self: &Self, id: NodeId, name: str, depth: u32) bool {
+        if id == NODE_NONE {
+            return false;
+        }
+        if depth > 64 {
+            return true;
+        }
+        let n = *self.ast_ref().at_const(id);
+        switch n.kind {
+            NODE_IDENTIFIER => {
+                let sp = n.as_data.name.text;
+                return diag::span_str(self.source, sp.start, sp.end) == name;
+            },
+            NODE_UNARY => {
+                let op = n.as_unary().op;
+                if op == TokenType::Unsafe || op == TokenType::Star {
+                    return true;
+                }
+                return self.tc_fmt_arg_may_alias(n.as_data.unary.operand, name, depth + 1);
+            },
+            NODE_CLOSURE => {
+                return true;
+            },
+            NODE_MEMBER => {
+                let md = n.as_member();
+                return self.tc_fmt_arg_may_alias(md.member, name, depth + 1) || self.tc_fmt_arg_may_alias(
+                    md.object,
+                    name,
+                    depth + 1,
+                ) || self.tc_fmt_list_may_alias(md.targs, name, depth + 1);
+            },
+            NODE_CALL => {
+                let cd = n.as_data.call;
+                return self.tc_fmt_arg_may_alias(cd.callee, name, depth + 1) || self.tc_fmt_list_may_alias(
+                    cd.args,
+                    name,
+                    depth + 1,
+                );
+            },
+            NODE_BINARY | NODE_ASSIGNMENT => {
+                let bd = n.as_binary();
+                return self.tc_fmt_arg_may_alias(bd.left, name, depth + 1) || self.tc_fmt_arg_may_alias(
+                    bd.right,
+                    name,
+                    depth + 1,
+                );
+            },
+            NODE_INDEX => {
+                let ix = n.as_data.index;
+                return self.tc_fmt_arg_may_alias(ix.object, name, depth + 1) || self.tc_fmt_arg_may_alias(
+                    ix.index,
+                    name,
+                    depth + 1,
+                );
+            },
+            NODE_CAST => {
+                return self.tc_fmt_arg_may_alias(n.as_data.cast.expression, name, depth + 1);
+            },
+            NODE_GENERIC_SPECIALIZATION => {
+                return self.tc_fmt_arg_may_alias(n.as_data.specialization.expression, name, depth + 1);
+            },
+            NODE_RANGE => {
+                let pr = n.as_pattern_range();
+                return self.tc_fmt_arg_may_alias(pr.start, name, depth + 1) || self.tc_fmt_arg_may_alias(
+                    pr.end,
+                    name,
+                    depth + 1,
+                );
+            },
+            NODE_BLOCK | NODE_INTERP | NODE_SELECT => {
+                return self.tc_fmt_list_may_alias(n.as_data.block.statements, name, depth + 1);
+            },
+            NODE_EXPRESSION_STATEMENT | NODE_DEFER | NODE_OLD | NODE_LAUNCH => {
+                return self.tc_fmt_arg_may_alias(n.as_data.single.value, name, depth + 1);
+            },
+            NODE_LET => {
+                return self.tc_fmt_arg_may_alias(n.as_data.let_stmt.value, name, depth + 1);
+            },
+            NODE_IF => {
+                let fi = n.as_data.if_stmt;
+                return self.tc_fmt_arg_may_alias(fi.condition, name, depth + 1) || self.tc_fmt_arg_may_alias(
+                    fi.then_branch,
+                    name,
+                    depth + 1,
+                ) || self.tc_fmt_arg_may_alias(fi.else_branch, name, depth + 1);
+            },
+            NODE_MATCH => {
+                let mx = n.as_data.match_expr;
+                return self.tc_fmt_arg_may_alias(mx.value, name, depth + 1) || self.tc_fmt_list_may_alias(
+                    mx.arms,
+                    name,
+                    depth + 1,
+                );
+            },
+            NODE_MATCH_ARM => {
+                let ma = n.as_data.match_arm;
+                return self.tc_fmt_arg_may_alias(ma.guard, name, depth + 1) || self.tc_fmt_arg_may_alias(
+                    ma.body,
+                    name,
+                    depth + 1,
+                );
+            },
+            NODE_ARRAY_LITERAL | NODE_TUPLE => {
+                return self.tc_fmt_list_may_alias(n.as_data.array_literal.elements, name, depth + 1);
+            },
+            NODE_STRUCT_INITIALIZER => {
+                let si = n.as_data.struct_initializer;
+                return self.tc_fmt_list_may_alias(si.fields, name, depth + 1) || si.base != NODE_NONE && self.tc_fmt_arg_may_alias(
+                    si.base,
+                    name,
+                    depth + 1,
+                );
+            },
+            NODE_FIELD_INITIALIZER => {
+                return self.tc_fmt_arg_may_alias(n.as_data.field_initializer.value, name, depth + 1);
+            },
+            NODE_LITERAL => {
+                return false;
+            },
+            _ => {
+                return true;
+            },
+        }
+    }
+    fn tc_fmt_list_may_alias(self: &Self, list: NodeList, name: str, depth: u32) bool {
+        let items = self.ast_ref().list(list);
+        for i in 0..items.len() {
+            if self.tc_fmt_arg_may_alias(items[i], name, depth + 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+    fn tc_fmt_into_direct(self: &Self, recv: NodeId, args: NodeList) bool {
+        let rty = self.ast_ref().type_of(recv);
+        if untyped(rty) {
+            return false;
+        }
+        let rk = self.type_at(rty).kind;
+        if rk == TypeKind::TYPE_POINTER {
+            return false;
+        }
+        if rk == TypeKind::TYPE_REFERENCE && self.type_at(self.type_at(rty).as_data.elem).kind == TypeKind::TYPE_REFERENCE {
+            return false;
+        }
+        let mut cur = recv;
+        while cur != NODE_NONE && self.ast_ref().at_const(cur).kind == NodeKind::NODE_MEMBER && !self.ast_ref().at_const(
+            cur,
+        ).as_member().path {
+            cur = self.ast_ref().at_const(cur).as_member().object;
+        }
+        if cur == NODE_NONE || self.ast_ref().at_const(cur).kind != NodeKind::NODE_IDENTIFIER {
+            return false;
+        }
+        let rd = self.ast_ref().resolution_def(cur);
+        if rd.module != self.cur_module() || rd.node == NODE_NONE {
+            return false;
+        }
+        let dk = self.ast_ref().at_const(rd.node).kind;
+        if dk != NodeKind::NODE_LET && dk != NodeKind::NODE_PARAMETER && dk != NodeKind::NODE_PATTERN_NAME && dk != NodeKind::NODE_FOR {
+            return false;
+        }
+        let sp = self.ast_ref().at_const(cur).as_data.name.text;
+        let rname = diag::span_str(self.source, sp.start, sp.end);
+        for i in 1..args.len {
+            let aid = self.ast_ref().list(args)[i as usize];
+            if self.tc_fmt_arg_may_alias(aid, rname, 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // Validate one `format`/`print`/`println` placeholder argument `argid` against its parsed format
@@ -24723,6 +24930,8 @@ extend TypeChecker {
         fill_e: u32,
         align: u8,
         mt: bool,
+        pw: bool,
+        direct_ref: bool,
     ) bool {
         let at = self.ast_ref().type_of(argid);
         let y = *self.type_at(at);
@@ -24749,32 +24958,32 @@ extend TypeChecker {
         if sty != 0 as u8 {
             if sty == b'b' {
                 if b == BuiltinType::BT_I8 || b == BuiltinType::BT_U8 {
-                    shim = "sugar_fmt_bin8";
+                    shim = "sugar_fmt_bin8_in";
                 } else if b == BuiltinType::BT_I16 || b == BuiltinType::BT_U16 {
-                    shim = "sugar_fmt_bin16";
+                    shim = "sugar_fmt_bin16_in";
                 } else if b == BuiltinType::BT_I32 || b == BuiltinType::BT_U32 {
-                    shim = "sugar_fmt_bin32";
+                    shim = "sugar_fmt_bin32_in";
                 } else if b == BuiltinType::BT_I64 {
-                    shim = "sugar_fmt_bin64i";
+                    shim = "sugar_fmt_bin64i_in";
                 } else if b == BuiltinType::BT_U64 {
-                    shim = "sugar_fmt_bin64u";
+                    shim = "sugar_fmt_bin64u_in";
                 } else if b == BuiltinType::BT_ISIZE {
-                    shim = "sugar_fmt_bin_is";
+                    shim = "sugar_fmt_bin_is_in";
                 } else if b == BuiltinType::BT_USIZE {
-                    shim = "sugar_fmt_bin_us";
+                    shim = "sugar_fmt_bin_us_in";
                 } else if b == BuiltinType::BT_CHAR {
-                    shim = "sugar_fmt_bin_c";
+                    shim = "sugar_fmt_bin_c_in";
                 }
             } else if b == BuiltinType::BT_ISIZE {
-                shim = pick(sty == b'X', "sugar_fmt_hex_is_up", "sugar_fmt_hex_is");
+                shim = pick(sty == b'X', "sugar_fmt_hex_is_up_in", "sugar_fmt_hex_is_in");
             } else if b == BuiltinType::BT_USIZE {
-                shim = pick(sty == b'X', "sugar_fmt_hex_us_up", "sugar_fmt_hex_us");
+                shim = pick(sty == b'X', "sugar_fmt_hex_us_up_in", "sugar_fmt_hex_us_in");
             } else if signed {
-                shim = pick(sty == b'X', "sugar_fmt_hex_i_up", "sugar_fmt_hex_i");
+                shim = pick(sty == b'X', "sugar_fmt_hex_i_up_in", "sugar_fmt_hex_i_in");
             } else if unsig {
-                shim = pick(sty == b'X', "sugar_fmt_hex_u_up", "sugar_fmt_hex_u");
+                shim = pick(sty == b'X', "sugar_fmt_hex_u_up_in", "sugar_fmt_hex_u_in");
             } else if b == BuiltinType::BT_CHAR {
-                shim = pick(sty == b'X', "sugar_fmt_hex_c_up", "sugar_fmt_hex_c");
+                shim = pick(sty == b'X', "sugar_fmt_hex_c_up_in", "sugar_fmt_hex_c_in");
             }
             if shim.len() == 0 {
                 self.errors.emit_span(
@@ -24785,23 +24994,23 @@ extend TypeChecker {
                 return false;
             }
         } else if prec_seen {
-            shim = "sugar_fmt_f64_prec";
+            shim = "sugar_fmt_f64_prec_in";
             extra = self.tc_lit(prec_s, prec_e, TokenType::IntegerLiteral, false);
         } else if b != BuiltinType::BT_COUNT {
             shim = if b == BuiltinType::BT_BOOL {
-                "sugar_fmt_bool"
+                "sugar_fmt_bool_in"
             } else if b == BuiltinType::BT_CHAR {
-                "sugar_fmt_char"
+                "sugar_fmt_char_in"
             } else if b == BuiltinType::BT_ISIZE {
-                "sugar_fmt_isize"
+                "sugar_fmt_isize_in"
             } else if b == BuiltinType::BT_USIZE {
-                "sugar_fmt_usize"
+                "sugar_fmt_usize_in"
             } else if signed {
-                "sugar_fmt_i64"
+                "sugar_fmt_i64_in"
             } else if unsig {
-                "sugar_fmt_u64"
+                "sugar_fmt_u64_in"
             } else if b == BuiltinType::BT_F32 || b == BuiltinType::BT_F64 {
-                "sugar_fmt_f64"
+                "sugar_fmt_f64_in"
             } else {
                 ""
             };
@@ -24809,7 +25018,7 @@ extend TypeChecker {
                 return self.tc_fmt_unformattable(asp);
             }
         } else if at == self.prelude_str_type() {
-            shim = "sugar_fmt_str";
+            shim = "sugar_fmt_str_in";
         } else {
             let mut vt = at;
             let mut rd: u32 = 0;
@@ -24827,19 +25036,19 @@ extend TypeChecker {
                     gh.node,
                 ) {
                     if self.is_place(argid) {
-                        shim = "sugar_fmt_string";
+                        shim = "sugar_fmt_string_in";
                         varg = self.tc_ref_of(argid, false);
                     } else {
-                        shim = "sugar_fmt_owned";
+                        shim = "sugar_fmt_owned_in";
                     }
                 }
             }
             if shim.len() == 0 {
                 if vy.kind == TypeKind::TYPE_STRUCT || vy.kind == TypeKind::TYPE_ENUM || vy.kind == TypeKind::TYPE_INSTANCE || vy.kind == TypeKind::TYPE_GENERIC {
                     if rd == 0 && !self.is_place(argid) {
-                        shim = "sugar_fmt_val_owned";
+                        shim = "sugar_fmt_val_owned_in";
                     } else {
-                        shim = "sugar_fmt_val";
+                        shim = "sugar_fmt_val_in";
                         if rd == 0 {
                             varg = self.tc_ref_of(argid, false);
                         } else {
@@ -24856,36 +25065,119 @@ extend TypeChecker {
             }
         }
         if width_e > width_s {
-            let pshim = if align == b'<' {
-                "sugar_fmt_pad_l"
+            let pshim = if pw {
+                if align == b'<' {
+                    "sugar_pw_pad_l"
+                } else if align == b'^' {
+                    "sugar_pw_pad_c"
+                } else if align == b'>' {
+                    "sugar_pw_pad_r"
+                } else if self.is_numeric(at) {
+                    "sugar_pw_pad_r"
+                } else {
+                    "sugar_pw_pad_l"
+                }
+            } else if align == b'<' {
+                "sugar_fmt_pad_l_in"
             } else if align == b'^' {
-                "sugar_fmt_pad_c"
+                "sugar_fmt_pad_c_in"
             } else if align == b'>' {
-                "sugar_fmt_pad_r"
+                "sugar_fmt_pad_r_in"
             } else if self.is_numeric(at) {
-                "sugar_fmt_pad_r"
+                "sugar_fmt_pad_r_in"
             } else {
-                "sugar_fmt_pad_l"
+                "sugar_fmt_pad_l_in"
             };
-            let newc = self.tc_fmt_call("sugar_fmt_new", kw, NODE_NONE, NODE_NONE, NODE_NONE);
-            let piece = self.tc_fmt_call(shim, kw, newc, varg, extra);
+            let plet = self.fmt_open(kw, true);
+            self.tc_fmt_push(plet, kw, shim, varg, extra, false);
             let mut pa = Nodes8 {};
-            pa[0] = self.tc_local_use(kw, letf);
-            pa[1] = piece;
+            pa[0] = if pw {
+                self.tc_ref_of(self.tc_local_use(kw, letf), true)
+            } else {
+                self.tc_fmt_dst(letf, kw, direct_ref)
+            };
+            pa[1] = self.tc_local_use(kw, plet);
             pa[2] = self.tc_lit(width_s, width_e, TokenType::IntegerLiteral, false);
             pa[3] = self.tc_lit(fill_s, fill_e, TokenType::RawStringLiteral, true);
             let pc = self.tc_shim_call(pshim, kw, &pa[0], 4);
-            self.tc_fmt_assign(letf, kw, pc);
-        } else if mt && (shim == "sugar_fmt_str" || shim == "sugar_fmt_char" || shim == "sugar_fmt_string" || shim == "sugar_fmt_owned" || shim == "sugar_fmt_val" || shim == "sugar_fmt_val_owned") {
-            let newc = self.tc_fmt_call("sugar_fmt_new", kw, NODE_NONE, NODE_NONE, NODE_NONE);
-            let piece = self.tc_fmt_call(shim, kw, newc, varg, extra);
+            let stmt = self.tc_expr_stmt(pc, kw);
+            self.ast_mut().push(stmt);
+        } else if pw {
+            let pw_shim = if shim == "sugar_fmt_str_in" {
+                "sugar_pw_str"
+            } else if shim == "sugar_fmt_string_in" {
+                "sugar_pw_string"
+            } else if shim == "sugar_fmt_owned_in" {
+                "sugar_pw_owned"
+            } else if shim == "sugar_fmt_i64_in" {
+                "sugar_pw_i64"
+            } else if shim == "sugar_fmt_u64_in" {
+                "sugar_pw_u64"
+            } else if shim == "sugar_fmt_isize_in" {
+                "sugar_pw_isize"
+            } else if shim == "sugar_fmt_usize_in" {
+                "sugar_pw_usize"
+            } else if shim == "sugar_fmt_f64_in" {
+                "sugar_pw_f64"
+            } else if shim == "sugar_fmt_f64_prec_in" {
+                "sugar_pw_f64_prec"
+            } else if shim == "sugar_fmt_bool_in" {
+                "sugar_pw_bool"
+            } else if shim == "sugar_fmt_char_in" {
+                "sugar_pw_char"
+            } else if shim == "sugar_fmt_hex_i_in" {
+                "sugar_pw_hex_i"
+            } else if shim == "sugar_fmt_hex_i_up_in" {
+                "sugar_pw_hex_i_up"
+            } else if shim == "sugar_fmt_hex_u_in" {
+                "sugar_pw_hex_u"
+            } else if shim == "sugar_fmt_hex_u_up_in" {
+                "sugar_pw_hex_u_up"
+            } else if shim == "sugar_fmt_hex_c_in" {
+                "sugar_pw_hex_c"
+            } else if shim == "sugar_fmt_hex_c_up_in" {
+                "sugar_pw_hex_c_up"
+            } else if shim == "sugar_fmt_hex_is_in" {
+                "sugar_pw_hex_is"
+            } else if shim == "sugar_fmt_hex_is_up_in" {
+                "sugar_pw_hex_is_up"
+            } else if shim == "sugar_fmt_hex_us_in" {
+                "sugar_pw_hex_us"
+            } else if shim == "sugar_fmt_hex_us_up_in" {
+                "sugar_pw_hex_us_up"
+            } else if shim == "sugar_fmt_bin8_in" {
+                "sugar_pw_bin8"
+            } else if shim == "sugar_fmt_bin16_in" {
+                "sugar_pw_bin16"
+            } else if shim == "sugar_fmt_bin32_in" {
+                "sugar_pw_bin32"
+            } else if shim == "sugar_fmt_bin64i_in" {
+                "sugar_pw_bin64i"
+            } else if shim == "sugar_fmt_bin64u_in" {
+                "sugar_pw_bin64u"
+            } else if shim == "sugar_fmt_bin_c_in" {
+                "sugar_pw_bin_c"
+            } else if shim == "sugar_fmt_bin_is_in" {
+                "sugar_pw_bin_is"
+            } else if shim == "sugar_fmt_bin_us_in" {
+                "sugar_pw_bin_us"
+            } else if shim == "sugar_fmt_val_owned_in" {
+                "sugar_pw_val_owned"
+            } else {
+                "sugar_pw_val"
+            };
+            self.tc_pw_push(letf, kw, pw_shim, varg, extra);
+        } else if mt && (shim == "sugar_fmt_str_in" || shim == "sugar_fmt_char_in" || shim == "sugar_fmt_string_in" || shim == "sugar_fmt_owned_in" || shim == "sugar_fmt_val_in" || shim == "sugar_fmt_val_owned_in") {
+            let plet = self.fmt_open(kw, true);
+            self.tc_fmt_push(plet, kw, shim, varg, extra, false);
             let mut pa = Nodes8 {};
-            pa[0] = self.tc_local_use(kw, letf);
-            pa[1] = piece;
-            let pc = self.tc_shim_call("sugar_mt_splice", kw, &pa[0], 2);
-            self.tc_fmt_assign(letf, kw, pc);
+            pa[0] = self.tc_fmt_dst(letf, kw, direct_ref);
+            pa[1] = self.tc_local_use(kw, plet);
+            let pc = self.tc_shim_call("sugar_mt_splice_in", kw, &pa[0], 2);
+            let stmt = self.tc_expr_stmt(pc, kw);
+            self.ast_mut().push(stmt);
         } else {
-            self.tc_fmt_push(letf, kw, shim, varg, extra);
+            self.tc_fmt_push(letf, kw, shim, varg, extra, direct_ref);
         }
         return true;
     }
@@ -24955,8 +25247,121 @@ extend TypeChecker {
         }
         let seg_tt = pick(is_raw, TokenType::RawStringLiteral, TokenType::StringLiteral);
         let mark = self.ast_ref().mark();
-        let letf = self.fmt_open(kw, content.start < content.end);
         let endc = content.end;
+        // Fast path for zero-argument literal print/println/eprint/eprintln: bypass `String`
+        // formatting buffer construction when the format string has no `{...}` placeholders.
+        if args.len == 1 && pkind >= 1 && pkind <= 4 {
+            let mut has_ph = false;
+            let mut has_nul = false;
+            let mut si = content.start;
+            while si < endc {
+                let c = src[si as usize];
+                if !is_raw && c == b'\\' && si + 1 < endc {
+                    let nx = src[(si + 1) as usize];
+                    if nx == b'0' {
+                        has_nul = true;
+                    } else if nx == b'x' && si + 3 < endc && src[(si + 2) as usize] == b'0' && src[(si + 3) as usize] == b'0' {
+                        has_nul = true;
+                    } else if nx == b'u' && si + 2 < endc && src[(si + 2) as usize] == b'{' {
+                        let mut k = si + 3;
+                        let mut all_zero = k < endc && src[k as usize] != b'}';
+                        while k < endc && src[k as usize] != b'}' {
+                            if src[k as usize] != b'0' {
+                                all_zero = false;
+                            }
+                            k = k + 1;
+                        }
+                        if all_zero {
+                            has_nul = true;
+                        }
+                    }
+                    si = si + 2;
+                    continue;
+                }
+                if c == 0 {
+                    has_nul = true;
+                }
+                if (c == b'{' || c == b'}') && si + 1 < endc && src[(si + 1) as usize] == c {
+                    si = si + 2;
+                    continue;
+                }
+                if c == b'{' {
+                    let mut j = si + 1;
+                    if j < endc && src[j as usize] == b':' {
+                        j = j + 1;
+                        if j + 1 < endc && (src[(j + 1) as usize] == b'<' || src[(j + 1) as usize] == b'>' || src[(j + 1) as usize] == b'^') && src[j as usize] != b'}' {
+                            j = j + 2;
+                        } else if j < endc && (src[j as usize] == b'<' || src[j as usize] == b'>' || src[j as usize] == b'^') {
+                            j = j + 1;
+                        }
+                        if j < endc && src[j as usize] == b'0' {
+                            j = j + 1;
+                        }
+                        while j < endc && src[j as usize] >= b'0' && src[j as usize] <= b'9' {
+                            j = j + 1;
+                        }
+                        if j < endc && src[j as usize] == b'.' {
+                            j = j + 1;
+                            while j < endc && src[j as usize] >= b'0' && src[j as usize] <= b'9' {
+                                j = j + 1;
+                            }
+                        }
+                        if j < endc && (src[j as usize] == b'x' || src[j as usize] == b'X' || src[j as usize] == b'b') {
+                            j = j + 1;
+                        }
+                    }
+                    if j < endc && src[j as usize] == b'}' {
+                        has_ph = true;
+                        break;
+                    }
+                }
+                si = si + 1;
+            }
+            if !has_ph {
+                let sl = self.tc_lit(content.start, endc, seg_tt, true);
+                let mut shim_lit: str = "sugar_print_str";
+                if pkind == 2 {
+                    shim_lit = pick(has_nul, "sugar_println_str", "sugar_println_cstr");
+                } else if pkind == 3 {
+                    shim_lit = "sugar_eprint_str";
+                } else if pkind == 4 {
+                    shim_lit = "sugar_eprintln_str";
+                }
+                let mut sa_lit = Nodes8 {};
+                sa_lit[0] = sl;
+                let pcall = self.tc_shim_call(shim_lit, kw, &sa_lit[0], 1);
+                return self.fmt_close(id, mark, self.tc_expr_stmt(pcall, kw));
+            }
+        }
+        let use_pw = pkind >= 1 && pkind <= 4;
+        let mut direct_ref = false;
+        let letf = if use_pw {
+            self.pw_open(kw, pkind == 3 || pkind == 4)
+        } else if pkind == 5 {
+            let recv = self.ast_ref().at_const(self.ast_ref().at_const(id).as_data.call.callee).as_data.member.object;
+            if self.tc_fmt_into_direct(recv, args) {
+                direct_ref = true;
+                let rvt = self.type_at(self.ast_ref().type_of(recv)).kind;
+                let rref = if rvt == TypeKind::TYPE_REFERENCE {
+                    self.tc_ref_of(self.tc_deref_of(recv), true)
+                } else {
+                    self.tc_add_node(
+                        Node {
+                            kind: NODE_UNARY,
+                            span: kw,
+                            as_data: NodeAs {
+                                unary: UnaryData { op: Ampersand, operand: recv, qualifier: TYPE_QUAL_MUT },
+                            },
+                        },
+                    )
+                };
+                self.fmt_open_ref(kw, rref)
+            } else {
+                self.fmt_open(kw, content.start < content.end)
+            }
+        } else {
+            self.fmt_open(kw, content.start < content.end)
+        };
         let mut i = content.start;
         let mut seg = i;
         let mut ai: u32 = 1;
@@ -25014,7 +25419,11 @@ extend TypeChecker {
                 if j < endc && src[j as usize] == b'}' {
                     if i > seg {
                         let sl = self.tc_lit(seg, i, seg_tt, true);
-                        self.tc_fmt_push(letf, kw, "sugar_fmt_str", sl, NODE_NONE);
+                        if use_pw {
+                            self.tc_pw_push(letf, kw, "sugar_pw_str", sl, NODE_NONE);
+                        } else {
+                            self.tc_fmt_push(letf, kw, "sugar_fmt_lit_in", sl, NODE_NONE, direct_ref);
+                        }
                     }
                     if ai >= args.len {
                         self.errors.emit_span(
@@ -25045,6 +25454,8 @@ extend TypeChecker {
                         fill_e,
                         align,
                         false,
+                        use_pw,
+                        direct_ref,
                     ) {
                         bad = true;
                         break;
@@ -25072,40 +25483,41 @@ extend TypeChecker {
         }
         if endc > seg {
             let sl = self.tc_lit(seg, endc, seg_tt, true);
-            self.tc_fmt_push(letf, kw, "sugar_fmt_str", sl, NODE_NONE);
+            if use_pw {
+                self.tc_pw_push(letf, kw, "sugar_pw_str", sl, NODE_NONE);
+            } else {
+                self.tc_fmt_push(letf, kw, "sugar_fmt_lit_in", sl, NODE_NONE, direct_ref);
+            }
         }
         let mut tail = NODE_NONE;
         if pkind == 0 {
             tail = self.tc_expr_stmt(self.tc_local_use(kw, letf), kw);
         } else if pkind == 5 {
-            let recv = self.ast_ref().at_const(self.ast_ref().at_const(id).as_data.call.callee).as_data.member.object;
-            let rvt = self.type_at(self.ast_ref().type_of(recv)).kind;
-            let mut rref = recv;
-            if rvt != TypeKind::TYPE_REFERENCE && rvt != TypeKind::TYPE_POINTER {
-                rref = self.tc_add_node(
-                    Node {
-                        kind: NODE_UNARY,
-                        span: kw,
-                        as_data: NodeAs { unary: UnaryData { op: Ampersand, operand: recv, qualifier: TYPE_QUAL_MUT } },
-                    },
-                );
+            if !direct_ref {
+                let recv = self.ast_ref().at_const(self.ast_ref().at_const(id).as_data.call.callee).as_data.member.object;
+                let rvt = self.type_at(self.ast_ref().type_of(recv)).kind;
+                let mut rref = recv;
+                if rvt != TypeKind::TYPE_REFERENCE && rvt != TypeKind::TYPE_POINTER {
+                    rref = self.tc_add_node(
+                        Node {
+                            kind: NODE_UNARY,
+                            span: kw,
+                            as_data: NodeAs {
+                                unary: UnaryData { op: Ampersand, operand: recv, qualifier: TYPE_QUAL_MUT },
+                            },
+                        },
+                    );
+                }
+                let mut sa2 = Nodes8 {};
+                sa2[0] = rref;
+                sa2[1] = self.tc_local_use(kw, letf);
+                let pcall = self.tc_shim_call("sugar_format_into", kw, &sa2[0], 2);
+                tail = self.tc_expr_stmt(pcall, kw);
             }
-            let mut sa2 = Nodes8 {};
-            sa2[0] = rref;
-            sa2[1] = self.tc_local_use(kw, letf);
-            let pcall = self.tc_shim_call("sugar_format_into", kw, &sa2[0], 2);
-            tail = self.tc_expr_stmt(pcall, kw);
         } else {
-            let mut shim2: str = "sugar_print";
-            if pkind == 2 {
-                shim2 = "sugar_println";
-            } else if pkind == 3 {
-                shim2 = "sugar_eprint";
-            } else if pkind == 4 {
-                shim2 = "sugar_eprintln";
-            }
+            let shim2 = pick(pkind == 2 || pkind == 4, "sugar_pw_finish_ln", "sugar_pw_finish");
             let mut sa2 = Nodes8 {};
-            sa2[0] = self.tc_local_use(kw, letf);
+            sa2[0] = self.tc_ref_of(self.tc_local_use(kw, letf), true);
             let pcall = self.tc_shim_call(shim2, kw, &sa2[0], 1);
             tail = self.tc_expr_stmt(pcall, kw);
         }
@@ -25143,8 +25555,8 @@ extend TypeChecker {
             let kid = self.ast_ref().list(kids)[i as usize];
             let kn = self.ast_ref().at_const(kid);
             if kn.kind == NodeKind::NODE_LITERAL && kn.as_literal().seg {
-                self.tc_fmt_push(letf, kw, "sugar_fmt_str", kid, NODE_NONE);
-            } else if !self.tc_fmt_arg(letf, kw, kid, 0, 0, 0, 0, 0, 0, 0, 0, true) {
+                self.tc_fmt_push(letf, kw, "sugar_fmt_lit_in", kid, NODE_NONE, false);
+            } else if !self.tc_fmt_arg(letf, kw, kid, 0, 0, 0, 0, 0, 0, 0, 0, true, false, false) {
                 bad = true;
                 break;
             }
@@ -32193,20 +32605,22 @@ extend TypeChecker {
                 continue;
             }
             let mut body = self.check_expr_w(arm.body, expected);
+            let mut adapted = false;
             if expected != TYPE_NONE {
-                self.tc_tail_adapt(expected, arm.body);
-                body = self.ast_ref().type_of(arm.body);
+                adapted = self.tc_tail_adapt(expected, arm.body);
+                body = self.tc_effective_ty(arm.body);
             }
             let body_never = body != TYPE_NONE && self.type_at(body).kind == TypeKind::TYPE_NEVER;
             if expected != TYPE_NONE {
-                if body != TYPE_NONE && !body_never && !self.compatible(expected, arm.body) {
+                if body != TYPE_NONE && !body_never && !adapted && !self.compatible(expected, arm.body) {
                     self.err_mismatch(arm.body, expected);
                 }
-                if first {
+                if !body_never && body != TYPE_NONE && body != TYPE_ERROR {
+                    result = expected;
+                    first = false;
+                } else if first {
                     result = body;
                     first = false;
-                } else if !body_never {
-                    result = expected;
                 }
             } else {
                 let blit = self.tc_branch_lit(arm.body);
@@ -32938,8 +33352,12 @@ extend TypeChecker {
                     re,
                 ) {
                     elem = want;
-                    self.ast_mut().set_type(rs, want);
-                    self.ast_mut().set_type(re, want);
+                    if self.ast_ref().coerce_of(rs) == null && self.ast_ref().dyn_use_at(rs) == null {
+                        self.ast_mut().set_type(rs, want);
+                    }
+                    if self.ast_ref().coerce_of(re) == null && self.ast_ref().dyn_use_at(re) == null {
+                        self.ast_mut().set_type(re, want);
+                    }
                 }
                 if self.ast_ref().at_const(id).as_data.pattern_range.start == NODE_NONE || self.ast_ref().at_const(id).as_data.pattern_range.end == NODE_NONE {
                     let sp = self.ast_ref().at_const(id).span;
@@ -33775,9 +34193,27 @@ extend TypeChecker {
         );
     }
 
-    fn tc_tail_adapt(self: &mut Self, expected: TypeId, lv: NodeId) {
+    fn tc_effective_ty(self: &Self, n: NodeId) TypeId {
+        let dy = self.ast_ref().dyn_use_at(n);
+        if dy != null {
+            let dt = (unsafe &*dy).dyn_ty;
+            if dt != TYPE_NONE {
+                return dt;
+            }
+        }
+        let co = self.ast_ref().coerce_of(n);
+        if co != null {
+            let ct = (unsafe &*co).target;
+            if ct != TYPE_NONE {
+                return ct;
+            }
+        }
+        return self.ast_ref().type_of(n);
+    }
+
+    fn tc_tail_adapt(self: &mut Self, expected: TypeId, lv: NodeId) bool {
         if expected == TYPE_NONE || lv == NODE_NONE {
-            return;
+            return false;
         }
         let mut vid = lv;
         let v0 = self.ast_ref().at_const(lv);
@@ -33789,14 +34225,18 @@ extend TypeChecker {
             if self.lint && self.ast_ref().valid(lv) && self.ast_ref().type_of(lv) == expected {
                 self.tc_lint_redundant_coalesce(expected, lv);
             }
-            return;
+            return false;
         }
-        if self.compatible(expected, lv) && self.ast_ref().type_of(lv) != expected {
-            let lk = self.tc_lit_kind(lv);
-            if lk != 0 {
-                let _ = self.lit_adopt(lv, lk, expected);
+        if self.compatible(expected, lv) {
+            if self.ast_ref().type_of(lv) != expected {
+                let lk = self.tc_lit_kind(lv);
+                if lk != 0 {
+                    let _ = self.lit_adopt(lv, lk, expected);
+                }
             }
+            return true;
         }
+        return false;
     }
 
     fn check_block_value(self: &mut Self, id: NodeId, expected: TypeId) TypeId {
@@ -33824,8 +34264,8 @@ extend TypeChecker {
             let lastid = self.ast_ref().list(stmts)[(stmts.len - 1) as usize];
             let lv = tail_value(self.ast_ref().at_const(lastid), lastid);
             if lv != NODE_NONE && self.ast_ref().at_const(lv).kind != NodeKind::NODE_ASSIGNMENT {
-                self.tc_tail_adapt(expected, lv);
-                return self.ast_ref().type_of(lv);
+                let _ = self.tc_tail_adapt(expected, lv);
+                return self.tc_effective_ty(lv);
             }
             if self.stmt_diverges(lastid, 0) {
                 return self.ast_mut().intern_type(Ty { kind: TYPE_NEVER });
@@ -34014,7 +34454,7 @@ extend TypeChecker {
             if i as i32 < wn && et != wargs[i as usize] && self.compatible(wargs[i as usize], eid) {
                 targs[i as usize] = wargs[i as usize];
                 let num = self.is_numeric(et) && self.is_numeric(wargs[i as usize]);
-                if self.ast_ref().dyn_use_at(eid) == null && !num {
+                if self.ast_ref().dyn_use_at(eid) == null && self.ast_ref().coerce_of(eid) == null && !num {
                     self.ast_mut().set_type(eid, wargs[i as usize]);
                 }
             }

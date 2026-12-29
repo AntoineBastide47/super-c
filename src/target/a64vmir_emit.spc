@@ -506,6 +506,13 @@ const fn is_pure_def(ins: &m::MInst) bool {
     return ins.op == m::AI_COPY || ins.op == m::AI_MOVI || ins.op == m::AI_FMOVI || ins.op == m::AI_ADROFF || ins.op == m::AI_SYMADDR && ins.sub != m::SYM_TLV_MACHO && ins.sub != m::SYM_TLSDESC_ELF || ins.op == m::AI_SPILL_LD || ins.op == m::AI_RAW && (ins.sub & m::RAW_NO_WR) == 0;
 }
 
+const fn is_retargetable_def(ins: &m::MInst) bool {
+    if (ins.fl & (m::AIF_VOLATILE | m::AIF_WFLAGS | m::AIF_POST_IDX | m::AIF_TIED)) != 0 {
+        return false;
+    }
+    return ins.op == m::AI_SYMADDR && ins.sub != m::SYM_TLV_MACHO && ins.sub != m::SYM_TLSDESC_ELF || ins.op == m::AI_MOVI || ins.op == m::AI_FMOVI || ins.op == m::AI_ADROFF || ins.op == m::AI_SPILL_LD || ins.op == m::AI_COPY && (ins.fl & m::AIF_NO_COALESCE) == 0 || ins.op == m::AI_LOAD || ins.op == m::AI_LOAD_IX || ins.op == m::AI_LOAD_SYM || ins.op == m::AI_RAW && (ins.sub & (m::RAW_RD | m::RAW_RD_TIED | m::RAW_NO_WR | m::RAW_DST_RT2)) == m::RAW_RD;
+}
+
 /// Post-RA MIR peepholes on `mf`:
 /// 1. Cross-block + diamond-merge copy propagation, spill store-to-load forwarding, and
 ///    64-bit `AI_MOVI` / pure `AI_SYMADDR` / `AI_ADROFF` materialization CSE.
@@ -1078,6 +1085,46 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
                     mf.insts.index_mut(i).fl |= m::AIF_DEAD;
                     continue;
                 }
+                // Backward copy retargeting: if `ins` is `dst = copy src0`, `src0` is dead after `ins`,
+                // and the immediately preceding defining instruction of `src0` can write `dst` directly
+                // without interfering with intervening instructions, retarget that def and delete `ins`.
+                if ins.op == m::AI_COPY && (ins.fl & m::AIF_NO_COALESCE) == 0 && m::is_phys(ins.dst) && m::is_phys(
+                    ins.src0,
+                ) && ins.dst != ins.src0 && (live & m::rbit(ins.src0)) == 0 && ins.dst >= m::FP_BASE == ins.src0 >= m::FP_BASE && ins.dst != a::SP && ins.dst != a::FP && ins.dst != a::LR && ins.src0 != a::SP && ins.src0 != a::FP && ins.src0 != a::LR {
+                    let sbit = m::rbit(ins.src0);
+                    let dbit = m::rbit(ins.dst);
+                    let both = sbit | dbit;
+                    let mut j = i;
+                    let mut steps: u32 = 0;
+                    let mut folded = false;
+                    while j > blk.lo as usize && steps < 8 {
+                        j -= 1;
+                        let def = mf.insts[j];
+                        if (def.fl & m::AIF_DEAD) != 0 {
+                            continue;
+                        }
+                        steps += 1;
+                        if def.dst == ins.src0 {
+                            let same_cls = (ins.fl & m::AIF_FP) != 0 == ((def.fl & m::AIF_FP) != 0);
+                            let sz_ok = def.sz == ins.sz || (ins.fl & m::AIF_FP) == 0 && ins.sz == 8 && def.sz >= 1 && def.sz <= 4;
+                            if is_retargetable_def(&def) && def.dst2 == m::NO_REG && same_cls && sz_ok && (inst_writes_mask(
+                                mf,
+                                &def,
+                            ) & ~sbit) == 0 && (inst_reads_mask(mf, &def) & dbit) == 0 {
+                                mf.insts.index_mut(j).dst = ins.dst;
+                                mf.insts.index_mut(i).fl |= m::AIF_DEAD;
+                                folded = true;
+                            }
+                            break;
+                        }
+                        if ((inst_reads_mask(mf, &def) | inst_writes_mask(mf, &def)) & both) != 0 {
+                            break;
+                        }
+                    }
+                    if folded {
+                        continue;
+                    }
+                }
                 let wr = inst_writes_mask(mf, &ins);
                 let rd = inst_reads_mask(mf, &ins);
                 live = live & ~wr | rd | keep_mask;
@@ -1430,6 +1477,34 @@ struct EmitCtx<'a> {
     in_warm: bool,
 }
 
+const fn mov_imm64_expensive(v: u64) bool {
+    let mut zeros: u32 = 0;
+    let mut ones: u32 = 0;
+    for k in 0..4u32 {
+        let h = v >> (16 * k) as u64 & 0xFFFF;
+        if h == 0 {
+            zeros += 1;
+        } else if h == 0xFFFF {
+            ones += 1;
+        }
+    }
+    if 4 - zeros.max(ones) < 3 {
+        return false;
+    }
+    if a::logical_imm(v, true) != 0xFFFFFFFF {
+        return false;
+    }
+    for k in 0..4u32 {
+        for j in 0..4u32 {
+            let c = v & ~(0xFFFFu64 << (16 * k) as u64) | (v >> (16 * j) as u64 & 0xFFFF) << (16 * k) as u64;
+            if j != k && a::logical_imm(c, true) != 0xFFFFFFFF {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 extend EmitCtx<'_> {
     fn put(self: &mut Self, w: u32) {
         self.code.push(w);
@@ -1601,6 +1676,18 @@ extend EmitCtx<'_> {
         }
         if w0 == 0 {
             self.put(0x6F00E400u32 | vr);
+            return;
+        }
+        if d && mov_imm64_expensive(w0) {
+            let mut bs: [u8; 8] = [0; 8];
+            for k in 0..8usize {
+                bs[k] = (w0 >> (k * 8) as u64 & 0xFF) as u8;
+            }
+            let sym = self.cr.rodata_sym("__sc_fc.", bs[0..8], 3);
+            self.reloc(a::R_PAGE21, sym, 0);
+            self.put(a::adr(true, a::IP0, 0));
+            self.reloc(a::R_PAGEOFF12, sym, 0);
+            self.put(a::ldst_uimm(a::M_VD, true, vr, a::IP0, 0));
             return;
         }
         self.mov_imm(a::IP0, w0, d);

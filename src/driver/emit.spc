@@ -310,6 +310,41 @@ fn module_has_asm(p: &loader::Package, m: usize) bool {
     return false;
 }
 
+fn module_is_open(p: &loader::Package, m: usize, has_asm: bool) bool {
+    if has_asm || !p.modules[m].has_ast || p.modules[m].backend {
+        return true;
+    }
+    let a = p.module_ast_const(m as ModuleId);
+    let its = a.at_const(a.root).as_data.program.items;
+    for i in 0..its.len {
+        let nid = a.list(its)[i as usize];
+        let n = a.at_const(nid);
+        if n.kind == NodeKind::NODE_FUNCTION {
+            if a.ext(nid).function.generics.len != 0 {
+                return true;
+            }
+        } else if n.kind == NodeKind::NODE_STRUCT || n.kind == NodeKind::NODE_ENUM {
+            if a.ext(nid).aggregate.generics.len != 0 {
+                return true;
+            }
+        } else if n.kind == NodeKind::NODE_INTERFACE {
+            return true;
+        } else if n.kind == NodeKind::NODE_EXTEND {
+            if a.ext(nid).extend_def.generics.len != 0 || p.is_gen_tmpl_ext(m as ModuleId, nid) {
+                return true;
+            }
+            let ex_items = a.ext(nid).extend_def.items;
+            for j in 0..ex_items.len {
+                let mid = a.list(ex_items)[j as usize];
+                if a.at_const(mid).kind == NodeKind::NODE_FUNCTION && a.ext(mid).function.generics.len != 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 fn module_asm(p: &loader::Package, m: usize) String {
     let mut out = String::new();
     if !p.modules[m].has_ast || p.modules[m].backend {
@@ -1929,6 +1964,7 @@ pub(package) struct CemitOut {
     pub(package) tuc: Option<tuc::Tuc>,
     pub(package) held: Vector<Option<lhold::Rec>>,
     pub(package) asm_has: Vector<bool>,
+    pub(package) unit_open: Vector<bool>,
     pub(package) asm_text: Vector<String>,
     pub(package) ct_obj: Vector<u8>,
     pub(package) has_ct: bool,
@@ -6111,7 +6147,9 @@ fn syntax_done(p: &mut loader::Package, testing: bool, wms: &Vector<facts::Facts
         p.lines = Vector::<Vector<u32>>::new();
     }
     for m in 0..p.modules.len() {
-        o.asm_has.push(module_has_asm(p, m));
+        let ha = module_has_asm(p, m);
+        o.asm_has.push(ha);
+        o.unit_open.push(module_is_open(p, m, ha));
         o.asm_text.push(module_asm(p, m));
     }
     o.has_ct = has_ct_attr(p);
@@ -6224,8 +6262,22 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             }
         }
         let mut sealed = Vector::<bool>::with_capacity(p.modules.len());
+        let mut unit_open = Vector::<bool>::with_capacity(p.modules.len());
         for m in 0..p.modules.len() {
             sealed.push(o.asm_has[m]);
+            unit_open.push(
+                if m < o.unit_open.len() {
+                    o.unit_open[m]
+                } else {
+                    true
+                },
+            );
+        }
+        for k in 0..l.conly.len() {
+            let u = l.conly[k] as usize;
+            if u < unit_open.len() {
+                unit_open.set(u, true);
+            }
         }
         if l.prof_bad {
             eprintln(
@@ -6236,6 +6288,7 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         }
         let prof = replace(&mut l.deref_mut().prof, Map::<u64, Vector<u64>>::new());
         let pkg = &mut l.deref_mut().pkg;
+        pkg.unit_open = unit_open;
         for m in 0..held.len() {
             if let Some(h) = held.at(m) {
                 lhold::add_free(pkg, h);
@@ -6267,7 +6320,7 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             r.set_opt_report(p.opt_rep);
         }
         if tuc.on {
-            r.use_cache(&tuc.opt, ch::splitmix(nat_base(p) ^ compiler_id()));
+            r.use_cache(&tuc.opt, ch::splitmix(nat_base(p) ^ tuc_id()));
         }
         let mut g = sch::Jobs::from_edges(r.order.len(), &r.edges, replace(&mut r.order, Vector::<u32>::new()));
         g.level.reserve(g.n);
@@ -6278,6 +6331,11 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         g.sort_cost = true;
         sch::run_jobs_workers(&mut g, p.jobs, lrun::job_w, &mut r, null);
         r.finish(pkg);
+        let dead_own = if whole_exe {
+            lopt::find_dead_own_internal(pkg, r.finals_ref(), cbe::lir_requested(p))
+        } else {
+            Vector::<bool>::new()
+        };
         if tuc.on && stdlib::getenv("SC_NATIVE_STATS") != null {
             let (nj, nr) = r.reuse();
             eprint("optimizer: {} bodies, {} of them reused\n", nj, nr);
@@ -6308,7 +6366,7 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
                         }
                         m1 += 1;
                     }
-                    lhold::records(pkg, &mut r, &us, &batch, &mut recs, p.jobs);
+                    lhold::records(pkg, &mut r, &us, &dead_own, &batch, &mut recs, p.jobs);
                     let mut b: usize = 0;
                     for m in m0..m1 {
                         if tuc.hit[m] {
@@ -6325,6 +6383,7 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
                 img_ok = w.finish();
             }
         }
+        lopt::detach_own_internal(pkg, &dead_own);
         let mut held_ref = Vector::<bool>::new();
         if whole_exe {
             held_ref.resize_default(pkg.syms.len());
@@ -11949,7 +12008,7 @@ fn hf_run(t: &mut HfTask) {
 }
 
 fn hf_key(t: &HfTask) u64 {
-    let mut h = (t.target as u64 << 32 ^ t.arch as u64 ^ compiler_id()).wrapping_mul(0x100000001B3);
+    let mut h = (t.target as u64 << 32 ^ t.arch as u64 ^ tuc_id()).wrapping_mul(0x100000001B3);
     h = (h ^ fnv(unsafe (*t.sysroot).as_str())).wrapping_mul(0x100000001B3);
     h = (h ^ fnv(unsafe (*t.flags).as_str())).wrapping_mul(0x100000001B3);
     h = (h ^ fnv(unsafe (*t.pre).as_str())).wrapping_mul(0x100000001B3);
@@ -20332,9 +20391,31 @@ fn lint_proofs(p: &mut loader::Package, keep: &irl::Keep, comp: &Vector<u32>, on
     p.proof_lint = pl;
 }
 
-/// Run `super-c lint` over `p` (reporting `p.lint_set` or `lint_mod`) without codegen.
-/// When `fixes != null`, collects machine-applicable fixes silently instead of logging warnings.
-/// Returns 0 only when zero errors and zero warnings remain.
+// Run diagnostic-only lint passes (unused items/members, always-panics, recursion, discarded
+// results, concurrency/unsafe, docs, proofs).
+fn lint_diag_passes(p: &mut loader::Package, lkeep: &irl::Keep, lint_mod: usize) {
+    lint_unused_items(p, lint_mod as i32, null);
+    let cirp0 = p.cir as *mut iri::Interp;
+    if cirp0 != null {
+        unsafe (*cirp0).all_typed = true;
+    }
+    check_always_panics(p, lint_mod as i32);
+    let mut comp = Vector::<u32>::new();
+    p.ok = check_recursion(p, lkeep, lint_mod as i32, &mut comp) && p.ok;
+    lint_discarded_results(p, lint_mod as i32);
+    lint_conc_and_unsafe_par(p, lint_mod as i32);
+    lint_unused_members(p, lint_mod as i32);
+    if p.lint_docs {
+        lint_docs_pass(p, lint_mod as i32);
+    }
+    if p.lint_proofs && p.ok {
+        lint_proofs(p, lkeep, &comp, lint_mod as i32);
+    }
+}
+
+/// Run semantic/doc/unsafe/unused/import/const lint passes on `p`.
+/// Returns 0 when verified clean, 1 when errors or warnings were logged, or 2 when `fixes != null`
+/// collected fixes or deferred suppressed warnings for a follow-up non-fix pass.
 pub(package) fn lint_package(
     p: &mut loader::Package,
     target: i32,
@@ -20405,32 +20486,30 @@ pub(package) fn lint_package(
     layout_pass(p);
     let cirk = p.cir as *mut iri::Interp;
     if fixes == null {
-        lint_unused_items(p, lint_mod as i32, null);
-        let cirp0 = p.cir as *mut iri::Interp;
-        if cirp0 != null {
-            unsafe (*cirp0).all_typed = true;
-        }
-        check_always_panics(p, lint_mod as i32);
-        let mut comp = Vector::<u32>::new();
-        p.ok = check_recursion(p, &lkeep, lint_mod as i32, &mut comp) && p.ok;
-        lint_discarded_results(p, lint_mod as i32);
-        lint_conc_and_unsafe_par(p, lint_mod as i32);
-        lint_unused_members(p, lint_mod as i32);
-        if p.lint_docs {
-            lint_docs_pass(p, lint_mod as i32);
-        }
-        if p.lint_proofs && p.ok {
-            lint_proofs(p, &lkeep, &comp, lint_mod as i32);
-        }
+        lint_diag_passes(p, &lkeep, lint_mod);
     }
     lint_imports_and_feature_par(p, lint_mod as i32, fixes);
     if suggest_const {
         lint_const_suggest(p, lint_mod as i32, fixes);
     }
+    let mut need_recheck = false;
+    if fixes != null {
+        if unsafe (*fixes).len() == 0 && p.lint_warnings == 0 {
+            lint_diag_passes(p, &lkeep, lint_mod);
+        } else {
+            need_recheck = true;
+        }
+    }
     if cirk != null {
         unsafe (*cirk).keep_view_clear();
     }
-    if !p.ok || p.lint_warnings != 0 {
+    if !p.ok {
+        return 1;
+    }
+    if need_recheck {
+        return 2;
+    }
+    if p.lint_warnings != 0 {
         return 1;
     }
     return 0;
@@ -21098,6 +21177,28 @@ fn c_types(m: ModuleId, a: &Ast, list: NodeList, work: &mut Vector<DefId>) {
     }
 }
 
+fn try_load_prelude(p: &mut loader::Package, e: &mut iri::Interp, cache: str, key: u64, cid: u64) bool {
+    let mut at: usize = 0;
+    switch pimg::read(cache, key, cid, &mut at) {
+        Some(b) => {
+            let mut t = p.settings_copy();
+            if pimg::load(&mut t, e, b.as_str().slice(at, b.len())) {
+                *p = t;
+                p.bind_types();
+                return true;
+            }
+            e.pending.clear();
+            e.pending_consts.clear();
+            e.pending_strict.clear();
+            e.inst_asserts.clear();
+            return false;
+        },
+        None => {
+            return false;
+        },
+    }
+}
+
 /// Load and check the std prelude up to the prelude gate (or restore it from the prelude cache
 /// in `cache`), while speculatively parsing `root_file`'s closure in the background.
 /// Runs prelude checks under default evaluator budgets; returns `false` on error.
@@ -21112,23 +21213,12 @@ pub(package) fn prelude_stage(
 ) bool {
     let key = pimg::key(p, std_dir, target);
     let cid = pimg::cache_id(cache);
-    if cid != 0 {
-        let mut at: usize = 0;
-        switch pimg::read(cache, key, cid, &mut at) {
-            Some(b) => {
-                let mut t = p.settings_copy();
-                if pimg::load(&mut t, e, b.as_str().slice(at, b.len())) {
-                    *p = t;
-                    p.bind_types();
-                    return true;
-                }
-                e.pending.clear();
-                e.pending_consts.clear();
-                e.pending_strict.clear();
-                e.inst_asserts.clear();
-            },
-            None => {},
-        }
+    if cid != 0 && try_load_prelude(p, e, cache, key, cid) {
+        return true;
+    }
+    let _lk = pimg::lock_key(cache, key, cid);
+    if cid != 0 && try_load_prelude(p, e, cache, key, cid) {
+        return true;
     }
     let mut img = String::new();
     let mut spec = loader::UserSpec::new();
@@ -21267,6 +21357,13 @@ fn check_prelude(q: &mut loader::Package, target: i32) bool {
     return true;
 }
 
+// All non-std/non-ffi compiler source modules, used to stamp `COMPILER_SOURCE_HASH`.
+const fn is_compiler_module(path: str) bool {
+    return !path.starts_with("__std::") && !path.starts_with("std::") && !path.starts_with("ffi::") && !path.starts_with(
+        "tests::",
+    ) && !path.starts_with("ci::") && !path.starts_with("__test");
+}
+
 // Modules whose source changes can alter proof obligations or proof-key hashing for identical Core IR.
 const fn is_prover_module(path: str) bool {
     return path.starts_with("prove::") || path == "ir::core" || path == "ir::chash" || path == "ir::contracts" || path == "ir::facts" || path == "ir::capture" || path == "ir::layout" || path == "ir::recursion" || path == "ir::interp" || path == "ir::inline" || path == "ir::tailcall" || path == "target::table";
@@ -21365,9 +21462,11 @@ fn stamp_source_hashes(p: &mut loader::Package) {
     if !p.modules.at(u).has_ast {
         return;
     }
+    let ha = hash_matching_modules(p, 0x434F4D50494C4552u64, is_compiler_module);
     let hp = hash_matching_modules(p, 0x50524F56455F4944u64, is_prover_module);
     let hc = hash_matching_modules(p, 0x434F444547454E5Fu64, is_codegen_module);
     let hl = hash_matching_modules(p, 0x5052454C5544455Fu64, is_prelude_module);
+    stamp_const_u64(p, u, "COMPILER_SOURCE_HASH", ha);
     stamp_const_u64(p, u, "PROVER_SOURCE_HASH", hp);
     stamp_const_u64(p, u, "CODEGEN_SOURCE_HASH", hc);
     stamp_const_u64(p, u, "PRELUDE_SOURCE_HASH", hl);

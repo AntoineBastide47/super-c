@@ -145,9 +145,106 @@ const fn has_fold_arg(c: &Body, t: Inst) bool {
     return false;
 }
 
+struct SlotConst {
+    pub(package) slot: u32,
+    pub(package) off: i64,
+    pub(package) bytes: u8,
+    pub(package) val: u64,
+}
+
+extend SlotConst as Copy {}
+
+const fn sc_inval(sc: &mut [SlotConst; 16], nsc: &mut usize, slot: u32, lo: i64, hi: i64) {
+    let mut w: usize = 0;
+    for r in 0..*nsc {
+        let e = sc[r];
+        if e.slot == slot && e.off < hi && lo < e.off + e.bytes as i64 {
+            continue;
+        }
+        sc[w] = e;
+        w += 1;
+    }
+    *nsc = w;
+}
+
+const fn sc_put(sc: &mut [SlotConst; 16], nsc: &mut usize, slot: u32, off: i64, bytes: u8, val: u64) {
+    sc_inval(sc, nsc, slot, off, off + bytes as i64);
+    if *nsc < 16 {
+        sc[*nsc] = SlotConst { slot: slot, off: off, bytes: bytes, val: val };
+        *nsc += 1;
+    }
+}
+
+const fn sc_read(sc: &[SlotConst; 16], nsc: usize, slot: u32, off: i64, ty: u8) Option<u64> {
+    let nb = type_bytes(ty, 8) as i64;
+    if !is_int(ty) || ty == T_I128 || nb <= 0 || nb > 8 {
+        return None;
+    }
+    for r in 0..nsc {
+        let e = sc[r];
+        if e.slot == slot && e.off <= off && off + nb <= e.off + e.bytes as i64 {
+            let sh = ((off - e.off) * 8) as u64;
+            return Some(e.val >> sh & mask_of(type_bits(ty, 8)));
+        }
+    }
+    return None;
+}
+
+const fn fold_val_of(
+    e: &Body,
+    np: u32,
+    pval_ok: &[bool; 64],
+    pval_u: &[u64; 64],
+    val_ok: &[bool; 256],
+    val_u: &[u64; 256],
+    v: Value,
+) Option<u64> {
+    if v == VNONE || (v & VFLAG) != 0 {
+        return None;
+    }
+    if (v & VPARAM) != 0 {
+        let k = (v & ~VPARAM) - e.blocks[0].param_start;
+        if k < np && pval_ok[k as usize] {
+            return Some(pval_u[k as usize]);
+        }
+        return None;
+    }
+    if v < 256 && val_ok[v as usize] {
+        return Some(val_u[v as usize]);
+    }
+    return None;
+}
+
+const fn fold_ptr_of(
+    e: &Body,
+    np: u32,
+    pptr_sl: &[u32; 64],
+    pptr_off: &[i64; 64],
+    ptr_sl: &[u32; 256],
+    ptr_off: &[i64; 256],
+    v: Value,
+) (u32, i64) {
+    if v == VNONE || (v & VFLAG) != 0 {
+        return (NONE, 0);
+    }
+    if (v & VPARAM) != 0 {
+        let k = (v & ~VPARAM) - e.blocks[0].param_start;
+        if k < np {
+            return (pptr_sl[k as usize], pptr_off[k as usize]);
+        }
+        return (NONE, 0);
+    }
+    if v < 256 {
+        return (ptr_sl[v as usize], ptr_off[v as usize]);
+    }
+    return (NONE, 0);
+}
+
 fn folds_small(
     e: &Body,
     c: &Body,
+    ck: u32,
+    call_i: u32,
     t: Inst,
     bu: Budget,
     seen: &mut Vector<bool>,
@@ -157,6 +254,127 @@ fn folds_small(
     us: &mut Vector<Value>,
 ) bool {
     let free = slot_params(e, c, t, der, us);
+    let ni = e.insts.len();
+    let use_const = ni <= 256 && e.blocks.len() != 0;
+    let np = (e.blocks[0].param_len as u32).min(t.aux).min(64);
+    let mut pval_ok: [bool; 64] = [false; 64];
+    let mut pval_u: [u64; 64] = [0; 64];
+    let mut pptr_sl: [u32; 64] = [NONE; 64];
+    let mut pptr_off: [i64; 64] = [0; 64];
+    let mut sc: [SlotConst; 16] = [SlotConst { slot: NONE, off: 0, bytes: 0, val: 0 }; 16];
+    let mut nsc: usize = 0;
+    if use_const {
+        let mut wslots: [u32; 4] = [NONE; 4];
+        let mut nw: usize = 0;
+        for q in 0..np {
+            let arg = c.pool[(t.c + q) as usize];
+            if let Some(kv) = int_bits(c, arg) {
+                pval_ok[q as usize] = true;
+                pval_u[q as usize] = kv;
+            }
+            let (ab, aoff) = address_of(c, arg);
+            if ab != VNONE && (ab & (VPARAM | VFLAG)) == 0 && c.insts[ab as usize].op == O_SLOTADDR {
+                let sl = c.insts[ab as usize].a;
+                pptr_sl[q as usize] = sl;
+                pptr_off[q as usize] = aoff;
+                let mut found = false;
+                for w in 0..nw {
+                    if wslots[w] == sl {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found && nw < 4 {
+                    wslots[nw] = sl;
+                    nw += 1;
+                }
+            }
+        }
+        if nw != 0 {
+            let cbk = c.blocks[ck as usize];
+            let lo_i = if call_i > cbk.start + 64 {
+                call_i - 64
+            } else {
+                cbk.start
+            };
+            for ci in lo_i..call_i {
+                let u = c.insts[ci as usize];
+                if u.op == O_STORE {
+                    let (ub, uoff) = address(c, u);
+                    if ub != VNONE && (ub & (VPARAM | VFLAG)) == 0 && c.insts[ub as usize].op == O_SLOTADDR {
+                        let sl = c.insts[ub as usize].a;
+                        let mut watched = false;
+                        for w in 0..nw {
+                            if wslots[w] == sl {
+                                watched = true;
+                                break;
+                            }
+                        }
+                        if watched {
+                            let nb = type_bytes(c.type_of(u.b), 8) as i64;
+                            if nb > 0 && nb <= 8 {
+                                if (u.aux & MEM_VOLATILE) == 0 {
+                                    if let Some(kv) = int_bits(c, u.b) {
+                                        sc_put(&mut sc, &mut nsc, sl, uoff, nb as u8, kv);
+                                    } else {
+                                        sc_inval(&mut sc, &mut nsc, sl, uoff, uoff + nb);
+                                    }
+                                } else {
+                                    sc_inval(&mut sc, &mut nsc, sl, uoff, uoff + nb);
+                                }
+                            } else {
+                                nsc = 0;
+                            }
+                        }
+                    } else {
+                        nsc = 0;
+                    }
+                } else if u.op == O_MEMCPY || u.op == O_MEMSET {
+                    let (ub, uoff) = address_of(c, u.a);
+                    if ub != VNONE && (ub & (VPARAM | VFLAG)) == 0 && c.insts[ub as usize].op == O_SLOTADDR {
+                        let sl = c.insts[ub as usize].a;
+                        let mut watched = false;
+                        for w in 0..nw {
+                            if wslots[w] == sl {
+                                watched = true;
+                                break;
+                            }
+                        }
+                        if watched {
+                            if let Some(sz) = int_bits(c, u.c) {
+                                if sz <= 1u64 << 48 {
+                                    sc_inval(&mut sc, &mut nsc, sl, uoff, uoff + sz as i64);
+                                    if u.op == O_MEMSET && (u.aux & MEM_VOLATILE) == 0 && sz <= 32 && (sz & 7) == 0 {
+                                        if let Some(fb) = int_bits(c, u.b) {
+                                            let wv = (fb & 0xFF) * 0x0101010101010101u64;
+                                            let mut off = uoff;
+                                            for _ in 0..(sz / 8) as u32 {
+                                                sc_put(&mut sc, &mut nsc, sl, off, 8, wv);
+                                                off += 8;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    nsc = 0;
+                                }
+                            } else {
+                                nsc = 0;
+                            }
+                        }
+                    } else {
+                        nsc = 0;
+                    }
+                } else if writes_memory(u) {
+                    nsc = 0;
+                }
+            }
+        }
+    }
+    let mut val_ok: [bool; 256] = [false; 256];
+    let mut val_u: [u64; 256] = [0; 256];
+    let mut ptr_sl: [u32; 256] = [NONE; 256];
+    let mut ptr_off: [i64; 256] = [0; 256];
+    let mut branch_split = false;
     fill(seen, e.blocks.len(), false);
     work.truncate(0);
     work.push(0);
@@ -166,43 +384,198 @@ fn folds_small(
     while work.len() != 0 {
         let k = work.pop().unwrap();
         let bk = e.blocks[k as usize];
-        let mut n = bk.len;
-        if free != 0 {
-            for i in bk.start..bk.start + bk.len {
-                n -= slot_access(e, der, free, e.insts[i as usize], i) as u32;
-            }
-        }
-        all += n;
-        if (bk.flags & BLOCK_RARE) == 0 {
-            warm += n;
-        }
-        let end = e.insts[(bk.start + bk.len - 1) as usize];
-        e.succ_edges(end, es);
+        let mut n: u32 = 0;
         let mut only = NONE;
-        if end.op == O_BR && (end.a & (VPARAM | VFLAG)) == 0 && e.insts[end.a as usize].op == O_ICMP {
-            let q = e.insts[end.a as usize];
-            let x = known(e, c, t, q.a);
-            let y = known(e, c, t, q.b);
-            if x.is_some() && y.is_some() {
-                only = ast::pick(le::icmp(q.aux, e.type_of(q.a), 8, x.unwrap(), y.unwrap()), end.b, end.c);
+        if use_const {
+            for i in bk.start..bk.start + bk.len {
+                let x = e.insts[i as usize];
+                let mut folded = false;
+                if x.op == O_ICONST && x.ty != T_I128 {
+                    val_ok[i as usize] = true;
+                    val_u[i as usize] = x.b as u64 << 32 | x.a as u64;
+                    folded = true;
+                } else if x.op == O_PTRADD {
+                    let (sl, off) = fold_ptr_of(e, np, &pptr_sl, &pptr_off, &ptr_sl, &ptr_off, x.a);
+                    if sl != NONE {
+                        if x.b == VNONE {
+                            ptr_sl[i as usize] = sl;
+                            ptr_off[i as usize] = off + (x.c as i32) as i64;
+                        } else if let Some(iv) = fold_val_of(e, np, &pval_ok, &pval_u, &val_ok, &val_u, x.b) {
+                            ptr_sl[i as usize] = sl;
+                            ptr_off[i as usize] = off + (iv as i64).wrapping_mul(x.c as i32);
+                            folded = true;
+                        }
+                    }
+                } else if x.op == O_LOAD && (x.aux & MEM_VOLATILE) == 0 && !branch_split {
+                    let (sl, off) = fold_ptr_of(e, np, &pptr_sl, &pptr_off, &ptr_sl, &ptr_off, x.a);
+                    if sl != NONE {
+                        if let Some(rv) = sc_read(&sc, nsc, sl, off + (x.c as i32) as i64, x.ty) {
+                            val_ok[i as usize] = true;
+                            val_u[i as usize] = rv;
+                            folded = true;
+                        }
+                    }
+                } else if x.op == O_STORE {
+                    if !branch_split {
+                        let (sl, off) = fold_ptr_of(e, np, &pptr_sl, &pptr_off, &ptr_sl, &ptr_off, x.a);
+                        let nb = type_bytes(e.type_of(x.b), 8) as i64;
+                        if sl != NONE && nb > 0 && nb <= 8 {
+                            let lo = off + (x.c as i32) as i64;
+                            if (x.aux & MEM_VOLATILE) == 0 {
+                                if let Some(sv) = fold_val_of(e, np, &pval_ok, &pval_u, &val_ok, &val_u, x.b) {
+                                    sc_put(&mut sc, &mut nsc, sl, lo, nb as u8, sv);
+                                } else {
+                                    sc_inval(&mut sc, &mut nsc, sl, lo, lo + nb);
+                                }
+                            } else {
+                                sc_inval(&mut sc, &mut nsc, sl, lo, lo + nb);
+                            }
+                        } else {
+                            nsc = 0;
+                        }
+                    }
+                } else if x.op == O_MEMCPY || x.op == O_MEMSET {
+                    let sz = fold_val_of(e, np, &pval_ok, &pval_u, &val_ok, &val_u, x.c);
+                    if !branch_split {
+                        let (sl, off) = fold_ptr_of(e, np, &pptr_sl, &pptr_off, &ptr_sl, &ptr_off, x.a);
+                        if sl != NONE && sz.is_some() && sz.unwrap() <= 1u64 << 48 {
+                            sc_inval(&mut sc, &mut nsc, sl, off, off + sz.unwrap() as i64);
+                        } else {
+                            nsc = 0;
+                        }
+                    }
+                    if sz.is_some() && sz.unwrap() == 0 {
+                        folded = true;
+                    } else if sz.is_some() && sz.unwrap() <= 64 {
+                        n += 16;
+                    } else {
+                        n += 32;
+                    }
+                } else if x.op == O_ICMP && e.type_of(x.a) != T_I128 {
+                    let xa = fold_val_of(e, np, &pval_ok, &pval_u, &val_ok, &val_u, x.a);
+                    let xb = fold_val_of(e, np, &pval_ok, &pval_u, &val_ok, &val_u, x.b);
+                    if xa.is_some() && xb.is_some() {
+                        val_ok[i as usize] = true;
+                        val_u[i as usize] = le::icmp(x.aux, e.type_of(x.a), 8, xa.unwrap(), xb.unwrap()) as u64;
+                        folded = true;
+                    }
+                } else if x.op == O_SELECT && x.ty != T_I128 {
+                    if let Some(cond) = fold_val_of(e, np, &pval_ok, &pval_u, &val_ok, &val_u, x.a) {
+                        let ch = ast::pick(cond != 0, x.b, x.c);
+                        if let Some(vc) = fold_val_of(e, np, &pval_ok, &pval_u, &val_ok, &val_u, ch) {
+                            val_ok[i as usize] = true;
+                            val_u[i as usize] = vc;
+                            folded = true;
+                        }
+                        let (ps, po) = fold_ptr_of(e, np, &pptr_sl, &pptr_off, &ptr_sl, &ptr_off, ch);
+                        if ps != NONE {
+                            ptr_sl[i as usize] = ps;
+                            ptr_off[i as usize] = po;
+                        }
+                    }
+                } else if (x.op == O_TRUNC || x.op == O_ZEXT || x.op == O_SEXT) && x.ty != T_I128 && e.type_of(x.a) != T_I128 {
+                    if let Some(xa) = fold_val_of(e, np, &pval_ok, &pval_u, &val_ok, &val_u, x.a) {
+                        val_ok[i as usize] = true;
+                        val_u[i as usize] = le::int_convert(x.op, e.type_of(x.a), x.ty, 8, xa);
+                        folded = true;
+                    }
+                } else if (x.op == O_ADD || x.op == O_SUB || x.op == O_MUL || x.op == O_AND || x.op == O_OR || x.op == O_XOR || x.op == O_SHL || x.op == O_LSHR || x.op == O_ASHR || x.op == O_UDIV || x.op == O_SDIV || x.op == O_UREM || x.op == O_SREM) && x.ty != T_I128 {
+                    let xa = fold_val_of(e, np, &pval_ok, &pval_u, &val_ok, &val_u, x.a);
+                    let xb = fold_val_of(e, np, &pval_ok, &pval_u, &val_ok, &val_u, x.b);
+                    if xa.is_some() && xb.is_some() {
+                        let mut out: u64 = 0;
+                        if le::int_fold(x.op, x.ty, 8, xa.unwrap(), xb.unwrap(), &mut out) == le::FOLD_OK {
+                            val_ok[i as usize] = true;
+                            val_u[i as usize] = out;
+                            folded = true;
+                        }
+                    }
+                } else if (x.op == O_NEG || x.op == O_NOT) && x.ty != T_I128 {
+                    if let Some(xa) = fold_val_of(e, np, &pval_ok, &pval_u, &val_ok, &val_u, x.a) {
+                        let mut out: u64 = 0;
+                        if le::int_fold(x.op, x.ty, 8, xa, 0, &mut out) == le::FOLD_OK {
+                            val_ok[i as usize] = true;
+                            val_u[i as usize] = out;
+                            folded = true;
+                        }
+                    }
+                } else if writes_memory(x) {
+                    nsc = 0;
+                }
+                if !folded && (free == 0 || !slot_access(e, der, free, x, i)) {
+                    n += 1;
+                }
             }
-        } else if end.op == O_SWITCH {
-            let x = known(e, c, t, end.a);
-            if x.is_some() {
-                let m = mask_of(type_bits(e.type_of(end.a), 8));
-                only = e.switch_edge(end, end.aux);
-                for q in 0..end.aux as u32 {
-                    if (e.words[(end.b + q) as usize] & m) == (x.unwrap() & m) {
-                        only = e.switch_edge(end, q);
+            let end = e.insts[(bk.start + bk.len - 1) as usize];
+            e.succ_edges(end, es);
+            if end.op == O_BR {
+                if let Some(cond) = fold_val_of(e, np, &pval_ok, &pval_u, &val_ok, &val_u, end.a) {
+                    only = ast::pick(cond != 0, end.b, end.c);
+                    if n != 0 {
+                        n -= 1;
+                    }
+                }
+            } else if end.op == O_SWITCH {
+                if let Some(sv) = fold_val_of(e, np, &pval_ok, &pval_u, &val_ok, &val_u, end.a) {
+                    let m = mask_of(type_bits(e.type_of(end.a), 8));
+                    only = e.switch_edge(end, end.aux);
+                    for q in 0..end.aux as u32 {
+                        if (e.words[(end.b + q) as usize] & m) == (sv & m) {
+                            only = e.switch_edge(end, q);
+                        }
+                    }
+                    if n != 0 {
+                        n -= 1;
+                    }
+                }
+            }
+        } else {
+            n = block_cost(e, k);
+            if free != 0 {
+                for i in bk.start..bk.start + bk.len {
+                    n -= slot_access(e, der, free, e.insts[i as usize], i) as u32;
+                }
+            }
+            let end = e.insts[(bk.start + bk.len - 1) as usize];
+            e.succ_edges(end, es);
+            if end.op == O_BR && (end.a & (VPARAM | VFLAG)) == 0 && e.insts[end.a as usize].op == O_ICMP {
+                let q = e.insts[end.a as usize];
+                let x = known(e, c, t, q.a);
+                let y = known(e, c, t, q.b);
+                if x.is_some() && y.is_some() {
+                    only = ast::pick(le::icmp(q.aux, e.type_of(q.a), 8, x.unwrap(), y.unwrap()), end.b, end.c);
+                }
+            } else if end.op == O_SWITCH {
+                let x = known(e, c, t, end.a);
+                if x.is_some() {
+                    let m = mask_of(type_bits(e.type_of(end.a), 8));
+                    only = e.switch_edge(end, end.aux);
+                    for q in 0..end.aux as u32 {
+                        if (e.words[(end.b + q) as usize] & m) == (x.unwrap() & m) {
+                            only = e.switch_edge(end, q);
+                        }
                     }
                 }
             }
         }
+        all += n;
+        if (bk.flags & BLOCK_RARE) == 0 || !branch_split {
+            warm += n;
+        }
+        if only == NONE && es.len() > 1 {
+            branch_split = true;
+            nsc = 0;
+        }
         for q in 0..es.len() {
             let s = e.edge_target(es[q]);
-            if (only == NONE || es[q] == only) && !seen[s as usize] {
-                seen[s as usize] = true;
-                work.push(s);
+            if only == NONE || es[q] == only {
+                if seen[s as usize] {
+                    branch_split = true;
+                    nsc = 0;
+                } else {
+                    seen[s as usize] = true;
+                    work.push(s);
+                }
             }
         }
     }
@@ -327,13 +700,31 @@ const fn floats(b: &Body) bool {
     return false;
 }
 
+const fn inst_extra(b: &Body, t: Inst) u32 {
+    if t.op != O_MEMCPY && t.op != O_MEMSET {
+        return 0;
+    }
+    if let Some(n) = int_bits(b, t.c) {
+        if n <= 64 {
+            return 0;
+        }
+    }
+    return 32;
+}
+
+const fn block_cost(b: &Body, k: u32) u32 {
+    let bk = b.blocks[k as usize];
+    let mut cost = bk.len;
+    for i in bk.start..bk.start + bk.len {
+        cost += inst_extra(b, b.insts[i as usize]);
+    }
+    return cost;
+}
+
 pub(package) const fn small(b: &Body, bu: Budget) bool {
     let ni = b.insts.len() as u32;
     if ni > bu.all {
         return false;
-    }
-    if ni <= bu.warm {
-        return true;
     }
     if ni <= bu.warm + bu.warm / 2 {
         return warm_count(b, bu.warm) <= bu.warm;
@@ -341,7 +732,7 @@ pub(package) const fn small(b: &Body, bu: Budget) bool {
     let mut warm: u32 = 0;
     for k in 0..b.blocks.len() {
         if (b.blocks[k].flags & BLOCK_RARE) == 0 {
-            warm += b.blocks[k].len;
+            warm += block_cost(b, k as u32);
         }
     }
     return warm <= bu.warm;
@@ -355,8 +746,12 @@ const fn warm_ops(b: &Body) u32 {
             continue;
         }
         for i in bk.start..bk.start + bk.len {
-            let op = b.insts[i as usize].op;
-            ops += (op != O_ICONST && op != O_FCONST && op != O_SYMADDR && op != O_SLOTADDR && op != O_RET) as u32;
+            let t = b.insts[i as usize];
+            let op = t.op;
+            ops += (op != O_ICONST && op != O_FCONST && op != O_SYMADDR && op != O_SLOTADDR && op != O_RET) as u32 + inst_extra(
+                b,
+                t,
+            );
         }
     }
     return ops;
@@ -471,7 +866,7 @@ const fn warm_count(b: &Body, limit: u32) u32 {
         if (b.blocks[k].flags & BLOCK_RARE) != 0 {
             has_rare = true;
         } else {
-            naive += b.blocks[k].len;
+            naive += block_cost(b, k as u32);
         }
     }
     if naive <= limit || !has_rare || nb == 0 || nb > 256 || (b.blocks[0].flags & BLOCK_RARE) != 0 {
@@ -490,7 +885,7 @@ const fn warm_count(b: &Body, limit: u32) u32 {
         sp -= 1;
         let k = stk[sp];
         let bk = b.blocks[k as usize];
-        warm += bk.len;
+        warm += block_cost(b, k);
         let end = b.insts[(bk.start + bk.len - 1) as usize];
         if end.op == O_JMP {
             let s = b.edge_target(end.a);
@@ -536,8 +931,12 @@ pub(package) const fn cheap(b: &Body) bool {
             continue;
         }
         for i in bk.start..bk.start + bk.len {
-            let op = b.insts[i as usize].op;
-            warm += (op != O_ICONST && op != O_FCONST && op != O_SYMADDR && op != O_SLOTADDR && op != O_RET) as u32;
+            let t = b.insts[i as usize];
+            let op = t.op;
+            warm += (op != O_ICONST && op != O_FCONST && op != O_SYMADDR && op != O_SLOTADDR && op != O_RET) as u32 + inst_extra(
+                b,
+                t,
+            );
         }
     }
     let lim = if has_rare {
@@ -1161,6 +1560,21 @@ extend Inliner {
                 }
                 // Evaluate cost-model tiers: tiny/leaf, sole-caller, PGO hot/cold, loop bloat, and slow-path guard.
                 let e = rd.body(callee);
+                if !lv::call_fits(e, c, t.b) {
+                    if self.trace && (self.only.len() == 0 || self.only[i as usize]) {
+                        self.events.push(
+                            InlEvent {
+                                loc: c.lines[c.locs[i as usize] as usize],
+                                callee: c.syms[t.a as usize],
+                                inlined: false,
+                                reason: "sig_mismatch",
+                            },
+                        );
+                    }
+                    self.cmap[i as usize] = ni;
+                    ni += 1;
+                    continue;
+                }
                 let f = rd.facts(callee);
                 // An `@always_inline` callee passes the size, cold and rare-path gates (the Core IR's
                 // inliner, which a native build skips, did as much: `ir::inline::always_native`).
@@ -1315,6 +1729,8 @@ extend Inliner {
                 ) || !folds_small(
                     e,
                     c,
+                    k as u32,
+                    i,
                     t,
                     fold_bu,
                     &mut self.seen,

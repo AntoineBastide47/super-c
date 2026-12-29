@@ -1854,6 +1854,7 @@ fn trap_core(t: str, lane: bool) String {
 /// trap one more from the next case. `out[k]` gets each tagged value (`C`, `V`, `S`: "<tag> <value>"), or
 /// "trap: <message>" for the case that trapped.
 pub(package) fn run_all(b: &h::DiffBuild, n: usize, mode: str, out: &mut Vector<String>) {
+    h::diff_precompile(b);
     let mut from: usize = 0;
     while from < n {
         let mut args = String::new();

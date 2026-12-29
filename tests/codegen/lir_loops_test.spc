@@ -26180,3 +26180,456 @@ b6:
         same_as(&before, &after, "drive", args);
     }
 }
+
+// Peeling refuses to duplicate warm `call` loops when `n > 1`, and `peel_small_outer` refuses to
+// peel an outer loop over a multi-exit inner loop (such as insertion sort).
+@test
+fn peeling_skips_warm_calls_and_multi_exit_inner_loops() {
+    // 1. Counted loop containing a warm `noinline` call stays a single loop.
+    let call_src = M"(lir ptr 8
+sym @sink fn global noinline
+sym @loop_calls fn global
+fn @sink
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = add.i64 v0, v1
+  ret v2
+fn @loop_calls
+  sig () -> i64
+b0:
+  v0 = iconst.i64 0
+  v1 = iconst.i64 1
+  v2 = iconst.i64 6
+  jmp b1(v0, v0)
+b1(v3: i64, v4: i64):
+  v5 = icmp.ult v3, v2
+  br v5, b2, b3
+b2:
+  v6 = call.i64 @sink(v3) : (i64) -> i64
+  v7 = add.i64 v4, v6
+  v8 = add.i64 v3, v1
+  jmp b1(v8, v7)
+b3:
+  ret v4
+)";
+    let (cb, ca) = optimized(call_src, PEEL);
+    let ct = text_of(&ca, "loop_calls");
+    assert_eq(count(&ct, "call.i64 @sink"), 1u32);
+    assert(ct.contains("icmp"), ct.as_str());
+    let no_args: []u64 = [];
+    same_outcome(&cb, &ca, "loop_calls", no_args, 21, false);
+
+    // 2. Outer counted loop `1..6` around a multi-exit insertion-sort inner loop does not peel.
+    let sort_src = M"(lir ptr 8
+sym @isort6 fn global
+sym @drive_isort fn global
+fn @isort6
+  sig (ptr) -> void
+b0(v0: ptr):
+  v1 = iconst.i64 1
+  v2 = iconst.i64 6
+  v3 = iconst.i64 0
+  jmp b1(v1)
+b1(v4: i64):
+  v5 = icmp.ult v4, v2
+  br v5, b2, b7
+b2:
+  v6 = ptradd v0, v4 * 8
+  v7 = load.i64 v6 align 3
+  jmp b3(v4)
+b3(v8: i64):
+  v9 = icmp.ugt v8, v3
+  br v9, b4, b6
+b4:
+  v10 = sub.i64 v8, v1
+  v11 = ptradd v0, v10 * 8
+  v12 = load.i64 v11 align 3
+  v13 = icmp.sgt v12, v7
+  br v13, b5, b6
+b5:
+  v14 = ptradd v0, v8 * 8
+  store v12, v14 align 3
+  jmp b3(v10)
+b6:
+  v15 = ptradd v0, v8 * 8
+  store v7, v15 align 3
+  v16 = add.i64 v4, v1
+  jmp b1(v16)
+b7:
+  ret
+fn @drive_isort
+  sig () -> i64
+  slot s0 size 48 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i64 42
+  v2 = iconst.i64 7
+  v3 = iconst.i64 19
+  v4 = iconst.i64 3
+  v5 = iconst.i64 25
+  v6 = iconst.i64 11
+  store v1, v0 align 3
+  store v2, v0+8 align 3
+  store v3, v0+16 align 3
+  store v4, v0+24 align 3
+  store v5, v0+32 align 3
+  store v6, v0+40 align 3
+  call @isort6(v0) : (ptr) -> void
+  v7 = load.i64 v0 align 3
+  v8 = load.i64 v0+40 align 3
+  v9 = add.i64 v7, v8
+  ret v9
+)";
+    let (sb, sa) = optimized(sort_src, PEEL);
+    let st = text_of(&sa, "isort6");
+    assert(count(&st, "icmp.sgt") <= 2, st.as_str());
+    same_outcome(&sb, &sa, "drive_isort", no_args, 45, false);
+}
+
+// Tiny warm-call loops (`n <= 4`) peel when each iteration specializes a read-only constant-indexed
+// load, while larger warm-call loops (`n > 4`) stay rolled so call code does not bloat.
+@test
+fn warm_call_tiny_peel_only_when_specializing() {
+    let no_args: []u64 = [];
+    let src = M"(lir ptr 8
+sym @consume fn global noinline
+sym @tiny_peel fn global
+sym @six_stay_rolled fn global
+fn @consume
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = add.i64 v0, v1
+  ret v2
+fn @tiny_peel
+  sig () -> i64
+  slot s0 size 16 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i64 10
+  v2 = iconst.i64 20
+  v3 = iconst.i64 0
+  v4 = iconst.i64 1
+  v5 = iconst.i64 2
+  store v1, v0 align 3
+  store v2, v0+8 align 3
+  jmp b1(v3, v3)
+b1(v6: i64, v7: i64):
+  v8 = ptradd v0, v6 * 8
+  v9 = load.i64 v8 align 3
+  v10 = call.i64 @consume(v9) : (i64) -> i64
+  v11 = add.i64 v7, v10
+  v12 = add.i64 v6, v4
+  v13 = icmp.ult v12, v5
+  br v13, b1(v12, v11), b2(v11)
+b2(v14: i64):
+  ret v14
+fn @six_stay_rolled
+  sig () -> i64
+  slot s0 size 48 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = iconst.i64 1
+  v2 = iconst.i64 0
+  v3 = iconst.i64 6
+  store v1, v0 align 3
+  store v1, v0+8 align 3
+  store v1, v0+16 align 3
+  store v1, v0+24 align 3
+  store v1, v0+32 align 3
+  store v1, v0+40 align 3
+  jmp b1(v2, v2)
+b1(v4: i64, v5: i64):
+  v6 = ptradd v0, v4 * 8
+  v7 = load.i64 v6 align 3
+  v8 = call.i64 @consume(v7) : (i64) -> i64
+  v9 = add.i64 v5, v8
+  v10 = add.i64 v4, v1
+  v11 = icmp.ult v10, v3
+  br v11, b1(v10, v9), b2(v9)
+b2(v12: i64):
+  ret v12
+)";
+    let (b, a) = optimized(src, PEEL);
+    let tt = text_of(&a, "tiny_peel");
+    assert(!tt.contains("br "), tt.as_str());
+    same_outcome(&b, &a, "tiny_peel", no_args, 32, false);
+    let st = text_of(&a, "six_stay_rolled");
+    assert(st.contains("br "), st.as_str());
+    same_outcome(&b, &a, "six_stay_rolled", no_args, 12, false);
+}
+
+// Generalized `prove_bounded_addo` (all integer widths, signed & unsigned, narrow-IV type ceiling,
+// signed `O_ADDO`/`O_SUBO` interval bounds) and monotone checked `O_ADDO`/`O_SUBO` closed forms
+// in `final_values` (including rotated mid-chain inclusive loops and runtime `init`).
+@test
+fn bounded_addo_and_checked_closed_forms() {
+    let src = M"(lir ptr 8
+sym @sum_i32_to_i64 fn global
+sym @sum_u32_to_u64 fn global
+sym @sum_i8_mixed_to_i32 fn global
+sym @sub_i32_to_i64 fn global
+sym @sum_i8_can_ovf fn global
+sym @sum_i64_incl_ck fn global
+sym @sum_i64_init_ck fn global
+sym @sub_i64_const_ck fn global
+sym @sum_u64_incl_ck fn global
+fn @sum_i32_to_i64
+  sig (i32) -> i64
+b0(v0: i32):
+  v1 = iconst.i32 1
+  v2 = iconst.i64 0
+  v3 = icmp.slt v1, v0
+  br v3, b1, b4(v2)
+b1:
+  jmp b2(v1, v2)
+b2(v4: i32, v5: i64):
+  v6 = sext.i64 v4
+  v7, v8 = addo.s.i64 v5, v6
+  br v8, b5, b3
+b3:
+  v9 = add.i32 v4, v1
+  v10 = icmp.slt v9, v0
+  br v10, b2(v9, v7), b4(v7)
+b4(v11: i64):
+  ret v11
+b5:
+  panic "ovf"
+fn @sum_u32_to_u64
+  sig (i32) -> i64
+b0(v0: i32):
+  v1 = iconst.i32 1
+  v2 = iconst.i64 0
+  v3 = icmp.ult v1, v0
+  br v3, b1, b4(v2)
+b1:
+  jmp b2(v1, v2)
+b2(v4: i32, v5: i64):
+  v6 = zext.i64 v4
+  v7, v8 = addo.u.i64 v5, v6
+  br v8, b5, b3
+b3:
+  v9 = add.i32 v4, v1
+  v10 = icmp.ult v9, v0
+  br v10, b2(v9, v7), b4(v7)
+b4(v11: i64):
+  ret v11
+b5:
+  panic "ovf"
+fn @sum_i8_mixed_to_i32
+  sig (i8) -> i32
+b0(v0: i8):
+  v1 = iconst.i8 -50
+  v2 = iconst.i8 1
+  v3 = iconst.i32 0
+  v4 = icmp.slt v1, v0
+  br v4, b1, b4(v3)
+b1:
+  jmp b2(v1, v3)
+b2(v5: i8, v6: i32):
+  v7 = sext.i32 v5
+  v8, v9 = addo.s.i32 v6, v7
+  br v9, b5, b3
+b3:
+  v10 = add.i8 v5, v2
+  v11 = icmp.slt v10, v0
+  br v11, b2(v10, v8), b4(v8)
+b4(v12: i32):
+  ret v12
+b5:
+  panic "ovf"
+fn @sub_i32_to_i64
+  sig (i32) -> i64
+b0(v0: i32):
+  v1 = iconst.i32 1
+  v2 = iconst.i64 100
+  v3 = icmp.slt v1, v0
+  br v3, b1, b4(v2)
+b1:
+  jmp b2(v1, v2)
+b2(v4: i32, v5: i64):
+  v6 = sext.i64 v4
+  v7, v8 = subo.s.i64 v5, v6
+  br v8, b5, b3
+b3:
+  v9 = add.i32 v4, v1
+  v10 = icmp.slt v9, v0
+  br v10, b2(v9, v7), b4(v7)
+b4(v11: i64):
+  ret v11
+b5:
+  panic "ovf"
+fn @sum_i8_can_ovf
+  sig (i8) -> i8
+b0(v0: i8):
+  v1 = iconst.i8 0
+  v2 = iconst.i8 1
+  v3 = icmp.slt v1, v0
+  br v3, b1, b4(v1)
+b1:
+  jmp b2(v1, v1)
+b2(v4: i8, v5: i8):
+  v6, v7 = addo.s.i8 v5, v4
+  br v7, b5, b3
+b3:
+  v8 = add.i8 v4, v2
+  v9 = icmp.slt v8, v0
+  br v9, b2(v8, v6), b4(v6)
+b4(v10: i8):
+  ret v10
+b5:
+  panic "ovf"
+fn @sum_i64_incl_ck
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = iconst.i64 0
+  v3 = icmp.sle v1, v0
+  br v3, b1, b5(v2)
+b1:
+  jmp b2(v1, v2)
+b2(v4: i64, v5: i64):
+  v6, v7 = addo.s.i64 v5, v4
+  br v7, b6, b3
+b3:
+  v8 = icmp.slt v4, v0
+  br v8, b4, b5(v6)
+b4:
+  v9 = add.i64 v4, v1
+  jmp b2(v9, v6)
+b5(v10: i64):
+  ret v10
+b6:
+  panic "ovf"
+fn @sum_i64_init_ck
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 1
+  v3 = icmp.sle v2, v1
+  br v3, b1, b5(v0)
+b1:
+  jmp b2(v2, v0)
+b2(v4: i64, v5: i64):
+  v6, v7 = addo.s.i64 v5, v4
+  br v7, b6, b3
+b3:
+  v8 = icmp.slt v4, v1
+  br v8, b4, b5(v6)
+b4:
+  v9 = add.i64 v4, v2
+  jmp b2(v9, v6)
+b5(v10: i64):
+  ret v10
+b6:
+  panic "ovf"
+fn @sub_i64_const_ck
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = iconst.i64 5
+  jmp b1(v2, v0)
+b1(v5: i64, v6: i64):
+  v7 = icmp.slt v5, v1
+  br v7, b2, b4(v6)
+b2:
+  v8, v9 = subo.s.i64 v6, v4
+  br v9, b5, b3
+b3:
+  v10 = add.i64 v5, v3
+  jmp b1(v10, v8)
+b4(v11: i64):
+  ret v11
+b5:
+  panic "ovf"
+fn @sum_u64_incl_ck
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = iconst.i64 0
+  v3 = icmp.ule v1, v0
+  br v3, b1, b5(v2)
+b1:
+  jmp b2(v1, v2)
+b2(v4: i64, v5: i64):
+  v6, v7 = addo.u.i64 v5, v4
+  br v7, b6, b3
+b3:
+  v8 = icmp.ult v4, v0
+  br v8, b4, b5(v6)
+b4:
+  v9 = add.i64 v4, v1
+  jmp b2(v9, v6)
+b5(v10: i64):
+  ret v10
+b6:
+  panic "ovf"
+)";
+    let (b, a) = optimized(src, FIN);
+
+    // Narrow-IV bounded loops: zero `addo`/`subo`, zero `panic`, zero backedge!
+    for nm in ["sum_i32_to_i64", "sum_u32_to_u64", "sum_i8_mixed_to_i32", "sub_i32_to_i64"] {
+        let t = text_of(&a, nm);
+        assert(!t.contains("addo") && !t.contains("subo"), t.as_str());
+        assert(!t.contains("panic"), t.as_str());
+        assert(!t.contains("b2("), t.as_str());
+    }
+    same_outcome(&b, &a, "sum_i32_to_i64", [((-5i32) as u32) as u64], 0, false);
+    same_outcome(&b, &a, "sum_i32_to_i64", [1u64], 0, false);
+    same_outcome(&b, &a, "sum_i32_to_i64", [10u64], 45, false);
+    same_outcome(&b, &a, "sum_u32_to_u64", [0u64], 0, false);
+    same_outcome(&b, &a, "sum_u32_to_u64", [10u64], 45, false);
+    same_outcome(&b, &a, "sum_i8_mixed_to_i32", [((-60i8) as u8) as u64], 0, false);
+    same_outcome(&b, &a, "sum_i8_mixed_to_i32", [10u64], (-1230i32) as u32, false);
+    same_outcome(&b, &a, "sub_i32_to_i64", [10u64], 55, false);
+
+    // i8 overflowable loop: closed form must STILL keep `panic` and trap on overflow!
+    let t_ovf = text_of(&a, "sum_i8_can_ovf");
+    assert(t_ovf.contains("panic"), t_ovf.as_str());
+    assert(!t_ovf.contains("addo"), t_ovf.as_str());
+    same_outcome(&b, &a, "sum_i8_can_ovf", [15u64], 105, false);
+    same_outcome(&b, &a, "sum_i8_can_ovf", [20u64], 0, true);
+
+    // Checked i64/u64 closed forms: no `addo`/`subo`, keeps exact `panic` guard.
+    for nm in ["sum_i64_incl_ck", "sum_i64_init_ck", "sub_i64_const_ck", "sum_u64_incl_ck"] {
+        let t = text_of(&a, nm);
+        assert(!t.contains("addo") && !t.contains("subo"), t.as_str());
+        assert(t.contains("panic"), t.as_str());
+    }
+    same_outcome(&b, &a, "sum_i64_incl_ck", [(-5i64) as u64], 0, false);
+    same_outcome(&b, &a, "sum_i64_incl_ck", [0u64], 0, false);
+    same_outcome(&b, &a, "sum_i64_incl_ck", [1u64], 1, false);
+    same_outcome(&b, &a, "sum_i64_incl_ck", [10u64], 55, false);
+    // Exact i64 triangular overflow boundary evaluated directly on the O(1) optimized IR:
+    let mut ea = leval::Eval::new(&a);
+    let r_ok = ea.run(a.find_symbol("sum_i64_incl_ck"), [4_294_967_295u64]);
+    assert(r_ok.kind == leval::EV_OK, r_ok.msg.as_str());
+    assert_eq(r_ok.value, 9_223_372_034_707_292_160u64);
+    let r_ov = ea.run(a.find_symbol("sum_i64_incl_ck"), [4_294_967_296u64]);
+    assert(r_ov.kind != leval::EV_OK, "n=2^32 must panic");
+
+    // Runtime `init` signed triangular overflow boundaries:
+    same_outcome(&b, &a, "sum_i64_init_ck", [(-100i64) as u64, 10u64], (-45i64) as u64, false);
+    same_outcome(&b, &a, "sum_i64_init_ck", [(i64::MAX - 6) as u64, 3u64], i64::MAX as u64, false);
+    same_outcome(&b, &a, "sum_i64_init_ck", [(i64::MAX - 5) as u64, 3u64], 0, true);
+    let r_min_ok = ea.run(a.find_symbol("sum_i64_init_ck"), [i64::MIN as u64, 6_074_000_999u64]);
+    assert(r_min_ok.kind == leval::EV_OK, r_min_ok.msg.as_str());
+    let r_min_ov = ea.run(a.find_symbol("sum_i64_init_ck"), [i64::MIN as u64, 6_074_001_000u64]);
+    assert(r_min_ov.kind != leval::EV_OK, "i64::MIN + tri(6074001000) must panic");
+
+    // Runtime `init` degree-1 `O_SUBO` boundaries:
+    same_outcome(&b, &a, "sub_i64_const_ck", [10u64, 0u64], 10, false);
+    same_outcome(&b, &a, "sub_i64_const_ck", [10u64, 3u64], (-5i64) as u64, false);
+    same_outcome(&b, &a, "sub_i64_const_ck", [(i64::MIN + 10) as u64, 2u64], i64::MIN as u64, false);
+    same_outcome(&b, &a, "sub_i64_const_ck", [(i64::MIN + 10) as u64, 3u64], 0, true);
+
+    // Exact u64 triangular overflow boundary:
+    same_outcome(&b, &a, "sum_u64_incl_ck", [0u64], 0, false);
+    same_outcome(&b, &a, "sum_u64_incl_ck", [10u64], 55, false);
+    let ru_ok = ea.run(a.find_symbol("sum_u64_incl_ck"), [6_074_000_999u64]);
+    assert(ru_ok.kind == leval::EV_OK, ru_ok.msg.as_str());
+    assert_eq(ru_ok.value, 18_446_744_070_963_499_500u64);
+    let ru_ov = ea.run(a.find_symbol("sum_u64_incl_ck"), [6_074_001_000u64]);
+    assert(ru_ov.kind != leval::EV_OK, "u64 n=6074001000 must panic");
+}

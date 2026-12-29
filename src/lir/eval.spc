@@ -91,6 +91,9 @@ pub(package) struct Eval {
     acct_on: bool, // allocator accounting enabled (`sc_alloc_acct_*`)
     acct_calls: u64,
     acct_bytes: u64,
+    region_mode: bool,
+    stack_known: Vector<u8>,
+    used_syms: Vector<u32>,
     out: Outcome,
 }
 
@@ -107,6 +110,7 @@ extend Eval {
             max_depth: 4096,
             sve: true,
             trace: stdlib::getenv("SC_LIR_TRACE") != null,
+            region_mode: false,
             out: Outcome { kind: EV_OK },
         };
         e.objs.push(Obj { base: 0, size: 0, kind: OB_HEAP, live: false, sym: NONE });
@@ -121,6 +125,28 @@ extend Eval {
                 },
             );
         }
+        e.words.reserve(pkg.bodies.len());
+        for _ in 0..pkg.bodies.len() {
+            e.words.push(Words { off: Vector::<u32>::new(), total: NONE });
+        }
+        return e;
+    }
+
+    /// Lightweight evaluator for bounded pure-region constant evaluation inside the optimizer.
+    pub(package) fn new_region(pkg: &Package) Eval {
+        let mut e = Eval {
+            pkg: pkg,
+            ptr_bytes: pkg.ptr_bytes,
+            max_steps: 4096,
+            max_bytes: 65536,
+            max_depth: 1,
+            sve: false,
+            trace: false,
+            region_mode: true,
+            out: Outcome { kind: EV_OK },
+        };
+        e.objs.push(Obj { base: 0, size: 0, kind: OB_HEAP, live: false, sym: NONE });
+        e.sym_obj.resize_default(pkg.syms.len());
         e.words.reserve(pkg.bodies.len());
         for _ in 0..pkg.bodies.len() {
             e.words.push(Words { off: Vector::<u32>::new(), total: NONE });
@@ -986,6 +1012,18 @@ extend Eval {
         if !self.locate(p, have, &mut base, &mut heap) {
             return false;
         }
+        if self.region_mode {
+            if have != n {
+                return self.stop(EV_ERROR, "partial load in region");
+            }
+            if !heap {
+                for j in 0..have {
+                    if self.stack_known[(base + j) as usize] == 0 {
+                        return self.stop(EV_ERROR, "load of unknown slot byte in region");
+                    }
+                }
+            }
+        }
         let nw = value_words(ty, ptr);
         for k in 0..nw {
             let mut w: u64 = 0;
@@ -1060,6 +1098,14 @@ extend Eval {
         if !self.locate(p, n, &mut base, &mut heap) {
             return false;
         }
+        if self.region_mode {
+            if heap {
+                return self.stop(EV_ERROR, "store to non-stack memory in region");
+            }
+            for j in 0..n {
+                self.stack_known[(base + j) as usize] = 2;
+            }
+        }
         for j in 0..n {
             self.mem_put(heap, base + j, (self.tmp[(j / 8) as usize] >> j % 8 * 8) as u8);
         }
@@ -1087,6 +1133,21 @@ extend Eval {
         if !self.locate(src, n, &mut sb, &mut sh) || !self.locate(dst, n, &mut db, &mut dh) {
             return false;
         }
+        if self.region_mode {
+            if dh {
+                return self.stop(EV_ERROR, "memcpy to non-stack memory in region");
+            }
+            if !sh {
+                for j in 0..n {
+                    if self.stack_known[(sb + j) as usize] == 0 {
+                        return self.stop(EV_ERROR, "memcpy of unknown slot byte in region");
+                    }
+                }
+            }
+            for j in 0..n {
+                self.stack_known[(db + j) as usize] = 2;
+            }
+        }
         let back = sh == dh && db > sb;
         for k in 0..n {
             let j = ast::pick(back, n - 1 - k, k);
@@ -1104,6 +1165,14 @@ extend Eval {
         let mut dh = false;
         if !self.locate(dst, n, &mut db, &mut dh) {
             return false;
+        }
+        if self.region_mode {
+            if dh {
+                return self.stop(EV_ERROR, "memset of non-stack memory in region");
+            }
+            for j in 0..n {
+                self.stack_known[(db + j) as usize] = 2;
+            }
         }
         for j in 0..n {
             self.mem_put(dh, db + j, v);
@@ -1127,9 +1196,16 @@ extend Eval {
             return self.sym_obj[s as usize];
         }
         let sy = pk.syms[s as usize];
+        if self.region_mode {
+            if sy.kind != SK_DATA || sy.def == NONE || !pk.data[sy.def as usize].readonly {
+                let _ = self.stop(EV_ERROR, "non-rodata symbol in region");
+                return 0;
+            }
+        }
         if sy.kind == SK_FUNC {
             self.objs.push(Obj { base: 0, size: 0, kind: OB_FUNC, live: true, sym: s });
             self.sym_obj[s as usize] = self.objs.len() as u32 - 1;
+            self.used_syms.push(s);
             return self.sym_obj[s as usize];
         }
         if sy.def == NONE {
@@ -1143,22 +1219,28 @@ extend Eval {
         }
         let o = (p >> 32) as u32;
         self.sym_obj[s as usize] = o;
+        self.used_syms.push(s);
         let base = self.objs[o as usize].base;
         for j in 0..d.nbytes {
             self.heap[(base + j as u64) as usize] = pk.bytes[(d.bytes + j) as usize];
         }
+        let saved_rm = self.region_mode;
+        self.region_mode = false;
         for k in 0..d.nrelocs {
             let r = pk.relocs[(d.relocs + k) as usize];
             let to = self.sym_object(pk, r.sym);
             if to == 0 {
+                self.region_mode = saved_rm;
                 return 0;
             }
             self.tmp.truncate(0);
             self.tmp.push((to as u64 << 32).wrapping_add(r.addend as u64));
             if !self.store_words(p + r.offset as u64, T_PTR) {
+                self.region_mode = saved_rm;
                 return 0;
             }
         }
+        self.region_mode = saved_rm;
         return o;
     }
 
@@ -1748,6 +1830,224 @@ extend Eval {
             set_lane(&mut self.vals, dst, i, tb, r);
         }
         return true;
+    }
+
+    /// Prepare a fresh single-frame region state for body `bi`, allocating stack backing only for
+    /// slots where `track_slot[s]` is true (other slots are marked dead so any access bails out).
+    pub(package) fn region_begin(self: &mut Self, pk: &Package, bi: u32, track_slot: &Vector<bool>) bool {
+        self.region_mode = true;
+        self.out.kind = EV_OK;
+        self.out.msg.clear();
+        self.steps = 0;
+        self.frames.truncate(0);
+        self.vals.truncate(0);
+        self.objs.truncate(1);
+        self.stack.truncate(0);
+        self.stack_known.truncate(0);
+        self.heap.truncate(0);
+        for q in 0..self.used_syms.len() {
+            self.sym_obj[self.used_syms[q] as usize] = 0;
+        }
+        self.used_syms.truncate(0);
+        self.words_of(pk, bi);
+        let total = self.words[bi as usize].total;
+        self.vals.resize_default(total as usize);
+        let b = &pk.bodies[bi as usize];
+        let obj0 = self.objs.len() as u32;
+        for k in 0..b.slots.len() {
+            if k < track_slot.len() && track_slot[k] {
+                let sl = b.slots[k];
+                let al = 1u64 << sl.align_log2 as u64;
+                let base = self.stack.len() as u64 + al - 1 & ~(al - 1);
+                if base + sl.size as u64 > self.max_bytes {
+                    return false;
+                }
+                self.stack.resize_default((base + sl.size as u64) as usize);
+                self.stack_known.resize_default((base + sl.size as u64) as usize);
+                self.objs.push(Obj { base: base, size: sl.size, kind: OB_STACK, live: true, sym: NONE });
+            } else {
+                self.objs.push(Obj { base: 0, size: 0, kind: OB_STACK, live: false, sym: NONE });
+            }
+        }
+        self.frames.push(
+            Frame {
+                body: bi,
+                pc: 0,
+                vbase: 0,
+                obj0: obj0,
+                stack_mark: 0,
+                ret_word: NONE,
+                ret_ty: T_NONE,
+                va: 0,
+                nva: 0,
+                va_ty: 0,
+            },
+        );
+        return true;
+    }
+
+    pub(package) const fn region_seed_slot(self: &mut Self, slot: u32, bytes: []u8, known: []bool) {
+        let ob = self.objs[(self.frames[0].obj0 + slot) as usize];
+        let n = bytes.len().min(ob.size as usize);
+        for j in 0..n {
+            if known[j] {
+                self.stack[ob.base as usize + j] = bytes[j];
+                self.stack_known[ob.base as usize + j] = 1;
+            }
+        }
+    }
+
+    pub(package) const fn region_slot_ptr(self: &Self, slot: u32) u64 {
+        return (self.frames[0].obj0 + slot) as u64 << 32;
+    }
+
+    pub(package) fn region_sym_ptr(self: &mut Self, pk: &Package, sym: u32, addend: i32) u64 {
+        let o = self.sym_object(pk, sym);
+        if o == 0 {
+            return 0;
+        }
+        return (o as u64 << 32).wrapping_add((addend as i64) as u64);
+    }
+
+    pub(package) const fn region_seed_val(self: &mut Self, pk: &Package, bi: u32, v: Value, words: []u64) {
+        let b = &pk.bodies[bi as usize];
+        let f = self.frames[0];
+        let w = self.word(&f, b, v) as usize;
+        for j in 0..words.len() {
+            self.vals[w + j] = words[j];
+        }
+    }
+
+    pub(package) fn region_read_val(self: &Self, pk: &Package, bi: u32, v: Value, out: &mut Vector<u64>) {
+        out.truncate(0);
+        let b = &pk.bodies[bi as usize];
+        let f = self.frames[0];
+        let w = self.word(&f, b, v) as usize;
+        let nw = value_words(b.type_of(v), self.ptr_bytes) as usize;
+        for j in 0..nw {
+            out.push(self.vals[w + j]);
+        }
+    }
+
+    pub(package) const fn region_slot_base(self: &Self, slot: u32) u64 {
+        return self.objs[(self.frames[0].obj0 + slot) as usize].base;
+    }
+
+    pub(package) const fn region_stack_byte(self: &Self, at: usize) u8 {
+        return self.stack[at];
+    }
+
+    pub(package) const fn region_stack_known(self: &Self, at: usize) u8 {
+        return self.stack_known[at];
+    }
+
+    /// Execute the loop region starting by taking entry edge `e_in`, stopping at the first block
+    /// where `in_loop[blk]` is false. Returns that exit block index, or `NONE` on trap/budget/error.
+    pub(package) fn region_run_loop(
+        self: &mut Self,
+        pk: &Package,
+        bi: u32,
+        e_in: u32,
+        in_loop: &Vector<bool>,
+        blk_of_pc: &Vector<u32>,
+        exec_blk: &mut Vector<bool>,
+    ) u32 {
+        let b = &pk.bodies[bi as usize];
+        let f0 = self.frames[0];
+        if !self.take(&f0, b, e_in) {
+            return NONE;
+        }
+        while self.frames.len() == 1 && self.out.kind == EV_OK {
+            let pc = self.frames[0].pc as usize;
+            if pc >= blk_of_pc.len() {
+                return NONE;
+            }
+            let cur_blk = blk_of_pc[pc];
+            if cur_blk == NONE || cur_blk as usize >= in_loop.len() {
+                return NONE;
+            }
+            if !in_loop[cur_blk as usize] {
+                return cur_blk;
+            }
+            exec_blk[cur_blk as usize] = true;
+            if !self.step(pk) {
+                return NONE;
+            }
+        }
+        return NONE;
+    }
+
+    /// Drop cached word layout for body `bi` after modifying it.
+    pub(package) fn region_invalidate_body(self: &mut Self, bi: u32) {
+        if bi as usize < self.words.len() {
+            self.words[bi as usize].off.truncate(0);
+            self.words[bi as usize].total = NONE;
+        }
+    }
+
+    pub(package) const fn region_pc(self: &Self) u32 {
+        return self.frames[0].pc;
+    }
+
+    pub(package) const fn region_ok(self: &Self) bool {
+        return self.frames.len() == 1 && self.out.kind == EV_OK;
+    }
+
+    pub(package) fn region_take_edge(self: &mut Self, pk: &Package, bi: u32, e: u32) bool {
+        let b = &pk.bodies[bi as usize];
+        let f0 = self.frames[0];
+        return self.take(&f0, b, e);
+    }
+
+    pub(package) fn region_step_one(self: &mut Self, pk: &Package) bool {
+        return self.step(pk);
+    }
+
+    pub(package) fn region_skip_inst(self: &mut Self) bool {
+        self.steps += 1;
+        if self.steps > self.max_steps {
+            return self.stop(iri::IT_TRAP_BUDGET_STEPS, "step budget exceeded");
+        }
+        self.frames.index_mut(0).pc += 1;
+        return true;
+    }
+
+    /// Read `n` bytes from evaluated pointer `p` (pointing into `OB_DATA` or known `OB_STACK`) into `out`.
+    pub(package) fn region_read_bytes(self: &mut Self, p: u64, n: u64, out: &mut String) bool {
+        if n == 0 {
+            return true;
+        }
+        let mut base: u64 = 0;
+        let mut heap = false;
+        if !self.locate(p, n, &mut base, &mut heap) {
+            return false;
+        }
+        if !heap {
+            for j in 0..n {
+                if self.stack_known[(base + j) as usize] == 0 {
+                    return false;
+                }
+            }
+        }
+        for j in 0..n {
+            out.push_byte(self.mem_get(heap, base + j));
+        }
+        return true;
+    }
+
+    /// Read a 2-word slice `{ ptr, len }` from evaluated pointer `sp` and copy its bytes into `out`.
+    pub(package) fn region_read_slice_struct(self: &mut Self, sp: u64, max_len: u64, out: &mut String) bool {
+        let ptr = self.ptr_bytes;
+        let ptr_ty = ast::pick(ptr == 8, T_I64, T_I32);
+        let mut dp: u64 = 0;
+        let mut dl: u64 = 0;
+        if !self.load1(sp, T_PTR, &mut dp) || !self.load1(sp.wrapping_add(ptr), ptr_ty, &mut dl) {
+            return false;
+        }
+        if dl > max_len {
+            return false;
+        }
+        return self.region_read_bytes(dp, dl, out);
     }
 }
 

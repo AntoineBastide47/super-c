@@ -3347,29 +3347,62 @@ extend Live {
             fill(&mut sp.last, ns, 0);
             fill(&mut sp.own, ns, false);
             fill(&mut sp.esc, ns, false);
+            const OF_BOTH: u32 = NONE - 1;
             for j in 0..ni {
                 let t0 = b.insts[j];
                 if t0.op == O_SLOTADDR {
                     sp.of[j] = t0.a;
-                    continue;
                 }
-                if t0.op != O_PTRADD || !is_inst(t0.a) {
-                    continue;
-                }
-                if t0.a as usize < j {
-                    sp.of[j] = sp.of[t0.a as usize];
-                    continue;
-                }
-                let mut v = t0.a;
-                for _ in 0..ni {
-                    let t = b.insts[v as usize];
-                    if t.op == O_SLOTADDR {
-                        sp.of[j] = t.a;
+            }
+            for _ in 0..ni + 1 {
+                let mut chg = false;
+                for j in 0..ni {
+                    let t0 = b.insts[j];
+                    if sp.of[j] == OF_BOTH {
+                        continue;
                     }
-                    if t.op != O_PTRADD || !is_inst(t.a) {
-                        break;
+                    if t0.op == O_PTRADD || t0.op == O_BITCAST && t0.ty == T_PTR {
+                        if is_inst(t0.a) {
+                            let sa = sp.of[t0.a as usize];
+                            if sa != NONE && sa != sp.of[j] {
+                                sp.of[j] = sa;
+                                chg = true;
+                            }
+                        }
+                    } else if t0.op == O_SELECT && t0.ty == T_PTR {
+                        let sb = if is_inst(t0.b) {
+                            sp.of[t0.b as usize]
+                        } else {
+                            NONE
+                        };
+                        let sc = if is_inst(t0.c) {
+                            sp.of[t0.c as usize]
+                        } else {
+                            NONE
+                        };
+                        let mut ns0 = NONE;
+                        if sb == OF_BOTH || sc == OF_BOTH {
+                            ns0 = OF_BOTH;
+                        } else if sb != NONE && sc != NONE {
+                            ns0 = ast::pick(sb == sc, sb, OF_BOTH);
+                        } else if sb != NONE {
+                            ns0 = sb;
+                        } else if sc != NONE {
+                            ns0 = sc;
+                        }
+                        if ns0 != NONE && ns0 != sp.of[j] {
+                            sp.of[j] = ns0;
+                            chg = true;
+                        }
                     }
-                    v = t.a;
+                }
+                if !chg {
+                    break;
+                }
+            }
+            for j in 0..ni {
+                if sp.of[j] == OF_BOTH {
+                    sp.of[j] = NONE;
                 }
             }
             let mut i = ni;
@@ -3378,9 +3411,12 @@ extend Live {
                 if sp.pos[i] == NONE {
                     sp.pos[i] = i as u32;
                 }
-                let op = b.insts[i].op;
-                let other = op != O_SLOTADDR && op != O_PTRADD && op != O_LOAD && op != O_STORE && op != O_MEMCPY && op != O_MEMSET && op != O_CALL && op != O_CALLIND;
-                each_use(b, b.insts[i], &mut sp.us);
+                let t = b.insts[i];
+                let op = t.op;
+                let pass_ptr = (op == O_SELECT || op == O_BITCAST) && t.ty == T_PTR && sp.of[i] != NONE;
+                let pass_sys = op == O_SYS && sys_no_escape_ptr(t.aux);
+                let other = op != O_SLOTADDR && op != O_PTRADD && op != O_LOAD && op != O_STORE && op != O_MEMCPY && op != O_MEMSET && op != O_CALL && op != O_CALLIND && !pass_ptr && !pass_sys;
+                each_use(b, t, &mut sp.us);
                 for q in 0..sp.us.len() {
                     let v = sp.us[q];
                     if is_inst(v) && (self.pfold[v as usize] || self.sunk[v as usize]) && (sp.pos[v as usize] == NONE || sp.pos[v as usize] < sp.pos[i]) {
@@ -3403,6 +3439,8 @@ extend Live {
                     let kb = ast::pick(!cross, k as u32, SPAN_BLOCKS);
                     if t.op == O_PTRADD {
                         sp.escape(t.b);
+                    } else if t.op == O_SELECT && t.ty == T_PTR {
+                        sp.escape(t.a);
                     } else if t.op == O_LOAD {
                         if cross {
                             sp.escape(t.a);
@@ -3444,6 +3482,18 @@ extend Live {
                             sp.access(t.a, kb, p, true);
                         }
                         sp.escape(t.c);
+                    } else if t.op == O_SYS && sys_no_escape_ptr(t.aux) {
+                        if cross {
+                            sp.escape(t.a);
+                        } else {
+                            sp.access(t.a, kb, p, sys_write_bytes(t.aux) != 0);
+                        }
+                        if t.b != VNONE {
+                            sp.escape(t.b);
+                        }
+                        if t.c != VNONE {
+                            sp.escape(t.c);
+                        }
                     } else if t.op == O_CALL || t.op == O_CALLIND {
                         let esc = if t.op == O_CALL {
                             pk.syms[b.syms[t.a as usize] as usize].esc
@@ -3614,6 +3664,8 @@ extend Live {
         sp.blk_hi.truncate(0);
 
         // Phase 1: collect per-block slot read/write/full-kill summaries and local `[t_lo, t_hi]` intervals.
+        let mut wmask = Vector::<u64>::new();
+        fill(&mut wmask, m, 0);
         for k in 0..nb {
             sp.blk_at[k] = sp.blk_s.len() as u32;
             if self.rpo[k] == NONE || self.pos[k] == NONE {
@@ -3626,11 +3678,30 @@ extend Live {
                 let t = b.insts[j as usize];
                 let p = sp.pos[j as usize];
                 if t.op == O_LOAD {
-                    sp.note_col(t.a, k as u32, kb, p, true, false, false);
+                    let s = if is_inst(t.a) {
+                        sp.of[t.a as usize]
+                    } else {
+                        NONE
+                    };
+                    let mut covered = false;
+                    if s != NONE && b.insts[t.a as usize].op == O_SLOTADDR {
+                        let ci = sp.c_id[s as usize];
+                        let off_b = (t.c as i32) as i64;
+                        let sz_b = type_bytes(t.ty, pk.ptr_bytes) as i64;
+                        if ci != NONE && sp.t_seen[ci as usize] == k as u32 && off_b >= 0 && sz_b > 0 && off_b + sz_b <= 64 {
+                            let rm: u64 = if sz_b == 64 {
+                                ~0u64
+                            } else {
+                                (1u64 << sz_b as u64) - 1 << off_b as u64
+                            };
+                            covered = (wmask[ci as usize] & rm) == rm;
+                        }
+                    }
+                    sp.note_col(t.a, k as u32, kb, p, !covered, false, false);
                     if wide_vec(t.ty) && j as usize < self.end.len() && j as usize < self.last.len() {
                         let l = self.last[j as usize];
                         if self.end[j as usize] == self.pos[k] && l != 0 {
-                            sp.note_col(t.a, k as u32, kb, sp.pos[l as usize], true, false, false);
+                            sp.note_col(t.a, k as u32, kb, sp.pos[l as usize], !covered, false, false);
                         }
                     }
                 } else if t.op == O_STORE {
@@ -3639,10 +3710,32 @@ extend Live {
                     } else {
                         NONE
                     };
-                    let fk = s != NONE && b.insts[t.a as usize].op == O_SLOTADDR && t.c == 0 && type_bytes(
-                        b.type_of(t.b),
-                        pk.ptr_bytes,
-                    ) >= b.slots[s as usize].size;
+                    let sz_b = type_bytes(b.type_of(t.b), pk.ptr_bytes) as i64;
+                    let mut fk = s != NONE && b.insts[t.a as usize].op == O_SLOTADDR && t.c == 0 && sz_b >= b.slots[s as usize].size as i64;
+                    if s != NONE && b.insts[t.a as usize].op == O_SLOTADDR {
+                        let ci = sp.c_id[s as usize];
+                        let off_b = (t.c as i32) as i64;
+                        let ssz = b.slots[s as usize].size as i64;
+                        if ci != NONE && off_b >= 0 && sz_b > 0 && off_b + sz_b <= 64 {
+                            if sp.t_seen[ci as usize] != k as u32 {
+                                wmask[ci as usize] = 0;
+                            }
+                            let wm: u64 = if sz_b == 64 {
+                                ~0u64
+                            } else {
+                                (1u64 << sz_b as u64) - 1 << off_b as u64
+                            };
+                            wmask[ci as usize] |= wm;
+                            if ssz > 0 && ssz <= 64 {
+                                let full: u64 = if ssz == 64 {
+                                    ~0u64
+                                } else {
+                                    (1u64 << ssz as u64) - 1
+                                };
+                                fk = fk || (wmask[ci as usize] & full) == full;
+                            }
+                        }
+                    }
                     sp.note_col(t.a, k as u32, kb, p, false, true, fk);
                     if is_inst(t.b) && into_store(b, t.b) == j {
                         sp.note_col(t.a, k as u32, kb, sp.pos[t.b as usize], false, true, fk);
@@ -3658,13 +3751,73 @@ extend Live {
                     };
                     let mut fk = false;
                     if s != NONE && b.insts[t.a as usize].op == O_SLOTADDR && is_inst(t.c) {
-                        let ci = b.insts[t.c as usize];
-                        if ci.op == O_ICONST && ci.ty != T_I128 {
-                            let n = ci.a as u64 | ci.b as u64 << 32;
-                            fk = n >= b.slots[s as usize].size as u64;
+                        let ci_inst = b.insts[t.c as usize];
+                        if ci_inst.op == O_ICONST && ci_inst.ty != T_I128 {
+                            let n = ci_inst.a as u64 | ci_inst.b as u64 << 32;
+                            let ssz = b.slots[s as usize].size as u64;
+                            fk = n >= ssz;
+                            let ci = sp.c_id[s as usize];
+                            if ci != NONE && n > 0 {
+                                if sp.t_seen[ci as usize] != k as u32 {
+                                    wmask[ci as usize] = 0;
+                                }
+                                let cl = n.min(64);
+                                let wm: u64 = if cl == 64 {
+                                    ~0u64
+                                } else {
+                                    (1u64 << cl) - 1
+                                };
+                                wmask[ci as usize] |= wm;
+                                if ssz > 0 && ssz <= 64 {
+                                    let full: u64 = if ssz == 64 {
+                                        ~0u64
+                                    } else {
+                                        (1u64 << ssz) - 1
+                                    };
+                                    fk = fk || (wmask[ci as usize] & full) == full;
+                                }
+                            }
                         }
                     }
                     sp.note_col(t.a, k as u32, kb, p, false, true, fk);
+                } else if t.op == O_SYS && sys_no_escape_ptr(t.aux) {
+                    let wb = sys_write_bytes(t.aux) as u64;
+                    if wb != 0 {
+                        let s = if is_inst(t.a) {
+                            sp.of[t.a as usize]
+                        } else {
+                            NONE
+                        };
+                        let mut fk = false;
+                        if s != NONE && b.insts[t.a as usize].op == O_SLOTADDR {
+                            let ssz = b.slots[s as usize].size as u64;
+                            fk = wb >= ssz;
+                            let ci = sp.c_id[s as usize];
+                            if ci != NONE {
+                                if sp.t_seen[ci as usize] != k as u32 {
+                                    wmask[ci as usize] = 0;
+                                }
+                                let cl = wb.min(64);
+                                let wm: u64 = if cl == 64 {
+                                    ~0u64
+                                } else {
+                                    (1u64 << cl) - 1
+                                };
+                                wmask[ci as usize] |= wm;
+                                if ssz > 0 && ssz <= 64 {
+                                    let full: u64 = if ssz == 64 {
+                                        ~0u64
+                                    } else {
+                                        (1u64 << ssz) - 1
+                                    };
+                                    fk = fk || (wmask[ci as usize] & full) == full;
+                                }
+                            }
+                        }
+                        sp.note_col(t.a, k as u32, kb, p, false, true, fk);
+                    } else {
+                        sp.note_col(t.a, k as u32, kb, p, true, false, false);
+                    }
                 } else if t.op == O_CALL || t.op == O_CALLIND {
                     let esc = if t.op == O_CALL {
                         pk.syms[b.syms[t.a as usize] as usize].esc
@@ -3687,6 +3840,12 @@ extend Live {
                                 NONE
                             };
                             let fk = s != NONE && b.insts[v as usize].op == O_SLOTADDR && b.pool[(rt & ~AGG) as usize] >= b.slots[s as usize].size;
+                            if fk {
+                                let ci = sp.c_id[s as usize];
+                                if ci != NONE {
+                                    wmask[ci as usize] = ~0u64;
+                                }
+                            }
                             sp.note_col(v, k as u32, kb, p, false, true, fk);
                         }
                     }
@@ -3694,6 +3853,7 @@ extend Live {
             }
             for q in 0..sp.touched.len() {
                 let ci = sp.touched[q] as usize;
+                wmask[ci] = 0;
                 sp.blk_s.push(ci as u32);
                 sp.blk_lo.push(sp.t_lo[ci]);
                 sp.blk_hi.push(sp.t_hi[ci]);

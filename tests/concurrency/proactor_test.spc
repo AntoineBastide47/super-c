@@ -176,20 +176,24 @@ fn io_batch_pipelined_file_writes_and_reads() {
     finish();
 }
 
+// Takes a raw pointer because `ring` already holds an alias to `b1` via `register_buffers`;
+// passing `[]mut u8` alongside `&mut ring` would violate `noalias` during `read_fixed_both`.
 @platform(!windows)
-fn test_fixed_file_read(ring: &mut ring::IoRing, f: &ring::AsyncFile, b1: []mut u8) {
+fn test_fixed_file_read(ring: &mut ring::IoRing, f: &ring::AsyncFile, b1: *mut u8) {
     let fds: [i32; 1] = [f.raw_fd()];
     let _ = ring.register_files(fds).unwrap();
-    b1[0] = 0;
-    b1[4095] = 0;
+    unsafe {
+        b1[0] = 0;
+        b1[4095] = 0;
+    }
     let got2 = ring.read_fixed_both(0, 1, 0, 4096).unwrap();
     assert_eq(got2, 4096usize);
-    assert_eq(b1[0], 0xA5u8);
-    assert_eq(b1[4095], 0xA5u8);
+    assert_eq(unsafe b1[0], 0xA5u8);
+    assert_eq(unsafe b1[4095], 0xA5u8);
 }
 
 @platform(windows)
-fn test_fixed_file_read(_ring: &mut ring::IoRing, _f: &ring::AsyncFile, _b1: []mut u8) {}
+fn test_fixed_file_read(_ring: &mut ring::IoRing, _f: &ring::AsyncFile, _b1: *mut u8) {}
 
 @test
 fn io_ring_fixed_buffers_and_fixed_files() {
@@ -214,7 +218,7 @@ fn io_ring_fixed_buffers_and_fixed_files() {
         assert_eq(got, 4096usize);
         assert_eq(b1[0], 0xA5u8);
         assert_eq(b1[4095], 0xA5u8);
-        test_fixed_file_read(&mut ring, &f, b1);
+        test_fixed_file_read(&mut ring, &f, &mut b1[0]);
     };
     assert(wg.wait_timeout(time::Duration::from_secs(15)), "fixed buffer/file test finishes");
     finish();
