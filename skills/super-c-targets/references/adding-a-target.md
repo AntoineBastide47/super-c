@@ -9,7 +9,7 @@ link (`src/link/link.spc`).
 |---|---|---|
 | Target table | `src/target/table.spc`, `src/ir/cpu_features.spc`, `src/bindgen/ctarget_data.spc` | [target-row.md](target-row.md) |
 | Platform layer | `std/platform/`, `std/rt/`, `ffi/sc_runtime.spc`, `std/simd/backend/` | [platform-layer.md](platform-layer.md) |
-| Code generator | `src/codegen/live.spc`, `src/codegen/abi.spc`, `src/target/a64gen.spc`, `src/target/x64gen.spc`, `src/target/wasmgen.spc` | [code-generator.md](code-generator.md) |
+| Code generator | `src/codegen/live/`, `src/codegen/abi.spc`, `src/target/a64gen/`, `src/target/x64gen.spc`, `src/target/wasmgen/` | [code-generator.md](code-generator.md) |
 | Instruction set | `src/target/a64.spc`, `src/target/a64tab.spc`, `src/target/a64asm.spc`, `src/target/assembler.spc`, `src/target/intrin.spc`, `src/target/ctxswitch.spc` | [code-generator.md](code-generator.md) |
 | Object format | `src/codegen/obj.spc`, `src/target/macho.spc`, `src/target/elf.spc`, `src/target/coff.spc`, `src/target/wasmobj.spc`, `src/codegen/dwarf.spc` | [object-and-linker.md](object-and-linker.md) |
 | Linker | `src/link/` | [object-and-linker.md](object-and-linker.md) |

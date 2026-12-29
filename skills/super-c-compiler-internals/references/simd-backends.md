@@ -1,7 +1,7 @@
 # Vector Backends and the Lowering Planner
 
 Source of truth: `src/ir/cpu_features.spc`, `src/emit/simd_plan.spc`, `std/simd/backend/`,
-`src/emit/cemit.spc`, and `src/lir/lower.spc`. Language contract: `super-c-language`
+`src/emit/cemit.spc`, and `src/lir/lower/`. Language contract: `super-c-language`
 ([simd.md](../../super-c-language/references/simd.md)).
 
 ## Feature Set (`src/ir/cpu_features.spc`)
@@ -42,7 +42,7 @@ Source of truth: `src/ir/cpu_features.spc`, `src/emit/simd_plan.spc`, `std/simd/
     compile-time per-body tier pruning (`body_tier_mask`) so bodies whose SIMD ops have identical
     plans across adjacent tiers skip redundant `__fs*` clones and snap calls to the highest
     emitted tier `<= self.fs`.
-  - Post-opt function merging (`merge_funcs_jobs` in `src/lir/opt.spc`) merges identical tier
+  - Post-opt function merging (`merge_funcs_jobs` in `src/lir/opt/pkg_xform.spc`) merges identical tier
     bodies safely across `Cpu` levels (`lo.within(hi)` when `!cpu_differs_for_body`), redirecting
     the higher-feature clone to the wider-compatibility lower-feature body.
 - **Scalar copy levels:** native codegen clones hot loops or small bodies (`<= COPY_SMALL`, 64 insns)
@@ -73,7 +73,7 @@ Source of truth: `src/ir/cpu_features.spc`, `src/emit/simd_plan.spc`, `std/simd/
 
 `SC_SIMD_SCALAR=1` disables planning; `SC_SIMD_TRACE` reports operations falling back to scalar.
 
-## Rendering Contracts (`src/emit/cemit.spc`, `src/lir/lower.spc`)
+## Rendering Contracts (`src/emit/cemit.spc`, `src/lir/lower/`)
 
 - **Language semantics over raw instructions:** backend entries must preserve language rules
   (float tree reduction order, quiet NaN behavior surviving C compiler folds, unsigned ops for
@@ -85,7 +85,7 @@ Source of truth: `src/ir/cpu_features.spc`, `src/emit/simd_plan.spc`, `std/simd/
 - **Entry headers (`--emit-c`):** rendered lazily as `static inline always_inline` in
   `__sc_t/__sc_si_<name>.h`; unused entries are never written. Constant swizzles/shuffles use
   `__builtin_shufflevector`. Without backend entries, `vec_fusion` fuses consecutive lane loops.
-- **Native LIR (`src/lir/lower.spc`):** uses the same chunk splitting; same-lane-count `Simd::cast`
+- **Native LIR (`src/lir/lower/`):** uses the same chunk splitting; same-lane-count `Simd::cast`
   lowers to native LIR vector conversion ops; float `min_num`/`max_num` lower to whole-vector LIR
   ops so `lir::opt` drops redundant NaN checks; prover vector `requires` facts propagate via
   `FKNOWN_KEY` (`VOP_NUMBER`, `CV_UNCHECKED`, `VOP_UNCHECKED`, `CP_NO_PANIC`) to erase NaN,

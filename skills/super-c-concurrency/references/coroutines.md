@@ -72,7 +72,7 @@ memory for the whole region (the compiler's optimizer scratch, borrow slot, lowe
 native object scratch) masks it, so a worker holds one such task's memory at a time, not one per
 task preempted mid-region. Fixed-worker dispatch (`driver::sched::run_jobs_workers`) pins one
 scratch slot per worker with zero locks, and shared large-body pass parts use lockless
-`SlotPool<T>` (`src/lir/opt.spc`).
+`SlotPool<T>` (`src/lir/opt/core.spc`).
 
 Reachability (`Package::reach_solve`, over one scan per module, `Package::co_scan`) starts at
 the entry argument of every spawn API

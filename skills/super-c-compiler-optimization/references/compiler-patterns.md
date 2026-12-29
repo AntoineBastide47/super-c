@@ -28,7 +28,7 @@ Proven Super-C compiler patterns (fixpoint-verified) and measured rejected lever
   - Parallel stages pin scratch per fixed worker (`worker_id` in `driver::sched::run_jobs_workers`
     for `BcSlot`, `Interp`, `DropCtx`, LIR `worker_sc`, and native `ObjScratch`) with
     `preempt_mask_enter` and zero pool locks. Put large-body pass parts (`SHARE_MIN`) in a
-    lockless `SlotPool<T>` (`src/lir/opt.spc`); share pure memos (`SharedMemos`).
+    lockless `SlotPool<T>` (`src/lir/opt/core.spc`); share pure memos (`SharedMemos`).
   - Pre-size vectors of large records (`Keep::reserve_bodies`, `InstGraph::collect`) to avoid
     large-allocator doubling chains (`MALLOC_LARGE (empty)` on macOS; inspect with `vmmap` /
     `MallocStackLogging=1`).

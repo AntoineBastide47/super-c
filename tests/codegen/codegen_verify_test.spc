@@ -330,8 +330,8 @@ b3: cold
     live.cfirst.resize_default(np);
     live.clast.resize_default(np);
     for q in 0..np {
-        live.cfirst[q] = lv::NONE;
-        live.clast[q] = lv::NONE;
+        live.cfirst[q] = NONE;
+        live.clast[q] = NONE;
     }
     let pb3 = live.pos[3] as usize;
     live.cfirst[pb3] = b.blocks[3].start;
