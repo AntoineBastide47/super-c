@@ -107,7 +107,7 @@ pub(package) fn print_package(p: &Package, out: &mut String) {
     }
 }
 
-fn print_data(p: &Package, s: Sym, out: &mut String) {
+pub(package) fn print_data(p: &Package, s: Sym, out: &mut String) {
     let d = p.data[s.def as usize];
     out.push_str("data ");
     push_name(p.spell(s.name), out);

@@ -83,6 +83,8 @@ pub(package) const PROVE_DIR: str<'static> = ".prove";
 
 pub(package) const OBJ_DIR: str<'static> = ".obj";
 
+pub(package) const INSPECT_DIR: str<'static> = ".inspect";
+
 pub(package) fn prelude_dir() String {
     return cache_subdir(PRELUDE_DIR);
 }
@@ -97,6 +99,19 @@ pub(package) fn obj_dir() String {
         return String::new();
     }
     return cache_subdir(OBJ_DIR);
+}
+
+pub(package) fn inspect_dir(target: i32, arch: i32) String {
+    let off = stdlib::getenv("SC_NO_EMIT_CACHE");
+    if off != null && unsafe *off != 0 as char {
+        return String::new();
+    }
+    let root = cache_subdir(INSPECT_DIR);
+    if root.len() == 0 {
+        return root;
+    }
+    let sub = format("{}-{}", tgt::os(target).name, tgt::isa(arch).name);
+    return loader::join2(&root, &sub);
 }
 
 pub(package) const fn ch_mix_bytes(h1: &mut u64, h2: &mut u64, p: *const u8, n: usize) {

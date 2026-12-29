@@ -15,6 +15,7 @@ import ir::layout as lay;
 import ast::parser as par;
 import lsp::text as ltext;
 import doc::extract as docex;
+import std::platform::fs as pfs;
 
 /// Resolved byte span `[start, end)` inside `module` returned by go-to-definition and reference queries.
 pub(package) struct Loc {
@@ -25,6 +26,119 @@ pub(package) struct Loc {
 
 const fn mod_ast(p: &loader::Package, m: usize) &Ast {
     return p.modules.at(m).ast.get_ref();
+}
+
+/// Strip implicit default `Global` allocator arguments (`T<Global>` -> `T`, `T<A, Global>` -> `T<A>`)
+/// from rendered LSP type strings while preserving custom allocators such as `Stack` or `Arena`.
+fn elide_default_global(s: str) String {
+    let mut cur = String::from_str(s);
+    for _pass in 0..16 {
+        let cs = cur.as_str();
+        let mut next = String::with_capacity(cs.len());
+        let mut i: usize = 0;
+        let mut changed = false;
+        while i < cs.len() {
+            if i + 8 <= cs.len() && cs.slice(i, i + 8) == "<Global>" && i > 0 && ltext::ident_byte(cs[i - 1]) {
+                i += 8;
+                changed = true;
+                continue;
+            }
+            if i + 9 <= cs.len() && cs.slice(i, i + 9) == ", Global>" {
+                next.push_byte(b'>');
+                i += 9;
+                changed = true;
+                continue;
+            }
+            next.push_byte(cs[i]);
+            i += 1;
+        }
+        cur = next;
+        if !changed {
+            break;
+        }
+    }
+    return cur;
+}
+
+fn lsp_render_type(p: &loader::Package, a: &Ast, src: str, t: TypeId, out: &mut String) {
+    let mut raw = String::new();
+    rnd::render_type_str(p, a, src, t, &mut raw);
+    let clean = elide_default_global(&raw);
+    out.push_string(&clean);
+}
+
+fn outer_type_name(rendered: str) str {
+    let mut s = rendered.trim();
+    while s.starts_with("&") {
+        s = s.slice(1, s.len()).trim();
+        if s.starts_with("mut ") {
+            s = s.slice(4, s.len()).trim();
+        }
+    }
+    let mut end: usize = 0;
+    while end < s.len() && ltext::ident_byte(s[end]) {
+        end += 1;
+    }
+    return s.slice(0, end);
+}
+
+fn expr_type_ctor_name<'a>(p: &'a loader::Package, mi: usize, a: &Ast, id: NodeId) (str<'a>, bool) {
+    if id == NODE_NONE || !a.valid(id) {
+        return ("", false);
+    }
+    let nd = a.at_const(id);
+    if nd.kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
+        let base = nd.as_data.specialization.expression;
+        let (nm, _) = expr_type_ctor_name(p, mi, a, base);
+        return (nm, nd.as_data.specialization.types.len != 0);
+    }
+    if nd.kind == NodeKind::NODE_IDENTIFIER {
+        return (name_str(p, mi, id), false);
+    }
+    if nd.kind == NodeKind::NODE_MEMBER && unsafe nd.as_data.member.path {
+        let mem = nd.as_data.member.member;
+        if mem != NODE_NONE && a.valid(mem) && a.at_const(mem).kind == NodeKind::NODE_IDENTIFIER {
+            return (name_str(p, mi, mem), nd.as_data.member.targs.len != 0);
+        }
+    }
+    return ("", false);
+}
+
+/// Return true when `let`'s initializer already explicitly names the inferred type `rendered`
+/// (casts, struct literals, or `Type::<...>::ctor(...)` calls matching the outer type).
+fn init_names_type(p: &loader::Package, mi: usize, a: &Ast, val: NodeId, rendered: str) bool {
+    if val == NODE_NONE || !a.valid(val) {
+        return false;
+    }
+    let nd = a.at_const(val);
+    if nd.kind == NodeKind::NODE_CAST || nd.kind == NodeKind::NODE_STRUCT_INITIALIZER {
+        return true;
+    }
+    let outer = outer_type_name(rendered);
+    if outer.len() == 0 {
+        return false;
+    }
+    let has_gen = rendered.contains("<");
+    if nd.kind == NodeKind::NODE_CALL {
+        let mut cal = nd.as_data.call.callee;
+        if cal != NODE_NONE && a.valid(cal) && a.at_const(cal).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
+            cal = a.at_const(cal).as_data.specialization.expression;
+        }
+        if cal != NODE_NONE && a.valid(cal) && a.at_const(cal).kind == NodeKind::NODE_MEMBER && unsafe a.at_const(cal).as_data.member.path {
+            let obj = a.at_const(cal).as_data.member.object;
+            let (ctor_nm, explicit_gen) = expr_type_ctor_name(p, mi, a, obj);
+            if ctor_nm == outer && (!has_gen || explicit_gen) {
+                return true;
+            }
+        }
+    } else if nd.kind == NodeKind::NODE_MEMBER && unsafe nd.as_data.member.path {
+        let obj = nd.as_data.member.object;
+        let (ctor_nm, explicit_gen) = expr_type_ctor_name(p, mi, a, obj);
+        if ctor_nm == outer && (!has_gen || explicit_gen) {
+            return true;
+        }
+    }
+    return false;
 }
 
 pub(package) fn node_at(a: &Ast, off: u32) NodeId {
@@ -96,7 +210,35 @@ fn binding_name(a: &Ast, i: NodeId) NodeId {
     return n.as_data.pattern.name;
 }
 
-fn resolved_at(p: &loader::Package, a: &Ast, off: u32) DefId {
+fn is_sugar_shim(p: &loader::Package, d: DefId, src: str, sp: tok::Span) bool {
+    let da = mod_ast(p, d.module as usize);
+    if is_synthetic_let(da, d.node) {
+        return true;
+    }
+    if !p.modules.at(d.module as usize).prelude || da.at_const(d.node).kind != NodeKind::NODE_FUNCTION {
+        return false;
+    }
+    let nm = decl_name(da, d.node);
+    if nm == NODE_NONE {
+        return false;
+    }
+    let nsp = da.at_const(nm).span;
+    let dsrc = p.source_of(d.module as usize);
+    if nsp.end as usize > dsrc.len() || nsp.start >= nsp.end {
+        return false;
+    }
+    if !dsrc.slice(nsp.start as usize, nsp.end as usize).starts_with("sugar_") {
+        return false;
+    }
+    if sp.end as usize <= src.len() && sp.start < sp.end && src.slice(sp.start as usize, sp.end as usize).starts_with(
+        "sugar_",
+    ) {
+        return false;
+    }
+    return true;
+}
+
+fn resolved_at(p: &loader::Package, a: &Ast, src: str, off: u32) DefId {
     let mut best = DefId { module: 0, node: NODE_NONE };
     let mut blen: u32 = 0xFFFFFFFF;
     let nn = a.nnodes();
@@ -105,7 +247,7 @@ fn resolved_at(p: &loader::Package, a: &Ast, off: u32) DefId {
         let sp = a.at_const(i).span;
         if sp.start <= off && off < sp.end && sp.end - sp.start <= blen {
             let d = a.resolution_def(i);
-            if d.node != NODE_NONE && d.module as usize < p.modules.len() {
+            if d.node != NODE_NONE && d.module as usize < p.modules.len() && !is_sugar_shim(p, d, src, sp) {
                 best = d;
                 blen = sp.end - sp.start;
             }
@@ -116,9 +258,10 @@ fn resolved_at(p: &loader::Package, a: &Ast, off: u32) DefId {
 
 pub(package) fn def_at(p: &loader::Package, mi: usize, off: u32) DefId {
     let a = mod_ast(p, mi);
-    let mut d = resolved_at(p, a, off);
+    let src = p.source_of(mi);
+    let mut d = resolved_at(p, a, src, off);
     if d.node == NODE_NONE && off > 0 {
-        d = resolved_at(p, a, off - 1);
+        d = resolved_at(p, a, src, off - 1);
     }
     if d.node != NODE_NONE {
         return d;
@@ -1192,6 +1335,9 @@ pub(package) fn hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
                 return rh;
             }
         }
+        if idk == NodeKind::NODE_LITERAL || idk == NodeKind::NODE_PATTERN_LITERAL {
+            return None;
+        }
     }
     let kh = keyword_hover_at(src, off, false);
     if kh.is_some() {
@@ -1203,9 +1349,29 @@ pub(package) fn hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
     let mut out = String::new();
     let mut t: TypeId = TYPE_NONE;
     if a.valid(id) {
-        t = a.type_of(id);
+        let rd = a.resolution_def(id);
+        if rd.node == NODE_NONE || rd.module as usize >= p.modules.len() || !is_sugar_shim(
+            p,
+            rd,
+            src,
+            a.at_const(id).span,
+        ) {
+            t = a.type_of(id);
+        }
     }
     let d = target_at(p, mi, off);
+    if t == TYPE_NONE && d.node != NODE_NONE && d.module as usize == mi {
+        let dn = a.at_const(d.node);
+        if dn.kind == NodeKind::NODE_LET {
+            let ls = dn.as_let();
+            let lt = a.type_of(d.node);
+            if lt != TYPE_NONE {
+                t = lt;
+            } else if ls.value != NODE_NONE && a.valid(ls.value) {
+                t = a.type_of(ls.value);
+            }
+        }
+    }
     if t != TYPE_NONE {
         let mut buf = String::new();
         let src = p.source_of(mi);
@@ -1213,8 +1379,9 @@ pub(package) fn hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
             d.node,
         ).kind == NodeKind::NODE_INTERFACE {
             rnd::render_iface_str(p, a, src, t, &mut buf);
+            buf = elide_default_global(&buf);
         } else {
-            rnd::render_type_str(p, a, src, t, &mut buf);
+            lsp_render_type(p, a, src, t, &mut buf);
         }
         out.push_str("```super-c\n");
         out.push_str(&buf);
@@ -1681,6 +1848,15 @@ const fn tok_cmp(a: &Tok, b: &Tok) i32 {
     return a.ty.cmp(&b.ty);
 }
 
+const fn is_synthetic_let(a: &Ast, id: NodeId) bool {
+    let nd = a.at_const(id);
+    if nd.kind != NodeKind::NODE_LET {
+        return false;
+    }
+    let ls = nd.as_let();
+    return ls.name != NODE_NONE && a.at_const(ls.name).span.start <= nd.span.start;
+}
+
 pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
     let a = mod_ast(p, mi);
     let src = p.source_of(mi);
@@ -1703,7 +1879,11 @@ pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
             }
         }
         let mut mods: u32 = 0;
-        let dk = mod_ast(p, d.module as usize).at_const(d.node).kind;
+        let da = mod_ast(p, d.module as usize);
+        if is_synthetic_let(da, d.node) {
+            continue;
+        }
+        let dk = da.at_const(d.node).kind;
         if dk == NodeKind::NODE_CONST {
             mods = 2;
         }
@@ -1727,6 +1907,9 @@ pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
         if bn != NODE_NONE {
             let bs = a.at_const(bn).span;
             tok_push(&mut out, bs.start, bs.end, 7, 1);
+            continue;
+        }
+        if is_synthetic_let(a, i) {
             continue;
         }
         let nm = decl_name(a, i);
@@ -1873,7 +2056,7 @@ fn comp_gen_fields(p: &loader::Package, req_mod: usize, a: &Ast, ty: TypeId, out
             continue;
         }
         let mut tbuf = String::new();
-        rnd::render_type_str(p, &scratch, src, gf.ty, &mut tbuf);
+        lsp_render_type(p, &scratch, src, gf.ty, &mut tbuf);
         let detail = format("{}: {}", gf.name.as_str(), tbuf.as_str());
         comp_push(out, &gf.name, 5, detail);
     }
@@ -1898,7 +2081,7 @@ fn comp_gen_ext_methods(p: &loader::Package, req_mod: usize, a: &Ast, ty: TypeId
             continue;
         }
         let mut rbuf = String::new();
-        rnd::render_type_str(p, &scratch, src, gm.ret_ty, &mut rbuf);
+        lsp_render_type(p, &scratch, src, gm.ret_ty, &mut rbuf);
         let detail = format("fn {}(...) {}", gm.name.as_str(), rbuf.as_str());
         comp_push(out, &gm.name, 2, detail);
     }
@@ -1943,7 +2126,7 @@ fn comp_soa_fields(p: &loader::Package, req_mod: usize, a: &Ast, elem_ty: TypeId
         let mut tbuf = String::new();
         let ft = da.type_of(mid);
         if ft != TYPE_NONE {
-            rnd::render_type_str(p, da, src, ft, &mut tbuf);
+            lsp_render_type(p, da, src, ft, &mut tbuf);
         }
         let detail = if tbuf.len() != 0 {
             format("{}: []{}", nm.as_str(), tbuf.as_str())
@@ -2500,13 +2683,147 @@ pub(package) fn complete_interfaces(p: &loader::Package, mi: usize) Vector<CompI
     return out;
 }
 
-pub(package) fn complete_import_paths(p: &loader::Package) Vector<CompItem> {
-    let mut out = Vector::<CompItem>::new();
+fn scan_import_tree(dir: str, prefix: str, parent_seg: str, skip_top: bool, depth: u32, out: &mut Vector<String>) {
+    if dir.len() == 0 || depth > 12 {
+        return;
+    }
+    let opened = pfs::read_dir(dir);
+    if opened.is_err() {
+        return;
+    }
+    let mut d = opened.unwrap();
+    let mut names = Vector::<String>::new();
+    while let Some(Ok(e)) = d.next() {
+        if e.name.len() == 0 || e.name[0] == b'.' {
+            continue;
+        }
+        names.push(String::from_str(e.name));
+    }
+    names.sort();
+    for i in 0..names.len() {
+        let nm = names.at(i).as_str();
+        let mut child = String::with_capacity(dir.len() + 1 + nm.len());
+        child.push_str(dir);
+        if !dir.ends_with("/") {
+            child.push_byte(b'/');
+        }
+        child.push_str(nm);
+        let is_dir = switch pfs::stat(&child) {
+            Ok(md) => md.kind == pfs::FileKind::Dir,
+            Err(_) => false,
+        };
+        if is_dir {
+            if skip_top && depth == 0 && (nm == "build" || nm == "target" || nm == "vendor" || nm == "tests" || nm == "bench" || nm == "examples" || nm == "docs" || nm == "node_modules" || nm == "std" || nm == "ffi") {
+                continue;
+            }
+            let mut sub_pfx = String::with_capacity(prefix.len() + nm.len() + 2);
+            sub_pfx.push_str(prefix);
+            sub_pfx.push_str(nm);
+            sub_pfx.push_str("::");
+            scan_import_tree(&child, &sub_pfx, nm, skip_top, depth + 1, out);
+        } else if nm.len() > 4 && nm.ends_with(".spc") {
+            let stem = nm.slice(0, nm.len() - 4);
+            if stem == "main" && prefix.len() == 0 {
+                continue;
+            }
+            let mut full = String::with_capacity(prefix.len() + stem.len());
+            full.push_str(prefix);
+            full.push_str(stem);
+            out.push(full);
+            if parent_seg.len() != 0 && stem == parent_seg && prefix.len() > 2 && prefix.ends_with("::") {
+                out.push(String::from_str(prefix.slice(0, prefix.len() - 2)));
+            }
+        }
+    }
+}
+
+pub(package) fn complete_import_paths(p: &loader::Package, std_dir: str, import_prefix: str) Vector<CompItem> {
+    let mut all = Vector::<String>::new();
     for mm in 0..p.modules.len() {
         let path = p.modules.at(mm).path.as_str();
-        if path.len() != 0 {
-            comp_push(&mut out, path, 9, String::new());
+        if path.len() == 0 || path.starts_with("__std::") || path.starts_with("__") {
+            continue;
         }
+        all.push(String::from_str(path));
+    }
+    if std_dir.len() != 0 {
+        scan_import_tree(std_dir, "std::", "std", false, 0, &mut all);
+        let sr = p.std_root.as_str();
+        if sr.len() != 0 {
+            let mut ffi_dir = String::with_capacity(sr.len() + 4);
+            ffi_dir.push_str(sr);
+            if !sr.ends_with("/") {
+                ffi_dir.push_byte(b'/');
+            }
+            ffi_dir.push_str("ffi");
+            scan_import_tree(&ffi_dir, "ffi::", "ffi", false, 0, &mut all);
+        }
+    }
+    let rd = p.root_dir.as_str();
+    if rd.len() != 0 && rd != std_dir {
+        scan_import_tree(rd, "", "", true, 0, &mut all);
+    }
+    let ad = p.alt_root.as_str();
+    if ad.len() != 0 && ad != rd && ad != std_dir {
+        scan_import_tree(ad, "", "", true, 0, &mut all);
+    }
+    all.sort();
+    let mut uniq = Vector::<String>::with_capacity(all.len());
+    for i in 0..all.len() {
+        if uniq.len() == 0 || uniq.at(uniq.len() - 1).as_str() != all.at(i).as_str() {
+            uniq.push(all.at(i).clone());
+        }
+    }
+
+    let mut direct = Vector::<String>::new();
+    let mut nested = Vector::<String>::new();
+    let mut seen_ns = Map::<String, bool>::new();
+    let mut seen_mod = Map::<String, bool>::new();
+    for i in 0..uniq.len() {
+        let full = uniq.at(i).as_str();
+        if import_prefix.len() != 0 && !full.starts_with(import_prefix) {
+            continue;
+        }
+        let tail = full.slice(import_prefix.len(), full.len());
+        if tail.len() == 0 {
+            continue;
+        }
+        let sep = tail.find("::");
+        if sep >= 0 {
+            let head = String::from_str(tail.slice(0, sep as usize));
+            if !seen_ns.contains_key(&head) {
+                seen_ns.insert(head.clone(), true);
+                direct.push(head);
+            }
+            let ts = String::from_str(tail);
+            if !seen_mod.contains_key(&ts) {
+                seen_mod.insert(ts.clone(), true);
+                nested.push(ts);
+            }
+        } else {
+            let ts = String::from_str(tail);
+            seen_mod.insert(ts.clone(), true);
+            if !seen_ns.contains_key(&ts) {
+                seen_ns.insert(ts.clone(), true);
+                direct.push(ts);
+            }
+        }
+    }
+    direct.sort();
+    nested.sort();
+
+    let mut out = Vector::<CompItem>::with_capacity(direct.len() + nested.len());
+    for i in 0..direct.len() {
+        let nm = direct.at(i);
+        let det = if seen_mod.contains_key(nm) {
+            "module"
+        } else {
+            "namespace"
+        };
+        comp_push(&mut out, nm.as_str(), 9, String::from_str(det));
+    }
+    for i in 0..nested.len() {
+        comp_push(&mut out, nested.at(i).as_str(), 9, String::from_str("module"));
     }
     return out;
 }
@@ -3243,6 +3560,10 @@ pub(package) fn inlay_hints(p: &loader::Package, mi: usize, start: u32, end: u32
         if ls.ty != NODE_NONE || ls.value == NODE_NONE || ls.name == NODE_NONE {
             continue;
         }
+        let name_sp = a.at_const(ls.name).span;
+        if name_sp.start <= nd.span.start || name_sp.end >= nd.span.end {
+            continue;
+        }
         if nd.span.start < start || nd.span.start >= end {
             continue;
         }
@@ -3253,9 +3574,12 @@ pub(package) fn inlay_hints(p: &loader::Package, mi: usize, start: u32, end: u32
         if t == TYPE_NONE {
             continue;
         }
-        let buf = rnd::type_str_of(p, a, p.source_of(mi), t);
+        let buf = elide_default_global(rnd::type_str_of(p, a, p.source_of(mi), t).as_str());
         let rendered = buf.as_str();
         if rendered.len() == 0 || rendered.len() > 60 {
+            continue;
+        }
+        if init_names_type(p, mi, a, ls.value, rendered) {
             continue;
         }
         let mut label = String::from_str(": ");

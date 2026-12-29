@@ -513,7 +513,7 @@ fn norm_conv_dir(dir: &mut String, key: str, errs: &mut diag::Errors) {
 
 // Must stay in exact `Mode` declaration order after `MODE_DEFAULT` in `src/main.spc`;
 // `main` dispatches index `k` to `Mode(k + 1)` and `[command.NAME]` cannot shadow these names.
-const COMMANDS: [str<'static>; 21] = [
+const COMMANDS: [str<'static>; 22] = [
     "build",
     "release",
     "fmt",
@@ -535,6 +535,7 @@ const COMMANDS: [str<'static>; 21] = [
     "hotspot",
     "lir",
     "doc",
+    "inspect",
 ];
 
 /// Return `name`'s index in `COMMANDS` (`Mode` order after `MODE_DEFAULT`), or `-1` if not built-in.

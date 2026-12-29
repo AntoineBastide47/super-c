@@ -33129,12 +33129,15 @@ b0:
     assert_eq(n_cpuid, 1u32);
 
     // 3. prune_own_internal detaches unreachable own+internal functions in closed units
-    // while keeping own+internal callees referenced from non-own (instantiated) callers.
+    // while keeping own+internal callees referenced from non-own (instantiated) callers,
+    // and clears detached definitions so internalize_and_prune drops dead non-own callees
+    // identically across cold and .tu_cache-replayed builds.
     let prune_src = M"(lir ptr 8
 sym @pub_root fn global
 sym @priv_dead fn global
 sym @priv_used fn global
 sym @inst_caller fn global
+sym @inst_only_from_dead fn global
 fn @pub_root
   sig () -> i32
 b0:
@@ -33143,7 +33146,7 @@ b0:
 fn @priv_dead
   sig () -> i32
 b0:
-  v0 = iconst.i32 9
+  v0 = call.i32 @inst_only_from_dead() : () -> i32
   ret v0
 fn @priv_used
   sig () -> i32
@@ -33155,6 +33158,11 @@ fn @inst_caller
 b0:
   v0 = call.i32 @priv_used() : () -> i32
   ret v0
+fn @inst_only_from_dead
+  sig () -> i32
+b0:
+  v0 = iconst.i32 9
+  ret v0
 )";
     let mut perr = String::new();
     let mut pk = lparse::parse(prune_src, &mut perr).unwrap();
@@ -33163,6 +33171,9 @@ b0:
     let sd = pk.find_symbol("priv_dead") as usize;
     let su = pk.find_symbol("priv_used") as usize;
     let si = pk.find_symbol("inst_caller") as usize;
+    let sid = pk.find_symbol("inst_only_from_dead") as usize;
+    let sd_def = pk.syms[sd].def as usize;
+    let sid_def = pk.syms[sid].def as usize;
     pk.syms.index_mut(sr).unit = 0;
     pk.syms.index_mut(sr).own = true;
     pk.syms.index_mut(sd).unit = 0;
@@ -33173,12 +33184,23 @@ b0:
     pk.syms.index_mut(su).internal = true;
     pk.syms.index_mut(si).unit = NONE;
     pk.syms.index_mut(si).own = false;
+    pk.syms.index_mut(sid).unit = 0;
+    pk.syms.index_mut(sid).own = false;
+    pk.syms.index_mut(sid).pkg_internal = true;
     let empty_finals = Vector::<Option<Box<Body>>>::new();
     lopt::prune_own_internal(&mut pk, &empty_finals, false);
     assert_eq(pk.syms[sr].unit, 0u32);
     assert_eq(pk.syms[su].unit, 0u32);
     assert_eq(pk.syms[sd].unit, NONE);
+    assert_eq(pk.syms[sd].def, NONE);
     assert_eq(pk.syms[sd].linkage, SL_LOCAL);
+    assert_eq(pk.bodies[sd_def].insts.len(), 0usize);
+    let empty_held_ref = Vector::<bool>::new();
+    lopt::internalize_and_prune(&mut pk, &empty_held_ref, false);
+    assert_eq(pk.syms[sid].unit, NONE);
+    assert_eq(pk.syms[sid].def, NONE);
+    assert_eq(pk.syms[sid].linkage, SL_LOCAL);
+    assert_eq(pk.bodies[sid_def].insts.len(), 0usize);
 
     // Also keep own+internal callees referenced only from a root's pre-final inlinable body (`finals`).
     let mut pk_fin = lparse::parse(prune_src, &mut perr).unwrap();

@@ -30,6 +30,7 @@ import driver::emit as *;
 import driver::audit as audit;
 import driver::api_diff as apidiff;
 import driver::hotspot as hotspot;
+import driver::inspect as inspect;
 import doc::driver as docdrv;
 import doc::doctest as doctest;
 import doc::strip as docstrip;
@@ -2890,6 +2891,211 @@ fn hotspot_run(
     return 0;
 }
 
+// Execute `super-c inspect`: compile a file or manifest target in memory through LIR, optional
+// `lir::opt`, and native/Wasm disassembly without linking, writing text or JSON output.
+fn inspect_run(
+    file: str,
+    co: &CommonOpts,
+    bo: &BuildOpts,
+    cpu_set: cf::CpuFeatureSet,
+    std_dir: str,
+    jobs: u32,
+    want_lir: bool,
+    want_opt_lir: bool,
+    want_asm: bool,
+    include_std: bool,
+    json: bool,
+    fn_filter: str,
+    out_path: str,
+) i32 {
+    let mut lf = cpu_set;
+    let mut lerr = String::new();
+    let mut man_opt: Option<bman::Manifest> = None;
+    let is_manifest = file.len() == 0;
+    let mut root_file = String::from_str(file);
+    let mut alt_dir = String::new();
+    let mut ce_steps = co.ce_steps;
+    let mut ce_mem = co.ce_mem;
+    let eff_profile: str = if bo.profile.len() != 0 {
+        bo.profile
+    } else {
+        "debug"
+    };
+    if is_manifest {
+        chdir_to_manifest();
+        if !has_manifest(".") {
+            eprintln("inspect: no build.toml found and no source file given");
+            return 1;
+        }
+        let mo = bman::load("build.toml", co.bootstrap_tags);
+        if mo.is_none() {
+            return 1;
+        }
+        let mut man = mo.unwrap();
+        if man.profile_index(eff_profile) < 0 {
+            eprintln("inspect: unknown profile '{}'", eff_profile);
+            return 1;
+        }
+        man.arch = co.arch;
+        man.target = co.target;
+        if co.target_cpu.len() != 0 {
+            man.target_cpu = co.target_cpu.clone();
+        }
+        if !bsys::check_features(&man, &co.target_features) {
+            return 1;
+        }
+        lf = bsys::features_for(&man, eff_profile, &co.target_features);
+        if ce_steps == 0 {
+            ce_steps = man.ce_steps;
+        }
+        if ce_mem == 0 {
+            ce_mem = man.ce_mem;
+        }
+        if bo.bin_sel.len() != 0 && bo.bin_sel != man.bin.as_str() {
+            let mut found = false;
+            for bi in 0..man.bins.len() {
+                if man.bins.at(bi).name.as_str() == bo.bin_sel {
+                    root_file = man.bins.at(bi).root.clone();
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                eprintln("inspect: no binary target named '{}'", bo.bin_sel);
+                return 1;
+            }
+        } else if man.root.len() != 0 {
+            root_file = man.root.clone();
+        } else if man.lib_root.len() != 0 {
+            root_file = man.lib_root.clone();
+        } else {
+            eprintln("inspect: build.toml has no root or lib target");
+            return 1;
+        }
+        alt_dir = String::from_str(loader::dirname_of(&root_file));
+        man_opt = Some(man);
+    } else {
+        let bi_check = bman::builtins_only();
+        if bi_check.profile_index(eff_profile) < 0 {
+            eprintln("inspect: unknown profile '{}'", eff_profile);
+            return 1;
+        }
+        if !cf::apply(&co.target_features, co.target, co.arch, true, &mut lf, &mut lerr) {
+            eprintln("error: {}", lerr.as_str());
+            return 1;
+        }
+        if bo.bin_sel.len() != 0 {
+            eprintln("inspect: --bin requires build.toml; '{}' inspects alone", file);
+            return 1;
+        }
+    }
+
+    let closed_feats = cf::close(lf);
+    ce_steps = pick(ce_steps != 0, ce_steps, 1000000u32);
+    ce_mem = pick(ce_mem != 0, ce_mem, 64u64 << 20);
+    let simd_w = if co.simd_width != 0 {
+        co.simd_width
+    } else if is_manifest {
+        man_opt.as_ref().unwrap().simd_width
+    } else {
+        0u32
+    };
+    let simd_disp = if co.simd_dispatch.len() != 0 {
+        co.simd_dispatch.clone()
+    } else if is_manifest {
+        man_opt.as_ref().unwrap().simd_dispatch.clone()
+    } else {
+        String::new()
+    };
+
+    loader::set_load_target(co.arch, closed_feats);
+    loader::set_load_jobs(jobs);
+    let root_dir = loader::dirname_of(&root_file);
+    let mut p = loader::package_new(root_dir, &alt_dir, std_dir);
+    p.build_target = co.target;
+    p.arch = co.arch;
+    p.features = closed_feats;
+    p.simd_width = pick(simd_w != 0, simd_w, 256);
+    p.simd_dispatch = simd_disp.clone();
+    p.prove_dir = ocache::prove_dir();
+    if is_manifest {
+        let mut man = man_opt.unwrap();
+        man.override_profiles(co.opt, co.cg_on, co.cg_off);
+        bsys::apply_profile(&man, eff_profile, &mut p);
+        p.profile = String::from_str(eff_profile);
+        p.profiles = bsys::profile_names(&man);
+        man_opt = Some(man);
+    } else {
+        let mut bi = bman::builtins_only();
+        bi.override_profiles(co.opt, co.cg_on, co.cg_off);
+        bsys::apply_profile(&bi, eff_profile, &mut p);
+        p.profile = String::from_str(eff_profile);
+        p.profiles = bsys::profile_names(&bi);
+    }
+    p.bootstrap = co.bootstrap_tags;
+    let mut cirv = iri::interp_master((&mut p) as *mut loader::Package, ce_steps, ce_mem);
+    let cdir = ocache::prelude_dir();
+    if prelude_stage(&mut p, &mut cirv, std_dir, &root_file, co.target, jobs, &cdir) {
+        if is_manifest {
+            let mref = man_opt.as_ref().unwrap();
+            p.std_internals = mref.std_internals;
+            p.prove_steps = mref.prove_steps;
+            p.lib_build = mref.lib_name.len() != 0 && root_file.as_str() == mref.lib_root.as_str();
+            p.lib_exports_c = p.lib_build && mref.lib_exports_c;
+        }
+        p.load_user(&root_file, std_dir, co.target);
+    }
+    loader::set_load_jobs(1);
+    if !p.ok {
+        if jobs != 1 {
+            prt::shutdown();
+        }
+        return 1;
+    }
+    p.jobs = jobs;
+    p.cir = &mut cirv;
+
+    let any_stage = want_lir || want_opt_lir || want_asm;
+    let iopts = inspect::InspectOpts {
+        want_lir: if any_stage {
+            want_lir
+        } else {
+            json
+        },
+        want_opt_lir: if any_stage {
+            want_opt_lir
+        } else {
+            json
+        },
+        want_asm: if any_stage {
+            want_asm
+        } else {
+            true
+        },
+        include_std: include_std,
+        json: json,
+        fn_filter: String::from_str(fn_filter),
+    };
+    let mut res = inspect::InspectResult::empty();
+    if !inspect_package(&mut p, co.target, &iopts, &mut res) {
+        return 1;
+    }
+    let rendered = if json {
+        inspect::render_json(&res)
+    } else {
+        inspect::render_text(&res)
+    };
+    if out_path.len() != 0 {
+        if !apidiff::write_text_file(out_path, &rendered) {
+            eprintln("inspect: cannot write '{}'", out_path);
+            return 1;
+        }
+    } else {
+        print("{}", rendered.as_str());
+    }
+    return 0;
+}
+
 fn api_load_snapshot(target_path: str, co: &CommonOpts, cpu_set: cf::CpuFeatureSet, std_dir: &String, jobs: u32) Option<
     apidiff::ApiSnapshot
 > {
@@ -3215,6 +3421,7 @@ enum Mode {
     MODE_HOTSPOT,
     MODE_LIR,
     MODE_DOC,
+    MODE_INSPECT,
 }
 
 const fn subcommand(arg: str) Mode {
@@ -3455,6 +3662,8 @@ COMMANDS:
     doc [<path>...]        generate static HTML/Markdown docs (auto-includes src/, docs/, and llms.txt;
                            --include=PATH: add .spc/.md file or dir; --open: open in browser; --test: doc-tests;
                            --check: verify links; --inventory/--excuses/--strip: comment tools)
+    inspect [<file>]       dump unoptimized LIR, optimized LIR, and disassembled machine code in memory
+                           (--lir, --opt-lir, --asm, --std, --fn=NAME, --json, -o <path>, -O0..-O3, --target/--arch)
 
 OPTIONS:
     -h, --help             print this usage and exit
@@ -3674,6 +3883,13 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let mut lir_check_axioms = false;
     let mut lir_whole_program = false;
     let mut lir_pic = false;
+    let mut inspect_lir = false;
+    let mut inspect_opt_lir = false;
+    let mut inspect_asm = false;
+    let mut inspect_std = false;
+    let mut inspect_json = false;
+    let mut inspect_fn: str = "";
+    let mut inspect_out: str = "";
     let mut bench_norun = false;
     let mut bench_filter: str = "";
     let mut bench_against: str = "";
@@ -3909,7 +4125,9 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         },
         MODE_LSP => {
             while i < argc {
-                if argv[i] == "--capabilities" || argv[i] == "--version" {} else if !co.common_flag(argv[i]) {
+                if argv[i] == "--capabilities" || argv[i] == "--version" || argv[i] == "--step" {} else if !co.common_flag(
+                    argv[i],
+                ) {
                     co.reject(argv[i]);
                 }
                 i = i + 1;
@@ -4267,6 +4485,36 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 i = i + 1;
             }
         },
+        MODE_INSPECT => {
+            while i < argc {
+                let arg = argv[i];
+                if co.common_flag(arg) {} else if bo.build_flag(&mut co, arg) {} else if arg == "-o" {
+                    if i + 1 < argc {
+                        i = i + 1;
+                        inspect_out = argv[i];
+                    } else {
+                        co.bad = true;
+                    }
+                } else if arg == "--lir" {
+                    inspect_lir = true;
+                } else if arg == "--opt-lir" {
+                    inspect_opt_lir = true;
+                } else if arg == "--asm" {
+                    inspect_asm = true;
+                } else if arg == "--std" {
+                    inspect_std = true;
+                } else if arg == "--json" {
+                    inspect_json = true;
+                } else if arg.starts_with("--fn=") && arg.len() > 5 {
+                    inspect_fn = arg[5..];
+                } else if arg.starts_with("-") || file.len() != 0 {
+                    co.reject(arg);
+                } else {
+                    file = arg;
+                }
+                i = i + 1;
+            }
+        },
     }
     if !topts.enabled && (topts.jobs != 0 || topts.no_fork || topts.filter != null || topts.shards != 0 || topts.durations != null || topts.record) {
         co.bad = true;
@@ -4578,6 +4826,23 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             doc_keep_header,
         );
     }
+    if mode == Mode::MODE_INSPECT {
+        return inspect_run(
+            file,
+            &co,
+            &bo,
+            cpu_set,
+            &std_dir,
+            jobs,
+            inspect_lir,
+            inspect_opt_lir,
+            inspect_asm,
+            inspect_std,
+            inspect_json,
+            inspect_fn,
+            inspect_out,
+        );
+    }
     if emit_sub.len() != 0 {
         if manifest_dir.len() != 0 {
             if process::set_current_dir(manifest_dir).is_err() {
@@ -4646,6 +4911,9 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             if argv[i] == "--version" {
                 println("{}", M"({"name":"super-c lsp","version":"0.3"})");
                 return 0;
+            }
+            if argv[i] == "--step" {
+                return lsp_srv::init_step_session(&std_dir, co.target);
             }
         }
         let rc = lsp_srv::run(&std_dir, co.target);

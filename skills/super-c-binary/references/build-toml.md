@@ -38,7 +38,7 @@ root = "tools/tool.spc"
 name = "MyProject"               # site title (default: bin/lib or cwd basename)
 out-dir = "build/doc"            # output directory (default: "build/doc")
 include = ["std", "README.md"]   # extra project-relative .spc/.md files or dirs to include
-playground-wasm = "build/wasm/super-c.wasm" # optional super-c.wasm binary staged into play/ with std-bundle.json
+playground-wasm = "build/wasm/super-c.wasm" # optional super-c.wasm binary staged into play/ with std-bundle.json, cache-bundle.json, and examples-lsp.json
 std = false                      # include standard library modules
 private = false                  # include private items and fields
 markdown = false                 # emit Markdown pages alongside HTML
@@ -117,9 +117,10 @@ keys (last wins). Both key the emit stamp and native object keys. `-march=C` and
 
 ## Build Cache, Proofs, and Wasm C Library
 
-- **Cache layout (`$SC_CACHE_DIR`, else `~/.super-c/cache`):** three shared directories across all
-  projects and scripts: `<base>/.prelude` (prelude images), `<base>/.prove` (proof records), and
-  `<base>/.obj` (shared native objects).
+- **Cache layout (`$SC_CACHE_DIR`, else `~/.super-c/cache`):** four shared directories across all
+  projects and scripts: `<base>/.prelude` (prelude images), `<base>/.prove` (proof records),
+  `<base>/.obj` (shared native objects), and `<base>/.inspect/<os>-<isa>` (shared `super-c inspect`
+  `.tu_cache`, `.opt_cache`, `__sc_native`, and `__sc_prove*` guarded by an exclusive `.lock`).
   Sweeps run at most every 30 min after builds (or via `super-c clean`); `super-c clean --full`
   deletes out-dir and emitted trees below root without removing the shared cache.
 - **Prelude image (`<base>/.prelude/<key><prelude_id>.img`):** caches checked std prelude keyed by

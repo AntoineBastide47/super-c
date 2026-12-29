@@ -65,6 +65,11 @@ pub(package) const fn wasm32(os: i32, isa: i32) bool {
     return tgt::obj_of(os).name == "wasm" && tgt::isa(isa).name == "wasm32";
 }
 
+/// Whether `isa` is the x86-64 architecture.
+pub(package) const fn is_x64(isa: i32) bool {
+    return tgt::isa(isa).name == "x86_64";
+}
+
 pub(package) const LINK_NONE: u8 = 0;
 pub(package) const LINK_MACHO: u8 = 1;
 pub(package) const LINK_ELF_X64: u8 = 2;
@@ -727,5 +732,116 @@ fn wasm_object(
         }
     }
     wobj::write(&o, out);
+    return true;
+}
+
+/// Compile `funcs` and `datas` into an in-memory native `Obj` without serializing Mach-O/ELF/COFF bytes.
+pub(package) fn build_native_obj(
+    p: &Package,
+    os: i32,
+    isa: i32,
+    funcs: []u32,
+    datas: []u32,
+    out: &mut ob::Obj,
+    err: &mut String,
+) bool {
+    let win = windows_x64(os, isa);
+    let mac_x64 = tgt::os(os).name == "macos" && tgt::isa(isa).name == "x86_64";
+    let x64 = win || linux_x64(os, isa) || mac_x64;
+    let apple = apple_arm64(os, isa);
+    if !x64 && !apple && !linux_arm64(os, isa) {
+        err.push_str("no native backend for this target");
+        return false;
+    }
+    out.clear();
+    if x64 {
+        out.code_fill = 0xCC;
+    }
+    let fmt = if apple || mac_x64 {
+        asmr::FMT_MACHO
+    } else if win {
+        asmr::FMT_COFF
+    } else {
+        asmr::FMT_ELF
+    };
+    let mut all = String::new();
+    let op: *const ob::Obj = out;
+    if x64 {
+        let mut gx = Box::new(xgen::Gen::new(p, out, win));
+        let mut g = Backend::X64(gx.deref_mut());
+        let ok = emit_items(p, op, &mut g, funcs, datas, isa, fmt, &mut all, err, null, 0, NONE);
+        gx.unbind();
+        if !ok {
+            return false;
+        }
+    } else {
+        let mut ga = Box::new(gen::Gen::new(p, out, apple, !apple));
+        let mut g = Backend::A64(ga.deref_mut());
+        let ok = emit_items(p, op, &mut g, funcs, datas, isa, fmt, &mut all, err, null, 0, NONE);
+        ga.unbind();
+        if !ok {
+            return false;
+        }
+    }
+    if all.len() != 0 {
+        let mut asr = asmr::Asm::new(ast::pick(x64, asmr::ISA_X64, asmr::ISA_A64), fmt);
+        if !asr.module(out, &all) {
+            err.format_into("module-level assembly: {}", asr.err.as_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Compile `funcs` and `datas` into an in-memory relocatable `WObj` without serializing Wasm object bytes.
+pub(package) fn build_wasm_obj(p: &Package, funcs: []u32, datas: []u32, out: &mut wobj::WObj, err: &mut String) bool {
+    *out = wobj::WObj::new();
+    if p.debug {
+        out.debug = true;
+        out.comp_dir = p.comp_dir.clone();
+        for k in 0..p.files.len() {
+            out.files.push(String::from_str(p.spell(p.files[k])));
+        }
+    }
+    let mut g = Box::new(wgen::Gen::new(p, out));
+    for i in 0..funcs.len() {
+        if !g.func(funcs[i], false) {
+            err.format_into("{}: {}", p.spell(p.syms[funcs[i] as usize].name), g.err.as_str());
+            return false;
+        }
+    }
+    for i in 0..datas.len() {
+        if !g.data(datas[i], false) {
+            err.format_into("{}: {}", p.spell(p.syms[datas[i] as usize].name), g.err.as_str());
+            return false;
+        }
+    }
+    let mut k: usize = 0;
+    while k < out.syms.len() {
+        let y = out.syms[k];
+        k += 1;
+        if y.def != wobj::NONE || y.kind == wobj::K_GLOBAL || y.kind == wobj::K_TABLE {
+            continue;
+        }
+        let on = out.name_of(k as u32 - 1);
+        let s = p.find_symbol(on);
+        if s == NONE || on.starts_with("__sc_zst_") {
+            continue;
+        }
+        let ps = p.syms[s as usize];
+        if ps.def == NONE || ps.unit != NONE {
+            continue;
+        }
+        let nm = p.spell(ps.name);
+        let ok = if ps.kind == SK_FUNC {
+            g.func(s, true)
+        } else {
+            g.data(s, true)
+        };
+        if !ok {
+            err.format_into("{}: {}", nm, g.err.as_str());
+            return false;
+        }
+    }
     return true;
 }

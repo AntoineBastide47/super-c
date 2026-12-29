@@ -51950,14 +51950,23 @@ pub(package) fn find_dead_own_internal(pk: &Package, finals: &Vector<Option<Box<
     return dead;
 }
 
+fn detach_func(pk: &mut Package, s: usize) {
+    let d = pk.syms[s].def;
+    if d != NONE {
+        pk.bodies.set(d as usize, Body::empty());
+        pk.syms.index_mut(s).def = NONE;
+    }
+    pk.syms.index_mut(s).linkage = SL_LOCAL;
+    pk.syms.index_mut(s).unit = NONE;
+}
+
 /// Detach module-private (`y.own && y.internal`) functions flagged in `dead` so native codegen
-/// omits them from their unit's `.o` file.
+/// and downstream whole-program passes ignore them identically across cold and cached builds.
 pub(package) fn detach_own_internal(pk: &mut Package, dead: &Vector<bool>) {
     let lim = dead.len().min(pk.syms.len());
     for s in 0..lim {
         if dead[s] {
-            pk.syms.index_mut(s).linkage = SL_LOCAL;
-            pk.syms.index_mut(s).unit = NONE;
+            detach_func(pk, s);
         }
     }
 }
@@ -52100,8 +52109,7 @@ pub(package) fn internalize_and_prune(pk: &mut Package, held_ref: &Vector<bool>,
         }
         if !live[s] {
             if !y.own && !keep_dead_units {
-                pk.syms.index_mut(s).linkage = SL_LOCAL;
-                pk.syms.index_mut(s).unit = NONE;
+                detach_func(pk, s);
             }
         } else if !y.own {
             let h = s < held_ref.len() && held_ref[s];
@@ -55656,10 +55664,7 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
                 elig[s] = false;
                 nelig -= 1;
                 if !keep_dead_units {
-                    let y = pk.syms.index_mut(s);
-                    y.def = NONE;
-                    y.unit = NONE;
-                    y.linkage = SL_LOCAL;
+                    detach_func(pk, s);
                 }
             }
         }
@@ -55880,10 +55885,7 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
     }
     for s in 0..ns {
         if p_canon[s] != NONE && p_canon[s] != s as u32 && !keep_dead_units {
-            let y = pk.syms.index_mut(s);
-            y.def = NONE;
-            y.unit = NONE;
-            y.linkage = SL_LOCAL;
+            detach_func(pk, s);
         }
     }
 }

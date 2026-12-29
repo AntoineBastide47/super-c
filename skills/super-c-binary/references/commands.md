@@ -79,14 +79,19 @@ super-c lint [--fix] [--const] [--proofs] [--docs] [--jobs=N] [--target=T --arch
 
 Stdio JSON-RPC server (`src/lsp/server.spc`, VS Code extension in `editors/vscode/`).
 `super-c lsp --capabilities` prints the advertised capability JSON and exits; `super-c lsp --version`
-prints the server version and exits.
+prints the server version and exits; `super-c lsp --step` (Wasm builds) initializes a persistent
+in-memory session driven by exported `sc_lsp_alloc`, `sc_lsp_free`, and `sc_lsp_step` functions for
+the browser playground.
 - Capabilities: diagnostics, hover (all reserved keywords plus `inline for`/`parallel for`/
   `pub(module)`/`pub(package)`, `@attribute`, `Reflect::` docs including `annotated`/`annotated_fns`,
-  struct/field layout with alignment shown on types/fields and omitted on locals/params), goto
-  def/type/impl, references, highlight, rename, formatting, quick fixes, completion (including
-  `@attribute` schema args, `@Attr` custom attributes, generative `extend` methods, `Reflect::`,
-  and header probes), signature help (including `<` type args), document/workspace symbols,
-  folding, selection ranges, inlay hints, semantic tokens.
+  struct/field layout with alignment shown on types/fields and omitted on locals/params, inferred
+  type on `let` declarations, and elision of default `Global` allocator arguments), goto
+  def/type/impl, references, highlight, rename, formatting, quick fixes, completion (disk-scanned
+  `std`/`ffi`/project `::` import paths hiding internal `__std::*`, `@attribute` schema args,
+  `@Attr` custom attributes, generative `extend` methods, `Reflect::`, and header probes),
+  signature help (including `<` type args), document/workspace symbols, folding, selection ranges,
+  inlay hints (omitting default `Global` allocators and suppressing redundant explicit-constructor
+  `let` hints), semantic tokens.
 - Keeps bodies only for open docs, CTFE demands, and pending borrowck (closed bodies re-parse on
   demand). Coalesces waiting `didChange` messages, runs full analysis + always-panics + deferred
   asserts + lints with nearest `build.toml` settings, then incremental `borrowck_round` (with
@@ -103,6 +108,7 @@ super-c api diff old.json new.json [--json] [--fail-on-breaking] [--jobs=N] # se
 super-c hotspot [<file>] [-o out] [--profile=P] [-O0..-O3] [--jobs=N] [--sample[=HZ]|--block-counts|--static] [--profile-file=P] [--sort=self|incl|calls] [--top=N] [--std] [--cold] [--suggest] [--verbose] [--json] [-- <args>...] # post-opt release Big-O complexity, native statistical CPU sampling (or exact -fblock-counts), and rewrite suggestions
 super-c lir <file.lir> [-o out] [-O0..-O3|-Os|-Oz] [--target=T --arch=A --target-cpu=C --target-feature=F] [--verify-only] [--check-axioms] [--emit-lir] [--whole-program] [--pic] [--jobs=N]
 super-c doc [<path>...] [-o DIR] [--name=TITLE] [--include=PATH] [--wasm=PATH] [--open] [--std] [--private] [--markdown] [--llms-txt|--no-llms-txt] [--check] [--test] [--inventory|--excuses|--strip] [--write] [--keep-triple] [--keep-header] [--jobs=N]
+super-c inspect [<file>] [--lir] [--opt-lir] [--asm] [--std] [--fn=NAME] [--json] [-o <path>] [-O0..-O3] [--profile=P] [--target=T --arch=A --target-cpu=C --target-feature=F] [-f<flag>...] # in-memory unoptimized LIR, optimized LIR, and disassembled x86_64/aarch64/wasm32 machine code with source-line maps
 super-c tool-server --stdio|--socket=PATH [--grant=CAPS] [--root=DIR] [--max-frame=N] [--max-workspaces=N]
 super-c new <dir> | super-c init
 super-c command <name>                    # runs [command.<name>] from build.toml (built-ins reserved)
@@ -114,6 +120,7 @@ super-c update [--check]                  # download latest host release and rep
 - `api dump` / `api diff` (`src/driver/api_diff.spc`) also track `@attribute` schemas: removing `@attribute`, narrowing `targets`, or changing `repeatable` from `true` to `false` is breaking (`MAJOR`); widening `targets` or changing `repeatable` from `false` to `true` is `MINOR`.
 - `hotspot` (`src/driver/hotspot.spc`, `src/driver/emit.spc` `analyze_package_hotspot`) defaults to `--profile=release` (`-O3`; override with `--profile=P` or `-O0..-O3`), runs Core IR CFG/dominator/natural-loop analysis, Tarjan SCC recursion (`O(K^n)`, `O(n!)`, `O(n^n)`, divide-and-conquer, scalar branching, tree/linear/tail/mutual) and purity classification, plus prover + BCE + in-memory `lir::opt` when `opt >= 1` to cross-check and drop rewrite suggestions already eliminated by the optimizer (inlined `O(1)` helpers, LICM-hoisted div/rem, prover/BCE-discharged bounds checks, unrolled loops). Live mode builds an isolated unstripped binary under `build/hotspot` and defaults to native in-process statistical CPU sampling (`-fsample-profile`, `std/rt/sampler.spc`, 999 Hz, `--sample[=HZ]`, zero external tools, Mach-O/ELF/PE symbolization + external/libc hotspot reporting); pass `--block-counts` for exact Core IR block counters (`-fblock-counts`, useful for short runs < 30 ms and exact loop trip counts). Ranks by self CPU samples/ops (live) or self complexity (static); live mode hides 0-sample/cold rewrite suggestions by default (`--cold` includes them), `--std` includes `std`/`ffi` functions, alerts, and rewrite suggestions, `--verbose` prints raw symbolic polynomials and full call edges, and `--suggest` prints suggestions only.
 - `lir` (`src/main.spc`, `src/api/lir.spc`) parses and verifies LIR text (`lir [v1] ptr ...`), optionally lowers supplied axioms to runtime `O_PANIC` traps (`--check-axioms`), optimizes, and emits LIR text (`--emit-lir`) or a native object (`-o`).
+- `inspect` (`src/driver/inspect.spc`, `src/driver/emit.spc` `inspect_package`, `src/target/native.spc` `build_native_obj`/`build_wasm_obj`) compiles once in memory without linking or sysroot, defaults to `--asm` (or `--lir --opt-lir --asm` under `--json`), filters to user functions by default (`--std` includes `std` and `ffi`; `--fn=NAME` selects one function), hides synthetic CRT `main`/`__sc_*` shims while displaying `__sc_user_main` as `main`, appends transitively referenced data sections (`.asciz`/`.ascii`/`.quad`/`.long`/`.short`/`.byte`/`.zero` in `--asm`, `data @...` in `--lir`/`--opt-lir`), reuses `<cache_base>/.inspect/<os>-<isa>` under an exclusive `.lock`, and powers the playground's single **Inspect** tab (which pre-stages `.inspect/<os>-<isa>/*` for every desktop release target in `target::table::TARGETS` inside `cache-bundle.json`).
 - `tool-server` (`src/api/server.spc`, `src/api/protocol.spc`) serves the framed JSON version-1 compiler API (workspaces, edits, commit, diagnostics, syntax, navigation, rename, IR views, cancel, plus `"lir"` capability methods `lir.verify`, `lir.check_axioms`, `lir.optimize`, and `lir.object`) over `--stdio` or an owner-only `0600` Unix socket (`--socket=PATH`), bounded by `--grant=CAPS`, `--root=DIR`, `--max-frame=N`, and `--max-workspaces=N` (1..1024).
 
 - `update` resolves the host archive from `TARGETS.release_asset` (`src/target/table.spc`), stages beside the running binary, and replaces via `fs::rename` (preserving `std/` and `ffi/` in source checkouts).

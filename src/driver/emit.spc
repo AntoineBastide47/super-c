@@ -15,6 +15,7 @@ import graph::items as gitems;
 import driver::stats as bst;
 import driver::audit as audit;
 import driver::hotspot as hotspot;
+import driver::inspect as inspect;
 import driver::lint_conc as lconc;
 import driver::lint_doc as ldoc;
 import driver::lint_unsafe as lunsafe;
@@ -1958,6 +1959,7 @@ pub(package) struct CemitOut {
     pub(package) tuc_path: String,
     pub(package) tuc_keys: Vector<u64>,
     pub(package) tuc_hit: Vector<bool>,
+    pub(package) tuc_force_miss: Vector<bool>,
     pub(package) nat_rec: Map<String, u64>,
     pub(package) pr: prb::Probe,
     pub(package) lir: Option<Box<lw::Lower>>,
@@ -4842,6 +4844,12 @@ pub(package) fn cemit_package(
     );
     let mut held = Vector::<Option<lhold::Rec>>::new();
     nat_trust(p, &mut tuc, &mut held, &mut o.nat_rec);
+    for m in 0..o.tuc_force_miss.len() {
+        if o.tuc_force_miss[m] && m < tuc.hit.len() && tuc.hit[m] {
+            tuc.hit.set(m, false);
+            held.set(m, Option::<lhold::Rec>::None);
+        }
+    }
     let par9 = p.jobs != 1 && p.modules.len() > 1;
     let nworkers9 = if par9 {
         p.jobs.max(1) as usize
@@ -20864,6 +20872,257 @@ pub(package) fn analyze_package_hotspot(
 
     *out_report = rep;
     return p.ok;
+}
+
+/// Compile `p` in memory through LIR, optional `lir::opt`, and native/Wasm codegen, returning
+/// textual LIR, optimized LIR, and disassembled machine code with source-line maps (`super-c inspect`).
+pub(package) fn inspect_package(
+    p: &mut loader::Package,
+    target: i32,
+    opts: &inspect::InspectOpts,
+    out_res: &mut inspect::InspectResult,
+) bool {
+    defer {
+        if p.jobs != 1 {
+            prt::shutdown();
+        }
+    }
+    let nat_ok = nat::supported(target, p.arch);
+    if !nat_ok {
+        eprintln("inspect: unsupported target/arch combination '{}/{}'", tgt::os(target).name, tgt::isa(p.arch).name);
+        return false;
+    }
+    p.native = true;
+    let so = stdlib::get_env("SC_LIR_OPT");
+    p.lir_opt = if so.is_some() {
+        so.unwrap().as_str() == "1"
+    } else {
+        p.opt > 0
+    };
+    p.cg = bman::cg_effective(p.opt, p.cg_on, p.cg_off);
+    stamp_source_hashes(p);
+    p.platform_filter(target);
+    p.tok_scratch = Vector::<tok::Token>::new();
+    p.index_append();
+    let n = p.modules.len();
+    resolve_stage(p, false);
+    if !p.ok {
+        return false;
+    }
+    {
+        let mut want = Vector::<bool>::with_capacity(n);
+        for _i in 0..n {
+            want.push(false);
+        }
+        p.ok = typecheck_stage(p, &want, null, null) && p.ok;
+    }
+    if p.ok {
+        gs::materialize_caller_locations(p);
+    }
+    if p.ok && p.has_generative_structs() {
+        p.ok = gs::desugar_package(p, null) && p.ok;
+    }
+    if p.ok {
+        check_package_wide(p, n);
+    }
+    if !p.ok {
+        return false;
+    }
+    let cirf = p.cir as *mut iri::Interp;
+    if cirf != null {
+        let cirp1 = unsafe &mut *cirf;
+        cirp1.all_typed = true;
+        cirp1.record_folds = true;
+    }
+    let mut irkeep = irl::Keep::new();
+    p.init_full_std();
+    p.ok = borrowck_all(p, &mut irkeep, false, true) && p.ok;
+    Global::trim();
+    if !p.ok {
+        return false;
+    }
+    layout_pass(p);
+    let mut comp = Vector::<u32>::new();
+    p.ok = check_recursion(p, &irkeep, -1, &mut comp) && p.ok;
+    if !p.ok {
+        return false;
+    }
+    let bm = if cirf != null {
+        let c = unsafe &mut *cirf;
+        let m = c.body_mark();
+        let pv = p as *mut loader::Package;
+        c.flush_asserts(flush_assert_err, pv);
+        m
+    } else {
+        iri::BodyMark {}
+    };
+    if cirf != null {
+        let pv = p as *mut loader::Package;
+        flush_inst_asserts(p);
+        unsafe (*cirf).flush_consts(flush_const_err, pv);
+    }
+    let mut shared_caps = cap::CaptureStore::new();
+    if irkeep.kept.len() != 0 {
+        shared_caps.build(p, &irkeep);
+        p.cap_store = &shared_caps;
+    }
+    defer {
+        p.cap_store = null;
+    }
+    let mut iroot = ocache::inspect_dir(target, p.arch);
+    let mut inspect_lock = Option::<fs::File>::None;
+    if iroot.len() != 0 {
+        mkdir_p(&iroot);
+        if PLATFORM != Platform::Wasm {
+            let lp = loader::join2(&iroot, ".lock");
+            let opened = fs::open(&lp, fs::OpenOptions { read: true, write: true, create: true, mode: 0o644 });
+            if let Ok(mut f) = opened {
+                if f.lock_exclusive(30u64 * 1000000000u64).is_ok() {
+                    inspect_lock = Some(f);
+                } else {
+                    iroot = String::new();
+                }
+            } else {
+                iroot = String::new();
+            }
+        }
+    }
+    p.gen_root = iroot.clone();
+    if (p.cg & bman::CG_NO_PROVE) == 0 {
+        let mut facts = Vector::<u64>::new();
+        let shp = tuc::shapes_early(p, &iroot);
+        p.ok = prove_cached(p, &irkeep, &comp, target, false, &mut facts, &shp) && p.ok;
+        let _ = apply_proved_facts(&mut irkeep, &facts);
+        Global::trim();
+    }
+    skip_kept_contracts(p, &mut irkeep, p.pat_checks_run());
+    if cirf != null {
+        unsafe (*cirf).release_pass(bm);
+    }
+    for k in 0..irkeep.kept.len() {
+        let o = irkeep.kept.at(k).body.owner;
+        if p.ghost_fn(o) {
+            *irkeep.kept.index_mut(k) = irl::KeptBody::empty(o.module, o.node);
+        }
+    }
+    if !p.ok {
+        if cirf != null {
+            unsafe (*cirf).keep_view_clear();
+        }
+        return false;
+    }
+
+    let live = compute_emit_live(p);
+    if cirf != null {
+        let cirp = unsafe &mut *cirf;
+        cirp.call_memo.clear();
+        cirp.item_memo.clear();
+        cirp.ememo.clear();
+        cirp.copy_kept = true;
+        for m in 0..n {
+            if !p.modules[m].has_ast {
+                continue;
+            }
+            let a = p.module_ast_const(m as ModuleId);
+            for i in 0..a.nodes.len() {
+                let nd = a.at_const(i as NodeId);
+                if nd.kind != NodeKind::NODE_CONST || nd.as_const_def().is_extern {
+                    continue;
+                }
+                let v = nd.as_data.const_def.value;
+                if v != NODE_NONE && !cirp.whole.contains(&(m as u64 << 32 | v as u64)) {
+                    let _ = cirp.eval_const_in(m as ModuleId, i as NodeId);
+                }
+            }
+        }
+        cirp.copy_kept = false;
+        cirp.keep_view_clear();
+    }
+    native_header_facts(p);
+    p.debug_info = true;
+    lir_lines(p);
+    let plan = TestPlan::new(n);
+    let mut co = CemitOut::new(n);
+    co.tuc_force_miss.reserve(n);
+    for m in 0..n {
+        co.tuc_force_miss.push(opts.include_std || inspect::is_user_module(p, m));
+    }
+    let wms = Vector::<facts::FactsWatermark>::new();
+    cemit_package(p, false, &plan, live.as_ptr(), target, &mut co, &mut irkeep);
+    syntax_done(p, false, &wms, &mut co);
+    if !p.ok || co.lir.is_none() {
+        if p.ok {
+            eprintln("inspect: LIR lowering produced no package");
+        }
+        return false;
+    }
+
+    let mut res = inspect::InspectResult::empty();
+    res.target_name = String::from_str(tgt::os(target).name);
+    res.arch_name = String::from_str(tgt::isa(p.arch).name);
+    res.opt = p.opt;
+    let src_file = if p.root_module >= 0 && p.root_module as usize < p.modules.len() {
+        p.modules.at(p.root_module as usize).file.clone()
+    } else {
+        String::new()
+    };
+    res.source_file = src_file.clone();
+
+    if opts.want_lir {
+        let pkg0 = &co.lir.as_ref().unwrap().deref().pkg;
+        let pf0 = inspect::primary_lir_file(pkg0, &src_file);
+        let f0 = inspect::select_funcs(p, pkg0, pf0, opts.include_std, &opts.fn_filter);
+        res.lir = inspect::render_lir_stage(pkg0, f0[0..f0.len()], pf0);
+        res.has_lir = true;
+    }
+
+    lir_stage(p, &mut co);
+    if co.tuc_path.len() != 0 {
+        let tmp = tmp_of(&co.tuc_path);
+        let ok_tuc = p.ok && co.skips == 0 && co.tuc_ok;
+        let _ = settle(&tmp, &co.tuc_path, ok_tuc);
+        if ok_tuc && co.tuc_keys.len() != 0 && p.gen_root.len() != 0 {
+            let mut rec_txt = String::new();
+            let base = nat_base(p);
+            for m in 0..p.modules.len() {
+                rec_txt.format_into("{} {}\n", (co.tuc_keys[m] ^ base) & ~NAT_FLAGS, p.modules[m].path.as_str());
+            }
+            let nat_rp = build_out_path(&p.gen_root, NAT_RECORD, "");
+            let _ = write_file_atomic(&nat_rp, &rec_txt);
+        }
+    }
+    inspect_lock = None;
+    if !p.ok || co.lir.is_none() {
+        return false;
+    }
+    let mut l = replace(&mut co.lir, Option::<Box<lw::Lower>>::None).unwrap();
+    let pkg1 = &mut l.deref_mut().pkg;
+    pkg1.debug = true;
+    let pf1 = inspect::primary_lir_file(pkg1, &src_file);
+    let f1 = inspect::select_funcs(p, pkg1, pf1, opts.include_std, &opts.fn_filter);
+
+    if opts.want_opt_lir {
+        res.opt_lir = inspect::render_lir_stage(pkg1, f1[0..f1.len()], pf1);
+        res.has_opt_lir = true;
+    }
+
+    if opts.want_asm {
+        let mut why = String::new();
+        if !nat::prepare(pkg1, target, p.arch, &mut why) {
+            eprintln("inspect: prepare failed: {}", why.as_str());
+            return false;
+        }
+        let (ok_asm, asm_stage) = inspect::render_asm_stage(pkg1, target, p.arch, f1[0..f1.len()], pf1, &mut why);
+        if !ok_asm {
+            eprintln("inspect: codegen failed: {}", why.as_str());
+            return false;
+        }
+        res.disasm = asm_stage;
+        res.has_asm = true;
+    }
+
+    *out_res = res;
+    return true;
 }
 
 /// Streaming emission callback invoked from a single thread as each output file completes.

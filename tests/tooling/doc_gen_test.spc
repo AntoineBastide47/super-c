@@ -483,12 +483,99 @@ fn html_markdown_llms_escaping_and_determinism() {
 
     let play_html = read_rel(&out1, "play.html");
     assert(play_html.as_str().contains("play-code"), "play.html editor present");
-    assert(play_html.as_str().contains("play.js"), "play.html loads play.js");
+    assert(play_html.as_str().contains("play-editor-stage"), "play.html editor stage present");
+    assert(play_html.as_str().contains("play-sel-layer"), "play.html selection layer present");
+    assert(play_html.as_str().contains("play-caret"), "play.html custom caret present");
+    assert(play_html.as_str().contains("play-highlight"), "play.html semantic highlight layer present");
+    assert(play_html.as_str().contains("play-lsp-badge"), "play.html LSP status badge present");
+    assert(play_html.as_str().contains("play-hover"), "play.html hover popover present");
+    assert(play_html.as_str().contains("play-complete"), "play.html completion menu present");
+    assert(play_html.as_str().contains("play-sig"), "play.html signature help popover present");
+    assert(play_html.as_str().contains("play-problems"), "play.html problems panel present");
+    assert(play_html.as_str().contains("btn-inspect"), "play.html inspect button present");
+    assert(play_html.as_str().contains("play-target"), "play.html target/arch selector present");
+    assert(play_html.as_str().contains(">Linux (x86_64)<"), "play.html uses target (arch) label for Linux");
+    assert(play_html.as_str().contains(">macOS (ARM64)<"), "play.html uses target (arch) label for macOS");
+    assert(play_html.as_str().contains(">Windows (x86_64)<"), "play.html uses target (arch) label for Windows");
+    assert(play_html.as_str().contains(">WASI (Wasm32)<"), "play.html uses target (arch) label for WASI");
+    assert(!play_html.as_str().contains("macos:x86_64"), "play.html omits unsupported macOS x86_64 target");
+    assert(!play_html.as_str().contains("windows:aarch64"), "play.html omits unsupported Windows ARM64 target");
+    assert(play_html.as_str().contains("play-profile"), "play.html build profile selector present");
+    assert(play_html.as_str().contains("play-flags"), "play.html custom compiler flags input present");
+    assert(play_html.as_str().contains("btn-lint"), "play.html lint button present");
+    assert(play_html.as_str().contains("btn-hotspot"), "play.html hotspot button present");
+    assert(play_html.as_str().contains("btn-download-c"), "play.html download C11 button present");
+    assert(!play_html.as_str().contains("play-emitc"), "play.html omits inline emitted C11 tab");
+    assert(play_html.as_str().contains("play-hotspot"), "play.html hotspot output panel present");
+    assert(play_html.as_str().contains("id=\"play-inspect\""), "play.html single Inspect panel present");
+    assert(
+        play_html.as_str().contains("play-stage-btn"),
+        "play.html inline Assembly/Opt LIR/LIR stage switcher present",
+    );
+    assert(play_html.as_str().contains("play-inspect-body"), "play.html Inspect output container present");
+    assert(
+        !play_html.as_str().contains("data-tab=\"lir\""),
+        "play.html uses single Inspect tab instead of separate LIR tab",
+    );
+    assert(!play_html.as_str().contains("play-compiler-bar"), "target and flags bar lives inside Inspect panel only");
+    assert(play_html.as_str().contains("play.js?v="), "play.html loads versioned play.js");
+    assert(play_html.as_str().contains("data-worker=\"play-worker.js?v="), "play.html versions worker URL");
     assert(play_html.as_str().contains("data-bundled=\"false\""), "unbundled playground flagged");
+
+    let play_js = read_rel(&out1, "play.js");
+    assert(play_js.as_str().contains("highlightSuperC"), "play.js syntax-highlights hover code");
+    assert(play_js.as_str().contains("hover-row"), "play.js renders sectioned VS Code hover rows");
+    assert(play_js.as_str().contains("comp-doc"), "play.js renders completion detail/doc pane");
+    assert(play_js.as_str().contains("scoreCompletion"), "play.js ranks and highlights completions");
+    assert(play_js.as_str().contains("isInsideCommentOrString"), "play.js skips completion in strings/comments");
+    assert(play_js.as_str().contains("performUndo"), "play.js implements undo history");
+    assert(play_js.as_str().contains("performRedo"), "play.js implements redo history");
+    assert(play_js.as_str().contains("updateCompleteSelection"), "play.js navigates completions without DOM rebuild");
+    assert(play_js.as_str().contains("suppressNextContextMenu"), "play.js handles Ctrl+Click on macOS");
+    assert(play_js.as_str().contains("inlay-hint"), "play.js renders inline VS Code inlay hint pills");
+    assert(!play_js.as_str().contains("tok-hint"), "play.js removes trailing comment-style inlay hints");
+    assert(play_js.as_str().contains("posToSurfaceCoords"), "play.js computes inlay-aware surface coordinates");
+    assert(play_js.as_str().contains("renderCaretAndSelection"), "play.js renders custom caret and selections");
+    assert(play_js.as_str().contains("play-prob-file"), "play.js renders VS Code problems file header");
+    assert(play_js.as_str().contains("examples-lsp.json"), "play.js loads precomputed initial LSP snapshots");
+    assert(play_js.as_str().contains("SharedWorker"), "play.js connects to shared prewarmed worker");
+    assert(play_js.as_str().contains("buildTarArchive"), "play.js builds POSIX tar archive for C11 download");
+    assert(play_js.as_str().contains("shiftCachedLspOverlays"), "play.js edit-shifts cached LSP tokens to avoid flash");
+    assert(play_js.as_str().contains("renderInspectStage"), "play.js renders Godbolt-style IR/asm stages");
+    assert(play_js.as_str().contains("parseCompilerFlags"), "play.js parses custom compiler flags");
+    assert(play_js.as_str().contains("syncProfileControls"), "play.js toggles custom flags for profile dropdown");
+    assert(play_js.as_str().contains("'--profile='"), "play.js passes selected build profile flag");
+    assert(play_js.as_str().contains("setGbHoverLine"), "play.js links source and IR/asm hover lines");
+    assert(
+        play_js.as_str().contains("setInspectStage"),
+        "play.js switches LIR/Opt LIR/Assembly inside single Inspect tab",
+    );
+    assert(play_js.as_str().contains("retriggerCurrentView"), "play.js re-runs current view when switching examples");
+    assert(play_js.as_str().contains("pendingTabAction"), "play.js runs Hotspot/Inspect on navbar tab click");
 
     let worker_js = read_rel(&out1, "play-worker.js");
     assert(worker_js.as_str().contains("wasi_snapshot_preview1"), "play-worker.js implements WASI shim");
     assert(worker_js.as_str().contains("WASI_SYSROOT=/sysroot"), "play-worker.js sets virtual sysroot");
+    assert(worker_js.as_str().contains("createLspClient"), "play-worker.js includes LSP client");
+    assert(worker_js.as_str().contains("sc_lsp_step"), "play-worker.js supports persistent step LSP");
+    assert(worker_js.as_str().contains("cache-bundle.json"), "play-worker.js fetches bundled std cache");
+    assert(worker_js.as_str().contains("super-c-play-cache-v1"), "play-worker.js persists cache in IndexedDB");
+    assert(worker_js.as_str().contains("warmup"), "play-worker.js supports background warmup compilation");
+    assert(worker_js.as_str().contains("SharedWorkerGlobalScope"), "play-worker.js supports SharedWorker");
+    assert(worker_js.as_str().contains("prewarm"), "play-worker.js supports site-wide prewarm");
+    assert(worker_js.as_str().contains(".play_wasm/"), "play-worker.js caches compiled wasm in IndexedDB");
+    assert(worker_js.as_str().contains("emittedCFiles"), "play-worker.js returns full C11 file list for tar download");
+    assert(worker_js.as_str().contains("'--const', '--proofs'"), "play-worker.js wires super-c lint --const --proofs");
+    assert(worker_js.as_str().contains("'hotspot', '--static'"), "play-worker.js wires super-c hotspot --static");
+    assert(worker_js.as_str().contains("'inspect', '--json'"), "play-worker.js wires super-c inspect --json");
+    assert(worker_js.as_str().contains("sanitizeUserFlags"), "play-worker.js forwards custom compiler flags");
+    assert(
+        worker_js.as_str().contains("Failed to load playground Wasm: "),
+        "play-worker.js surfaces real Wasm load/compile errors instead of not-bundled",
+    );
+
+    let search_js = read_rel(&out1, "search.js");
+    assert(search_js.as_str().contains("prewarm"), "search.js prewarms playground on site load");
 
     let math_html = read_rel(&out1, "mod/math.html");
     assert(math_html.as_str().contains("Pair&lt;A, B&gt;"), "generic angle brackets escaped");

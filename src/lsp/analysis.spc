@@ -1115,6 +1115,11 @@ fn publish_lsp_types(p: &mut loader::Package, force: bool) {
     let mut pc = replace(&mut p.prove_cache, irl::Keep::new());
     let _ = pc.remap_types(p);
     p.prove_cache = pc;
+    if p.prove_resume.owner != 0 {
+        let mut pr = replace(&mut p.prove_resume.keep, irl::Keep::new());
+        let _ = pr.remap_types(p);
+        p.prove_resume.keep = pr;
+    }
     Global::trim();
 }
 
@@ -2018,7 +2023,7 @@ fn release_closed(p: &mut loader::Package, ovk: &Vector<i64>) {
         }
     }
     for i in 0..n {
-        let held = kept(p, i) || i < p.bc_pending.len() && p.bc_pending[i];
+        let held = kept(p, i) || i < p.bc_pending.len() && p.bc_pending[i] || resume_reads(p, i);
         if ovk[i] < 0 && p.modules[i].has_ast && !p.modules[i].ast.get_ref().b.released && !held {
             p.modules[i].ast.get_mut().release_bodies();
             p.modules[i].ast.get_mut().compact_closed();
@@ -2545,7 +2550,10 @@ fn release_tmp_hold(p: &mut loader::Package, tmp_hold: &Vector<usize>, ovk: &Vec
     publish_lsp_types(p, true);
     for k in 0..tmp_hold.len() {
         let q = tmp_hold[k];
-        if q < ovk.len() && ovk[q] < 0 && !kept(p, q) && !(q < p.bc_pending.len() && p.bc_pending[q]) && p.modules[q].has_ast && !p.modules[q].ast.get_ref().b.released {
+        if q < ovk.len() && ovk[q] < 0 && !kept(p, q) && !(q < p.bc_pending.len() && p.bc_pending[q]) && !resume_reads(
+            p,
+            q,
+        ) && p.modules[q].has_ast && !p.modules[q].ast.get_ref().b.released {
             p.modules[q].ast.get_mut().release_bodies();
             p.modules[q].ast.get_mut().compact_closed();
             p.modules[q].source.shrink_to_fit();

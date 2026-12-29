@@ -2284,3 +2284,107 @@ fn main() i32 {
     an::probe_end(&mut p, ma, sv);
     assert(p.modules.at(ma).ast.get_ref().gt.p != null, "restored Ast stays bound to Package.tt");
 }
+
+// Resuming a yielded proof after `release_tmp_hold` publishes provisional types from a
+// temporarily re-hydrated closed dependency must remap `Package.prove_resume.keep`;
+// otherwise `CaptureStore::build` looks up a published `TYPE_PROV` id in an empty pool.
+@test
+fn prove_resume_remaps_types_after_tmp_hold_publish() {
+    let a0 = M"(struct Boxed {
+    pub v: i64,
+}
+
+fn f1(x: &Boxed) i64
+    requires x.v >= 0 && x.v < 1000
+    ensures |r| r >= 0
+{
+    return x.v;
+}
+
+fn main() i32 {
+    let x = Boxed { v: 1 };
+    let _ = f1(&x);
+    return 0;
+}
+)";
+    let ws = ws_of(a0, "", "", "");
+    let mut ovf = Vector::<String>::new();
+    let mut ovt = Vector::<String>::new();
+    ov(&ws, "a.spc", a0, &mut ovf, &mut ovt);
+    let mut diags = Vector::<an::DiagRec>::new();
+    let mut p = an::compile(
+        &ws.root,
+        &ws.dir,
+        "",
+        "std",
+        unsafe shim::sc_host_platform(),
+        ovf.clone(),
+        ovt.clone(),
+        "",
+        &mut diags,
+    );
+    let mut fv = Vector::<str>::new();
+    fv.push(ovf.at(0).as_str());
+    let _ = an::borrowck_pending(&mut p, &mut diags, &fv, never_stop, null);
+    // Edit `a.spc` to introduce a fresh type not yet in `Package.tt` (`&&Boxed`) and call a
+    // closed prelude function (`String::new()`). `recompile` keeps `&&Boxed` provisional in
+    // `a.spc`'s local pool (`st.analyzed <= 4`, `pool_bytes < 2 MiB`); `prove_reach` hydrates
+    // the prelude module into `tmp_hold` (without publishing), `prv::check_module` yields into
+    // `p.prove_resume.keep`, and `release_tmp_hold` publishes `a.spc`'s pool.
+    let a1 = M"(struct Boxed {
+    pub v: i64,
+}
+
+fn f1(x: &&Boxed) i64
+    requires (*x).v >= 0 && (*x).v < 1000
+    ensures |r| r >= 0
+{
+    let s = String::new();
+    return s.len() as i64 + (*x).v;
+}
+
+fn f2(x: &&Boxed) i64
+    requires (*x).v >= 0 && (*x).v < 1000
+    ensures |r| r > (*x).v
+{
+    return (*x).v + 1;
+}
+
+fn f3(x: &&Boxed) i64
+    requires (*x).v >= 0 && (*x).v < 1000
+    ensures |r| r >= 1
+{
+    return (*x).v + 1;
+}
+
+fn main() i32 {
+    let x = Boxed { v: 1 };
+    let r: &Boxed = &x;
+    let _ = f1(&r) + f2(&r) + f3(&r);
+    return 0;
+}
+)";
+    let mut tv = Vector::<str>::new();
+    tv.push(a1);
+    let mut st = an::RecompileStats {};
+    assert(
+        an::recompile(&mut p, unsafe shim::sc_host_platform(), &ws.root, &ws.dir, &fv, &tv, &mut diags, &mut st),
+        "incremental recompile succeeds",
+    );
+    let ma = mod_of(&p, "/a.spc");
+    assert(p.modules.at(ma).ast.get_ref().pool.len() != 0, "edit minted provisional type ids in a.spc");
+    an::clear_prove_cache(&mut p);
+    let mut left: u32 = 2;
+    let mut resumed = false;
+    let mut ended = false;
+    for _ in 0..10 {
+        let r = an::borrowck_pending(&mut p, &mut diags, &fv, stop_requests, (&mut left) as *mut u32);
+        resumed = resumed || p.prove_resume.owner != 0;
+        if !r.canceled {
+            ended = true;
+            break;
+        }
+    }
+    assert(resumed, "proof yielded with tmp_hold hydrated dependency");
+    assert(ended && left == 0, "resumed proof completed after type publication");
+}

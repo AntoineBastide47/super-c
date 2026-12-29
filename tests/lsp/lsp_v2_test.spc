@@ -214,9 +214,45 @@ fn lsp_completion_suite() {
         "import util;\n\n@derive(Vis)\nstruct P {\n    pub x: i32,\n}\n\nfn main() i32 {\n    util::touch();\n    return 0;\n}\n",
     );
     push_req_at(&mut ses, root, "src/main.spc", 9, "textDocument/completion", 2, 11);
-    // v7: import paths after `import `.
-    push_did_change_full(&mut ses, root, "src/main.spc", 7, "import \nfn main() i32 {\n    return 0;\n}\n");
+    // v7: import paths after `import `, `import std::`, and `import std::collections::`.
+    push_did_change_full(
+        &mut ses,
+        root,
+        "src/main.spc",
+        7,
+        "import \nimport std::\nimport std::collections::\nfn main() i32 {\n    return 0;\n}\n",
+    );
     push_req_at(&mut ses, root, "src/main.spc", 10, "textDocument/completion", 0, 7);
+    push_req_at(&mut ses, root, "src/main.spc", 36, "textDocument/completion", 1, 12);
+    push_req_at(&mut ses, root, "src/main.spc", 37, "textDocument/completion", 2, 25);
+    // v8: declaration-name slots suppress unrelated completions while type/pattern/call/literal slots stay active.
+    let decl_src = "struct MyBox<T, U> {\n    pub val: T,\n    next: i32,\n}\nenum MyE { Red, Blue }\nunion MyU { a: i32, b: f32 }\nconst MY_C: i32 = 1;\nstatic mut MY_SM: i32 = 1;\npub fn my_fn<A, B>(p: &mut String, q: *const String, mut r: i32) i32\n    ensures |res| res >= 0\n{\n    let my_v: String = String::from_str(\"a\");\n    let mut my_m = 0;\n    for idx in 0..1 {}\n    if let Some(v) = Option::<i32>::Some(1) {\n        my_m += v;\n    }\n    let b = MyBox::<i32, i32> { val: 1, next: 2 };\n    return my_m + (my_v.len() as i32) + b.next;\n}\n";
+    push_did_change_full(&mut ses, root, "src/main.spc", 8, decl_src);
+    push_req_at(&mut ses, root, "src/main.spc", 11, "textDocument/completion", 0, 9);
+    push_req_at(&mut ses, root, "src/main.spc", 12, "textDocument/completion", 4, 7);
+    push_req_at(&mut ses, root, "src/main.spc", 13, "textDocument/completion", 8, 10);
+    push_req_at(&mut ses, root, "src/main.spc", 14, "textDocument/completion", 11, 10);
+    push_req_at(&mut ses, root, "src/main.spc", 15, "textDocument/completion", 12, 14);
+    push_req_at(&mut ses, root, "src/main.spc", 16, "textDocument/completion", 13, 10);
+    push_req_at(&mut ses, root, "src/main.spc", 17, "textDocument/completion", 6, 9);
+    push_req_at(&mut ses, root, "src/main.spc", 18, "textDocument/completion", 8, 29);
+    push_req_at(&mut ses, root, "src/main.spc", 19, "textDocument/completion", 8, 47);
+    push_req_at(&mut ses, root, "src/main.spc", 20, "textDocument/completion", 14, 13);
+    push_req_at(&mut ses, root, "src/main.spc", 21, "textDocument/completion", 7, 14);
+    push_req_at(&mut ses, root, "src/main.spc", 22, "textDocument/completion", 8, 20);
+    push_req_at(&mut ses, root, "src/main.spc", 23, "textDocument/completion", 8, 36);
+    push_req_at(&mut ses, root, "src/main.spc", 24, "textDocument/completion", 8, 58);
+    push_req_at(&mut ses, root, "src/main.spc", 25, "textDocument/completion", 0, 14);
+    push_req_at(&mut ses, root, "src/main.spc", 26, "textDocument/completion", 0, 17);
+    push_req_at(&mut ses, root, "src/main.spc", 27, "textDocument/completion", 8, 14);
+    push_req_at(&mut ses, root, "src/main.spc", 28, "textDocument/completion", 1, 10);
+    push_req_at(&mut ses, root, "src/main.spc", 29, "textDocument/completion", 2, 6);
+    push_req_at(&mut ses, root, "src/main.spc", 30, "textDocument/completion", 4, 13);
+    push_req_at(&mut ses, root, "src/main.spc", 31, "textDocument/completion", 4, 18);
+    push_req_at(&mut ses, root, "src/main.spc", 32, "textDocument/completion", 5, 13);
+    push_req_at(&mut ses, root, "src/main.spc", 33, "textDocument/completion", 9, 15);
+    push_req_at(&mut ses, root, "src/main.spc", 34, "textDocument/completion", 17, 22);
+    push_req_at(&mut ses, root, "src/main.spc", 35, "textDocument/completion", 17, 34);
     push_shutdown_exit(&mut ses, 99);
     p.mkfile("session.bin", &ses);
 
@@ -268,10 +304,79 @@ fn lsp_completion_suite() {
     assert(r9.contains("{\"label\":\"VisibleIface\""));
     assert(!r9.contains("HiddenIface"));
     assert(r9.contains("{\"label\":\"Clone\""));
-    // Import paths: concrete std module labels offered with Module kind (9).
+    // Import paths: disk-discovered std/project modules with Module kind (9), no `__std::` leaks, and `::` segment completion.
     let r10 = response_of(o, "\"id\":10,");
-    assert(r10.contains("{\"label\":\"__std::vector\",\"kind\":9"), "import completion offers __std::vector");
+    assert(!r10.contains("__std::"), "import completion hides internal __std:: prelude modules");
+    assert(r10.contains("{\"label\":\"std\",\"kind\":9"), "import completion offers std namespace");
+    assert(r10.contains("{\"label\":\"std::simd\",\"kind\":9"), "import completion offers unloaded std::simd");
     assert(r10.contains("{\"label\":\"std::spec::seq\",\"kind\":9"), "import completion offers std::spec::seq");
+    assert(r10.contains("{\"label\":\"util\",\"kind\":9"), "import completion offers project module util");
+    let r36 = response_of(o, "\"id\":36,");
+    assert(r36.contains("{\"label\":\"simd\",\"kind\":9"), "import std:: offers simd");
+    assert(r36.contains("{\"label\":\"collections\",\"kind\":9"), "import std:: offers collections namespace");
+    assert(
+        r36.contains("{\"label\":\"collections::btree\",\"kind\":9"),
+        "import std:: offers nested collections::btree",
+    );
+    assert(!r36.contains("{\"label\":\"std::simd\""), "import std:: strips std:: prefix");
+    let r37 = response_of(o, "\"id\":37,");
+    assert(r37.contains("{\"label\":\"btree\",\"kind\":9"), "import std::collections:: offers btree");
+    assert(r37.contains("{\"label\":\"deque\",\"kind\":9"), "import std::collections:: offers deque");
+    assert(!r37.contains("{\"label\":\"std::collections::btree\""), "import std::collections:: strips prefix");
+    // Declaration-name slots suppress unrelated completions; `let`/`const` keep only `mut`/`fn`.
+    let r11 = response_of(o, "\"id\":11,");
+    assert(r11.contains("\"items\":[]"), "struct name slot suppresses completions");
+    let r12 = response_of(o, "\"id\":12,");
+    assert(r12.contains("\"items\":[]"), "enum name slot suppresses completions");
+    let r13 = response_of(o, "\"id\":13,");
+    assert(r13.contains("\"items\":[]"), "fn name slot suppresses completions");
+    let r14 = response_of(o, "\"id\":14,");
+    assert(r14.contains("{\"label\":\"mut\",\"kind\":14"), "let slot offers only mut");
+    assert(!r14.contains("{\"label\":\"fn\""), "let slot omits unrelated keywords");
+    let r15 = response_of(o, "\"id\":15,");
+    assert(r15.contains("\"items\":[]"), "let mut name slot suppresses completions");
+    let r16 = response_of(o, "\"id\":16,");
+    assert(r16.contains("\"items\":[]"), "for binder name slot suppresses completions");
+    let r17 = response_of(o, "\"id\":17,");
+    assert(r17.contains("{\"label\":\"fn\",\"kind\":14"), "const slot offers only fn");
+    assert(!r17.contains("{\"label\":\"struct\""), "const slot omits unrelated keywords");
+    // Positive controls: `&mut T`, `*const T`, and `if let Pat` keep normal completions.
+    let r18 = response_of(o, "\"id\":18,");
+    assert(r18.contains("{\"label\":\"String\""), "&mut type position keeps completions");
+    let r19 = response_of(o, "\"id\":19,");
+    assert(r19.contains("{\"label\":\"String\""), "*const type position keeps completions");
+    let r20 = response_of(o, "\"id\":20,");
+    assert(r20.contains("{\"label\":\"Option\""), "if let pattern position keeps completions");
+    let r21 = response_of(o, "\"id\":21,");
+    assert(r21.contains("\"items\":[]"), "static mut name slot suppresses completions");
+    let r22 = response_of(o, "\"id\":22,");
+    assert(r22.contains("\"items\":[]"), "first fn parameter name suppresses completions");
+    let r23 = response_of(o, "\"id\":23,");
+    assert(r23.contains("\"items\":[]"), "second fn parameter name suppresses completions");
+    let r24 = response_of(o, "\"id\":24,");
+    assert(r24.contains("\"items\":[]"), "mut fn parameter name suppresses completions");
+    let r25 = response_of(o, "\"id\":25,");
+    assert(r25.contains("\"items\":[]"), "struct first generic param suppresses completions");
+    let r26 = response_of(o, "\"id\":26,");
+    assert(r26.contains("\"items\":[]"), "struct second generic param suppresses completions");
+    let r27 = response_of(o, "\"id\":27,");
+    assert(r27.contains("\"items\":[]"), "fn generic param suppresses completions");
+    let r28 = response_of(o, "\"id\":28,");
+    assert(r28.contains("\"items\":[]"), "struct pub field name suppresses completions");
+    let r29 = response_of(o, "\"id\":29,");
+    assert(r29.contains("\"items\":[]"), "struct field name after comma suppresses completions");
+    let r30 = response_of(o, "\"id\":30,");
+    assert(r30.contains("\"items\":[]"), "enum first variant name suppresses completions");
+    let r31 = response_of(o, "\"id\":31,");
+    assert(r31.contains("\"items\":[]"), "enum second variant name suppresses completions");
+    let r32 = response_of(o, "\"id\":32,");
+    assert(r32.contains("\"items\":[]"), "union field name suppresses completions");
+    let r33 = response_of(o, "\"id\":33,");
+    assert(r33.contains("\"items\":[]"), "ensures closure binder suppresses completions");
+    let r34 = response_of(o, "\"id\":34,");
+    assert(r34.contains("{\"label\":\"String\""), "turbofish type arg keeps completions");
+    let r35 = response_of(o, "\"id\":35,");
+    assert(r35.contains("{\"label\":\"my_m\""), "struct literal keeps completions");
 }
 
 // Navigation, hover, rename, and reflection suite in one multi-module workspace (one prelude load).
@@ -433,7 +538,8 @@ fn lsp_navigation_and_hover_suite() {
         "typeDefinition jumps to struct Point",
     );
     let r9 = response_of(o, "\"id\":9,");
-    assert(r9.contains(": Point"));
+    assert(!r9.contains(": Point"), "struct literal let suppresses redundant Point inlay hint");
+    assert(r9.contains(": i32"), "function call let keeps i32 inlay hint");
     let r10 = response_of(o, "\"id\":10,");
     assert(r10.contains("\"data\":[") && !r10.contains("\"data\":[]"));
 
@@ -1721,4 +1827,75 @@ fn lsp_applies_the_manifest_cpu_features() {
     assert(lint.ok(), "as `super-c lint` finds");
     let without = feature_session(&p, "bin = \"app\"\nroot = \"src/main.spc\"\n");
     assert(without.as_str().contains("needs `+"), "without them the call is the build's error");
+}
+
+const HINT_HOVER_SRC: str = "import std::alloc::arena as arena;\nfn fetch_items() Option<Vector<String>> {\n    return None;\n}\nfn fetch_arena(a: &arena::Arena) Vector<i32, &arena::Arena> {\n    return Vector::<i32, &arena::Arena>::new_in(a);\n}\npub fn main() i32 {\n    let name = \"Super-C\";\n    let version = 19;\n    let ok = true;\n    println(\"Hello {} {} {}\", name, version, ok);\n    let mut out = Vector::<String>::new();\n    let eo = fetch_items();\n    let a = arena::Arena::new(64);\n    let av = fetch_arena(&a);\n    let _ = (out.len(), eo.is_none(), av.len());\n    return 0;\n}\n";
+
+@test
+fn lsp_no_literal_hover_and_no_synthetic_println_inlay_hint() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/main.spc", HINT_HOVER_SRC);
+    let root = p.dir();
+    let mut ses = String::new();
+    push_init(&mut ses, root);
+    push_initialized(&mut ses);
+    push_open(&mut ses, root, "src/main.spc", HINT_HOVER_SRC);
+    // Inlay hints over the full file: should cover `name`, `version`, `ok`, `eo`, `av`, and NOT desugared `println` or explicit `Vector::<String>::new()`.
+    let req = format(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/inlayHint\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/main.spc\"}},\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":19,\"character\":0}}}}}}}}",
+        root,
+    );
+    frame(&mut ses, &req);
+    // Hover over string literal `"Super-C"` (line 8, col 17), int literal `19` (line 9, col 19), bool literal `true` (line 10, col 15).
+    push_req_at(&mut ses, root, "src/main.spc", 3, "textDocument/hover", 8, 17);
+    push_req_at(&mut ses, root, "src/main.spc", 4, "textDocument/hover", 9, 19);
+    push_req_at(&mut ses, root, "src/main.spc", 5, "textDocument/hover", 10, 15);
+    // Hover over declaration `name` (line 8, col 9) and reference `name` (line 11, col 32).
+    push_req_at(&mut ses, root, "src/main.spc", 6, "textDocument/hover", 8, 9);
+    push_req_at(&mut ses, root, "src/main.spc", 7, "textDocument/hover", 11, 32);
+    // Semantic tokens over the full file: desugared `println` must not emit a `variable` token.
+    let sem_req = format(
+        "{{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/semanticTokens/full\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/src/main.spc\"}}}}}}",
+        root,
+    );
+    frame(&mut ses, &sem_req);
+    // Hover over `println` (line 11, col 6) must show `println`, not `sugar_println`.
+    push_req_at(&mut ses, root, "src/main.spc", 10, "textDocument/hover", 11, 6);
+    // Hover over `eo` (line 13, col 9) must omit default `Global` allocator.
+    push_req_at(&mut ses, root, "src/main.spc", 11, "textDocument/hover", 13, 9);
+    // Hover over `av` (line 15, col 9) must preserve custom `&Arena` allocator.
+    push_req_at(&mut ses, root, "src/main.spc", 12, "textDocument/hover", 15, 9);
+    push_shutdown_exit(&mut ses, 9);
+    p.mkfile("session.bin", &ses);
+    assert_eq(lsp_run(root), 0);
+    let out = read_out(root);
+    let o = out.as_str();
+
+    let hints = response_of(o, "\"id\":2,");
+    assert(hints.contains("\": str\""), "real let name gets : str inlay hint");
+    assert(hints.contains("\": i32\""), "real let version gets : i32 inlay hint");
+    assert(hints.contains("\": bool\""), "real let ok gets : bool inlay hint");
+    assert(hints.contains("\": Option<Vector<String>>\""), "inferred Option<Vector<String>> elides Global");
+    assert(hints.contains("Arena"), "custom allocator hint preserves Arena");
+    assert(!hints.contains("Global"), "inlay hints never display default Global allocator");
+    assert(!hints.contains("\"line\":11"), "no inlay hint emitted on println line");
+    assert(!hints.contains("\"line\":12"), "explicit Vector::<String>::new() suppresses redundant inlay hint");
+
+    assert(response_of(o, "\"id\":3,").contains("\"result\":null"), "string literal hover is null");
+    assert(response_of(o, "\"id\":4,").contains("\"result\":null"), "integer literal hover is null");
+    assert(response_of(o, "\"id\":5,").contains("\"result\":null"), "bool literal hover is null");
+    assert(response_of(o, "\"id\":6,").contains("let name"), "declaration hover returns let signature");
+    assert(response_of(o, "\"id\":7,").contains("str"), "identifier reference hover returns type");
+    // Line 11 (`println(...)`) has deltaLine=1, deltaStart=4, len=7, type=7 (variable) when the synthetic let leaks.
+    let sem = response_of(o, "\"id\":8,");
+    assert(!sem.contains(",1,4,7,7,"), "desugared println let does not emit a variable semantic token");
+    let phov = response_of(o, "\"id\":10,");
+    assert(phov.contains("fn println("), "println hover resolves to println declaration");
+    assert(!phov.contains("sugar_println"), "println hover does not leak sugar_println shim");
+    let ehov = response_of(o, "\"id\":11,");
+    assert(ehov.contains("Option<Vector<String>>"), "hover elides default Global allocator");
+    assert(!ehov.contains("Global"), "hover does not mention Global allocator");
+    let ahov = response_of(o, "\"id\":12,");
+    assert(ahov.contains("Arena"), "hover preserves custom Arena allocator");
 }

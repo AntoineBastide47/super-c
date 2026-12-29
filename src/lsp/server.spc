@@ -439,6 +439,94 @@ pub(package) fn run(std_dir: str, target: i32) i32 {
     return code;
 }
 
+/// Initialize a persistent in-memory step-driven LSP session for WebAssembly hosts (`--step`).
+/// Returns 0 on success on WebAssembly, or 1 on non-WebAssembly targets.
+@platform(wasm)
+pub(package) fn init_step_session(std_dir: str, target: i32) i32 {
+    let raw = (unsafe stdlib::malloc(sizeof(WasmLspSession))) as *mut WasmLspSession;
+    if raw == null {
+        return 1;
+    }
+    unsafe raw[0] = WasmLspSession {
+        sv: Server { std_dir: String::from_str(std_dir), target: target, max_results: 5000 },
+        rd: transport::Reader::new(stdio::stdin()),
+        log: String::new(),
+    };
+    unsafe {
+        WASM_LSP = raw;
+        loader::set_load_log(&mut (*raw).log);
+    }
+    return 0;
+}
+
+@platform(!wasm)
+pub(package) const fn init_step_session(_std_dir: str, _target: i32) i32 {
+    return 1;
+}
+
+@platform(wasm)
+struct WasmLspSession {
+    sv: Server,
+    rd: transport::Reader,
+    log: String,
+}
+
+@platform(wasm)
+static mut WASM_LSP: *mut WasmLspSession = null;
+
+/// Allocate `len` bytes in Wasm linear memory for passing a JSON-RPC payload to [`sc_lsp_step`].
+@platform(wasm)
+@export("sc_lsp_alloc")
+pub fn sc_lsp_alloc(len: usize) *mut u8 {
+    if len == 0 {
+        return null;
+    }
+    return (unsafe stdlib::malloc(len)) as *mut u8;
+}
+
+/// Release a buffer previously allocated by [`sc_lsp_alloc`].
+@platform(wasm)
+@export("sc_lsp_free")
+pub fn sc_lsp_free(ptr: *mut u8) {
+    if ptr != null {
+        unsafe stdlib::free(ptr);
+    }
+}
+
+/// Dispatch one UTF-8 JSON-RPC message on the active Wasm LSP session and write framed replies to `stdout`.
+/// Returns -1 while the session remains open, 0 after clean `shutdown` + `exit`, or 1 on error.
+@platform(wasm)
+@export("sc_lsp_step")
+pub fn sc_lsp_step(ptr: *const u8, len: usize) i32 {
+    let raw = unsafe WASM_LSP;
+    if raw == null {
+        return 1;
+    }
+    let msg = if ptr != null && len != 0 {
+        unsafe str::from_raw(ptr, len)
+    } else {
+        ""
+    };
+    let fout = stdio::stdout();
+    let rc = unsafe handle_one_message(&mut (*raw).sv, fout, &mut (*raw).rd, msg, &mut (*raw).log);
+    if rc >= 0 {
+        return rc;
+    }
+    while unsafe (*raw).sv.queue.len() != 0 {
+        let _ = unsafe (*raw).sv.queue_kind.remove(0);
+        let qm = unsafe (*raw).sv.queue.remove(0);
+        if qm.is_none() {
+            break;
+        }
+        let s = qm.unwrap();
+        let qrc = unsafe handle_one_message(&mut (*raw).sv, fout, &mut (*raw).rd, &s, &mut (*raw).log);
+        if qrc >= 0 {
+            return qrc;
+        }
+    }
+    return -1;
+}
+
 // Main LSP stdio event loop: drain queued or stdin JSON-RPC frames, honor `$/cancelRequest` and
 // `shutdown`/`exit` protocol lifecycle, dispatch requests/notifications, and advance background
 // borrowck when idle. Returns 0 after clean `shutdown` + `exit`, or 1 on premature `exit`.
@@ -448,7 +536,6 @@ fn serve(std_dir: str, target: i32, log: &mut String) i32 {
     let fout = stdio::stdout();
     let mut rd = transport::Reader::new(fin);
     loop {
-        log.truncate(0);
         let msgo = if sv.queue.len() != 0 {
             let _ = sv.queue_kind.remove(0);
             sv.queue.remove(0)
@@ -461,183 +548,194 @@ fn serve(std_dir: str, target: i32, log: &mut String) i32 {
             return 1;
         }
         let msg = msgo.unwrap();
-        let mut req = json::JSON::default();
-        let mut bad = true;
-        switch json::parse(&msg) {
-            Ok(v) => {
-                req = v;
-                bad = false;
-            },
-            Err(e) => {
-                let nullid = json::JSON::default();
-                let em = e;
-                send_error(fout, &nullid, -32700, &em);
-            },
-        }
-        if bad {
-            continue;
-        }
-        let is_req = req.contains_key("id");
-        if is_req && !valid_id(req.at_key("id")) {
-            let nullid = json::JSON::default();
-            send_error(fout, &nullid, -32600, "invalid request id");
-            continue;
-        }
-        let jr_ok = req.value_str("jsonrpc") == "2.0";
-        let mo = req.value("method");
-        let m_ok = mo.is_some() && mo.unwrap().is_string();
-        if jr_ok && !m_ok && is_req && (req.contains_key("result") || req.contains_key("error")) {
-            continue;
-        }
-        if !jr_ok || !m_ok {
-            if is_req {
-                send_error(fout, req.at_key("id"), -32600, "invalid request");
-            }
-            continue;
-        }
-        sv.tick += 1;
-        if sv.parent_pid > 0 && !process::is_alive(sv.parent_pid as u32).unwrap_or(true) {
-            return 1;
-        }
-        let method = req.value_str("method");
-        if method == "exit" {
-            if sv.shutdown_seen {
-                return 0;
-            }
-            return 1;
-        }
-        if !sv.initialized && method != "initialize" {
-            if is_req {
-                send_error(fout, req.at_key("id"), -32002, "server not initialized");
-            }
-            continue;
-        }
-        if sv.shutdown_seen && method != "shutdown" {
-            if is_req {
-                send_error(fout, req.at_key("id"), -32600, "server is shutting down");
-            }
-            continue;
-        }
-        if method == "$/cancelRequest" {
-            if let Some(params) = req.value("params") {
-                if let Some(cid) = params.value("id") {
-                    sv.canceled.push(cid.dump());
-                    sv.canceled_tick.push(sv.tick);
-                    if sv.canceled.len() > 64 {
-                        let _ = sv.canceled.remove(0);
-                        let _ = sv.canceled_tick.remove(0);
-                    }
-                }
-            }
-            continue;
-        }
-        if is_req {
-            let ids = req.at_key("id").dump();
-            let mut hit = false;
-            let mut k: usize = 0;
-            while k < sv.canceled.len() {
-                if *sv.canceled_tick.at(k) <= sv.last_req_tick {
-                    let _ = sv.canceled.remove(k);
-                    let _ = sv.canceled_tick.remove(k);
-                } else if sv.canceled.at(k).as_str() == ids.as_str() {
-                    hit = true;
-                    let _ = sv.canceled.remove(k);
-                    let _ = sv.canceled_tick.remove(k);
-                } else {
-                    k += 1;
-                }
-            }
-            sv.last_req_tick = sv.tick;
-            if hit {
-                send_error(fout, req.at_key("id"), -32800, "request canceled");
-                continue;
-            }
-        }
-        switch method {
-            "initialize" => {
-                if sv.initialized {
-                    send_error(fout, req.at_key("id"), -32600, "initialize was already accepted");
-                } else {
-                    sv.on_initialize(&req, fout);
-                }
-            },
-            "initialized" => {
-                if sv.cap_watch_dynreg {
-                    register_watchers(fout);
-                }
-                sv.rebuild_all(fout, false, true);
-            },
-            "shutdown" => {
-                sv.shutdown_seen = true;
-                respond_null(fout, &req);
-            },
-            "textDocument/didOpen" => {
-                sv.revision += 1;
-                sv.on_did_open(&req, fout);
-            },
-            "textDocument/didChange" => {
-                sv.revision += 1;
-                sv.on_did_change(&req, fout, &mut rd);
-            },
-            "textDocument/didSave" => {},
-            "textDocument/didClose" => {
-                sv.revision += 1;
-                sv.on_did_close(&req, fout);
-            },
-            "workspace/didChangeWatchedFiles" => {
-                sv.revision += 1;
-                sv.on_watched_files(&req, fout);
-            },
-            "workspace/didChangeWorkspaceFolders" => {
-                sv.revision += 1;
-                sv.on_folders_changed(&req, fout);
-            },
-            "workspace/didChangeConfiguration" => {
-                sv.revision += 1;
-                sv.rebuild_all(fout, false, true);
-            },
-            _ => {
-                if is_req {
-                    switch method {
-                        "textDocument/hover" => sv.on_hover(&req, fout),
-                        "textDocument/definition" => sv.on_definition(&req, fout, false),
-                        "textDocument/typeDefinition" => sv.on_definition(&req, fout, true),
-                        "textDocument/implementation" => sv.on_implementation(&req, fout),
-                        "textDocument/references" => sv.on_references(&req, fout),
-                        "textDocument/documentHighlight" => sv.on_document_highlight(&req, fout),
-                        "textDocument/prepareRename" => sv.on_prepare_rename(&req, fout),
-                        "textDocument/rename" => sv.on_rename(&req, fout),
-                        "textDocument/formatting" => sv.on_formatting(&req, fout),
-                        "textDocument/semanticTokens/full" => sv.on_semantic_tokens(&req, fout, false),
-                        "textDocument/semanticTokens/range" => sv.on_semantic_tokens(&req, fout, true),
-                        "textDocument/semanticTokens/full/delta" => sv.on_semantic_tokens_delta(&req, fout),
-                        "textDocument/diagnostic" => sv.on_pull_diagnostic(&req, fout),
-                        "textDocument/prepareCallHierarchy" => sv.on_prepare_call_hierarchy(&req, fout),
-                        "callHierarchy/incomingCalls" => sv.on_incoming_calls(&req, fout),
-                        "callHierarchy/outgoingCalls" => sv.on_outgoing_calls(&req, fout),
-                        "textDocument/prepareTypeHierarchy" => sv.on_prepare_type_hierarchy(&req, fout),
-                        "typeHierarchy/supertypes" => sv.on_type_hierarchy_related(&req, fout, true),
-                        "typeHierarchy/subtypes" => sv.on_type_hierarchy_related(&req, fout, false),
-                        "codeAction/resolve" => sv.on_code_action_resolve(&req, fout),
-                        "textDocument/completion" => sv.on_completion(&req, fout),
-                        "textDocument/signatureHelp" => sv.on_signature_help(&req, fout),
-                        "textDocument/documentSymbol" => sv.on_document_symbol(&req, fout),
-                        "workspace/symbol" => sv.on_workspace_symbol(&req, fout),
-                        "textDocument/foldingRange" => sv.on_folding_range(&req, fout),
-                        "textDocument/selectionRange" => sv.on_selection_range(&req, fout),
-                        "textDocument/inlayHint" => sv.on_inlay_hint(&req, fout),
-                        "textDocument/codeAction" => sv.on_code_action(&req, fout),
-                        _ => send_error(fout, req.at_key("id"), -32601, "method not found"),
-                    }
-                }
-            },
-        }
-        sv.clear_src_caches();
-        if sv.initialized && !sv.shutdown_seen {
-            sv.borrowck_round(fout, &mut rd);
-            sv.clear_src_caches();
+        let rc = handle_one_message(&mut sv, fout, &mut rd, &msg, log);
+        if rc >= 0 {
+            return rc;
         }
     }
+}
+
+// Parse and dispatch a single JSON-RPC message on `sv`. Returns -1 to keep serving, 0 after
+// clean `shutdown` + `exit`, or 1 on premature `exit` or lost parent process.
+fn handle_one_message(sv: &mut Server, fout: *mut stdio::FILE, rd: &mut transport::Reader, msg: str, log: &mut String) i32 {
+    log.truncate(0);
+    let mut req = json::JSON::default();
+    let mut bad = true;
+    switch json::parse(msg) {
+        Ok(v) => {
+            req = v;
+            bad = false;
+        },
+        Err(e) => {
+            let nullid = json::JSON::default();
+            let em = e;
+            send_error(fout, &nullid, -32700, &em);
+        },
+    }
+    if bad {
+        return -1;
+    }
+    let is_req = req.contains_key("id");
+    if is_req && !valid_id(req.at_key("id")) {
+        let nullid = json::JSON::default();
+        send_error(fout, &nullid, -32600, "invalid request id");
+        return -1;
+    }
+    let jr_ok = req.value_str("jsonrpc") == "2.0";
+    let mo = req.value("method");
+    let m_ok = mo.is_some() && mo.unwrap().is_string();
+    if jr_ok && !m_ok && is_req && (req.contains_key("result") || req.contains_key("error")) {
+        return -1;
+    }
+    if !jr_ok || !m_ok {
+        if is_req {
+            send_error(fout, req.at_key("id"), -32600, "invalid request");
+        }
+        return -1;
+    }
+    sv.tick += 1;
+    if sv.parent_pid > 0 && !process::is_alive(sv.parent_pid as u32).unwrap_or(true) {
+        return 1;
+    }
+    let method = req.value_str("method");
+    if method == "exit" {
+        if sv.shutdown_seen {
+            return 0;
+        }
+        return 1;
+    }
+    if !sv.initialized && method != "initialize" {
+        if is_req {
+            send_error(fout, req.at_key("id"), -32002, "server not initialized");
+        }
+        return -1;
+    }
+    if sv.shutdown_seen && method != "shutdown" {
+        if is_req {
+            send_error(fout, req.at_key("id"), -32600, "server is shutting down");
+        }
+        return -1;
+    }
+    if method == "$/cancelRequest" {
+        if let Some(params) = req.value("params") {
+            if let Some(cid) = params.value("id") {
+                sv.canceled.push(cid.dump());
+                sv.canceled_tick.push(sv.tick);
+                if sv.canceled.len() > 64 {
+                    let _ = sv.canceled.remove(0);
+                    let _ = sv.canceled_tick.remove(0);
+                }
+            }
+        }
+        return -1;
+    }
+    if is_req {
+        let ids = req.at_key("id").dump();
+        let mut hit = false;
+        let mut k: usize = 0;
+        while k < sv.canceled.len() {
+            if *sv.canceled_tick.at(k) <= sv.last_req_tick {
+                let _ = sv.canceled.remove(k);
+                let _ = sv.canceled_tick.remove(k);
+            } else if sv.canceled.at(k).as_str() == ids.as_str() {
+                hit = true;
+                let _ = sv.canceled.remove(k);
+                let _ = sv.canceled_tick.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+        sv.last_req_tick = sv.tick;
+        if hit {
+            send_error(fout, req.at_key("id"), -32800, "request canceled");
+            return -1;
+        }
+    }
+    switch method {
+        "initialize" => {
+            if sv.initialized {
+                send_error(fout, req.at_key("id"), -32600, "initialize was already accepted");
+            } else {
+                sv.on_initialize(&req, fout);
+            }
+        },
+        "initialized" => {
+            if sv.cap_watch_dynreg {
+                register_watchers(fout);
+            }
+            sv.rebuild_all(fout, false, true);
+        },
+        "shutdown" => {
+            sv.shutdown_seen = true;
+            respond_null(fout, &req);
+        },
+        "textDocument/didOpen" => {
+            sv.revision += 1;
+            sv.on_did_open(&req, fout);
+        },
+        "textDocument/didChange" => {
+            sv.revision += 1;
+            sv.on_did_change(&req, fout, rd);
+        },
+        "textDocument/didSave" => {},
+        "textDocument/didClose" => {
+            sv.revision += 1;
+            sv.on_did_close(&req, fout);
+        },
+        "workspace/didChangeWatchedFiles" => {
+            sv.revision += 1;
+            sv.on_watched_files(&req, fout);
+        },
+        "workspace/didChangeWorkspaceFolders" => {
+            sv.revision += 1;
+            sv.on_folders_changed(&req, fout);
+        },
+        "workspace/didChangeConfiguration" => {
+            sv.revision += 1;
+            sv.rebuild_all(fout, false, true);
+        },
+        _ => {
+            if is_req {
+                switch method {
+                    "textDocument/hover" => sv.on_hover(&req, fout),
+                    "textDocument/definition" => sv.on_definition(&req, fout, false),
+                    "textDocument/typeDefinition" => sv.on_definition(&req, fout, true),
+                    "textDocument/implementation" => sv.on_implementation(&req, fout),
+                    "textDocument/references" => sv.on_references(&req, fout),
+                    "textDocument/documentHighlight" => sv.on_document_highlight(&req, fout),
+                    "textDocument/prepareRename" => sv.on_prepare_rename(&req, fout),
+                    "textDocument/rename" => sv.on_rename(&req, fout),
+                    "textDocument/formatting" => sv.on_formatting(&req, fout),
+                    "textDocument/semanticTokens/full" => sv.on_semantic_tokens(&req, fout, false),
+                    "textDocument/semanticTokens/range" => sv.on_semantic_tokens(&req, fout, true),
+                    "textDocument/semanticTokens/full/delta" => sv.on_semantic_tokens_delta(&req, fout),
+                    "textDocument/diagnostic" => sv.on_pull_diagnostic(&req, fout),
+                    "textDocument/prepareCallHierarchy" => sv.on_prepare_call_hierarchy(&req, fout),
+                    "callHierarchy/incomingCalls" => sv.on_incoming_calls(&req, fout),
+                    "callHierarchy/outgoingCalls" => sv.on_outgoing_calls(&req, fout),
+                    "textDocument/prepareTypeHierarchy" => sv.on_prepare_type_hierarchy(&req, fout),
+                    "typeHierarchy/supertypes" => sv.on_type_hierarchy_related(&req, fout, true),
+                    "typeHierarchy/subtypes" => sv.on_type_hierarchy_related(&req, fout, false),
+                    "codeAction/resolve" => sv.on_code_action_resolve(&req, fout),
+                    "textDocument/completion" => sv.on_completion(&req, fout),
+                    "textDocument/signatureHelp" => sv.on_signature_help(&req, fout),
+                    "textDocument/documentSymbol" => sv.on_document_symbol(&req, fout),
+                    "workspace/symbol" => sv.on_workspace_symbol(&req, fout),
+                    "textDocument/foldingRange" => sv.on_folding_range(&req, fout),
+                    "textDocument/selectionRange" => sv.on_selection_range(&req, fout),
+                    "textDocument/inlayHint" => sv.on_inlay_hint(&req, fout),
+                    "textDocument/codeAction" => sv.on_code_action(&req, fout),
+                    _ => send_error(fout, req.at_key("id"), -32601, "method not found"),
+                }
+            }
+        },
+    }
+    sv.clear_src_caches();
+    if sv.initialized && !sv.shutdown_seen {
+        sv.borrowck_round(fout, rd);
+        sv.clear_src_caches();
+    }
+    return -1;
 }
 
 extend Server {
@@ -2827,6 +2925,370 @@ extend Server {
         return String::from_str(txt.slice(s, e));
     }
 
+    const fn is_ws_byte(b: u8) bool {
+        return b == b' ' || b == b'\t' || b == b'\r' || b == b'\n';
+    }
+
+    const fn skip_ws_back(txt: str, pos: usize) usize {
+        let mut i = pos;
+        while i > 0 && Server::is_ws_byte(txt[i - 1]) {
+            i -= 1;
+        }
+        return i;
+    }
+
+    const fn prev_word_start(txt: str, end: usize) usize {
+        let mut s = end;
+        while s > 0 && text::ident_byte(txt[s - 1]) {
+            s -= 1;
+        }
+        return s;
+    }
+
+    const fn skip_angle_back(txt: str, pos: usize) usize {
+        if pos == 0 || txt[pos - 1] != b'>' {
+            return pos;
+        }
+        let mut i = pos - 1;
+        let mut depth: i32 = 1;
+        while i > 0 && depth > 0 {
+            let b = txt[i - 1];
+            if b == b'>' {
+                depth += 1;
+            } else if b == b'<' {
+                depth -= 1;
+            } else if b == b';' || b == b'{' || b == b'}' {
+                return pos;
+            }
+            i -= 1;
+        }
+        if depth == 0 {
+            return i;
+        }
+        return pos;
+    }
+
+    // Walks backward from `pos` (just before a `,` or inside a delimiter) to find the enclosing
+    // unmatched `(`, `<`, `{`, or single `|`. Returns the index of that opener, or `txt.len()` if none.
+    const fn find_enclosing_delim(txt: str, pos: usize) usize {
+        let mut i = pos;
+        let mut paren: i32 = 0;
+        let mut bracket: i32 = 0;
+        let mut brace: i32 = 0;
+        let mut angle: i32 = 0;
+        let mut steps: usize = 0;
+        while i > 0 && steps < 4096 {
+            let b = txt[i - 1];
+            if b == b')' {
+                paren += 1;
+            } else if b == b'(' {
+                if paren == 0 && bracket == 0 && brace == 0 && angle == 0 {
+                    return i - 1;
+                }
+                if paren > 0 {
+                    paren -= 1;
+                }
+            } else if b == b']' {
+                bracket += 1;
+            } else if b == b'[' {
+                if bracket == 0 && paren == 0 && brace == 0 && angle == 0 {
+                    return txt.len();
+                }
+                if bracket > 0 {
+                    bracket -= 1;
+                }
+            } else if b == b'}' {
+                brace += 1;
+            } else if b == b'{' {
+                if brace == 0 && paren == 0 && bracket == 0 && angle == 0 {
+                    return i - 1;
+                }
+                if brace > 0 {
+                    brace -= 1;
+                }
+            } else if b == b'>' {
+                if i < 2 || txt[i - 2] != b'=' && txt[i - 2] != b'-' {
+                    angle += 1;
+                }
+            } else if b == b'<' {
+                if angle == 0 && paren == 0 && bracket == 0 && brace == 0 {
+                    return i - 1;
+                }
+                if angle > 0 {
+                    angle -= 1;
+                }
+            } else if b == b'|' {
+                let dbl = i >= 2 && txt[i - 2] == b'|' || i < txt.len() && txt[i] == b'|';
+                if !dbl && paren == 0 && bracket == 0 && brace == 0 && angle == 0 {
+                    return i - 1;
+                }
+            } else if b == b';' && paren == 0 && bracket == 0 && brace == 0 && angle == 0 {
+                return txt.len();
+            }
+            i -= 1;
+            steps += 1;
+        }
+        return txt.len();
+    }
+
+    const fn is_closure_bar_start(txt: str, bar_pos: usize) bool {
+        if bar_pos > 0 && txt[bar_pos - 1] == b'|' {
+            return false;
+        }
+        if bar_pos + 1 < txt.len() && txt[bar_pos + 1] == b'|' {
+            return false;
+        }
+        let p = Server::skip_ws_back(txt, bar_pos);
+        if p == 0 {
+            return true;
+        }
+        let b = txt[p - 1];
+        if b == b'(' || b == b',' || b == b'=' || b == b'{' || b == b';' || b == b'[' {
+            return true;
+        }
+        if b == b'>' && p >= 2 && txt[p - 2] == b'=' {
+            return true;
+        }
+        if text::ident_byte(b) {
+            let s = Server::prev_word_start(txt, p);
+            let w = txt.slice(s, p);
+            return w == "ensures" || w == "return" || w == "move" || w == "in";
+        }
+        return false;
+    }
+
+    const fn is_decl_brace_header(txt: str, brace_pos: usize) bool {
+        let mut p = Server::skip_ws_back(txt, brace_pos);
+        p = Server::skip_angle_back(txt, p);
+        p = Server::skip_ws_back(txt, p);
+        if p == 0 || !text::ident_byte(txt[p - 1]) {
+            return false;
+        }
+        let s_nm = Server::prev_word_start(txt, p);
+        let e_kw = Server::skip_ws_back(txt, s_nm);
+        if e_kw == 0 || !text::ident_byte(txt[e_kw - 1]) {
+            return false;
+        }
+        let s_kw = Server::prev_word_start(txt, e_kw);
+        let kw = txt.slice(s_kw, e_kw);
+        return kw == "struct" || kw == "union" || kw == "enum";
+    }
+
+    // Classifies whether `ws` (the start of the identifier being typed) sits in a declaration-name
+    // slot where the user is inventing a new name:
+    //   0 = normal completion context
+    //   1 = pure declaration name (suppress all completions)
+    //   2 = binding name or `mut` (`let`, `static`, excluding `if let` / `while let`)
+    //   3 = constant name or `fn` (`const`, excluding `*const`)
+    const fn decl_name_context(txt: str, ws: usize) i32 {
+        if ws == 0 {
+            return 0;
+        }
+        let has_ws = Server::is_ws_byte(txt[ws - 1]);
+        let e1 = Server::skip_ws_back(txt, ws);
+        if e1 == 0 {
+            return 0;
+        }
+        let b1 = txt[e1 - 1];
+
+        // 1. Preceded by a keyword (separated by whitespace).
+        if has_ws && text::ident_byte(b1) {
+            let s1 = Server::prev_word_start(txt, e1);
+            if s1 > 0 && (txt[s1 - 1] == b'.' || txt[s1 - 1] == b':' || txt[s1 - 1] == b'@') {
+                return 0;
+            }
+            let w1 = txt.slice(s1, e1);
+            if w1 == "struct" || w1 == "enum" || w1 == "union" || w1 == "interface" || w1 == "type" || w1 == "fn" || w1 == "lemma" || w1 == "for" || w1 == "forall" || w1 == "exists" {
+                return 1;
+            }
+            let e0 = Server::skip_ws_back(txt, s1);
+            if w1 == "const" {
+                if e0 > 0 && txt[e0 - 1] == b'*' {
+                    return 0;
+                }
+                return 3;
+            }
+            if w1 == "static" {
+                return 2;
+            }
+            if w1 == "let" {
+                if e0 > 0 && text::ident_byte(txt[e0 - 1]) {
+                    let s0 = Server::prev_word_start(txt, e0);
+                    let w0 = txt.slice(s0, e0);
+                    if w0 == "if" || w0 == "while" {
+                        return 0;
+                    }
+                }
+                return 2;
+            }
+            if w1 == "as" {
+                let mut ls = s1;
+                while ls > 0 && txt[ls - 1] != b'\n' {
+                    ls -= 1;
+                }
+                let head = txt.slice(ls, s1).trim();
+                if head.starts_with("import ") || head.starts_with("import\t") {
+                    return 1;
+                }
+                return 0;
+            }
+            if w1 == "pub" {
+                if e0 > 0 && (txt[e0 - 1] == b'{' || txt[e0 - 1] == b',') {
+                    let open = if txt[e0 - 1] == b'{' {
+                        e0 - 1
+                    } else {
+                        Server::find_enclosing_delim(txt, e0 - 1)
+                    };
+                    if open < txt.len() && txt[open] == b'{' && Server::is_decl_brace_header(txt, open) {
+                        return 1;
+                    }
+                }
+                return 0;
+            }
+            if w1 == "mut" {
+                if e0 > 0 && (txt[e0 - 1] == b'(' || txt[e0 - 1] == b',') {
+                    return 1;
+                }
+                if e0 > 0 && text::ident_byte(txt[e0 - 1]) {
+                    let s0 = Server::prev_word_start(txt, e0);
+                    let w0 = txt.slice(s0, e0);
+                    if w0 == "static" {
+                        return 1;
+                    }
+                    if w0 == "let" {
+                        let ep = Server::skip_ws_back(txt, s0);
+                        if ep > 0 && text::ident_byte(txt[ep - 1]) {
+                            let sp = Server::prev_word_start(txt, ep);
+                            let wp = txt.slice(sp, ep);
+                            if wp == "if" || wp == "while" {
+                                return 0;
+                            }
+                        }
+                        return 1;
+                    }
+                }
+                return 0;
+            }
+            return 0;
+        }
+
+        // 2. `pub(module)` / `pub(package)` before a struct/union field name.
+        if has_ws && b1 == b')' {
+            let open_p = Server::find_enclosing_delim(txt, e1 - 1);
+            if open_p < txt.len() && txt[open_p] == b'(' {
+                let ep = Server::skip_ws_back(txt, open_p);
+                if ep > 0 && text::ident_byte(txt[ep - 1]) {
+                    let sp = Server::prev_word_start(txt, ep);
+                    if txt.slice(sp, ep) == "pub" {
+                        let eb = Server::skip_ws_back(txt, sp);
+                        if eb > 0 && (txt[eb - 1] == b'{' || txt[eb - 1] == b',') {
+                            let open = if txt[eb - 1] == b'{' {
+                                eb - 1
+                            } else {
+                                Server::find_enclosing_delim(txt, eb - 1)
+                            };
+                            if open < txt.len() && txt[open] == b'{' && Server::is_decl_brace_header(txt, open) {
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+
+        // 3. Delimiter-initiated declaration-name slots:
+        //    fn/lemma params `(a, b)`, generic params `<T, U>`, struct/union/enum members `{ x, y }`,
+        //    and closure/ensures binders `|a, b|`.
+        if b1 == b'(' || b1 == b'<' || b1 == b'{' || b1 == b'|' || b1 == b',' {
+            let open = if b1 == b',' {
+                Server::find_enclosing_delim(txt, e1 - 1)
+            } else {
+                e1 - 1
+            };
+            if open >= txt.len() {
+                return 0;
+            }
+            let ob = txt[open];
+            if ob == b'(' {
+                let mut p = Server::skip_ws_back(txt, open);
+                p = Server::skip_angle_back(txt, p);
+                p = Server::skip_ws_back(txt, p);
+                if p == 0 || !text::ident_byte(txt[p - 1]) {
+                    return 0;
+                }
+                let s_nm = Server::prev_word_start(txt, p);
+                let e_kw = Server::skip_ws_back(txt, s_nm);
+                if e_kw == 0 || !text::ident_byte(txt[e_kw - 1]) {
+                    return 0;
+                }
+                let s_kw = Server::prev_word_start(txt, e_kw);
+                let kw = txt.slice(s_kw, e_kw);
+                if kw == "fn" || kw == "lemma" {
+                    return 1;
+                }
+                return 0;
+            }
+            if ob == b'<' {
+                let p = Server::skip_ws_back(txt, open);
+                if p == 0 || !text::ident_byte(txt[p - 1]) {
+                    return 0;
+                }
+                let s_nm = Server::prev_word_start(txt, p);
+                let nm = txt.slice(s_nm, p);
+                if nm == "extend" {
+                    return 1;
+                }
+                let e_kw = Server::skip_ws_back(txt, s_nm);
+                if e_kw == 0 || !text::ident_byte(txt[e_kw - 1]) {
+                    return 0;
+                }
+                let s_kw = Server::prev_word_start(txt, e_kw);
+                let kw = txt.slice(s_kw, e_kw);
+                if kw == "struct" || kw == "enum" || kw == "union" || kw == "interface" || kw == "type" || kw == "fn" || kw == "lemma" {
+                    return 1;
+                }
+                return 0;
+            }
+            if ob == b'{' {
+                if Server::is_decl_brace_header(txt, open) {
+                    return 1;
+                }
+                return 0;
+            }
+            if ob == b'|' {
+                if Server::is_closure_bar_start(txt, open) {
+                    return 1;
+                }
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    fn import_path_prefix(line_head: str) (bool, str) {
+        if line_head == "import" {
+            return (true, "");
+        }
+        if !(line_head.starts_with("import ") || line_head.starts_with("import\t")) {
+            return (false, "");
+        }
+        let rest = line_head.slice(6, line_head.len()).trim();
+        if rest.len() == 0 {
+            return (true, "");
+        }
+        if !rest.ends_with("::") {
+            return (false, "");
+        }
+        for i in 0..rest.len() {
+            let b = rest[i];
+            if !text::ident_byte(b) && b != b':' {
+                return (false, "");
+            }
+        }
+        return (true, rest);
+    }
+
     fn on_completion(self: &mut Self, req: &json::JSON, f: *mut stdio::FILE) {
         let mut moff: usize = 0;
         let mdi = self.manifest_hit(req, &mut moff);
@@ -2894,6 +3356,7 @@ extend Server {
             }
         }
         let have_ast = m >= 0 && self.roots.at(r as usize).pkg.modules.at(m as usize).has_ast;
+        let (is_imp, imp_pfx) = Server::import_path_prefix(line_head);
         if at_attr {
             items = feat::complete_attributes();
             if have_ast {
@@ -2903,9 +3366,9 @@ extend Server {
             if have_ast {
                 items = feat::complete_labels(&self.roots.at(r as usize).pkg, m as usize, off);
             }
-        } else if line_head == "import" {
+        } else if is_imp {
             if r >= 0 {
-                items = feat::complete_import_paths(&self.roots.at(r as usize).pkg);
+                items = feat::complete_import_paths(&self.roots.at(r as usize).pkg, &self.std_dir, imp_pfx);
             }
         } else {
             let actx = Server::attr_arg_context(txt, ws as u32);
@@ -2922,7 +3385,18 @@ extend Server {
             } else {
                 let dot = ws > 0 && txt[ws - 1] == b'.' && !(ws > 1 && txt[ws - 2] == b'.');
                 let path2 = ws > 1 && txt[ws - 1] == b':' && txt[ws - 2] == b':';
-                if dot || path2 {
+                let dctx = if dot || path2 {
+                    0
+                } else {
+                    Server::decl_name_context(txt, ws)
+                };
+                if dctx == 1 {
+                    // Naming a fresh declaration: withhold unrelated symbols and keywords.
+                } else if dctx == 2 {
+                    items.push(feat::CompItem { label: String::from_str("mut"), kind: 14, detail: String::new() });
+                } else if dctx == 3 {
+                    items.push(feat::CompItem { label: String::from_str("fn"), kind: 14, detail: String::new() });
+                } else if dot || path2 {
                     if have_ast {
                         items = feat::complete_member(&self.roots.at(r as usize).pkg, m as usize, off);
                     }
