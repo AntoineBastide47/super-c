@@ -46,9 +46,9 @@ Tests live under `tests/` (`tests/harness.spc`, `tests/cli_harness.spc`).
   `tests/codegen/lir_test.spc` tests LIR parser/verifier/evaluator; `lir_eval_test.spc` checks
   unoptimized and optimized LIR against CTFE in one build via `SC_LIR_EVAL=both` (debug via
   `SC_LIR_RUN=<sym> SC_LIR_TRACE=1`).
-- **Native backend & linker:** `tests/codegen/native_test.spc` (`run_native`, `run_wasm` with
+- **Native backend & linker:** `tests/codegen/native_test/` (`run_native`, `run_wasm` with
   `WASI_SDK_PATH`, `SC_TEST_ROSETTA=1` for SysV x86-64 Mach-O execution under Rosetta 2 on macOS
-  arm64, `SC_NATIVE_KEEP=1`), `lir_opt_test.spc`, `lir_loops_test.spc`,
+  arm64, `SC_NATIVE_KEEP=1`), `lir_opt_test/`, `lir_loops_test/`,
   `asm_test.spc` (compares encodings with clang only), `link_test.spc`, `debug_info_test.spc`,
   `tests/cli/codegen_flags_test.spc`. Pass `--emit-c` in CLI tests that inspect generated C.
 

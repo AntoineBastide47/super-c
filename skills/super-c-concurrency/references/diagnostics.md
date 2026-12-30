@@ -53,7 +53,7 @@ cancellation point, as a negative-test defect window, or as a bounded poll inter
   deadline such as `io::wait_until(fd, w, 0)`), never that it arrived within N ms. Keep only
   lower-bound assertions (a sleep/deadline did not end early).
 - **Prove `@blocking` parks with a gate:** have a C call wait on a gate that another task on
-  the same single worker opens (`blocking_attribute` in `tests/cli/cli_test.spc`).
+  the same single worker opens (`blocking_attribute` in `tests/cli/cli_test/`).
 - **Equal deadlines:** compute one absolute `base` and pass it to every `wait_until(&g, base)`.
 - **Grep check:** grep every new or reviewed concurrency test for `time::sleep(` and
   `now_ns() - `; replace non-exempt hits with state waits.

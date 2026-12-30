@@ -74,7 +74,7 @@ Each profile owns its tree, manifest, per-TU cache, and orphan pruning.
   generic `dyn` slots exist), and (under LIR opt) reachable
   instance hashes. Replays chunks, header/type-need/symbol edges, wrappers, carriers, and held
   LIR records (`lir::hold`). Must stay byte-identical to `SC_NO_TU_CACHE=1`
-  (`tests/cli/cli_test.spc`).
+  (`tests/cli/cli_test/`).
 - **Workspace incremental image (`.ws_image`, `.ws_objs`, `.ws_dirty`):** `driver::ws_image`
   (`src/driver/ws_image.spc`) and `try_fast_package` (`src/driver/emit/ws_fast.spc`) snapshot workspace
   type/sig hashes, cross-module inline/prover/CTFE read sets, held LIR defs (including data

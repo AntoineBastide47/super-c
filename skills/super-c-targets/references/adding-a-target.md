@@ -36,9 +36,9 @@ changes only the OS row, platform layer, dynamic loader / libc names in the link
 ## Validation Suites
 
 - `tests/codegen/target_table_test.spc`: rows against C environments and std axis enums.
-- `tests/codegen/native_test.spc`: LIR text compiled for host (`run_native`) and wasm32
+- `tests/codegen/native_test/`: LIR text compiled for host (`run_native`) and wasm32
   (`run_wasm`, with `WASI_SDK_PATH`), linked with a C driver and run. Add a runner for a new pair.
 - `tests/codegen/asm_test.spc`: instruction-table rows encode, decode, and disassemble back.
 - `tests/codegen/link_test.spc`, `tests/codegen/debug_info_test.spc`: linker, line tables, unwind.
 - `tests/codegen/cross_target_helpers_test.spc`: SDK flags and artifact names per target.
-- `tests/codegen/codegen_run_test.spc` and corpus on the target's CI lane.
+- `tests/codegen/codegen_run_test/` and corpus on the target's CI lane.

@@ -208,7 +208,7 @@ Convention modules (`src/target/sysv.spc`, `win64.spc`, `aapcs64.spc`, `wasmabi.
 - Never read a late call operand (indirect target, post-setup address) from an argument
   register written by argument moves (x86-64 excludes them via `late`; arm64 moves them via
   `late_away`/`late_back`).
-- Verify every ABI class against a C driver in `tests/codegen/native_test.spc`.
+- Verify every ABI class against a C driver in `tests/codegen/native_test/`.
 
 ## Instruction Set Parts
 

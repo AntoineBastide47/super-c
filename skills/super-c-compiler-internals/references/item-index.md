@@ -85,6 +85,6 @@ grouped DAG modes; bounded by `SC_BUILD_MEM_BUDGET`, staggered by `SC_TASK_DELAY
 ## Validation
 
 `tests/frontend/item_index_test.spc` checks edge coverage, SCC collapse, body-edit stability,
-and monotone states. `tests/cli/cli_test.spc` verifies declaration-order diagnostics and
+and monotone states. `tests/cli/cli_test/` verifies declaration-order diagnostics and
 cross-cycle folding. `ci/gate.sh` compares the index digest between `--jobs=1` and all cores
 under `SC_TASK_DELAY`.

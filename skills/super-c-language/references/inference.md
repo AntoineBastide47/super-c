@@ -38,7 +38,7 @@ unless variance permits):
 5. Literal adaptation.
 6. Explicit `From`/`widen` conformances.
 
-Widening and pointer coercion matrices are pinned in `tests/frontend/typechecker_test.spc`; do
+Widening and pointer coercion matrices are pinned in `tests/frontend/typechecker_test/`; do
 not change them without asking.
 
 ## Branch Joins
