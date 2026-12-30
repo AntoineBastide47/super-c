@@ -56,7 +56,7 @@ extend LoopOpt {
         let mut most = cap * step as u64;
         let from = b.edge_arg(term(b, p).a, (self.viv & ~VPARAM) - hb.param_start);
         let far = top_of(b, ast::pick(self.vrev, from, self.vn), type_bits(qt, 8), 4);
-        if most > mask_of(type_bits(qt, 8)) / self.vqk as u64 || far <= most {
+        if most > mask_of(type_bits(qt, 8)) / self.vqk as u64 || far <= most || self.epi_rem_max <= most {
             most = 0;
         }
         self.vmt = self.masked_tail(b, u, nv);
@@ -95,10 +95,14 @@ extend LoopOpt {
         let mut once = false;
         {
             let init = b.edge_arg(term(b, p).a, (self.viv & ~VPARAM) - hb.param_start);
-            if !self.vrev && !self.vexit && self.vqk == 1 && !self.vstrided && is_const(b, init) && is_const(b, self.vn) {
-                let m = mask_of(type_bits(qt, 8));
-                let (i, n) = (raw_const(b, init) & m, raw_const(b, self.vn) & m);
-                once = i <= n && n - i >= step as u64 && n - i < 2 * step as u64;
+            if !self.vrev && !self.vexit && self.vqk == 1 && !self.vstrided {
+                if self.epi_rem_max < 2 * step as u64 {
+                    once = true;
+                } else if is_const(b, init) && is_const(b, self.vn) {
+                    let m = mask_of(type_bits(qt, 8));
+                    let (i, n) = (raw_const(b, init) & m, raw_const(b, self.vn) & m);
+                    once = i <= n && n - i >= step as u64 && n - i < 2 * step as u64;
+                }
             }
         }
         let mut checks = self.vca.len() != 0 || self.vblk.len() != 0 || self.vmdp.len() != 0;
@@ -1676,6 +1680,42 @@ extend LoopOpt {
                     };
                     if cs != NONE {
                         let l = b.locs[i as usize];
+                        let mut val = self.vval(b, u, c, t.b);
+                        if self.kind(b, u, t.b) == VK_MASK {
+                            let vt = self.lane_ty(T_I8);
+                            let vm = self.vmask(b, val, mask_type(vt), l);
+                            val = self.vi(b, Inst { op: O_NEG, ty: vt, aux: 0, a: vm, b: VNONE, c: VNONE }, l);
+                        }
+                        if self.vtr == VNONE && cs as usize < self.lcb.len() && self.lcb[cs as usize] != NONE {
+                            let vt = b.type_of(val);
+                            let mty = mask_type(vt);
+                            let mut vm = self.vmask(b, self.vval(b, u, c, self.lcc[cs as usize]), mty, l);
+                            if !self.lcw[cs as usize] {
+                                vm = self.vi(b, Inst { op: O_NOT, ty: mty, aux: 0, a: vm, b: VNONE, c: VNONE }, l);
+                            }
+                            if self.lcc2[cs as usize] != VNONE {
+                                let mut vm2 = self.vmask(b, self.vval(b, u, c, self.lcc2[cs as usize]), mty, l);
+                                if !self.lcw2[cs as usize] {
+                                    vm2 = self.vi(b, Inst { op: O_NOT, ty: mty, aux: 0, a: vm2, b: VNONE, c: VNONE }, l);
+                                }
+                                vm = self.vi(b, Inst { op: O_AND, ty: mty, aux: 0, a: vm, b: vm2, c: 0 }, l);
+                            }
+                            let old_v = self.vval(b, u, c, self.lcb[cs as usize]);
+                            let blended = self.vi(b, Inst { op: O_VSEL, ty: vt, aux: 0, a: vm, b: val, c: old_v }, l);
+                            self.vmap[at] = self.vi(
+                                b,
+                                Inst {
+                                    op: O_STORE,
+                                    ty: T_NONE,
+                                    aux: t.aux,
+                                    a: self.vval(b, u, c, t.a),
+                                    b: blended,
+                                    c: nt.c,
+                                },
+                                l,
+                            );
+                            continue;
+                        }
                         let mt = mask_int(self.vlanes);
                         let mut m = self.int_mask(b, u, c, self.lcc[cs as usize], self.lcw[cs as usize], l);
                         if self.lcc2[cs as usize] != VNONE {
@@ -1691,12 +1731,6 @@ extend LoopOpt {
                             Inst { op: O_PTRADD, ty: T_PTR, aux: 0, a: self.vval(b, u, c, t.a), b: VNONE, c: nt.c },
                             l,
                         );
-                        let mut val = self.vval(b, u, c, t.b);
-                        if self.kind(b, u, t.b) == VK_MASK {
-                            let vt = self.lane_ty(T_I8);
-                            let vm = self.vmask(b, val, mask_type(vt), l);
-                            val = self.vi(b, Inst { op: O_NEG, ty: vt, aux: 0, a: vm, b: VNONE, c: VNONE }, l);
-                        }
                         let sv = [pa, m, val];
                         let at3 = b.pool_list(sv[0..3]);
                         let code = (core::OP_SIMD + core::SIMD_STORE_MASKED_PTR as u32) as u16;
@@ -1819,6 +1853,9 @@ extend LoopOpt {
                         let l = b.locs[i as usize];
                         if t.op == O_ICMP || t.op == O_FCMP {
                             nt.op = O_VCMP;
+                            if t.op == O_FCMP && t.aux == C_UNO && t.a == t.b {
+                                nt.aux = C_UNE;
+                            }
                             nt.ty = mask_type(self.lane_ty(b.type_of(t.a)));
                         } else if t.op == O_ADDO || t.op == O_SUBO {
                             nt.op = ast::pick(t.op == O_ADDO, O_ADD, O_SUB);
@@ -2070,9 +2107,14 @@ extend LoopOpt {
         return ls;
     }
 
-    const fn masked_tail(self: &Self, b: &Body, u: u32, nv: u32) bool {
+    pub(module) const fn masked_tail(self: &Self, b: &Body, u: u32, nv: u32) bool {
         if !(self.vpred || self.vsve) || nv != 1 || self.vone || self.vlanes < TAIL_LANES || self.vtail || self.vexit || self.vrev || self.vqk != 1 || self.vstrided || self.vgroups || self.vgat.len() != 0 || self.vblk.len() != 0 || self.vfop.len() != 0 || self.vak.len() != 0 || self.vam.len() != 0 || self.vlmp.len() != 0 || self.vpsp.len() != 0 || self.vmdp.len() != 0 {
             return false;
+        }
+        for x in 0..self.lcb.len() {
+            if self.lcb[x] != NONE {
+                return false;
+            }
         }
         let ub = b.blocks[u as usize];
         for x in 0..ub.len - 1 {
@@ -3661,35 +3703,58 @@ extend LoopOpt {
         let vb = type_bytes(vt, 8);
         let wrap = type_bits(lane_type(vt), 8) >= type_bits(ct, 8);
         let by8 = !wrap && vb >= VBYTES && vb <= self.vmax;
+        let pack8 = !wrap && !by8 && vb == 8 && lane_type(vt) == T_I8 && (self.vsumw & sumw_bit(1, 8)) != 0;
         let st = if wrap {
             vt
         } else if by8 {
             vec_type(T_I64, vb / 8)
+        } else if pack8 {
+            vec_type(T_I64, 2)
         } else {
             vec_type(ct, lanes(vt))
         };
         self.wide = self.wide || type_bytes(st, 8) > self.vmax;
         let mut s = VNONE;
-        if by8 {
+        if by8 || pack8 {
             s = self.vsplat_const(b, st, 0, l);
         }
-        for j in 0..n {
-            let mut x = acc + j;
-            if !wrap {
-                x = self.vi(b, Inst { op: O_NEG, ty: vt, aux: 0, a: x, b: VNONE, c: VNONE }, l);
+        if pack8 {
+            let z8 = self.vsplat_const(b, vt, 0, l);
+            let bt16 = vec_type(T_I8, 16);
+            let cc = (core::OP_SIMD + core::SIMD_CONCAT as u32) as u16;
+            let mut j: u32 = 0;
+            while j < n {
+                let x0 = self.vi(b, Inst { op: O_NEG, ty: vt, aux: 0, a: acc + j, b: VNONE, c: VNONE }, l);
+                let x1 = if j + 1 < n {
+                    self.vi(b, Inst { op: O_NEG, ty: vt, aux: 0, a: acc + j + 1, b: VNONE, c: VNONE }, l)
+                } else {
+                    z8
+                };
+                let ops = [x0, x1];
+                let at2 = b.pool_list(ops[0..2]);
+                let p16 = self.vi(b, Inst { op: O_VOP, ty: bt16, aux: cc, a: at2, b: 2, c: VNONE }, l);
+                s = self.vi(b, Inst { op: O_VSUMW, ty: st, aux: 0, a: s, b: p16, c: VNONE }, l);
+                j += 2;
             }
-            if by8 {
-                s = self.lanes_wide(b, s, x, l);
-                continue;
+        } else {
+            for j in 0..n {
+                let mut x = acc + j;
+                if !wrap {
+                    x = self.vi(b, Inst { op: O_NEG, ty: vt, aux: 0, a: x, b: VNONE, c: VNONE }, l);
+                }
+                if by8 {
+                    s = self.lanes_wide(b, s, x, l);
+                    continue;
+                }
+                if !wrap {
+                    x = self.vconv(b, Inst { op: O_ZEXT, ty: st, aux: 0, a: x, b: VNONE, c: VNONE }, l);
+                }
+                s = if s == VNONE {
+                    x
+                } else {
+                    self.vi(b, Inst { op: O_ADD, ty: st, aux: 0, a: s, b: x, c: 0 }, l)
+                };
             }
-            if !wrap {
-                x = self.vconv(b, Inst { op: O_ZEXT, ty: st, aux: 0, a: x, b: VNONE, c: VNONE }, l);
-            }
-            s = if s == VNONE {
-                x
-            } else {
-                self.vi(b, Inst { op: O_ADD, ty: st, aux: 0, a: s, b: x, c: 0 }, l)
-            };
         }
         let one = [s];
         let pl = b.pool_list(one[0..1]);

@@ -25,7 +25,7 @@ import utils::par as par;
 
 const TUC_MAGIC: u32 = 0x53435455; // "SCTU" little-endian
 // Format version; bump whenever the on-disk `.tu_cache` layout changes.
-const TUC_VER: u32 = 31;
+const TUC_VER: u32 = 32;
 
 const fn fnv_mix(h: u64, v: u64) u64 {
     let mut x = h;

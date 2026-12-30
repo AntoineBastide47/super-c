@@ -1740,9 +1740,22 @@ extend Gen {
                 }
             }
         }
+        let mut ra_is_noret = false;
+        if sw && !per_csr_sw && ra < body_n {
+            for q in 0..self.noret_rels.len() {
+                let raw = self.noret_rels[q];
+                if (raw & NORET_TERM) != 0 {
+                    let ridx = (raw & ~NORET_TERM) as usize;
+                    if ridx < self.cr.rels.len() && self.cr.rels[ridx].at == ra {
+                        ra_is_noret = true;
+                        break;
+                    }
+                }
+            }
+        }
         let mut inlined_pro = false;
         let mut ins_ra = ra;
-        if self.cjt_hdr.len() == 0 && (sw || per_csr_sw) && ra > 0 && ra < body_n && self.code.len() as u32 == body_n && self.cr.canary < 0 && self.dit < 0 && p_fin.tail {
+        if !ra_is_noret && self.cjt_hdr.len() == 0 && (sw || per_csr_sw) && ra > 0 && ra < body_n && self.code.len() as u32 == body_n && self.cr.canary < 0 && self.dit < 0 && p_fin.tail {
             let in_pro_len = if csr_sw || per_csr_sw {
                 pro_csr.len()
             } else {
@@ -1983,6 +1996,247 @@ extend Gen {
                 }
             }
         }
+        // Extract contiguous tail warm-only pure `noreturn` panic/trap blocks out of `self.code`
+        // AFTER `inlined_pro` and `epi_target` (so no `apply_code_remap` ever shifts extracted offsets).
+        let old_body_n = body_n;
+        let mut noret_at = body_n;
+        let mut nr_lo = Vector::<u32>::new();
+        let mut nr_hi = Vector::<u32>::new();
+        let mut nr_words = Vector::<u32>::new();
+        let mut nr_rels = Vector::<u64>::new();
+        let mut nr_rows = Vector::<u64>::new();
+        let mut nr_entry = Vector::<u32>::new();
+        let mut pro_noret = Vector::<u32>::new();
+        if sw && !per_csr_sw && self.cjt_hdr.len() == 0 && self.cr.canary < 0 && self.dit < 0 && !self.pm && self.code.len() as u32 == body_n && ra > 0 && ra < body_n {
+            let mut noret_bl = Vector::<u32>::new();
+            for q in 0..self.noret_rels.len() {
+                let raw = self.noret_rels[q];
+                if (raw & NORET_TERM) == 0 {
+                    continue;
+                }
+                let ridx = (raw & ~NORET_TERM) as usize;
+                if ridx < self.cr.rels.len() {
+                    let r = self.cr.rels[ridx];
+                    if r.kind == a::R_BRANCH26 && r.at >= ra && r.at < body_n && (self.code[r.at as usize] & 0xFC000000) == 0x94000000 {
+                        noret_bl.push(r.at);
+                    }
+                }
+            }
+            if noret_bl.len() != 0 {
+                let mut starts = Vector::<u32>::new();
+                for q in 0..self.cr.fix.len() {
+                    let mut to = self.cr.blk_at[(self.cr.fix[q] as u32) as usize];
+                    for _ in 0..8 {
+                        switch thru.get(&to) {
+                            Some(x) => {
+                                to = *x;
+                            },
+                            None => {
+                                break;
+                            },
+                        }
+                    }
+                    if to >= ra && to < body_n {
+                        starts.push(to);
+                    }
+                }
+                starts.sort();
+                let mut us: usize = 0;
+                for i in 0..starts.len() {
+                    if us == 0 || starts[i] != starts[us - 1] {
+                        starts[us] = starts[i];
+                        us += 1;
+                    }
+                }
+                starts.truncate(us);
+                let csr_fp_sp_mask: u64 = 0xFFFFFFFF00000000u64 | 0x3FFu64 << 19 | 1u64 << 29 | 1u64 << 30 | 1u64 << 31;
+                let mut tail_lo = Vector::<u32>::new();
+                let mut tail_hi = Vector::<u32>::new();
+                let mut cur_hi = body_n;
+                let mut si = us;
+                while si > 0 {
+                    si -= 1;
+                    let lo = starts[si];
+                    if lo >= cur_hi || cur_hi - lo > 6 || inlined_pro && lo == ra {
+                        break;
+                    }
+                    let last_w = cur_hi - 1;
+                    let mut is_nr_bl = false;
+                    for ni in 0..noret_bl.len() {
+                        if noret_bl[ni] == last_w {
+                            is_nr_bl = true;
+                            break;
+                        }
+                    }
+                    if !is_nr_bl {
+                        break;
+                    }
+                    let mut pure_ok = true;
+                    for w in lo..last_w {
+                        let mi = mir::decode_minst(self.code[w as usize], w, false);
+                        let is_mem_or_fp = mi.op == mir::MO_LDR || mi.op == mir::MO_STR || mi.op == mir::MO_LDP || mi.op == mir::MO_STP || mi.op == mir::MO_FP || mi.op == mir::MO_BR || mi.op == mir::MO_SYS;
+                        if mi.op == mir::MO_OTHER || is_mem_or_fp || (mi.fl & (mir::MF_CALL | mir::MF_BRANCH | mir::MF_VOL)) != 0 || ((mi.rd | mi.wr) & csr_fp_sp_mask) != 0 {
+                            pure_ok = false;
+                            break;
+                        }
+                    }
+                    if !pure_ok {
+                        break;
+                    }
+                    let mut has_warm = false;
+                    let mut has_framed = false;
+                    for q in 0..self.cr.fix.len() {
+                        let src_w = (self.cr.fix[q] >> 32) as u32;
+                        let mut to = self.cr.blk_at[(self.cr.fix[q] as u32) as usize];
+                        for _ in 0..8 {
+                            switch thru.get(&to) {
+                                Some(x) => {
+                                    to = *x;
+                                },
+                                None => {
+                                    break;
+                                },
+                            }
+                        }
+                        if to >= lo && to < cur_hi {
+                            if src_w >= ra || to != lo {
+                                has_framed = true;
+                                break;
+                            }
+                            has_warm = true;
+                        }
+                    }
+                    if !has_warm || has_framed {
+                        break;
+                    }
+                    tail_lo.push(lo);
+                    tail_hi.push(cur_hi);
+                    cur_hi = lo;
+                }
+                if tail_lo.len() != 0 {
+                    let cand_at = cur_hi;
+                    let mut valid_nr = true;
+                    let pw = self.code[cand_at as usize - 1];
+                    let prev_uncond = (pw & 0xFC000000) == 0x14000000 || pw == a::RET || (pw & 0xFFFFFC1F) == 0xD61F0000 || (pw & 0xFFE0001F) == 0xD4200000;
+                    let mut prev_nr_bl = false;
+                    if !prev_uncond && cand_at > ra {
+                        for ni in 0..noret_bl.len() {
+                            if noret_bl[ni] == cand_at - 1 {
+                                prev_nr_bl = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !prev_uncond && !prev_nr_bl {
+                        valid_nr = false;
+                    }
+                    if valid_nr {
+                        for q in 0..self.cr.epi.len() {
+                            if self.cr.epi[q] >= cand_at {
+                                valid_nr = false;
+                                break;
+                            }
+                        }
+                    }
+                    if valid_nr {
+                        for q in 0..self.cr.tails.len() {
+                            if (self.cr.tails[q] >> 32) as u32 >= cand_at {
+                                valid_nr = false;
+                                break;
+                            }
+                        }
+                    }
+                    if valid_nr {
+                        self.rebuild_mir_meta(body_n as usize);
+                        for q in 0..self.p_ibr.len() {
+                            let (bi, bt) = self.p_ibr[q];
+                            if bi >= cand_at || bt >= cand_at as i64 && bi >= ra {
+                                valid_nr = false;
+                                break;
+                            }
+                            if bt >= cand_at as i64 && bt < body_n as i64 {
+                                let mut match_lo = false;
+                                for tk in 0..tail_lo.len() {
+                                    if bt == tail_lo[tk] as i64 {
+                                        match_lo = true;
+                                        break;
+                                    }
+                                }
+                                if !match_lo {
+                                    valid_nr = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if valid_nr {
+                        for q in 0..self.p_iadr.len() {
+                            let (ai, tgt, _) = self.p_iadr[q];
+                            if ai >= cand_at || tgt >= cand_at as i64 {
+                                valid_nr = false;
+                                break;
+                            }
+                        }
+                    }
+                    if valid_nr {
+                        noret_at = cand_at;
+                        let mut tk = tail_lo.len();
+                        while tk > 0 {
+                            tk -= 1;
+                            nr_lo.push(tail_lo[tk]);
+                            nr_hi.push(tail_hi[tk]);
+                            nr_entry.push(NONE);
+                        }
+                        for w in noret_at..body_n {
+                            nr_words.push(self.code[w as usize]);
+                        }
+                        for q in 0..self.cr.rels.len() {
+                            if self.cr.rels[q].at >= noret_at && self.cr.rels[q].at < body_n {
+                                nr_rels.push(q as u64 << 32 | (self.cr.rels[q].at - noret_at) as u64);
+                            }
+                        }
+                        for q in 0..self.cr.rows.len() {
+                            let rat = (self.cr.rows[q] >> 32) as u32;
+                            if rat >= noret_at && rat < body_n {
+                                nr_rows.push(q as u64 << 32 | (rat - noret_at) as u64);
+                            }
+                        }
+                        if csr_sw {
+                            let fp_off = local + csr_bytes;
+                            if fp_off <= 504 {
+                                pro_noret.push(a::ldstp(a::M_X, false, 2, a::FP, a::LR, a::SP, fp_off as i32));
+                                pro_noret.push(a::add_imm(true, a::FP, a::SP, fp_off));
+                            } else {
+                                if local >= 4096 {
+                                    pro_noret.push(a::addsub_imm(true, 0, false, a::IP0, a::SP, local >> 12, true));
+                                    if (local & 0xFFF) != 0 {
+                                        pro_noret.push(a::add_imm(true, a::IP0, a::IP0, local & 0xFFF));
+                                    }
+                                } else {
+                                    pro_noret.push(a::add_imm(true, a::IP0, a::SP, local));
+                                }
+                                pro_noret.push(a::ldstp(a::M_X, false, 2, a::FP, a::LR, a::IP0, csr_bytes as i32));
+                                pro_noret.push(a::add_imm(true, a::FP, a::IP0, csr_bytes));
+                            }
+                        } else {
+                            pro_noret.push(a::ldstp(a::M_X, false, 3, a::FP, a::LR, a::SP, -16));
+                            pro_noret.push(a::add_imm(true, a::FP, a::SP, 0));
+                        }
+                        self.code.truncate(noret_at as usize);
+                        body_n = noret_at;
+                        if epi_target == old_body_n {
+                            epi_target = body_n;
+                        }
+                        used = !sw || popped;
+                        for q in 0..self.cr.epi.len() {
+                            used = used || self.cr.epi[q] >= ra && self.cr.epi[q] < body_n;
+                        }
+                    }
+                }
+            }
+        }
+        let nr_n = nr_lo.len();
+        let noret_pro_w = pro_noret.len() as u32;
         let elen = if used {
             epi.len() as u32
         } else {
@@ -2003,6 +2257,53 @@ extend Gen {
                     None => {
                         break;
                     },
+                }
+            }
+            if to == old_body_n {
+                to = body_n;
+            } else if nr_n > 0 && to >= noret_at && to < old_body_n {
+                let mut nidx: usize = nr_n;
+                for ni in 0..nr_n {
+                    if nr_lo[ni] == to {
+                        nidx = ni;
+                        break;
+                    }
+                }
+                if nidx < nr_n {
+                    if nr_entry[nidx] == NONE {
+                        let base = body_n + elen;
+                        let s0 = stubs.len() as u32;
+                        let at = base + s0;
+                        stubs.extend_copy(&pro_noret);
+                        let bl = (nr_lo[nidx] - noret_at) as usize;
+                        let bh = (nr_hi[nidx] - noret_at) as usize;
+                        for wi in bl..bh {
+                            stubs.push(nr_words[wi]);
+                        }
+                        for rq in 0..nr_rels.len() {
+                            let ridx = (nr_rels[rq] >> 32) as usize;
+                            let roff = nr_rels[rq] as u32;
+                            if roff >= bl as u32 && roff < bh as u32 {
+                                self.cr.rels.index_mut(ridx).at = at + noret_pro_w + (roff - bl as u32);
+                            }
+                        }
+                        for rq in 0..nr_rows.len() {
+                            let ridx = (nr_rows[rq] >> 32) as usize;
+                            let roff = nr_rows[rq] as u32;
+                            if roff >= bl as u32 && roff < bh as u32 {
+                                self.cr.rows[ridx] = (at + noret_pro_w + (roff - bl as u32)) as u64 << 32 | self.cr.rows[ridx] & 0xFFFFFFFF;
+                            }
+                        }
+                        stub_spans.push(at as u64 << 32 | (stubs.len() as u32 - s0) as u64 << 8 | 4u64);
+                        nr_entry[nidx] = at;
+                    }
+                    to = nr_entry[nidx];
+                    let off = (to as i64 - w as i64) * 4;
+                    if !a::reaches(self.code[w as usize], off) {
+                        return self.far && self.cr.refuse("a branch out of range");
+                    }
+                    self.code[w as usize] = a::repatch(self.code[w as usize], off as i32);
+                    continue;
                 }
             }
             if to > body_n {
@@ -2311,9 +2612,11 @@ extend Gen {
                 size,
                 pl,
                 ra,
+                body_n + elen > ra,
                 inlined_pro,
                 ins_ra,
                 pro_fp_w,
+                noret_pro_w,
                 ast::pick(csr_sw, total, 0u32),
                 xs,
                 vs,
@@ -2333,14 +2636,14 @@ extend Gen {
             let body_end_w = pl + body_n + elen;
             push_cu_span(o, k2, 0, pl + warm_end_w, warm_enc);
             push_cu_span(o, k2, pl + warm_end_w, body_end_w - (pl + warm_end_w), enc);
-            emit_stub_cu_spans(o, k2, pl, pro_fp_w, warm_enc, enc, &stub_spans);
+            emit_stub_cu_spans(o, k2, pl, pro_fp_w, noret_pro_w, warm_enc, enc, &stub_spans);
         } else if per_csr_sw && self.elf {
             per_csr_rules(o, k2, size, pl, ra, inlined_pro, ins_ra, top, xs, vs, per_csr_plan.warm_pairs(), &stub_spans);
         } else if per_csr_sw {
             let body_end_w = pl + body_n + elen;
             push_cu_span(o, k2, 0, pl + ra, per_csr_plan.warm_enc);
             push_cu_span(o, k2, pl + ra, body_end_w - (pl + ra), enc);
-            emit_stub_cu_spans(o, k2, pl, pro_fp_w, per_csr_plan.warm_enc, enc, &stub_spans);
+            emit_stub_cu_spans(o, k2, pl, pro_fp_w, 0, per_csr_plan.warm_enc, enc, &stub_spans);
         } else if self.elf && leaf {
             leaf_rules(o, k2, size, xs, vs, pl, local + pm_bytes);
         } else if self.elf {
@@ -2659,6 +2962,7 @@ fn emit_stub_cu_spans(
     sym: u32,
     pl: u32,
     pro_fp_w: u32,
+    noret_pro_w: u32,
     warm_enc: u32,
     enc: u32,
     stub_spans: &Vector<u64>,
@@ -2678,6 +2982,10 @@ fn emit_stub_cu_spans(
             let c0 = ast::pick(len_w > 1, len_w - 1, 0u32);
             push_cu_span(o, sym, off_w, c0, enc);
             push_cu_span(o, sym, off_w + c0, len_w - c0, warm_enc);
+        } else if kind == 4 {
+            let w0 = noret_pro_w.min(len_w);
+            push_cu_span(o, sym, off_w, w0, warm_enc);
+            push_cu_span(o, sym, off_w + w0, len_w - w0, 0x04000000u32);
         } else {
             push_cu_span(o, sym, off_w, len_w, enc);
         }
@@ -2797,48 +3105,53 @@ fn shrink_rules(
     size: u32,
     pl: u32,
     ra: u32,
+    has_framed_body: bool,
     inlined_pro: bool,
     ins_ra: u32,
     pro_fp_w: u32,
+    noret_pro_w: u32,
     total: u32,
     xs: &Vector<u32>,
     vs: &Vector<u32>,
     stub_spans: &Vector<u64>,
 ) {
     let c0 = o.cfi.len() as u32;
+    let empty_u32 = Vector::<u32>::new();
     let mut cur_w: u32 = 0;
     if pl != 0 {
         cfa_adv(&mut o.cfi, &mut cur_w, pl);
         o.cfi.push(0x0E);
         ob::uleb(&mut o.cfi, total);
     }
+    let mut state: u8 = 0; // 0 = warm, 1 = full framed (with CSRs), 2 = noret framed (FP/LR only)
     if inlined_pro {
         emit_sw_pro_cfa(o, &mut cur_w, pl + ins_ra, pro_fp_w, total, xs, vs);
-    } else {
+        state = 1;
+    } else if has_framed_body {
         cfa_adv(&mut o.cfi, &mut cur_w, pl + ra);
         emit_sw_framed_cfa(o, xs, vs);
+        state = 1;
     }
-    let mut in_framed = true;
     for q in 0..stub_spans.len() {
         let sp = stub_spans[q];
         let off_w = pl + (sp >> 32) as u32;
         let len_w = (sp >> 8 & 0xFFFFFF) as u32;
         let kind = sp & 0xFF;
         if kind == 0 {
-            if in_framed {
+            if state != 0 {
                 cfa_adv(&mut o.cfi, &mut cur_w, off_w);
                 emit_sw_warm_cfa(o, total, xs, vs);
-                in_framed = false;
+                state = 0;
             }
         } else if kind == 1 {
-            if in_framed {
+            if state != 0 {
                 cfa_adv(&mut o.cfi, &mut cur_w, off_w);
                 emit_sw_warm_cfa(o, total, xs, vs);
             }
             emit_sw_pro_cfa(o, &mut cur_w, off_w, pro_fp_w.min(len_w), total, xs, vs);
-            in_framed = true;
+            state = 1;
         } else if kind == 2 {
-            if !in_framed {
+            if state != 1 {
                 cfa_adv(&mut o.cfi, &mut cur_w, off_w);
                 emit_sw_framed_cfa(o, xs, vs);
             }
@@ -2848,11 +3161,18 @@ fn shrink_rules(
                 cfa_adv(&mut o.cfi, &mut cur_w, off_w);
             }
             emit_sw_warm_cfa(o, total, xs, vs);
-            in_framed = false;
-        } else if !in_framed {
+            state = 0;
+        } else if kind == 4 {
+            if state != 0 {
+                cfa_adv(&mut o.cfi, &mut cur_w, off_w);
+                emit_sw_warm_cfa(o, total, xs, vs);
+            }
+            emit_sw_pro_cfa(o, &mut cur_w, off_w, noret_pro_w.min(len_w), total, &empty_u32, &empty_u32);
+            state = 2;
+        } else if state != 1 {
             cfa_adv(&mut o.cfi, &mut cur_w, off_w);
             emit_sw_framed_cfa(o, xs, vs);
-            in_framed = true;
+            state = 1;
         }
     }
     o.frames.push(ob::OFrame { sym: sym, size: size, cfi_at: c0, cfi_len: o.cfi.len() as u32 - c0, compact: 0, off: 0 });

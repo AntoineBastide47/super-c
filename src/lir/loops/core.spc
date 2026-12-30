@@ -355,6 +355,7 @@ pub(package) struct LoopOpt {
     pub(module) lold: Vector<u32>,
     pub(module) ledge: u32,
     pub(module) lcs: Vector<u32>,
+    pub(module) lcb: Vector<u32>,
     pub(module) lcc: Vector<Value>,
     pub(module) lcw: Vector<bool>,
     pub(module) lcc2: Vector<Value>,
@@ -408,6 +409,9 @@ pub(package) struct LoopOpt {
     pub(module) uchain: Vector<u32>,
     pub(module) vinvp: Vector<(Value, Value)>,
     pub(module) fuse_pred: Vector<u32>,
+    pub(module) vord_cost_fail: bool,
+    pub(module) epi_rem_max: u64,
+    pub(module) rem_cap: Vector<u32>,
 }
 
 /// Alias-class and object-ID tables supplied by `lir::opt` so loop versioning and vectorization
@@ -485,6 +489,7 @@ extend LoopOpt {
             cancel_sym: NONE,
             alloc_fresh_mask: 0,
             alloc_free_mask: 0,
+            epi_rem_max: u64::MAX,
         };
     }
 }
@@ -1644,7 +1649,7 @@ pub(module) const fn cmp_code(t: Inst) u16 {
     let c = t.aux;
     let (k, sg) = if c == C_EQ || c == C_OEQ && t.op == O_FCMP {
         (core::SIMD_CMP_EQ, false)
-    } else if c == C_NE && t.op == O_ICMP || c == C_UNE && t.op == O_FCMP {
+    } else if c == C_NE && t.op == O_ICMP || (c == C_UNE || c == C_UNO && t.a == t.b) && t.op == O_FCMP {
         (core::SIMD_CMP_NE, false)
     } else if c == C_SLT || c == C_ULT || c == C_OLT && t.op == O_FCMP {
         (core::SIMD_CMP_LT, c == C_SLT)

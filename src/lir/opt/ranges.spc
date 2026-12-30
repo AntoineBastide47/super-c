@@ -673,8 +673,25 @@ extend Opt {
             }
             if (t.aux == C_NE && holds || t.aux == C_EQ && !holds) && int_bits(b, t.b) == Some(0u64) && (t.a & VFLAG) == 0 {
                 self.enter(LOG_UB, LB_KEY | t.a as u64, t.b << 1 | 1);
-                if is_op(b, t.a, O_LSHR) && (b.insts[t.a as usize].a & VFLAG) == 0 {
-                    self.enter(LOG_UB, LB_KEY | b.insts[t.a as usize].a as u64, t.b << 1 | 1);
+                let mut nz = t.a;
+                for _ in 0..3 {
+                    if is_op(b, nz, O_LSHR) && (b.insts[nz as usize].a & VFLAG) == 0 {
+                        nz = b.insts[nz as usize].a;
+                        self.enter(LOG_UB, LB_KEY | nz as u64, t.b << 1 | 1);
+                    } else if is_op(b, nz, O_AND) {
+                        let at = b.insts[nz as usize];
+                        if (at.a & VFLAG) == 0 && int_bits(b, at.a).is_none() {
+                            nz = at.a;
+                            self.enter(LOG_UB, LB_KEY | nz as u64, t.b << 1 | 1);
+                        } else if (at.b & VFLAG) == 0 && int_bits(b, at.b).is_none() {
+                            nz = at.b;
+                            self.enter(LOG_UB, LB_KEY | nz as u64, t.b << 1 | 1);
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -698,6 +715,12 @@ extend Opt {
         let lt = holds != neg;
         self.enter(LOG_REL, rel_key(x, y), lt as u32);
         if lt {
+            if is_op(b, y, O_LSHR) && (b.insts[y as usize].a & VFLAG) == 0 {
+                let z = self.known_const(b, b.type_of(y), 0);
+                if z != NONE {
+                    self.enter(LOG_UB, LB_KEY | b.insts[y as usize].a as u64, z << 1 | 1);
+                }
+            }
             self.upper_parts(pk, b, x, y, MIN_DEPTH);
             if (x & (VPARAM | VFLAG)) == 0 && is_op(b, x, O_SELECT) && !is_vec(b.type_of(x)) {
                 let t = b.insts[x as usize];
@@ -722,11 +745,14 @@ extend Opt {
             let cv = int_bits(b, y).unwrap() & m;
             if cv > 0 {
                 self.add_upper_back(pk, b, x, cv - 1);
+                self.sub_upper_back(pk, b, x, cv - 1);
             }
         } else if !lt && int_bits(b, x).is_some() && (y & VFLAG) == 0 {
             self.enter(LOG_UB, y, x << 1);
             let m = width_mask(b.type_of(y), pk.ptr_bytes);
-            self.add_upper_back(pk, b, y, int_bits(b, x).unwrap() & m);
+            let cv = int_bits(b, x).unwrap() & m;
+            self.add_upper_back(pk, b, y, cv);
+            self.sub_upper_back(pk, b, y, cv);
         }
         if lt && int_bits(b, x).is_some() && (y & VFLAG) == 0 {
             self.enter(LOG_UB, LB_KEY | y as u64, x << 1 | 1);
@@ -793,6 +819,48 @@ extend Opt {
             if c1 != NONE {
                 self.enter(LOG_UB, t.a, c1 << 1 | 1);
             }
+        }
+    }
+
+    // From unsigned `(a - lo) <= hi` with `lo + hi <= m` (no wraparound), deduce `lo <= a <= lo + hi`
+    // and that unsigned `O_SUBO(a, lo)` cannot underflow.
+    fn sub_upper_back(self: &mut Self, pk: &Package, b: &Body, v: Value, hi: u64) {
+        if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
+            return;
+        }
+        let t = b.insts[v as usize];
+        if !(t.op == O_SUB || t.op == O_SUBO && (t.aux & OV_SIGNED) == 0) || is_vec(t.ty) || t.ty == T_I128 || (t.a & VFLAG) != 0 || int_bits(
+            b,
+            t.a,
+        ).is_some() {
+            return;
+        }
+        let kb = int_bits(b, t.b);
+        if kb.is_none() {
+            return;
+        }
+        let m = width_mask(t.ty, pk.ptr_bytes);
+        let lo = kb.unwrap() & m;
+        if hi > m - lo {
+            return;
+        }
+        if lo > 0 && self.lbound(pk, b, t.a, 0).unwrap_or(0) < lo {
+            self.enter(LOG_UB, LB_KEY | t.a as u64, t.b << 1);
+        }
+        let top = lo + hi;
+        if top < m {
+            let c = self.known_const(b, t.ty, top);
+            if c != NONE {
+                self.enter(LOG_UB, t.a, c << 1);
+            } else {
+                let c1 = self.known_const(b, t.ty, top + 1);
+                if c1 != NONE {
+                    self.enter(LOG_UB, t.a, c1 << 1 | 1);
+                }
+            }
+        }
+        if t.op == O_SUBO {
+            self.enter(LOG_COND, VFLAG | v, 0);
         }
     }
 
@@ -1332,7 +1400,7 @@ extend Opt {
         return r;
     }
 
-    fn note_signed_raw(self: &mut Self, pk: &Package, b: &Body, x: Value, low: bool, f: u32) {
+    pub(module) fn note_signed_raw(self: &mut Self, pk: &Package, b: &Body, x: Value, low: bool, f: u32) {
         if (x & VFLAG) != 0 || int_bits(b, x).is_some() || is_vec(b.type_of(x)) || type_bits(b.type_of(x), pk.ptr_bytes) > 64 {
             return;
         }
@@ -1758,8 +1826,8 @@ extend Opt {
                     }
                 }
             },
-            ir::O_SHL | ir::O_MUL | ir::O_ADD => {
-                if !is_vec(t.ty) && t.ty != T_I128 {
+            ir::O_SHL | ir::O_MUL | ir::O_ADD | ir::O_ADDO | ir::O_MULO => {
+                if !is_vec(t.ty) && t.ty != T_I128 && (t.op != O_ADDO && t.op != O_MULO || (t.aux & OV_SIGNED) == 0) {
                     let x = self.ubound(pk, b, t.a, depth - 1);
                     let y = if t.op != O_SHL {
                         self.ubound(pk, b, t.b, depth - 1)
@@ -1770,30 +1838,100 @@ extend Opt {
                         let (xv, yv) = (x.unwrap(), y.unwrap() & m);
                         if t.op == O_SHL && yv < type_bits(t.ty, pk.ptr_bytes) as u64 && xv <= m >> yv {
                             r = Some(xv << yv);
-                        } else if t.op == O_MUL && (yv == 0 || xv <= m / yv) {
+                        } else if (t.op == O_MUL || t.op == O_MULO) && (yv == 0 || xv <= m / yv) {
                             r = Some(xv * yv);
-                        } else if t.op == O_ADD && xv <= m - yv {
+                        } else if (t.op == O_ADD || t.op == O_ADDO) && xv <= m - yv {
                             r = Some(xv + yv);
                         }
                     }
                 }
             },
-            ir::O_SUB => {
-                if !is_vec(t.ty) && t.ty != T_I128 {
+            ir::O_SUB | ir::O_SUBO => {
+                if !is_vec(t.ty) && t.ty != T_I128 && (t.op == O_SUB || (t.aux & OV_SIGNED) == 0) {
+                    let no_uf_flag = t.op == O_SUBO && (switch self.cond.get(&((VFLAG | v) as u64)) {
+                        Some(f) => *f == 0,
+                        None => false,
+                    });
                     if let Some(kb) = int_bits(b, t.b) {
                         let k = kb & m;
                         let lo = self.lbound(pk, b, t.a, depth - 1);
                         let hi = self.ubound(pk, b, t.a, depth - 1);
-                        if lo.is_some() && lo.unwrap() >= k && hi.is_some() && hi.unwrap() >= k {
+                        if (no_uf_flag || lo.is_some() && lo.unwrap() >= k) && hi.is_some() && hi.unwrap() >= k {
                             r = Some(hi.unwrap() - k);
                         }
                     } else if let Some(ka0) = int_bits(b, t.a) {
                         let ka = ka0 & m;
                         let hi = self.ubound(pk, b, t.b, depth - 1);
-                        if hi.is_some() && hi.unwrap() <= ka {
+                        if no_uf_flag || hi.is_some() && hi.unwrap() <= ka {
                             let lo = self.lbound(pk, b, t.b, depth - 1).unwrap_or(0);
                             if lo <= ka {
                                 r = Some(ka - lo);
+                            }
+                        }
+                    } else {
+                        if (t.a & VFLAG) == 0 && (t.b & VFLAG) == 0 {
+                            let ta = self.val_known(t.a);
+                            let tb = self.val_known(t.b);
+                            let no_uf = no_uf_flag || self.le_holds(pk, b, tb, ta, 2);
+                            if no_uf {
+                                if self.ub_has(UP_KEY | UP2_KEY) && (self.ub_bloom & bloom_bit(ta)) != 0 {
+                                    for key in [UP_KEY, UP2_KEY] {
+                                        if let Some(uf) = self.ub.get(&(key | ta as u64)) {
+                                            let u = self.val_known(*uf);
+                                            if u == VNONE || (u & (VPARAM | VFLAG)) != 0 {
+                                                continue;
+                                            }
+                                            let ut = b.insts[u as usize];
+                                            if !(ut.op == O_ADD || ut.op == O_ADDO && (ut.aux & OV_SIGNED) == 0) || is_vec(
+                                                ut.ty,
+                                            ) || ut.ty != t.ty {
+                                                continue;
+                                            }
+                                            let (base_v, kv_opt) = if self.val_known(ut.a) == tb {
+                                                (ut.a, int_bits(b, ut.b))
+                                            } else if self.val_known(ut.b) == tb {
+                                                (ut.b, int_bits(b, ut.a))
+                                            } else {
+                                                (VNONE, Option::<u64>::None)
+                                            };
+                                            if base_v == VNONE || kv_opt.is_none() {
+                                                continue;
+                                            }
+                                            let km = kv_opt.unwrap() & m;
+                                            let no_ovf = (ut.aux & ARITH_NUW) != 0 || ut.op == O_ADDO && (switch self.cond.get(
+                                                &((VFLAG | u) as u64),
+                                            ) {
+                                                Some(f) => *f == 0,
+                                                None => false,
+                                            }) || self.room(pk, b, tb, 2) >= km || self.lbound(pk, b, u, 1).is_some_and(
+                                                |lu| lu >= km,
+                                            );
+                                            if !no_ovf {
+                                                continue;
+                                            }
+                                            let strict = self.below(ta, u) || self.below(ta, *uf);
+                                            if strict && km >= 1 {
+                                                let cand = km - 1;
+                                                if r.is_none() || cand < r.unwrap() {
+                                                    r = Some(cand);
+                                                }
+                                            } else if !strict {
+                                                if r.is_none() || km < r.unwrap() {
+                                                    r = Some(km);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(ua) = self.ubound(pk, b, ta, depth - 1) {
+                                    let lb = self.lbound(pk, b, tb, depth - 1).unwrap_or(0);
+                                    if ua >= lb {
+                                        let cand = ua - lb;
+                                        if r.is_none() || cand < r.unwrap() {
+                                            r = Some(cand);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2242,26 +2380,377 @@ extend Opt {
         return ast::pick(t.op == O_AND, (t.a, false), (VNONE, false));
     }
 
-    pub(module) const fn chunk_end(self: &Self, pk: &Package, b: &Body, v: Value) (Value, Value) {
-        let none = (VNONE, VNONE);
+    // Matches unsigned scaled affine form `k * i + d` (including `i << s`, `k * i`, and `+ d`
+    // with `k >= 2`, `0 <= d <= m`). Returns `(i, k, d)` or `(VNONE, 0, 0)`.
+    pub(module) const fn scaled_affine(self: &Self, pk: &Package, b: &Body, v0: Value) (Value, u64, u64) {
+        let none = (VNONE, 0u64, 0u64);
+        let mut v = self.val_known(v0);
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
             return none;
         }
+        let t0 = b.insts[v as usize];
+        if is_vec(t0.ty) || t0.ty == T_I128 || !is_int(t0.ty) {
+            return none;
+        }
+        let w = type_bits(t0.ty, pk.ptr_bytes) as u64;
+        let m = mask_of(w as u32);
+        let mut d: u64 = 0;
+        if t0.op == O_ADD || t0.op == O_ADDO && (t0.aux & OV_SIGNED) == 0 {
+            if let Some(kb) = int_bits(b, t0.b) {
+                d = kb & m;
+                v = self.val_known(t0.a);
+            } else if let Some(ka) = int_bits(b, t0.a) {
+                d = ka & m;
+                v = self.val_known(t0.b);
+            } else {
+                return none;
+            }
+            if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+                return none;
+            }
+        }
         let t = b.insts[v as usize];
-        if t.op != O_ADD && !(t.op == O_ADDO && (t.aux & OV_SIGNED) == 0) || is_vec(t.ty) || (t.a & (VPARAM | VFLAG)) != 0 {
+        if t.ty != t0.ty {
             return none;
         }
-        let c = int_bits(b, t.b);
-        let sh = b.insts[t.a as usize];
-        if c.is_none() || c.unwrap() == 0 || sh.op != O_SHL {
-            return none;
+        if t.op == O_SHL {
+            let sv = int_bits(b, t.b);
+            if sv.is_none() || sv.unwrap() == 0 || sv.unwrap() >= w || (t.a & VFLAG) != 0 {
+                return none;
+            }
+            return (self.val_known(t.a), 1u64 << sv.unwrap(), d);
         }
-        let sv = int_bits(b, sh.b);
-        let w = type_bits(t.ty, pk.ptr_bytes) as u64;
-        if sv.is_none() || sv.unwrap() == 0 || sv.unwrap() >= w || c.unwrap() > 1u64 << sv.unwrap() {
-            return none;
+        if t.op == O_MUL || t.op == O_MULO && (t.aux & OV_SIGNED) == 0 {
+            if let Some(kb) = int_bits(b, t.b) {
+                let k = kb & m;
+                if k >= 2 && (t.a & VFLAG) == 0 {
+                    return (self.val_known(t.a), k, d);
+                }
+            } else if let Some(ka) = int_bits(b, t.a) {
+                let k = ka & m;
+                if k >= 2 && (t.b & VFLAG) == 0 {
+                    return (self.val_known(t.b), k, d);
+                }
+            }
         }
-        return (sh.a, sh.b);
+        return none;
+    }
+
+    // Matches strength-reduced unsigned division `n / k` lowered via `O_MULHU` (with or
+    // without Granlund-Montgomery add-back and right shift), returning `n` when the
+    // computed value is proved `<= floor(n / k)` for all `w`-bit unsigned `n`.
+    const fn mulhu_div_base(self: &Self, b: &Body, f: Value, w: u64, m: u64, k: u64) Value {
+        if f == VNONE || (f & (VPARAM | VFLAG)) != 0 || w == 0 || w > 64 || k < 2 {
+            return VNONE;
+        }
+        let mut q = f;
+        let mut sh: u64 = 0;
+        let ft = b.insts[q as usize];
+        if ft.op == O_LSHR {
+            let sv = int_bits(b, ft.b);
+            if sv.is_none() || (sv.unwrap() & m) >= w {
+                return VNONE;
+            }
+            sh = sv.unwrap() & m;
+            q = self.val_known(ft.a);
+            if q == VNONE || (q & (VPARAM | VFLAG)) != 0 {
+                return VNONE;
+            }
+        }
+        let mut add = false;
+        let mut h = q;
+        let mut expected_n = VNONE;
+        let qt = b.insts[q as usize];
+        if qt.op == O_ADD {
+            for side in 0..2u32 {
+                let half_v = self.val_known(ast::pick(side == 0, qt.a, qt.b));
+                let hv = self.val_known(ast::pick(side == 0, qt.b, qt.a));
+                if half_v == VNONE || (half_v & (VPARAM | VFLAG)) != 0 || hv == VNONE || (hv & (VPARAM | VFLAG)) != 0 {
+                    continue;
+                }
+                let ht = b.insts[half_v as usize];
+                if ht.op != O_LSHR {
+                    continue;
+                }
+                let one = int_bits(b, ht.b);
+                if one.is_none() || (one.unwrap() & m) != 1 {
+                    continue;
+                }
+                let diff_v = self.val_known(ht.a);
+                if diff_v == VNONE || (diff_v & (VPARAM | VFLAG)) != 0 {
+                    continue;
+                }
+                let dt = b.insts[diff_v as usize];
+                if dt.op == O_SUB && self.val_known(dt.b) == hv {
+                    add = true;
+                    h = hv;
+                    expected_n = self.val_known(dt.a);
+                    break;
+                }
+            }
+            if !add {
+                return VNONE;
+            }
+        }
+        let mt = b.insts[h as usize];
+        if mt.op != O_MULHU || mt.ty != ft.ty {
+            return VNONE;
+        }
+        let mut n = VNONE;
+        let mut magic: u64 = 0;
+        if let Some(kb) = int_bits(b, mt.b) {
+            n = self.val_known(mt.a);
+            magic = kb & m;
+        } else if let Some(ka) = int_bits(b, mt.a) {
+            n = self.val_known(mt.b);
+            magic = ka & m;
+        } else {
+            return VNONE;
+        }
+        if n == VNONE || (n & VFLAG) != 0 || add && n != expected_n {
+            return VNONE;
+        }
+        let eff_sh = sh + if add {
+            1u64
+        } else {
+            0u64
+        };
+        if w + eff_sh >= 128 {
+            return VNONE;
+        }
+        let eff_magic: u128 = if add {
+            1u128 << w as usize
+        } else {
+            0u128
+        } + magic;
+        let k128 = k as u128;
+        let max128: u128 = ~0u128;
+        if eff_magic == 0 || k128 > max128 / eff_magic {
+            return VNONE;
+        }
+        let p2: u128 = 1u128 << (w + eff_sh) as usize;
+        let km = k128 * eff_magic;
+        if km <= p2 {
+            return n;
+        }
+        let r_term = (k - 1) as u128 * eff_magic;
+        if r_term >= p2 {
+            return VNONE;
+        }
+        let rem = p2 - r_term;
+        let q_max = (m / k) as u128;
+        let diff = km - p2;
+        if q_max == 0 || diff <= (rem - 1) / q_max {
+            return n;
+        }
+        return VNONE;
+    }
+
+    // Proves `i < len / k` (or `i <= len / k` when `strict == false`) for some `len` with
+    // `y == VNONE || len <= y`, using `i`'s upper bounds or `self.pure` lookup for `y / k`.
+    pub(module) fn div_bound_le(self: &Self, pk: &Package, b: &Body, i0: Value, k: u64, y0: Value, strict: bool) bool {
+        let i = self.val_known(i0);
+        let y = ast::pick(y0 == VNONE, VNONE, self.val_known(y0));
+        if i == VNONE || (i & VFLAG) != 0 || k < 2 {
+            return false;
+        }
+        let ty = b.type_of(i);
+        if is_vec(ty) || ty == T_I128 || !is_int(ty) {
+            return false;
+        }
+        let w = type_bits(ty, pk.ptr_bytes) as u64;
+        let m = mask_of(w as u32);
+        let pow2 = (k & k - 1) == 0;
+        let sh = k.trailing_zeros() as u64;
+        if self.ub_has(UP_KEY | UP2_KEY) && (self.ub_bloom & bloom_bit(i)) != 0 {
+            for key in [UP_KEY, UP2_KEY] {
+                if let Some(fp) = self.ub.get(&(key | i as u64)) {
+                    let f = self.val_known(*fp);
+                    if f == VNONE || (f & (VPARAM | VFLAG)) != 0 {
+                        continue;
+                    }
+                    if strict && !self.below(i, f) && !self.below(i, *fp) {
+                        continue;
+                    }
+                    let ft = b.insts[f as usize];
+                    let mut len = VNONE;
+                    if ft.ty == ty {
+                        if pow2 && sh > 0 && sh < w && ft.op == O_LSHR {
+                            if let Some(sv) = int_bits(b, ft.b) {
+                                let s = sv & m;
+                                if s >= sh && s < w {
+                                    len = self.val_known(ft.a);
+                                }
+                            }
+                        } else if ft.op == O_UDIV {
+                            if let Some(dv) = int_bits(b, ft.b) {
+                                if (dv & m) >= k {
+                                    len = self.val_known(ft.a);
+                                }
+                            }
+                        }
+                        if len == VNONE {
+                            len = self.mulhu_div_base(b, f, w, m, k);
+                        }
+                    }
+                    if len != VNONE && (y == VNONE || len == y || self.known_le(len, y) || self.le_holds(
+                        pk,
+                        b,
+                        len,
+                        y,
+                        2,
+                    )) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if y == VNONE {
+            return false;
+        }
+        if pow2 && sh > 0 && sh < w {
+            let sc = self.known_const(b, ty, sh);
+            if sc != NONE {
+                let q = Inst { op: O_LSHR, ty: ty, aux: 0, a: y, b: sc, c: VNONE };
+                if let Some(z) = self.pure.get(&value_hash(b, q)) {
+                    if same_value(b, b.insts[(*z) as usize], q) && if strict {
+                        self.below(i, *z)
+                    } else {
+                        self.known_le(i, *z)
+                    } {
+                        return true;
+                    }
+                }
+            }
+        }
+        let kc = self.known_const(b, ty, k);
+        if kc != NONE {
+            let q = Inst { op: O_UDIV, ty: ty, aux: 0, a: y, b: kc, c: VNONE };
+            if let Some(z) = self.pure.get(&value_hash(b, q)) {
+                if same_value(b, b.insts[(*z) as usize], q) && if strict {
+                    self.below(i, *z)
+                } else {
+                    self.known_le(i, *z)
+                } {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    pub(module) fn product_no_ovf(self: &Self, pk: &Package, b: &Body, w: Value, h: Value) bool {
+        if w == VNONE || h == VNONE || (w & VFLAG) != 0 || (h & VFLAG) != 0 {
+            return false;
+        }
+        let ty = b.type_of(w);
+        if b.type_of(h) != ty || is_vec(ty) || ty == T_I128 {
+            return false;
+        }
+        let m = width_mask(ty, pk.ptr_bytes);
+        for side in 0..2u32 {
+            let t = Inst {
+                op: O_MUL,
+                ty: ty,
+                aux: 0,
+                a: ast::pick(side == 0, w, h),
+                b: ast::pick(side == 0, h, w),
+                c: VNONE,
+            };
+            let z = switch self.pure.get(&value_hash(b, t)) {
+                Some(v) => *v,
+                None => NONE,
+            };
+            if z == NONE || !same_value(b, as_plain(b.insts[z as usize]), t) {
+                continue;
+            }
+            let u = b.insts[z as usize];
+            if u.op == O_MULO {
+                let clear = switch self.cond.get(&((VFLAG | z) as u64)) {
+                    Some(f) => *f == 0,
+                    None => false,
+                };
+                if (u.aux & OV_SIGNED) == 0 && clear {
+                    return true;
+                }
+            } else if (u.aux & ARITH_NUW) != 0 {
+                return true;
+            }
+        }
+        let x = self.ubound(pk, b, w, UB_DEPTH);
+        let v = self.ubound(pk, b, h, UB_DEPTH);
+        return x.is_some() && v.is_some() && (x.unwrap() == 0 || v.unwrap() <= m / x.unwrap());
+    }
+
+    pub(module) fn sum_no_ovf(self: &Self, pk: &Package, b: &Body, w: Value, h: Value) bool {
+        if w == VNONE || h == VNONE || (w & VFLAG) != 0 || (h & VFLAG) != 0 {
+            return false;
+        }
+        let ty = b.type_of(w);
+        if b.type_of(h) != ty || is_vec(ty) || ty == T_I128 {
+            return false;
+        }
+        let m = width_mask(ty, pk.ptr_bytes);
+        for side in 0..2u32 {
+            let t = Inst {
+                op: O_ADD,
+                ty: ty,
+                aux: 0,
+                a: ast::pick(side == 0, w, h),
+                b: ast::pick(side == 0, h, w),
+                c: VNONE,
+            };
+            let z = switch self.pure.get(&value_hash(b, t)) {
+                Some(v) => *v,
+                None => NONE,
+            };
+            if z == NONE || !same_value(b, as_plain(b.insts[z as usize]), t) {
+                continue;
+            }
+            let u = b.insts[z as usize];
+            if u.op == O_ADDO {
+                let clear = switch self.cond.get(&((VFLAG | z) as u64)) {
+                    Some(f) => *f == 0,
+                    None => false,
+                };
+                if (u.aux & OV_SIGNED) == 0 && clear {
+                    return true;
+                }
+            } else if (u.aux & ARITH_NUW) != 0 {
+                return true;
+            }
+        }
+        let x = self.ubound(pk, b, w, UB_DEPTH);
+        let v = self.ubound(pk, b, h, UB_DEPTH);
+        return x.is_some() && v.is_some() && x.unwrap() <= m - v.unwrap();
+    }
+
+    pub(module) fn lt_holds(self: &Self, pk: &Package, b: &Body, u0: Value, y0: Value, depth: u32) bool {
+        let u = self.val_known(u0);
+        let y = self.val_known(y0);
+        if u == VNONE || y == VNONE || (u & VFLAG) != 0 || (y & VFLAG) != 0 {
+            return false;
+        }
+        if self.below(u, y) {
+            return true;
+        }
+        if self.ub_has(UP_KEY | UP2_KEY) && (self.ub_bloom & bloom_bit(u)) != 0 {
+            for key in [UP_KEY, UP2_KEY] {
+                if let Some(fp) = self.ub.get(&(key | u as u64)) {
+                    let f = self.val_known(*fp);
+                    if f == u || f == VNONE || (f & VFLAG) != 0 {
+                        continue;
+                    }
+                    if (self.below(u, f) || self.below(u, *fp)) && self.le_holds(pk, b, f, y, depth) {
+                        return true;
+                    }
+                    if self.below(f, y) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return self.offset_order(pk, b, u, y) == Some(true);
     }
 
     pub(module) const fn below(self: &Self, x: Value, y: Value) bool {
@@ -2316,6 +2805,9 @@ extend Opt {
                     return true;
                 }
                 continue;
+            }
+            if (u.aux & ARITH_NUW) != 0 {
+                return true;
             }
             let x = self.ubound(pk, b, w, UB_DEPTH);
             let v = self.ubound(pk, b, h, UB_DEPTH);

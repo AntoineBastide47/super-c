@@ -1350,7 +1350,10 @@ fn linear_table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>
             return NONE;
         }
     }
-    let covered = base == 0 && sw.top <= hi || d_unreach;
+    let d_at_top = base == 0 && hi < u64::MAX && sw.top == hi + 1 && d_same_const && (konst_of(b, b.edge_arg(de, 0)).unwrap() & rmask) == (c0.wrapping_add(
+        step.wrapping_mul(sw.top - base),
+    ) & rmask);
+    let covered = base == 0 && sw.top <= hi || d_unreach || d_at_top;
     let k = open(b, sw);
     let mut d = sw.x;
     if base != 0 {

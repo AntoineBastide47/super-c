@@ -7354,6 +7354,31 @@ extend<const BITS: usize> IntBits<BITS> {
         ensures |r| r == 1 == self.uval() > other.uval()
     {
         let n = BITS / 64 + (BITS % 64 + 63) / 64;
+        if n == 2 {
+            assert IntBits::<BITS>::nlimbs() == 2 && self.uval() == self.limbs[0] as int + (unsafe self.limbs[1]) as int * b64() && other.uval() == other.limbs[0] as int + (unsafe other.limbs[1]) as int * b64() by {
+                IntBits::<BITS>::bits_width_ok();
+                nlimbs_split(BITS);
+                self.limbs_val_2();
+                other.limbs_val_2();
+            };
+            let a1 = self.get(1);
+            let b1 = other.get(1);
+            if a1 < b1 {
+                return -1;
+            }
+            if a1 > b1 {
+                return 1;
+            }
+            let a0 = self.limbs[0];
+            let b0 = other.limbs[0];
+            if a0 < b0 {
+                return -1;
+            }
+            if a0 > b0 {
+                return 1;
+            }
+            return 0;
+        }
         if n == 4 {
             assert IntBits::<BITS>::nlimbs() == 4 && self.uval() == self.limbs[0] as int + (unsafe self.limbs[1]) as int * b64() + (unsafe self.limbs[2]) as int * b128() + (unsafe self.limbs[3]) as int * b192() && other.uval() == other.limbs[0] as int + (unsafe other.limbs[1]) as int * b64() + (unsafe other.limbs[2]) as int * b128() + (unsafe other.limbs[3]) as int * b192() by {
                 IntBits::<BITS>::bits_width_ok();
@@ -7380,21 +7405,19 @@ extend<const BITS: usize> IntBits<BITS> {
             }
             let a1 = self.get(1);
             let b1 = other.get(1);
-            if a1 != b1 {
-                return if a1 < b1 {
-                    -1
-                } else {
-                    1
-                };
+            if a1 < b1 {
+                return -1;
+            }
+            if a1 > b1 {
+                return 1;
             }
             let a0 = self.limbs[0];
             let b0 = other.limbs[0];
-            if a0 != b0 {
-                return if a0 < b0 {
-                    -1
-                } else {
-                    1
-                };
+            if a0 < b0 {
+                return -1;
+            }
+            if a0 > b0 {
+                return 1;
             }
             return 0;
         }
@@ -7441,6 +7464,45 @@ extend<const BITS: usize> IntBits<BITS> {
         requires idx < IntBits::<BITS>::nlimbs() && self.limbs[idx] != other.limbs[idx]
         ensures !forall i in 0..IntBits::<BITS>::nlimbs() { self.limbs[i] == other.limbs[i] }
     {}
+
+    lemma cmp_eq_2(self: &IntBits<BITS>, other: &IntBits<BITS>)
+        requires IntBits::<BITS>::nlimbs() == 2 && self.limbs[0] == other.limbs[0] && self.limbs[1] == other.limbs[1]
+        ensures forall i in 0..IntBits::<BITS>::nlimbs() { self.limbs[i] == other.limbs[i] }
+    {
+        for i in 0..2usize
+            invariant 0 <= i && i <= 2
+            invariant forall j in 0..i { self.limbs[j] == other.limbs[j] }
+        {
+            if i == 0 {
+                assert self.limbs[i] == other.limbs[i] by {};
+            } else {
+                assert i == 1 && self.limbs[i] == other.limbs[i] by {};
+            }
+        }
+    }
+
+    lemma eq_bits_2_ok(self: &IntBits<BITS>, other: &IntBits<BITS>, all: u64)
+        requires IntBits::<BITS>::nlimbs() == 2
+        requires all == (self.limbs[0] ^ other.limbs[0] | self.limbs[1] ^ other.limbs[1])
+        ensures all == 0 == (self.uval() == other.uval())
+        ensures all == 0 == forall i in 0..IntBits::<BITS>::nlimbs() { self.limbs[i] == other.limbs[i] }
+    {
+        let x0 = self.limbs[0] ^ other.limbs[0];
+        let x1 = self.limbs[1] ^ other.limbs[1];
+        or_zero_iff(x0, x1);
+        xor_zero_iff(self.limbs[0], other.limbs[0]);
+        xor_zero_iff(self.limbs[1], other.limbs[1]);
+        if all == 0 {
+            self.cmp_eq_2(other);
+            limbs_val_all_eq::<BITS>(self, other, 2);
+        } else if x0 != 0 {
+            self.any_neq_not_all_eq(other, 0);
+            self.limbs_val_neq(other, 0, 2);
+        } else {
+            self.any_neq_not_all_eq(other, 1);
+            self.limbs_val_neq(other, 1, 2);
+        }
+    }
 
     lemma eq_bits_4_ok(self: &IntBits<BITS>, other: &IntBits<BITS>, all: u64)
         requires IntBits::<BITS>::nlimbs() == 4
@@ -7556,6 +7618,18 @@ extend<const BITS: usize> IntBits<BITS> {
         ensures |r| r == forall i in 0..IntBits::<BITS>::nlimbs() { self.limbs[i] == other.limbs[i] }
     {
         let n = BITS / 64 + (BITS % 64 + 63) / 64;
+        if n == 2 {
+            let all = self.limbs[0] ^ other.limbs[0] | self.get(1) ^ other.get(1);
+
+            assert all == 0 == (self.uval() == other.uval()) && all == 0 == forall i in 0..IntBits::<BITS>::nlimbs() {
+                self.limbs[i] == other.limbs[i]
+            } by {
+                IntBits::<BITS>::bits_width_ok();
+                nlimbs_split(BITS);
+                self.eq_bits_2_ok(other, all);
+            };
+            return all == 0;
+        }
         if n == 4 {
             let all = self.limbs[0] ^ other.limbs[0] | self.get(1) ^ other.get(1) | self.get(2) ^ other.get(2) | self.get(
                 3,
@@ -9442,15 +9516,16 @@ extend<const BITS: usize> IntBits<BITS> {
         *rem = r;
     }
 
-    fn divmod_unsigned(self: &IntBits<BITS>, divisor: &IntBits<BITS>, quot: &mut IntBits<BITS>, rem: &mut IntBits<BITS>)
-        requires self.valid() && divisor.valid()
-        panics if divisor.uval() == 0
+    fn divmod_unsigned_nonzero(
+        self: &IntBits<BITS>,
+        divisor: &IntBits<BITS>,
+        quot: &mut IntBits<BITS>,
+        rem: &mut IntBits<BITS>,
+    )
+        requires self.valid() && divisor.valid() && divisor.uval() != 0
         ensures quot.valid() && rem.valid()
-        ensures divisor.uval() > 0 ==> rem.uval() < divisor.uval() && quot.uval() * divisor.uval() + rem.uval() == self.uval()
+        ensures rem.uval() < divisor.uval() && quot.uval() * divisor.uval() + rem.uval() == self.uval()
     {
-        if divisor.is_zero() {
-            unsafe sc_int_div_zero("attempt to divide by zero".ptr());
-        }
         if BITS == 128 && use_i128() {
             self.divmod_unsigned_128(divisor, quot, rem);
             return;
@@ -10898,6 +10973,18 @@ extend<const BITS: usize> UInt<BITS> {
         return other.wrapping_sub(self);
     }
 
+    fn divmod_nonzero(self: &UInt<BITS>, other: &UInt<BITS>, rem: &mut UInt<BITS>) UInt<BITS>
+        requires other.uval() != 0
+        ensures |q| rem.uval() < other.uval() && q.uval() * other.uval() + rem.uval() == self.uval()
+    {
+        other.bits.uval_bounds();
+        let mut q = IntBits::<BITS>::zero();
+        let mut r = IntBits::<BITS>::zero();
+        self.bits.divmod_unsigned_nonzero(&other.bits, &mut q, &mut r);
+        *rem = UInt::<BITS> { bits: r };
+        return UInt::<BITS> { bits: q };
+    }
+
     /// Computes quotient and remainder in one pass, storing the remainder in `rem`.
     ///
     /// Panics: if `other` is zero.
@@ -10906,11 +10993,10 @@ extend<const BITS: usize> UInt<BITS> {
         ensures |q| other.uval() > 0 ==> rem.uval() < other.uval() && q.uval() * other.uval() + rem.uval() == self.uval()
     {
         other.bits.uval_bounds();
-        let mut q = IntBits::<BITS>::zero();
-        let mut r = IntBits::<BITS>::zero();
-        self.bits.divmod_unsigned(&other.bits, &mut q, &mut r);
-        *rem = UInt::<BITS> { bits: r };
-        return UInt::<BITS> { bits: q };
+        if other.is_zero() {
+            unsafe sc_int_div_zero("attempt to divide by zero".ptr());
+        }
+        return self.divmod_nonzero(other, rem);
     }
 
     /// Returns `Some(self / other)`, or `None` if `other` is zero.
@@ -10926,7 +11012,7 @@ extend<const BITS: usize> UInt<BITS> {
             return None;
         }
         let mut r = UInt::<BITS>::zero();
-        let q = self.divmod(other, &mut r);
+        let q = self.divmod_nonzero(other, &mut r);
         r.bits.uval_bounds();
         assert (q.uval() + 1) * other.uval() == q.uval() * other.uval() + other.uval() by {};
         return Some(q);
@@ -10945,7 +11031,7 @@ extend<const BITS: usize> UInt<BITS> {
             return None;
         }
         let mut r = UInt::<BITS>::zero();
-        let _ = self.divmod(other, &mut r);
+        let _ = self.divmod_nonzero(other, &mut r);
         return Some(r);
     }
 
@@ -11337,7 +11423,7 @@ extend<const BITS: usize> UInt<BITS> as Rem {
             unsafe sc_int_div_zero("attempt to calculate the remainder with a divisor of zero".ptr());
         }
         let mut r = UInt::<BITS>::zero();
-        let _ = self.divmod(other, &mut r);
+        let _ = self.divmod_nonzero(other, &mut r);
         return r;
     }
 }
@@ -11541,6 +11627,11 @@ extend<const BITS: usize> Int<BITS> {
         }
         let l0 = v as u64;
         b.limbs[0] = l0;
+        if BITS == 128 {
+            let i1: usize = 1;
+            b.limbs[i1] = (v >> 63) as u64;
+            return Int::<BITS> { bits: b };
+        }
         if v < 0 {
             let n = BITS / 64 + (BITS % 64 + 63) / 64;
             if n == 4 && BITS % 64 == 0 {
@@ -11960,21 +12051,14 @@ extend<const BITS: usize> Int<BITS> {
         return Some(r);
     }
 
+    @always_inline
     fn mul_over(self: &Int<BITS>, other: &Int<BITS>, overflow: *mut bool) Int<BITS> {
-        if BITS > 128 {
+        if BITS >= 128 {
             let nl = IntBits::<BITS>::nlimbs();
             let a0 = self.bits.get(0);
             let b0 = other.bits.get(0);
-            let a_fill = if a0 >> 63 != 0 {
-                0xFFFFFFFFFFFFFFFFu64
-            } else {
-                0u64
-            };
-            let b_fill = if b0 >> 63 != 0 {
-                0xFFFFFFFFFFFFFFFFu64
-            } else {
-                0u64
-            };
+            let a_fill = (a0 as i64 >> 63) as u64;
+            let b_fill = (b0 as i64 >> 63) as u64;
             let mut small = true;
             for i in 1..nl {
                 if self.bits.get(i) != a_fill || other.bits.get(i) != b_fill {
@@ -11983,30 +12067,29 @@ extend<const BITS: usize> Int<BITS> {
                 }
             }
             if small {
-                let aneg = a_fill != 0;
-                let bneg = b_fill != 0;
-                let ma = if aneg {
-                    0u64.wrapping_sub(a0)
-                } else {
-                    a0
-                };
-                let mb = if bneg {
-                    0u64.wrapping_sub(b0)
-                } else {
-                    b0
-                };
                 let mut hi: u64 = 0;
-                let lo = mul_wide(ma, mb, &mut hi);
+                let lo = mul_wide(a0, b0, &mut hi);
+                let shi = hi.wrapping_sub(a_fill & b0).wrapping_sub(b_fill & a0);
                 let mut r = Int::<BITS>::zero();
                 r.bits.set(0, lo);
-                r.bits.set(1, hi);
-                if aneg != bneg && (lo != 0 || hi != 0) {
-                    r = r.wrapping_neg();
+                r.bits.set(1, shi);
+                if BITS > 128 {
+                    let sign = (shi as i64 >> 63) as u64;
+                    for i in 2..nl {
+                        r.bits.set(i, sign);
+                    }
+                    if BITS % 64 != 0 {
+                        r.bits.set(BITS / 64, sign & IntBits::<BITS>::top_mask());
+                    }
                 }
                 unsafe *overflow = false;
                 return r;
             }
         }
+        return self.mul_over_general(other, overflow);
+    }
+
+    fn mul_over_general(self: &Int<BITS>, other: &Int<BITS>, overflow: *mut bool) Int<BITS> {
         let neg = self.is_negative() != other.is_negative();
         let ma = if self.is_negative() {
             self.wrapping_neg()
@@ -12152,22 +12235,13 @@ extend<const BITS: usize> Int<BITS> {
         }
     }
 
-    /// Computes truncating quotient and remainder in one pass, storing the remainder in `rem`.
-    ///
-    /// Panics: if `other` is zero or on `min() / -1`.
     @always_inline
-    pub fn divmod(self: &Int<BITS>, other: &Int<BITS>, rem: &mut Int<BITS>) Int<BITS>
-        panics if other.bits.uval() == 0 || self.bits.uval() == Int::<BITS>::min().bits.uval() && other.bits.uval() == Int::<
+    fn divmod_unchecked(self: &Int<BITS>, other: &Int<BITS>, rem: &mut Int<BITS>) Int<BITS>
+        requires other.bits.uval() != 0 && !(self.bits.uval() == Int::<BITS>::min().bits.uval() && other.bits.uval() == Int::<
             BITS
-        >::from_i64(-1).bits.uval()
+        >::from_i64(-1).bits.uval())
     {
         other.bits.uval_bounds();
-        if other.is_zero() {
-            unsafe sc_int_div_zero("attempt to divide by zero".ptr());
-        }
-        if self.is_min_by_neg1(other) {
-            unsafe sc_int_div_overflow("attempt to divide with overflow".ptr());
-        }
         if BITS > 64 && self.in_i64() && other.in_i64() {
             let a = self.to_i64();
             let b = other.to_i64();
@@ -12188,8 +12262,11 @@ extend<const BITS: usize> Int<BITS> {
         } else {
             other.to_unsigned()
         };
+        assert ub.uval() != 0 by {
+            pow2_pos(BITS as int);
+        };
         let mut ur = UInt::<BITS>::zero();
-        let uq = ua.divmod(&ub, &mut ur);
+        let uq = ua.divmod_nonzero(&ub, &mut ur);
         let mut q = Int::<BITS>::from_unsigned(&uq);
         let mut r = Int::<BITS>::from_unsigned(&ur);
         if neg_a != neg_b {
@@ -12200,6 +12277,24 @@ extend<const BITS: usize> Int<BITS> {
         }
         *rem = r;
         return q;
+    }
+
+    /// Computes truncating quotient and remainder in one pass, storing the remainder in `rem`.
+    ///
+    /// Panics: if `other` is zero or on `min() / -1`.
+    @always_inline
+    pub fn divmod(self: &Int<BITS>, other: &Int<BITS>, rem: &mut Int<BITS>) Int<BITS>
+        panics if other.bits.uval() == 0 || self.bits.uval() == Int::<BITS>::min().bits.uval() && other.bits.uval() == Int::<
+            BITS
+        >::from_i64(-1).bits.uval()
+    {
+        if other.is_zero() {
+            unsafe sc_int_div_zero("attempt to divide by zero".ptr());
+        }
+        if self.is_min_by_neg1(other) {
+            unsafe sc_int_div_overflow("attempt to divide with overflow".ptr());
+        }
+        return self.divmod_unchecked(other, rem);
     }
 
     const fn is_min_by_neg1(self: &Int<BITS>, other: &Int<BITS>) bool
@@ -12216,6 +12311,9 @@ extend<const BITS: usize> Int<BITS> {
         panics if other.bits.uval() == 0 || self.bits.uval() == Int::<BITS>::min().bits.uval() && other.bits.uval() == Int::<
             BITS
         >::from_i64(-1).bits.uval()
+        ensures other.bits.uval() != 0 && !(self.bits.uval() == Int::<BITS>::min().bits.uval() && other.bits.uval() == Int::<
+            BITS
+        >::from_i64(-1).bits.uval())
     {
         if other.is_zero() {
             unsafe sc_int_div_zero("attempt to calculate the remainder with a divisor of zero".ptr());
@@ -12235,7 +12333,7 @@ extend<const BITS: usize> Int<BITS> {
             return None;
         }
         let mut r = Int::<BITS>::zero();
-        return Some(self.divmod(other, &mut r));
+        return Some(self.divmod_unchecked(other, &mut r));
     }
 
     /// Returns truncating remainder `Some(self % other)`, or `None` for zero divisor or `min() % -1`.
@@ -12248,7 +12346,7 @@ extend<const BITS: usize> Int<BITS> {
             return None;
         }
         let mut r = Int::<BITS>::zero();
-        let _ = self.divmod(other, &mut r);
+        let _ = self.divmod_unchecked(other, &mut r);
         return Some(r);
     }
 
@@ -12282,7 +12380,7 @@ extend<const BITS: usize> Int<BITS> {
     {
         self.rem_traps(other);
         let mut r = Int::<BITS>::zero();
-        let _ = self.divmod(other, &mut r);
+        let _ = self.divmod_unchecked(other, &mut r);
         if r.is_negative() {
             if other.is_negative() {
                 return r.wrapping_sub(other);
@@ -12415,6 +12513,7 @@ extend<const BITS: usize> Int<BITS> as Sub {
 extend<const BITS: usize> Int<BITS> as Mul {
     type Output = Int<BITS>;
 
+    @always_inline
     pub fn mul(self: &Int<BITS>, other: &Int<BITS>) Int<BITS> {
         let mut over = false;
         let r = self.mul_over(other, &mut over);
@@ -12522,7 +12621,7 @@ extend<const BITS: usize> Int<BITS> as Rem {
     {
         self.rem_traps(other);
         let mut r = Int::<BITS>::zero();
-        let _ = self.divmod(other, &mut r);
+        let _ = self.divmod_unchecked(other, &mut r);
         return r;
     }
 }
@@ -12545,6 +12644,25 @@ extend<const BITS: usize> Int<BITS> as Eq {
 
 extend<const BITS: usize> Int<BITS> as Ord {
     pub const fn cmp(self: &Int<BITS>, other: &Int<BITS>) i32 {
+        if BITS == 128 {
+            let a1 = self.bits.get(1) as i64;
+            let b1 = other.bits.get(1) as i64;
+            if a1 < b1 {
+                return -1;
+            }
+            if a1 > b1 {
+                return 1;
+            }
+            let a0 = self.bits.limbs[0];
+            let b0 = other.bits.limbs[0];
+            if a0 < b0 {
+                return -1;
+            }
+            if a0 > b0 {
+                return 1;
+            }
+            return 0;
+        }
         let sa = self.is_negative();
         let sb = other.is_negative();
         if sa != sb {

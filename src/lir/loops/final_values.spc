@@ -298,7 +298,7 @@ extend LoopOpt {
         for q in 0..na {
             let v = b.edge_arg(out, q);
             let r = if self.cf_poly[q as usize] {
-                self.cf_value(b, ptr, v, count)
+                self.cf_value(b, ptr, p, x0, v, count)
             } else if self.defined_in(v) {
                 kept += 1;
                 VPARAM | ps + kept - 1
@@ -1886,7 +1886,277 @@ extend LoopOpt {
         return b.push_at(Inst { op: O_SELECT, ty: ty, aux: 0, a: cond, b: zero, c: diff }, at);
     }
 
-    fn cf_value(self: &mut Self, b: &mut Body, ptr: u32, v: Value, count: Value) Value {
+    const fn cf_const_eval(b: &Body, ptr: u32, v: Value, m: u64, depth: u32) Option<u64> {
+        if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+            return None;
+        }
+        if is_const(b, v) {
+            return Some(raw_const(b, v) & m);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let t = b.insts[v as usize];
+        if t.op == O_ADD || t.op == O_ADDO {
+            let a = LoopOpt::cf_const_eval(b, ptr, t.a, m, depth - 1);
+            let c = LoopOpt::cf_const_eval(b, ptr, t.b, m, depth - 1);
+            if a.is_some() && c.is_some() {
+                return Some(a.unwrap().wrapping_add(c.unwrap()) & m);
+            }
+        } else if t.op == O_SUB || t.op == O_SUBO {
+            let a = LoopOpt::cf_const_eval(b, ptr, t.a, m, depth - 1);
+            let c = LoopOpt::cf_const_eval(b, ptr, t.b, m, depth - 1);
+            if a.is_some() && c.is_some() {
+                return Some(a.unwrap().wrapping_sub(c.unwrap()) & m);
+            }
+        } else if t.op == O_MUL || t.op == O_MULO {
+            let a = LoopOpt::cf_const_eval(b, ptr, t.a, m, depth - 1);
+            let c = LoopOpt::cf_const_eval(b, ptr, t.b, m, depth - 1);
+            if a.is_some() && c.is_some() {
+                return Some(a.unwrap().wrapping_mul(c.unwrap()) & m);
+            }
+        } else if t.op == O_ZEXT || t.op == O_TRUNC {
+            let sm = mask_of(type_bits(b.type_of(t.a), ptr));
+            if let Some(a) = LoopOpt::cf_const_eval(b, ptr, t.a, sm, depth - 1) {
+                return Some(a & m);
+            }
+        } else if t.op == O_SEXT {
+            let sw = type_bits(b.type_of(t.a), ptr);
+            let sm = mask_of(sw);
+            if let Some(a) = LoopOpt::cf_const_eval(b, ptr, t.a, sm, depth - 1) {
+                return Some(sign_extend(a, sw) as u64 & m);
+            }
+        }
+        return None;
+    }
+
+    const fn cf_prod_fits_u64(k_max: u64, d: u32) bool {
+        if k_max < d as u64 {
+            return true;
+        }
+        let mut prod: u64 = 1;
+        for j in 0..d as u64 {
+            let f = k_max - j;
+            if f != 0 && prod > u64::MAX / f {
+                return false;
+            }
+            prod *= f;
+        }
+        return true;
+    }
+
+    const fn cf_sole_pred(b: &Body, blk: u32) u32 {
+        let mut found = NONE;
+        for k in 0..b.blocks.len() as u32 {
+            let t = term(b, k);
+            let nec = edge_count(t);
+            for ei in 0..nec {
+                if b.edge_target(edge_of(b, t, ei)) == blk {
+                    if found != NONE && found != k {
+                        return NONE;
+                    }
+                    found = k;
+                }
+            }
+        }
+        return found;
+    }
+
+    const fn cf_val_ub(b: &Body, ptr: u32, p: u32, v: Value, depth: u32) (u64, i64, bool) {
+        let w = type_bits(b.type_of(v), ptr);
+        if w == 0 || w > 64 {
+            return (u64::MAX, i64::MAX, false);
+        }
+        let m = mask_of(w);
+        let tmax = if w == 64 {
+            i64::MAX
+        } else {
+            ((1u64 << w - 1) - 1) as i64
+        };
+        let mut u_hi = m;
+        let mut s_hi = tmax;
+        let mut has_s = false;
+        if is_const(b, v) {
+            let cv = raw_const(b, v) & m;
+            return (cv, sign_extend(cv, w), true);
+        }
+        if depth > 0 && v != VNONE && (v & (VPARAM | VFLAG)) == 0 {
+            let t = b.insts[v as usize];
+            if t.op == O_ZEXT {
+                let sw = type_bits(b.type_of(t.a), ptr);
+                if sw > 0 && sw < w {
+                    let (su, _, _) = LoopOpt::cf_val_ub(b, ptr, p, t.a, depth - 1);
+                    u_hi = u_hi.min(su.min(mask_of(sw)));
+                }
+            } else if t.op == O_AND {
+                let (au, _, _) = LoopOpt::cf_val_ub(b, ptr, p, t.a, depth - 1);
+                let (bu, _, _) = LoopOpt::cf_val_ub(b, ptr, p, t.b, depth - 1);
+                u_hi = u_hi.min(au).min(bu);
+            } else if t.op == O_LSHR && is_const(b, t.b) {
+                let sh = raw_const(b, t.b) & m;
+                if sh < w as u64 {
+                    let (au, _, _) = LoopOpt::cf_val_ub(b, ptr, p, t.a, depth - 1);
+                    u_hi = u_hi.min(au >> sh);
+                }
+            } else if t.op == O_UDIV && is_const(b, t.b) {
+                let d = raw_const(b, t.b) & m;
+                if d != 0 {
+                    let (au, _, _) = LoopOpt::cf_val_ub(b, ptr, p, t.a, depth - 1);
+                    u_hi = u_hi.min(au / d);
+                }
+            } else if t.op == O_UREM && is_const(b, t.b) {
+                let d = raw_const(b, t.b) & m;
+                if d != 0 {
+                    u_hi = u_hi.min(d - 1);
+                }
+            } else if t.op == O_SELECT {
+                let (au, as_hi, as_ok) = LoopOpt::cf_val_ub(b, ptr, p, t.b, depth - 1);
+                let (bu, bs_hi, bs_ok) = LoopOpt::cf_val_ub(b, ptr, p, t.c, depth - 1);
+                u_hi = u_hi.min(au.max(bu));
+                if as_ok && bs_ok {
+                    s_hi = s_hi.min(as_hi.max(bs_hi));
+                    has_s = true;
+                }
+            }
+        }
+        // Check dominating single-predecessor branch guards above preheader `p`.
+        let mut cur = p;
+        for _ in 0..8 {
+            let pr = LoopOpt::cf_sole_pred(b, cur);
+            if pr == NONE || pr == cur {
+                break;
+            }
+            let tp = term(b, pr);
+            if tp.op == O_BR && tp.a != VNONE && (tp.a & (VPARAM | VFLAG)) == 0 && b.insts[tp.a as usize].op == O_ICMP {
+                let t_tgt = b.edge_target(tp.b);
+                let f_tgt = b.edge_target(tp.c);
+                if t_tgt != f_tgt && (t_tgt == cur || f_tgt == cur) {
+                    let cm = b.insts[tp.a as usize];
+                    let cc0 = ast::pick(t_tgt == cur, cm.aux, opposite(cm.aux));
+                    let (cc, rhs) = if cm.a == v && is_const(b, cm.b) {
+                        (cc0, cm.b)
+                    } else if cm.b == v && is_const(b, cm.a) {
+                        let sw = if cc0 == C_SLT {
+                            C_SGT
+                        } else if cc0 == C_SLE {
+                            C_SGE
+                        } else if cc0 == C_SGT {
+                            C_SLT
+                        } else if cc0 == C_SGE {
+                            C_SLE
+                        } else if cc0 == C_ULT {
+                            C_UGT
+                        } else if cc0 == C_ULE {
+                            C_UGE
+                        } else if cc0 == C_UGT {
+                            C_ULT
+                        } else if cc0 == C_UGE {
+                            C_ULE
+                        } else {
+                            cc0
+                        };
+                        (sw, cm.a)
+                    } else {
+                        (255u16, VNONE)
+                    };
+                    if rhs != VNONE {
+                        let cv = raw_const(b, rhs) & m;
+                        if cc == C_ULT && cv > 0 {
+                            u_hi = u_hi.min(cv - 1);
+                        } else if cc == C_ULE || cc == C_EQ {
+                            u_hi = u_hi.min(cv);
+                        } else if cc == C_SLT {
+                            let sv = sign_extend(cv, w);
+                            if sv > i64::MIN {
+                                s_hi = s_hi.min(sv - 1);
+                                has_s = true;
+                            }
+                        } else if cc == C_SLE {
+                            s_hi = s_hi.min(sign_extend(cv, w));
+                            has_s = true;
+                        }
+                    }
+                }
+            }
+            cur = pr;
+        }
+        if u_hi <= tmax as u64 {
+            s_hi = s_hi.min(u_hi as i64);
+            has_s = true;
+        }
+        return (u_hi, s_hi, has_s);
+    }
+
+    const fn cf_count_max(self: &Self, b: &Body, ptr: u32, p: u32, x0: Value, count: Value) u64 {
+        if self.cf_bits == CB_POP || self.cf_bits == CB_LEN {
+            return self.cf_w;
+        }
+        let cw = type_bits(b.type_of(count), ptr);
+        let mut k_max = mask_of(cw);
+        let (cu, _, _) = LoopOpt::cf_val_ub(b, ptr, p, count, 4);
+        k_max = k_max.min(cu);
+        let bound = self.cf_bound;
+        if bound != VNONE && self.cf_w > 0 && self.cf_w <= 64 {
+            let bm = mask_of(self.cf_w);
+            if !self.cf_ns && self.cf_up && !self.cf_ne {
+                let (_, ahi) = assumed_trip_bounds(b, p, x0, bound, self.cf_signed, self.cf_w);
+                if ahi != u64::MAX {
+                    let t = if ahi == 0 {
+                        0u64
+                    } else {
+                        (ahi - 1) / self.cf_c + 1
+                    };
+                    k_max = k_max.min(t);
+                }
+            }
+            let (bu, bs, has_bs) = LoopOpt::cf_val_ub(b, ptr, p, bound, 4);
+            if is_const(b, x0) && self.cf_up {
+                let x0v = raw_const(b, x0) & bm;
+                if self.cf_ne {
+                    if x0v == 0 && bu < u64::MAX {
+                        k_max = k_max.min(bu);
+                    }
+                } else if self.cf_signed {
+                    if has_bs {
+                        let x0s = sign_extend(x0v, self.cf_w) as i128;
+                        let bss = bs as i128;
+                        let ns_add: i128 = if self.cf_ns {
+                            1
+                        } else {
+                            0
+                        };
+                        let diff = bss - x0s + ns_add;
+                        if diff <= 0 {
+                            k_max = 0;
+                        } else {
+                            let t = ((diff - 1) as u128 / self.cf_c + 1) as u64;
+                            k_max = k_max.min(t);
+                        }
+                    }
+                } else if bu < u64::MAX || !self.cf_ns {
+                    if bu < x0v && !self.cf_ns {
+                        k_max = 0;
+                    } else if bu >= x0v {
+                        let ns_add: u128 = if self.cf_ns {
+                            1
+                        } else {
+                            0
+                        };
+                        let diff = (bu - x0v) as u128 + ns_add;
+                        if diff == 0 {
+                            k_max = 0;
+                        } else {
+                            let t = ((diff - 1) / self.cf_c + 1) as u64;
+                            k_max = k_max.min(t);
+                        }
+                    }
+                }
+            }
+        }
+        return k_max;
+    }
+
+    fn cf_value(self: &mut Self, b: &mut Body, ptr: u32, p: u32, x0: Value, v: Value, count: Value) Value {
         let at = self.cf_at;
         let f = self.fact(b, ptr, v);
         let d = f.deg as u32;
@@ -1930,13 +2200,58 @@ extend LoopOpt {
             }
         }
         let cw = type_bits(b.type_of(count), ptr);
+        let k_max = if d >= 2 && w + factorial_twos(d) > 64 {
+            self.cf_count_max(b, ptr, p, x0, count)
+        } else {
+            u64::MAX
+        };
+        // Simplify degree-2 triangular sums directly into `k*(k+1)/2` or `(k+1)*(k+2)/2`
+        // when forward differences are constant and match.
+        if d == 2 && vt != T_PTR {
+            let m = mask_of(w);
+            let c0 = LoopOpt::cf_const_eval(b, ptr, s[0], m, 8);
+            let c1 = LoopOpt::cf_const_eval(b, ptr, s[1], m, 8);
+            let c2 = LoopOpt::cf_const_eval(b, ptr, s[2], m, 8);
+            if c0.is_some() && c1.is_some() && c2.is_some() && c2.unwrap() != 0 {
+                let v0 = c0.unwrap();
+                let v1 = c1.unwrap();
+                let v2 = c2.unwrap();
+                let tri_k1 = v0 == 0 && v1 == v2;
+                let tri_k12 = v0 == v2 && v1 == (v2 << 1 & m);
+                if tri_k1 || tri_k12 {
+                    let fits64 = cw <= 64 && (w + 1 <= 64 || ast::pick(
+                        tri_k1,
+                        k_max <= u32::MAX as u64,
+                        k_max <= (u32::MAX - 1) as u64,
+                    ));
+                    let wide = ast::pick(fits64, T_I64, T_I128);
+                    let kw = cf_conv(b, count, cw, wide, ptr, at);
+                    let one_w = cf_wide_const(b, wide, 1, at);
+                    let kp1 = b.push_at(bin(O_ADD, wide, kw, one_w), at);
+                    let prod = if tri_k1 {
+                        b.push_at(bin(O_MUL, wide, kw, kp1), at)
+                    } else {
+                        let two_w = cf_wide_const(b, wide, 2, at);
+                        let kp2 = b.push_at(bin(O_ADD, wide, kw, two_w), at);
+                        b.push_at(bin(O_MUL, wide, kp1, kp2), at)
+                    };
+                    let sh = b.push_at(Inst { op: O_LSHR, ty: wide, aux: SH_EXACT, a: prod, b: one_w, c: VNONE }, at);
+                    let mut res = cf_conv(b, sh, type_bits(wide, ptr), ty, ptr, at);
+                    if v2 != 1 {
+                        let scale = b.push_at(iconst_of(ty, v2), at);
+                        res = b.push_at(bin(O_MUL, ty, res, scale), at);
+                    }
+                    return res;
+                }
+            }
+        }
         let mut total = if vt == T_PTR {
             b.push_at(iconst_of(ty, 0), at)
         } else {
             s[0]
         };
         let shift = factorial_twos(d);
-        let wide = ast::pick(w.max(cw) + shift <= 64, T_I64, T_I128);
+        let wide = ast::pick(cw <= 64 && (w + shift <= 64 || LoopOpt::cf_prod_fits_u64(k_max, d)), T_I64, T_I128);
         let kw = if d >= 2 {
             cf_conv(b, count, cw, wide, ptr, at)
         } else {

@@ -5043,7 +5043,7 @@ const fn flag_count_ref(name: str, args: []u64) u64 {
 fn sums_of_flags_count_in_lane_accumulators() {
     let (b, a) = optimized_for(FLAG_COUNTS, VECTOR, 16, VOPS_ALL);
     let f = text_of(&a, "flag");
-    assert(f.contains("iconst.i64 8160") && f.contains("iconst.i64 4080") && count(&f, "add.v16i8 ") >= 3, f.as_str());
+    assert(f.contains("iconst.i64 8160") && !f.contains("iconst.i64 4080") && count(&f, "add.v16i8 ") >= 2, f.as_str());
     // The widening sums are the exits' alone: two accumulators, then one.
     assert(count(&f, "vsumw.v2i64") == 3 && count(&f, "neg.v16i8") == 3 && !f.contains("sext.v"), f.as_str());
     let st = text_of(&a, "step");
@@ -6735,6 +6735,30 @@ b0(v0: i64):
         let args: []u64 = [unsafe ns[k]];
         same_as(&b, &a, "drive", args);
     }
+}
+
+// `optimized_for` for a target with hardware predicated masked vector loads/stores (`Cpu.vpred`).
+fn optimized_pred(text: str, bu: lu::Budgets, vector: u32, vops: u8, accs: u32) (Package, Package) {
+    let mut err = String::new();
+    let q = lparse::parse(text, &mut err);
+    assert(q.is_some(), err.as_str());
+    let before = q.unwrap();
+    let mut after = lparse::parse(text, &mut err).unwrap();
+    after.cpu.vector = vector;
+    after.cpu.vpred = true;
+    after.vops = vops;
+    after.vec_accs = accs;
+    let none = Vector::<bool>::new();
+    lrun::optimize(&mut after, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    let mut v = verify::Verifier::new();
+    for i in 0..after.syms.len() {
+        let s = after.syms[i];
+        if s.def != NONE && s.kind == SK_FUNC {
+            let b = &after.bodies[s.def as usize];
+            assert(v.check(&after, after.spell(s.name), b), v.err.as_str());
+        }
+    }
+    return (before, after);
 }
 
 // Package text `text` read, then optimized with loop budgets `bu` for a target of `vector`-byte registers
@@ -9148,7 +9172,7 @@ b5:
 fn ordered_reductions_counters_and_distances_vectorize() {
     let (b, a) = optimized(KEPT, VECTOR);
     let d = text_of(&a, "dot");
-    assert(d.contains("fmul.v4f32") && d.contains("vextract.3.f32") && !d.contains("reduce_add"), d.as_str());
+    assert(!d.contains("vextract") && !d.contains("reduce_add") && count(&d, "fmul.f32") >= 2, d.as_str());
     let p = text_of(&a, "prod");
     assert(p.contains("mul.v4i32") && p.contains("reduce_mul"), p.as_str());
     let m = text_of(&a, "fmin");
@@ -10088,9 +10112,9 @@ b5:
 b6:
   ret v19
 )";
-    let (b, a) = optimized(src, VECTOR);
+    let (b, a) = optimized_cpu(src, VECTOR, false, 0, true);
     let c = text_of(&a, "clip");
-    assert(c.contains("store_masked_ptr") && c.contains("vcmp.slt"), c.as_str());
+    assert(c.contains("store_masked_ptr") && (c.contains("vcmp.slt") || c.contains("vop.lt.s")), c.as_str());
     let lens: [u64; 6] = [0, 1, 7, 8, 33, 64];
     for k in 0..6usize {
         let args: []u64 = [unsafe lens[k]];
@@ -14433,7 +14457,7 @@ b6:
 
 @test
 fn a_branch_on_the_counter_linearizes() {
-    let (b, a) = optimized_for(COUNTER_BRANCH, VECTOR, 16, VOPS_ALL);
+    let (b, a) = optimized_pred(COUNTER_BRANCH, VECTOR, 16, VOPS_ALL, 0);
     let w = text_of(&a, "below");
     assert(w.contains("store_masked_ptr") && w.contains("add.v2i64"), w.as_str());
     let f = text_of(&a, "from");
@@ -14519,7 +14543,7 @@ b6:
 
 @test
 fn a_count_beside_a_masked_store_vectorizes() {
-    let (b, a) = optimized_for(COUNTED_STORE, VECTOR, 16, VOPS_ALL);
+    let (b, a) = optimized_pred(COUNTED_STORE, VECTOR, 16, VOPS_ALL, 0);
     let c = text_of(&a, "clamp");
     assert(c.contains("store_masked_ptr") && c.contains("reduce_add"), c.as_str());
     let lens: [u64; 7] = [0, 1, 3, 4, 9, 17, 128];
@@ -16641,7 +16665,7 @@ b5:
 b6:
   ret v24
 )";
-    let (b, a) = optimized_for(
+    let (b, a) = optimized_pred(
         src,
         lu::Budgets {
             peel: 0,
@@ -16656,6 +16680,7 @@ b6:
         },
         16,
         VOPS_ALL,
+        0,
     );
     let t = text_of(&a, "nest");
     assert(t.contains("store_masked") && t.contains("v4i32"), t.as_str());
@@ -16768,7 +16793,7 @@ b5:
 b6:
   ret v24
 )";
-    let (b, a) = optimized_for(
+    let (b, a) = optimized_pred(
         src,
         lu::Budgets {
             peel: 0,
@@ -16783,6 +16808,7 @@ b6:
         },
         16,
         VOPS_ALL,
+        0,
     );
     let t = text_of(&a, "side");
     assert(t.contains("store_masked") && t.contains("v4i32"), t.as_str());
@@ -16893,7 +16919,7 @@ b5:
 b6:
   ret v22
 )";
-    let (b, a) = optimized_for(
+    let (b, a) = optimized_pred(
         src,
         lu::Budgets {
             peel: 0,
@@ -16908,6 +16934,7 @@ b6:
         },
         16,
         VOPS_ALL,
+        0,
     );
     let t = text_of(&a, "pick");
     // No overlap check (an `or` of two address comparisons): the noalias classes hold.
@@ -17837,9 +17864,9 @@ b3:
 )";
     let (b, a) = optimized_for(src, VECTOR, 16, VOPS_ALL);
     let f = text_of(&a, "find");
-    assert(f.contains("vcmp.eq.v16i8") && f.contains("reduce_min.i8"), f.as_str());
+    assert(f.contains("vcmp.eq.v16i8") && f.contains("ctz.nz") && !f.contains("reduce_min"), f.as_str());
     let s = text_of(&a, "span");
-    assert(s.contains("vcmp.eq.v4i32") && s.contains("reduce_min.i32"), s.as_str());
+    assert(s.contains("vcmp.eq.v4i32") && s.contains("ctz.nz") && !s.contains("reduce_min"), s.as_str());
     let lens: [u64; 6] = [0, 15, 64, 100, 200, 256];
     let at: [u64; 9] = [0, 15, 16, 47, 63, 64, 100, 199, 255];
     for k in 0..6usize {
@@ -21135,7 +21162,7 @@ b11:
 b12:
   ret v39
 )";
-    let (b, a) = optimized_with(src, VECTOR, 16, VOPS_ALL, 4, false);
+    let (b, a) = optimized_pred(src, VECTOR, 16, VOPS_ALL, 4);
     let ts3 = text_of(&a, "sign3");
     assert(ts3.contains("or.v4i32") && ts3.contains("store") && !ts3.contains("store_masked"), ts3.as_str());
     let tsd = text_of(&a, "seq_diamonds");
@@ -24003,7 +24030,7 @@ b8:
     let none = Vector::<bool>::new();
     let full = lu::Budgets {
         peel: 128,
-        partial: 48,
+        partial: 64,
         version: 64,
         version_checks: 8,
         unswitch: 32,
@@ -24278,7 +24305,7 @@ b8:
     let none = Vector::<bool>::new();
     let full = lu::Budgets {
         peel: 128,
-        partial: 48,
+        partial: 64,
         version: 64,
         version_checks: 8,
         unswitch: 32,

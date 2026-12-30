@@ -883,6 +883,53 @@ pub(module) fn pass2_segment(
         }
     }
 
+    // Fuse `sub rD, rA, #imm; ...; cmp rA, #imm; csel/b.cc` (and matching `add`/`cmn`, `and`/`tst`)
+    // into `subs rD, rA, #imm; ...; csel/b.cc` when flags are untouched and `rA` is not overwritten
+    // (including by `mp` itself, e.g. `rD == rA`).
+    for j in lo..hi {
+        let mj = insts[j];
+        if (mj.fl & (MF_PIN | MF_DEAD | MF_RFLAGS | MF_WFLAGS | MF_LOAD | MF_STORE)) != MF_WFLAGS || (mj.w & 31) != 31 {
+            continue;
+        }
+        let (cok, cc_mask) = collect_flag_consumers(insts, flags, j, hi);
+        if !cok || cc_mask == 0 {
+            continue;
+        }
+        let mut wr_between: u64 = 0;
+        let mut p = j;
+        while p > lo {
+            p -= 1;
+            let mp = insts[p];
+            if (mp.fl & MF_DEAD) != 0 {
+                continue;
+            }
+            if (mp.fl & MF_PIN) != 0 {
+                if mp.op == MO_ADR && (mp.wr & mj.rd) == 0 {
+                    wr_between |= mp.wr;
+                    continue;
+                }
+                break;
+            }
+            if (mp.fl & MF_RFLAGS) == 0 && (mp.wr & mj.rd) == 0 && (wr_between & mj.rd) == 0 {
+                let (mok, nw) = try_upgrade_matching_cmp(mp.w, mj.w);
+                if mok {
+                    insts[p] = decode_minst(nw, mp.src, false);
+                    insts.index_mut(j).fl |= MF_DEAD;
+                    stats.flag_fuse += 1;
+                    changed = true;
+                    break;
+                }
+            }
+            if (mp.fl & (MF_RFLAGS | MF_WFLAGS)) != 0 {
+                break;
+            }
+            wr_between |= mp.wr;
+            if (wr_between & mj.rd) != 0 {
+                break;
+            }
+        }
+    }
+
     for j in lo..hi {
         let mj = insts[j];
         if (mj.fl & (MF_DEAD | MF_PIN)) != 0 {

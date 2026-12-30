@@ -6398,6 +6398,9 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             for q in 0..pkg.held.emit_refs.len() {
                 held_ref[pkg.held.emit_refs[q] as usize] = true;
             }
+            for q in 0..pkg.held.emit_data_refs.len() {
+                held_ref[pkg.held.emit_data_refs[q] as usize] = true;
+            }
             for q in 0..pkg.held.pm_calls.len() {
                 held_ref[pkg.held.pm_calls[q] as usize] = true;
             }

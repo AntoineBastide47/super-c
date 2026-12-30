@@ -159,8 +159,9 @@ Read the target `.spc` file for full tables:
     (`movq`/`movd`), innermost-hot-only 16-byte loop alignment with 1-byte cold-function
     alignment, `Package.fit_lines` 64-byte line placement for small functions and call-bearing
     loops on ELF/COFF, direct and indirect sibling tail calls on SysV and Win64 (SEH-valid
-    `REX.W jmp r64` on Win64; guaranteed in all profiles for `@tail_call`, refusing non-register
-    arguments).
+    `REX.W jmp r64` on Win64; supports outgoing scalar/`i128`/float/pointer stack arguments on
+    non-variadic calls when outgoing stack bytes `<=` caller incoming stack bytes; guaranteed in
+    all profiles for `@tail_call`).
   - **Wasm32 (`wasmgen/`):** `VOP_VDOT` widening dot reductions
     (`i32x4.relaxed_dot_i8x16_i7x16_add_s` on `relaxed-simd`, `extadd_pairwise` fallback on
     `simd128`), inline 64-bit checked multiply (`mulo64`, avoiding `__mulodi4` and shadow-stack
@@ -185,9 +186,11 @@ Convention modules (`src/target/sysv.spc`, `win64.spc`, `aapcs64.spc`, `wasmabi.
   - Across arm64 (AAPCS64), Linux x86-64 (SysV), and Windows x86-64 (Win64), non-variadic,
     non-`preserve_most` internal functions (`place::sc_wide_ret`) return 17 to 32 byte aggregates
     in up to 4 registers (`x0..x3` on arm64 for non-HFAs; `rax/rdx/rcx/r8` and `xmm0..xmm3` on
-    SysV x86-64; `rax/rdx/rcx/r8` on Win64; `Isa.ret_regs = 32`, `CallConv.c_ret_regs = 16` or `8`).
+    SysV x86-64; `rax/rdx/rcx/r8` and `xmm0..xmm3` for all-float eightbytes on Win64;
+    `Isa.ret_regs = 32`, `CallConv.c_ret_regs = 16` or `8`).
   - Under Microsoft x64, internal functions also pass and return 1 to 16 byte (including odd-sized)
-    integer/slice aggregates in 1 to 2 registers (`w64::classify`'s `sc`).
+    aggregates in 1 to 2 registers (GP or `xmm0..xmm3` for pure-float eightbytes) and pass
+    17 to 32 byte all-float aggregates in `xmm0..xmm3` (`w64::classify`'s `sc`).
   - Under Wasm32 (`wasmabi.spc`, `wasmobj.spc`, `wasmgen/`), non-C-ABI internal functions
     promote `<= 32 B` `sret` aggregates of up to 4 scalar fields to Wasm multi-value returns.
   - Address-taken `sc` functions receive object-local C-ABI thunks (`w64::thunks`: `.msabi` on

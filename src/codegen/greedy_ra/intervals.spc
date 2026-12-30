@@ -18,6 +18,7 @@ pub(package) const RAF_WFLAGS: u16 = 256;
 pub(package) const RAF_RFLAGS: u16 = 512;
 pub(package) const RAF_NO_COALESCE: u16 = 1024; /// copy that must not coalesce across a shrink-wrap boundary
 pub(package) const RAF_EARLY_CLOB: u16 = 2048; /// all reads interfere with `wr[0]` and `clob`
+pub(package) const RAF_REMAT_HEAVY: u16 = 4096; /// heavy remat (`symaddr`, 64-bit `movabs`, `MEM_FB` load): prefer CSR over in-loop remat
 
 pub(package) const EDIT_NONE: u8 = 0;
 pub(package) const EDIT_RELOAD: u8 = 1; /// before inst: load `slot` into `phys`
@@ -307,6 +308,8 @@ extend HeapItem as Copy {}
 pub(module) struct DynVreg {
     pub(module) is_fp: bool,
     pub(module) is_remat: bool,
+    pub(module) is_heavy_remat: bool,
+    pub(module) has_loop_use: bool,
     pub(module) is_split_local: bool, // single-instruction reload/store/remat child (highest priority, cannot split)
     pub(module) split_count: u8, // capped at 3 to guarantee termination
     pub(module) has_coalesced: bool,
@@ -342,6 +345,8 @@ pub(module) const fn empty_dyn_vreg() DynVreg {
     return DynVreg {
         is_fp: false,
         is_remat: false,
+        is_heavy_remat: false,
+        has_loop_use: false,
         is_split_local: false,
         split_count: 0,
         has_coalesced: false,

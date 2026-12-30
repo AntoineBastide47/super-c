@@ -266,16 +266,25 @@ pub(package) const fn loop_budgets(os: i32, arch: i32, opt: i32, cg: u64) lu::Bu
     };
 }
 
-/// Mark defined functions in a whole-package executable build as `Sym.pkg_internal`, excluding
-/// externally visible symbols (`used`, `ext`, named sections, `main`, `_start`, test hooks, and
-/// symbols owned by `sealed` units).
+/// Mark defined functions and synthetic non-own data (such as dyn vtables) in a whole-package
+/// executable build as `Sym.pkg_internal`, excluding externally visible symbols (`used`, `ext`,
+/// named sections, `main`, `_start`, test hooks, and symbols owned by `sealed` units).
 pub(package) fn mark_pkg_internal(pk: &mut lir_ir::Package, sealed: &Vector<bool>) {
     for s in 0..pk.syms.len() {
         let y = pk.syms[s];
-        if y.kind != lir_ir::SK_FUNC || y.def == lir_ir::NONE || y.used || y.sect != lir_ir::NONE || y.ext {
+        if y.def == lir_ir::NONE || y.used || y.sect != lir_ir::NONE || y.ext {
             continue;
         }
         if y.unit < sealed.len() as u32 && sealed[y.unit as usize] {
+            continue;
+        }
+        if y.kind == lir_ir::SK_DATA {
+            if y.synth && !y.own {
+                pk.syms.index_mut(s).pkg_internal = true;
+            }
+            continue;
+        }
+        if y.kind != lir_ir::SK_FUNC {
             continue;
         }
         let nm = pk.spell(y.name);

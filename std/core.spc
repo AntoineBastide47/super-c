@@ -6168,7 +6168,7 @@ extend u8 {
     }
     /// Counts leading zero bits (`u8::BITS` for `0`).
     pub const fn leading_zeros(self: u8) usize {
-        return (unsafe sc_clz64(self)) as usize - 56;
+        return (unsafe sc_clz64(self) - 56) as usize;
     }
     /// Counts set (`1`) bits.
     pub const fn count_ones(self: u8) usize {
@@ -7041,7 +7041,7 @@ extend u16 {
     }
     /// Counts leading zero bits (`u16::BITS` for `0`).
     pub const fn leading_zeros(self: u16) usize {
-        return (unsafe sc_clz64(self)) as usize - 48;
+        return (unsafe sc_clz64(self) - 48) as usize;
     }
     /// Counts set (`1`) bits.
     pub const fn count_ones(self: u16) usize {
@@ -7858,7 +7858,7 @@ extend u32 {
     }
     /// Counts leading zero bits (`u32::BITS` for `0`).
     pub const fn leading_zeros(self: u32) usize {
-        return (unsafe sc_clz64(self)) as usize - 32;
+        return (unsafe sc_clz64(self) - 32) as usize;
     }
     /// Counts set (`1`) bits.
     pub const fn count_ones(self: u32) usize {
@@ -9541,12 +9541,17 @@ extend usize {
     pub const BITS: u32 = sizeof(usize) as u32 * 8;
     /// Counts trailing zero bits (`usize::BITS` for `0`).
     pub const fn trailing_zeros(self: usize) usize {
-        let n = (unsafe sc_ctz64(self as u64)) as usize;
-        return n.min(sizeof(usize) * 8);
+        if POINTER_WIDTH == 64 {
+            return (unsafe sc_ctz64(self as u64)) as usize;
+        }
+        return (unsafe sc_ctz64(self as u64 | 1u64 << 32)) as usize;
     }
     /// Counts leading zero bits (`usize::BITS` for `0`).
     pub const fn leading_zeros(self: usize) usize {
-        return (unsafe sc_clz64(self as u64)) as usize - (64 - sizeof(usize) * 8);
+        if POINTER_WIDTH == 64 {
+            return (unsafe sc_clz64(self as u64)) as usize;
+        }
+        return (unsafe sc_clz64(self as u64) - 32) as usize;
     }
     /// Counts set (`1`) bits.
     pub const fn count_ones(self: usize) usize {

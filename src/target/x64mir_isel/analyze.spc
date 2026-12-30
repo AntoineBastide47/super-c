@@ -792,49 +792,96 @@ extend Isel {
                         let ov = pair[1 - side];
                         if sv != VNONE && (sv & (VPARAM | VFLAG)) == 0 && def_blk[sv as usize] == k && self.use_cnt[sv as usize] == 1 && !self.skip_inst[sv as usize] && self.fold_cmp[sv as usize] == NONE && !self.fold_cmp_multi[sv as usize] {
                             let st = b.insts[sv as usize];
-                            let mut sh_k: u64 = 0;
-                            let ov_ok_reg = ov != VNONE && ((ov & (VPARAM | VFLAG)) != 0 || !self.skip_inst[ov as usize] && self.fold_cmp[ov as usize] == NONE && !self.fold_cmp_multi[ov as usize] && b.insts[ov as usize].op != O_ICONST);
-                            if st.op == O_SHL && st.ty == t.ty && lv::const_of(b, st.b, &mut sh_k) && sh_k >= 1 && sh_k <= 3 && st.a != VNONE && ((st.a & (VPARAM | VFLAG)) != 0 || !self.skip_inst[st.a as usize] && self.fold_cmp[st.a as usize] == NONE && !self.fold_cmp_multi[st.a as usize]) && ov_ok_reg {
-                                self.add_lea_shl[i as usize] = sv;
-                                self.skip_inst[sv as usize] = true;
-                                break;
+                            if self.lea_scaled_ok(b, &def_blk, k, sv, t.ty) {
+                                let mut imm: i32 = 0;
+                                if ov != VNONE && (ov & (VPARAM | VFLAG)) == 0 && def_blk[ov as usize] == k && self.use_cnt[ov as usize] == 1 && !self.skip_inst[ov as usize] && self.fold_cmp[ov as usize] == NONE && !self.fold_cmp_multi[ov as usize] && self.add_lea_shl[ov as usize] == NONE {
+                                    let ot = b.insts[ov as usize];
+                                    let mut rv = VNONE;
+                                    if ot.op == O_ADD && ot.ty == t.ty {
+                                        let ib = imm32_of(b, ot.b, abits, &mut imm);
+                                        let ia = !ib && imm32_of(b, ot.a, abits, &mut imm);
+                                        if ib || ia {
+                                            rv = ast::pick(ib, ot.a, ot.b);
+                                        }
+                                    } else if ot.op == O_SUB && ot.ty == t.ty && imm32_of(b, ot.b, abits, &mut imm) && imm != -2147483648 {
+                                        rv = ot.a;
+                                    }
+                                    if rv != VNONE && self.lea_reg_ok(b, rv) {
+                                        self.add_lea_shl[i as usize] = sv;
+                                        self.add_lea_extra[i as usize] = ov;
+                                        self.skip_inst[sv as usize] = true;
+                                        self.skip_inst[ov as usize] = true;
+                                        break;
+                                    }
+                                }
+                                if self.lea_reg_ok(b, ov) {
+                                    self.add_lea_shl[i as usize] = sv;
+                                    self.skip_inst[sv as usize] = true;
+                                    break;
+                                }
                             }
-                            if st.op == O_MUL && st.ty == t.ty && ov_ok_reg {
-                                let mut mk: u64 = 0;
-                                let mb = lv::const_of(b, st.b, &mut mk) && (mk == 2 || mk == 4 || mk == 8);
-                                let ma = !mb && lv::const_of(b, st.a, &mut mk) && (mk == 2 || mk == 4 || mk == 8);
-                                if mb || ma {
-                                    let mv = ast::pick(mb, st.a, st.b);
-                                    if mv != VNONE && ((mv & (VPARAM | VFLAG)) != 0 || !self.skip_inst[mv as usize] && self.fold_cmp[mv as usize] == NONE && !self.fold_cmp_multi[mv as usize] && b.insts[mv as usize].op != O_ICONST) {
+                            if (st.op == O_ADD || st.op == O_SUB) && st.ty == t.ty {
+                                let mut imm: i32 = 0;
+                                if st.op == O_ADD && imm32_of(b, ov, abits, &mut imm) {
+                                    if self.add_lea_shl[sv as usize] != NONE && self.add_lea_extra[sv as usize] == NONE && b.insts[self.add_lea_shl[sv as usize] as usize].op != O_ADD {
                                         self.add_lea_shl[i as usize] = sv;
                                         self.skip_inst[sv as usize] = true;
                                         break;
                                     }
-                                }
-                            }
-                            if st.op == O_ADD && st.ty == t.ty {
-                                let mut imm: i32 = 0;
-                                if ov_ok_reg {
-                                    let ib = imm32_of(b, st.b, abits, &mut imm);
-                                    let ia = !ib && imm32_of(b, st.a, abits, &mut imm);
+                                    if self.lea_reg_ok(b, st.a) && self.lea_reg_ok(b, st.b) {
+                                        self.add_lea_shl[i as usize] = sv;
+                                        self.skip_inst[sv as usize] = true;
+                                        break;
+                                    }
+                                } else {
+                                    let ib = imm32_of(b, st.b, abits, &mut imm) && (st.op == O_ADD || imm != -2147483648);
+                                    let ia = !ib && st.op == O_ADD && imm32_of(b, st.a, abits, &mut imm);
                                     if ib || ia {
                                         let rv = ast::pick(ib, st.a, st.b);
-                                        if rv != VNONE && ((rv & (VPARAM | VFLAG)) != 0 || !self.skip_inst[rv as usize] && self.fold_cmp[rv as usize] == NONE && !self.fold_cmp_multi[rv as usize] && b.insts[rv as usize].op != O_ICONST) {
-                                            self.add_lea_shl[i as usize] = sv;
+                                        if self.lea_reg_ok(b, ov) {
+                                            if self.lea_scaled_ok(b, &def_blk, k, rv, t.ty) {
+                                                self.add_lea_shl[i as usize] = sv;
+                                                self.add_lea_extra[i as usize] = rv;
+                                                self.skip_inst[sv as usize] = true;
+                                                self.skip_inst[rv as usize] = true;
+                                                break;
+                                            }
+                                            if self.lea_reg_ok(b, rv) {
+                                                self.add_lea_shl[i as usize] = sv;
+                                                self.skip_inst[sv as usize] = true;
+                                                break;
+                                            }
+                                        } else if self.lea_scaled_ok(b, &def_blk, k, ov, t.ty) && self.lea_reg_ok(b, rv) {
+                                            self.add_lea_shl[i as usize] = ov;
+                                            self.add_lea_extra[i as usize] = sv;
+                                            self.skip_inst[ov as usize] = true;
                                             self.skip_inst[sv as usize] = true;
                                             break;
                                         }
                                     }
-                                } else if imm32_of(b, ov, abits, &mut imm) {
-                                    let a_ok = st.a != VNONE && ((st.a & (VPARAM | VFLAG)) != 0 || !self.skip_inst[st.a as usize] && self.fold_cmp[st.a as usize] == NONE && !self.fold_cmp_multi[st.a as usize] && b.insts[st.a as usize].op != O_ICONST);
-                                    let b_ok = st.b != VNONE && ((st.b & (VPARAM | VFLAG)) != 0 || !self.skip_inst[st.b as usize] && self.fold_cmp[st.b as usize] == NONE && !self.fold_cmp_multi[st.b as usize] && b.insts[st.b as usize].op != O_ICONST);
-                                    if a_ok && b_ok {
-                                        self.add_lea_shl[i as usize] = sv;
-                                        self.skip_inst[sv as usize] = true;
-                                        break;
-                                    }
                                 }
                             }
+                        }
+                    }
+                } else if t.op == O_SUB && (t.ty == T_I32 || t.ty == T_I64) {
+                    let abits = type_bits(t.ty, 8);
+                    let sv = t.a;
+                    let mut imm: i32 = 0;
+                    if sv != VNONE && (sv & (VPARAM | VFLAG)) == 0 && def_blk[sv as usize] == k && self.use_cnt[sv as usize] == 1 && !self.skip_inst[sv as usize] && self.fold_cmp[sv as usize] == NONE && !self.fold_cmp_multi[sv as usize] && imm32_of(
+                        b,
+                        t.b,
+                        abits,
+                        &mut imm,
+                    ) && imm != -2147483648 {
+                        let st = b.insts[sv as usize];
+                        let is_scaled = self.add_lea_shl[sv as usize] != NONE && self.add_lea_extra[sv as usize] == NONE && b.insts[self.add_lea_shl[sv as usize] as usize].op != O_ADD;
+                        let is_sum = st.op == O_ADD && st.ty == t.ty && self.add_lea_shl[sv as usize] == NONE && self.lea_reg_ok(
+                            b,
+                            st.a,
+                        ) && self.lea_reg_ok(b, st.b);
+                        if is_scaled || is_sum {
+                            self.add_lea_shl[i as usize] = sv;
+                            self.skip_inst[sv as usize] = true;
                         }
                     }
                 } else if t.op == O_VSEL && (cfg.cpu.addsub || cfg.avx) && is_vec(t.ty) && is_float(lane_type(t.ty)) && (type_bytes(
@@ -972,7 +1019,7 @@ extend Isel {
                             );
                             let comm = vop == O_ADD || vop == O_MUL || vop == O_AND || vop == O_OR || vop == O_XOR || vop == O_FADD || vop == O_FMUL;
                             let vbin_ok = is_vbin && (ut.b == l && ut.a != l || comm && ut.a == l && ut.b != l);
-                            let vcmp_ok = vop == O_VCMP && b.type_of(ut.a) == lt.ty && is_float(lane_type(lt.ty)) && vnb <= 32 && (ut.b == l && ut.a != l && (ut.aux == C_OEQ || ut.aux == C_ONE || ut.aux == C_OLT || ut.aux == C_OLE || cfg.avx) || ut.a == l && ut.b != l && (ut.aux == C_OEQ || ut.aux == C_ONE || ut.aux == C_OGT || ut.aux == C_OGE || cfg.avx));
+                            let vcmp_ok = vop == O_VCMP && b.type_of(ut.a) == lt.ty && is_float(lane_type(lt.ty)) && vnb <= 32 && (ut.b == l && ut.a != l && (ut.aux == C_OEQ || ut.aux == C_UNE || ut.aux == C_OLT || ut.aux == C_OLE || cfg.avx && (ut.aux == C_OGT || ut.aux == C_OGE)) || ut.a == l && ut.b != l && (ut.aux == C_OEQ || ut.aux == C_UNE || ut.aux == C_OGT || ut.aux == C_OGE || cfg.avx && (ut.aux == C_OLT || ut.aux == C_OLE)));
                             if vbin_ok || vcmp_ok {
                                 let other = if ut.b == l {
                                     ut.a
@@ -1373,6 +1420,25 @@ extend Isel {
             }
             if t.a == self.last_sub_b && t.b == self.last_sub_a {
                 return icond(mirror(t.aux));
+            }
+        }
+        if self.last_sub_res != VNONE && b.type_of(t.a) == self.last_sub_ty && ((t.b & (VPARAM | VFLAG)) != 0 || t.b == VNONE || self.fold_load[t.b as usize] != ci) && ((t.a & (VPARAM | VFLAG)) != 0 || t.a == VNONE || self.fold_load[t.a as usize] != ci) {
+            let mut zc: u64 = 0;
+            if t.a == self.last_sub_res && lv::const_of(b, t.b, &mut zc) && zc == 0 {
+                if t.aux == C_EQ || t.aux == C_ULE {
+                    return x::CC_E;
+                }
+                if t.aux == C_NE || t.aux == C_UGT {
+                    return x::CC_NE;
+                }
+            }
+            if t.b == self.last_sub_res && lv::const_of(b, t.a, &mut zc) && zc == 0 {
+                if t.aux == C_EQ || t.aux == C_UGE {
+                    return x::CC_E;
+                }
+                if t.aux == C_NE || t.aux == C_ULT {
+                    return x::CC_NE;
+                }
             }
         }
         if (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE && self.fold_load[t.b as usize] == ci {
@@ -2144,7 +2210,7 @@ extend Isel {
         let sz = wsz(bits);
         let dst = self.inst_vreg[i as usize];
         let mut cc = x::CC_NE;
-        if bits < 32 {
+        if op == O_MULO && bits < 32 {
             let eb = (bits / 8) as u8;
             let ea = mf.new_vreg(false);
             let eb_v = mf.new_vreg(false);
@@ -2428,6 +2494,7 @@ extend Isel {
             }
             cc = x::CC_O;
         } else {
+            let op_sz = (bits / 8) as u8;
             let aop = alu_of(op);
             let lb = (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE && self.fold_load[t.b as usize] == i;
             let la = !lb && op == O_ADDO && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && self.fold_load[t.a as usize] == i;
@@ -2440,7 +2507,7 @@ extend Isel {
                 };
                 let lt = b.insts[ld_v as usize];
                 let mem = self.resolve_addr(cr, mf, lt.a, lt.c as i32);
-                let mut alu = m::minit(m::MI_ALU_RM, sz);
+                let mut alu = m::minit(m::MI_ALU_RM, op_sz);
                 alu.sub = aop;
                 alu.dst = dst;
                 alu.src0 = self.use_vreg(reg_v);
@@ -2454,7 +2521,7 @@ extend Isel {
                 }
                 self.emit(alu);
             } else if op == O_SUBO && !signed && lv::const_of(b, t.a, &mut z0) && z0 == 0 {
-                let mut ng = m::minit(m::MI_UNARY, sz);
+                let mut ng = m::minit(m::MI_UNARY, op_sz);
                 ng.sub = x::NEG as u8;
                 ng.dst = dst;
                 ng.src0 = self.use_vreg(t.b);
@@ -2470,7 +2537,7 @@ extend Isel {
                     } else {
                         t.b
                     };
-                    let mut alu = m::minit(m::MI_ALU_RI, sz);
+                    let mut alu = m::minit(m::MI_ALU_RI, op_sz);
                     alu.sub = aop;
                     alu.dst = dst;
                     alu.src0 = self.use_vreg(va);
@@ -2487,7 +2554,7 @@ extend Isel {
                     } else {
                         (self.use_vreg(t.a), self.use_vreg(t.b))
                     };
-                    let mut alu = m::minit(m::MI_ALU_RR, sz);
+                    let mut alu = m::minit(m::MI_ALU_RR, op_sz);
                     alu.sub = aop;
                     alu.dst = dst;
                     alu.src0 = s0;
@@ -2497,6 +2564,14 @@ extend Isel {
                         alu.fl |= m::MIF_UNSIGNED;
                     }
                     self.emit(alu);
+                }
+            }
+            if bits >= 32 {
+                self.last_sub_res = i;
+                self.last_sub_ty = t.ty;
+                if op == O_SUBO {
+                    self.last_sub_a = t.a;
+                    self.last_sub_b = t.b;
                 }
             }
             cc = ast::pick(signed, x::CC_O, x::CC_B);
@@ -2616,6 +2691,33 @@ const fn inst_can_fold_load(b: &Body, ut: Inst, l: u32, lsz: u32, lfp: bool, fol
     return false;
 }
 extend Isel {
+    const fn lea_reg_ok(self: &Self, b: &Body, v: Value) bool {
+        return v != VNONE && ((v & (VPARAM | VFLAG)) != 0 || !self.skip_inst[v as usize] && self.fold_cmp[v as usize] == NONE && !self.fold_cmp_multi[v as usize] && b.insts[v as usize].op != O_ICONST);
+    }
+
+    const fn lea_scaled_ok(self: &Self, b: &Body, def_blk: &Vector<u32>, k: u32, v: Value, ty: u8) bool {
+        if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || def_blk[v as usize] != k || self.use_cnt[v as usize] != 1 || self.skip_inst[v as usize] || self.fold_cmp[v as usize] != NONE || self.fold_cmp_multi[v as usize] {
+            return false;
+        }
+        let st = b.insts[v as usize];
+        if st.ty != ty {
+            return false;
+        }
+        if st.op == O_SHL {
+            let mut sh_k: u64 = 0;
+            return lv::const_of(b, st.b, &mut sh_k) && sh_k >= 1 && sh_k <= 3 && st.a != VNONE && ((st.a & (VPARAM | VFLAG)) != 0 || !self.skip_inst[st.a as usize] && self.fold_cmp[st.a as usize] == NONE && !self.fold_cmp_multi[st.a as usize]);
+        }
+        if st.op == O_MUL && self.twin_mul[v as usize] == NONE && !self.twin_second[v as usize] {
+            let mut mk: u64 = 0;
+            let mb = lv::const_of(b, st.b, &mut mk) && (mk == 2 || mk == 4 || mk == 8);
+            let ma = !mb && lv::const_of(b, st.a, &mut mk) && (mk == 2 || mk == 4 || mk == 8);
+            if mb || ma {
+                return self.lea_reg_ok(b, ast::pick(mb, st.a, st.b));
+            }
+        }
+        return false;
+    }
+
     const fn cross_cmp_and_ok(self: &Self, b: &Body, ct: Inst, bits: u32) bool {
         for v in [ct.a, ct.b] {
             if (v & (VPARAM | VFLAG)) == 0 && v != VNONE && self.skip_inst[v as usize] {

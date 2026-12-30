@@ -102,6 +102,12 @@ extend Lower {
         }
         if cnode == NODE_NONE {
             self.item_attrs(c, s, b.owner.module, b.owner.node);
+        } else {
+            let y = self.pkg.syms.index_mut(s as usize);
+            if !y.used && y.sect == NONE {
+                y.internal = true;
+                y.synth = true;
+            }
         }
         let oa = Lower::ast(c, b.owner.module);
         if cnode == NODE_NONE && b.owner.node != NODE_NONE && b.args == 0 && oa.attr_of(

@@ -359,7 +359,7 @@ pub(package) const fn reduce_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
     let lt = lane_type(vt);
     let ints = c == core::SIMD_REDUCE_ADD || c == core::SIMD_REDUCE_ADD_TREE || c == core::SIMD_REDUCE_AND || c == core::SIMD_REDUCE_OR || c == core::SIMD_REDUCE_XOR || c == core::SIMD_REDUCE_MIN || c == core::SIMD_REDUCE_MAX;
     let kind = if is_float(lt) {
-        c == core::SIMD_REDUCE_ADD_TREE && t.ty == lt
+        (c == core::SIMD_REDUCE_ADD_TREE || c == core::SIMD_REDUCE_MIN_NUM || c == core::SIMD_REDUCE_MAX_NUM) && t.ty == lt
     } else {
         ints && type_bits(t.ty, 8) == type_bits(lt, 8)
     };
@@ -1015,7 +1015,7 @@ fn lane_ext8(c: &mut x::Code, lo: bool, sg: bool, y: bool, dst: u8, a: u8, b: u8
     c.byte((g as u32 & 15) << 4);
 }
 
-fn emit_k1_cmp(c: &mut x::Code, cc: u16, vt: u8, rx: u8, ry: u8) {
+fn emit_k_cmp(c: &mut x::Code, cc: u16, vt: u8, kreg: u8, rx: u8, ry: u8) {
     let lt = lane_type(vt);
     let eb = type_bytes(lt, 8);
     let ll = type_bytes(vt, 8) / 32;
@@ -1034,7 +1034,7 @@ fn emit_k1_cmp(c: &mut x::Code, cc: u16, vt: u8, rx: u8, ry: u8) {
             4
         };
         let d = lt == T_F64;
-        c.evex_cmp_k(d as u32 * 0x66, 1, 0xC2, d, ll, 1, rx, ry);
+        c.evex_cmp_k(d as u32 * 0x66, 1, 0xC2, d, ll, kreg, rx, ry);
         c.byte(imm);
     } else {
         let imm: u32 = if cc == C_EQ {
@@ -1051,9 +1051,55 @@ fn emit_k1_cmp(c: &mut x::Code, cc: u16, vt: u8, rx: u8, ry: u8) {
             6
         };
         let opc = ast::pick(eb <= 2, 0x3Fu32, 0x1Fu32) - (cc >= C_ULT) as u32;
-        c.evex_cmp_k(0x66, 3, opc, eb == 2 || eb == 8, ll, 1, rx, ry);
+        c.evex_cmp_k(0x66, 3, opc, eb == 2 || eb == 8, ll, kreg, rx, ry);
         c.byte(imm);
     }
+}
+
+fn emit_k_cmp_mem(c: &mut x::Code, cc: u16, vt: u8, kreg: u8, rx: u8, mem: x::Mem) {
+    let lt = lane_type(vt);
+    let eb = type_bytes(lt, 8);
+    let nb = type_bytes(vt, 8);
+    let ll = nb / 32;
+    if is_float(lt) {
+        let imm: u32 = if cc == C_OEQ {
+            0
+        } else if cc == C_OLT {
+            1
+        } else if cc == C_OLE {
+            2
+        } else if cc == C_OGT {
+            0x0E
+        } else if cc == C_OGE {
+            0x0D
+        } else {
+            4
+        };
+        let d = lt == T_F64;
+        c.evex_cmp_km(d as u32 * 0x66, 1, 0xC2, d, ll, kreg, rx, mem, nb as i32);
+        c.byte(imm);
+    } else {
+        let imm: u32 = if cc == C_EQ {
+            0
+        } else if cc == C_NE {
+            4
+        } else if cc == C_SLT || cc == C_ULT {
+            1
+        } else if cc == C_SLE || cc == C_ULE {
+            2
+        } else if cc == C_SGE || cc == C_UGE {
+            5
+        } else {
+            6
+        };
+        let opc = ast::pick(eb <= 2, 0x3Fu32, 0x1Fu32) - (cc >= C_ULT) as u32;
+        c.evex_cmp_km(0x66, 3, opc, eb == 2 || eb == 8, ll, kreg, rx, mem, nb as i32);
+        c.byte(imm);
+    }
+}
+
+fn emit_k1_cmp(c: &mut x::Code, cc: u16, vt: u8, rx: u8, ry: u8) {
+    emit_k_cmp(c, cc, vt, 1, rx, ry);
 }
 
 fn emit_vcmp_reg(c: &mut x::Code, cfg: &m::MirCfg, cc: u16, vt: u8, rd: u8, rx0: u8, ry0: u8) {
@@ -1062,9 +1108,9 @@ fn emit_vcmp_reg(c: &mut x::Code, cfg: &m::MirCfg, cc: u16, vt: u8, rd: u8, rx0:
     let nb = type_bytes(vt, 8);
     let fl = is_float(lt);
     if nb == 64 {
-        emit_k1_cmp(c, cc, vt, rx0, ry0);
+        emit_k_cmp(c, cc, vt, 2, rx0, ry0);
         let m_opc = ast::pick(eb <= 2, 0x28u32, 0x38u32);
-        c.evex_rr(0xF3, 2, m_opc, eb == 2 || eb == 8, rd, 0, 1);
+        c.evex_rr(0xF3, 2, m_opc, eb == 2 || eb == 8, rd, 0, 2);
         return;
     }
     let swap = if fl {
@@ -1096,8 +1142,8 @@ fn emit_vcmp_reg(c: &mut x::Code, cfg: &m::MirCfg, cc: u16, vt: u8, rd: u8, rx0:
         let sg = cc == C_SGE || cc == C_SLE;
         if eb < 8 && (sg || cc == C_UGE || cc == C_ULE) {
             let (em, eo) = pmin_code(sg, eb * 8);
-            c.vex_rr(0x66, em, eo, false, l, SV1, rx, ry);
-            c.vex_rr(0x66, 1, 0x74 + eb.trailing_zeros() as u32, false, l, rd, SV1, rx);
+            c.vex_rr(0x66, em, eo, false, l, SV0, rx, ry);
+            c.vex_rr(0x66, 1, 0x74 + eb.trailing_zeros() as u32, false, l, rd, SV0, rx);
             return;
         }
         let eq = cc == C_EQ || cc == C_NE;
@@ -1210,7 +1256,7 @@ fn emit_vcmp_reg(c: &mut x::Code, cfg: &m::MirCfg, cc: u16, vt: u8, rd: u8, rx0:
 // instruction across SSE2/SSE4.1, AVX/AVX2, and AVX-512 (EVEX) widths.
 // Expects physical XMM/YMM/ZMM registers encoded with `FP_BASE` bias; uses `SV0`/`SV1`
 // as scratch registers and handles non-destructive vs. two-address SSE aliasing.
-fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
+fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c: &mut x::Code, cfg: &m::MirCfg) bool {
     let rd = (ins.dst - m::FP_BASE) as u8;
     let rx = (ins.src0 - m::FP_BASE) as u8;
     let ry = if ins.src1 != m::NO_REG {
@@ -1240,6 +1286,62 @@ fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCf
                 c.sse_rr(pfx, 0x0FD0, rd, ry);
             }
         }
+        return true;
+    }
+    if ms.aux == 0x101 || ms.aux == 0x102 {
+        let pfx: u32 = ast::pick(ms.ty == T_F64, 0xF2u32, 0xF3u32);
+        let opc: u32 = ast::pick(ms.aux == 0x101, 0x5Du32, 0x5Fu32);
+        if cfg.avx {
+            c.vex_rr(pfx, 1, opc, false, false, rd, rx, ry);
+        } else {
+            if rd != rx {
+                c.vmov(rd, rx);
+            }
+            c.sse_rr(pfx, 0x0F00 | opc, rd, ry);
+        }
+        return true;
+    }
+    if ms.aux == 0x103 {
+        if nb == 64 {
+            c.evex_rr(0x66, 1, 0xDF, false, rd, rx, ry);
+        } else if cfg.avx || nb == 32 {
+            c.vex_rr(0x66, 1, 0xDF, false, nb == 32, rd, rx, ry);
+        } else {
+            if rd != rx {
+                c.vmov(rd, rx);
+            }
+            c.sse_rr(0x66, 0x0FDF, rd, ry);
+        }
+        return true;
+    }
+    if (ms.aux & 0x400) != 0 {
+        let w = evex_of_op(op, lt);
+        if w == NONE {
+            return false;
+        }
+        c.evex_k_rr(w >> 16 & 0xFF, w >> 8 & 0xFF, w & 0xFF, w >> 24 != 0, nb / 32, rd, rx, ry, 1, false);
+        return true;
+    }
+    if op == O_FNEG {
+        let dd = lt == T_F64;
+        let pfx = dd as u32 * 0x66;
+        let wv = ast::pick(dd, 0x8000000000000000u64, 0x8000000080000000u64);
+        let mut ws = Vector::<u64>::new();
+        for _ in 0..(nb / 8).max(2) {
+            ws.push(wv);
+        }
+        let k = cr.const_sym("__sc_tab.", &ws);
+        if nb == 64 {
+            c.evex_rm(pfx, 1, 0x57, dd, 2, rd, rx, x::rip(), 64);
+        } else if nb == 32 || cfg.avx {
+            c.vex_rm(pfx, 1, 0x57, false, nb == 32, rd, rx, x::rip());
+        } else {
+            if rd != rx {
+                c.vmov(rd, rx);
+            }
+            c.rm(pfx, 0x0F57, false, rd, x::rip(), false);
+        }
+        reloc_rip(cr, c, x::R_PC32, k, 0);
         return true;
     }
 
@@ -1538,7 +1640,7 @@ fn emit_vsel(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) 
     let ry = (ins.base - m::FP_BASE) as u8;
     let nb = type_bytes(ms.ty, 8);
     let lt = lane_type(ms.ty);
-    if (ms.aux & 2) != 0 && (nb == 64 || nb == 32) {
+    if (ms.aux & 2) != 0 && (nb == 64 || nb == 32 || nb == 16) {
         let eb = type_bytes(lt, 8);
         let ll = nb / 32;
         let (op, w) = if is_float(lt) {
@@ -1592,7 +1694,7 @@ fn emit_vsel(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) 
     return true;
 }
 
-fn emit_splat(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code) bool {
+fn emit_splat(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
     let rd = (ins.dst - m::FP_BASE) as u8;
     let lt = lane_type(ms.ty);
     let eb = type_bytes(lt, 8);
@@ -1607,6 +1709,11 @@ fn emit_splat(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code) bool {
         }
         return true;
     }
+    if cfg.cpu.vector == 64 && !fl {
+        let gops: [u32; 4] = [0x7A, 0x7B, 0x7C, 0x7C];
+        c.evex_r(0x66, 2, gops[eb.trailing_zeros()], eb == 8, nb / 32, rd, 0, ins.src0 as u8);
+        return true;
+    }
     if nb == 32 {
         if fl {
             c.vex_rr(0x66, 2, 0x18 + (lt == T_F64) as u32, false, true, rd, 0, (ins.src0 - m::FP_BASE) as u8);
@@ -1619,6 +1726,14 @@ fn emit_splat(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code) bool {
     }
     if fl {
         let rs = (ins.src0 - m::FP_BASE) as u8;
+        if cfg.cpu.vector >= 32 {
+            if eb == 4 {
+                c.vex_rr(0x66, 2, 0x18, false, false, rd, 0, rs);
+            } else {
+                c.vex_rr(0xF2, 1, 0x12, false, false, rd, 0, rs);
+            }
+            return true;
+        }
         if rd != rs {
             c.vmov(rd, rs);
         }
@@ -1628,6 +1743,12 @@ fn emit_splat(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code) bool {
             c.sse_rr(0, 0x0FC6, rd, rd);
             c.byte(0);
         }
+        return true;
+    }
+    if cfg.cpu.vector >= 32 {
+        let ops: [u32; 4] = [0x78, 0x79, 0x58, 0x59];
+        c.vex_rr(0x66, 1, 0x6E, eb == 8, false, rd, 0, ins.src0 as u8);
+        c.vex_rr(0x66, 2, ops[eb.trailing_zeros()], false, false, rd, 0, rd);
         return true;
     }
     c.movd_to_x(ast::pick(eb == 8, 8u32, 4u32), rd, ins.src0 as u8);
@@ -1735,20 +1856,38 @@ fn emit_vinsert(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCf
 
 fn emit_vextract(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
     let mut rv = (ins.src0 - m::FP_BASE) as u8;
+    let nb = type_bytes(ms.src_ty, 8);
+    if is_vec(ms.ty) {
+        let rd = (ins.dst - m::FP_BASE) as u8;
+        let fl = is_float(lane_type(ms.src_ty));
+        let opc: u32 = ast::pick(fl, 0x19u32, 0x39u32);
+        let chunk = ms.aux as u8;
+        if nb == 32 {
+            c.vex_rr(0x66, 3, opc, false, true, rv, 0, rd);
+            c.byte(chunk);
+            return true;
+        }
+        if nb == 64 {
+            c.evex_mr_reg(0x66, 3, opc, false, 2, rv, 0, rd, 0, false);
+            c.byte(chunk);
+            return true;
+        }
+        return false;
+    }
     let lt = ms.ty;
     let eb = type_bytes(lt, 8);
-    let nb = type_bytes(ms.src_ty, 8);
     let mut k = ms.aux;
     let fl = is_float(lt);
     if nb > 16 {
         let chunk = k * eb / 16;
         k -= chunk * (16 / eb);
         if chunk != 0 {
+            let opc: u32 = ast::pick(fl, 0x19u32, 0x39u32);
             if nb == 32 {
-                c.vex_rr(0x66, 3, 0x39, false, true, rv, 0, SV0);
+                c.vex_rr(0x66, 3, opc, false, true, rv, 0, SV0);
                 c.byte(chunk as u8);
             } else {
-                c.evex_mr_reg(0x66, 3, 0x39, false, 2, rv, 0, SV0, 0, false);
+                c.evex_mr_reg(0x66, 3, opc, false, 2, rv, 0, SV0, 0, false);
                 c.byte(chunk as u8);
             }
             rv = SV0;
@@ -2455,14 +2594,36 @@ fn emit_vsumw(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg)
         return true;
     }
     let rb = (ins.src1 - m::FP_BASE) as u8;
-    let rs = ast::pick(zero_acc, rd, SV0);
-    let rz = ast::pick(rs == rb, SV1, rs);
-    op3(c, 1, 0xEF, false, nb, cfg.avx, rz, rz, rz, SV2);
-    op3(c, 1, 0xF6, false, nb, cfg.avx, rs, rz, rb, SV2);
-    if !zero_acc {
+    if ins.base == m::NO_REG {
+        if zero_acc {
+            if rd == rb {
+                c.sse_rr(0x66, 0x0FEF, SV0, SV0);
+                c.sse_rr(0x66, 0x0FF6, SV0, rb);
+                c.sse_rr(0, 0x0F28, rd, SV0);
+            } else {
+                c.sse_rr(0x66, 0x0FEF, rd, rd);
+                c.sse_rr(0x66, 0x0FF6, rd, rb);
+            }
+            return true;
+        }
         let ra = (ins.src0 - m::FP_BASE) as u8;
-        op3(c, 1, 0xD4, true, nb, cfg.avx, rd, ra, SV0, SV1);
+        let tmp = ast::pick(ra == SV0, SV1, SV0);
+        let scr = ast::pick(ra == SV0, SV0, SV1);
+        c.sse_rr(0x66, 0x0FEF, tmp, tmp);
+        c.sse_rr(0x66, 0x0FF6, tmp, rb);
+        op3(c, 1, 0xD4, true, nb, false, rd, ra, tmp, scr);
+        return true;
     }
+    let rz = (ins.base - m::FP_BASE) as u8;
+    if zero_acc {
+        op3(c, 1, 0xF6, false, nb, cfg.avx, rd, rz, rb, SV0);
+        return true;
+    }
+    let ra = (ins.src0 - m::FP_BASE) as u8;
+    let tmp = ast::pick(ra == SV0, SV1, SV0);
+    let scr = ast::pick(ra == SV0, SV0, SV1);
+    op3(c, 1, 0xF6, false, nb, cfg.avx, tmp, rz, rb, scr);
+    op3(c, 1, 0xD4, true, nb, cfg.avx, rd, ra, tmp, scr);
     return true;
 }
 
@@ -2768,6 +2929,48 @@ fn emit_vop_choose(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c: &mu
     return true;
 }
 
+// Emit IEEE-754 `minNum`/`maxNum` into `SV0` from `rx` and `SV1` (`nb` in {16, 32}),
+// preserving `rx` when `rx != SV0` and handling NaNs (non-NaN wins) and `-0.0` vs `+0.0`.
+fn emit_fminmax_num(c: &mut x::Code, nb: u32, cfg: &m::MirCfg, dd: bool, is_min: bool, rx: u8) {
+    let pfx = dd as u32 * 0x66;
+    let opc = ast::pick(is_min, 0x5Du32, 0x5Fu32);
+    if cfg.avx {
+        let ymm = nb == 32;
+        c.vex_rr(pfx, 1, opc, false, ymm, SV2, rx, SV1);
+        c.vex_rr(pfx, 1, opc, false, ymm, SV1, SV1, rx);
+        c.vex_rr(pfx, 1, 0xC2, false, ymm, SV0, SV2, SV2);
+        c.byte(3);
+        c.vex_rr(0x66, 3, 0x4A + dd as u32, false, ymm, SV0, SV2, SV1);
+        c.byte(SV0 << 4);
+        c.vex_rr(pfx, 1, 0xC2, false, ymm, SV2, SV1, SV1);
+        c.byte(ast::pick(is_min, 7u32, 3));
+        c.vex_rr(pfx, 1, ast::pick(is_min, 0x54u32, 0x56), false, ymm, SV1, SV1, SV2);
+        c.vex_rr(pfx, 1, ast::pick(is_min, 0x56u32, 0x54), false, ymm, SV0, SV0, SV1);
+        return;
+    }
+    c.vmov(SV2, rx);
+    c.sse_rr(pfx, 0x0F00 | opc, SV2, SV1);
+    c.sse_rr(pfx, 0x0F00 | opc, SV1, rx);
+    c.vmov(SV0, SV2);
+    c.sse_rr(pfx, 0x0FC2, SV0, SV0);
+    c.byte(7);
+    c.sse_rr(pfx, 0x0F54, SV2, SV0);
+    c.sse_rr(pfx, 0x0F55, SV0, SV1);
+    c.sse_rr(pfx, 0x0F56, SV0, SV2);
+    c.vmov(SV2, SV1);
+    if is_min {
+        c.sse_rr(pfx, 0x0FC2, SV2, SV2);
+        c.byte(7);
+        c.sse_rr(pfx, 0x0F54, SV1, SV2);
+        c.sse_rr(pfx, 0x0F56, SV0, SV1);
+    } else {
+        c.sse_rr(pfx, 0x0FC2, SV2, SV2);
+        c.byte(3);
+        c.sse_rr(pfx, 0x0F56, SV1, SV2);
+        c.sse_rr(pfx, 0x0F54, SV0, SV1);
+    }
+}
+
 fn emit_vop_reduce(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
     let mut cur = (ins.src0 - m::FP_BASE) as u8;
     let cc = (ms.aux & 0xFF) as u8;
@@ -2778,6 +2981,8 @@ fn emit_vop_reduce(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::Mi
     let mut nb = type_bytes(vt, 8);
     let ext = cc == core::SIMD_REDUCE_MIN || cc == core::SIMD_REDUCE_MAX;
     let lo = cc == core::SIMD_REDUCE_MIN;
+    let is_fminmax = cc == core::SIMD_REDUCE_MIN_NUM || cc == core::SIMD_REDUCE_MAX_NUM;
+    let is_fmin = cc == core::SIMD_REDUCE_MIN_NUM;
     while nb > 16 {
         if nb == 64 {
             c.evex_rr(0x66, 3, 0x1B, true, cur, 0, SV1);
@@ -2786,7 +2991,9 @@ fn emit_vop_reduce(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::Mi
         }
         c.byte(1);
         nb /= 2;
-        if is_float(lt) {
+        if is_fminmax {
+            emit_fminmax_num(c, nb, cfg, lt == T_F64, is_fmin, cur);
+        } else if is_float(lt) {
             fop(c, nb, cfg.avx, lt == T_F64, 0x58, SV0, cur, SV1, SV2);
         } else if ext && lb == 64 {
             if cfg.cpu.vector == 64 {
@@ -2806,6 +3013,17 @@ fn emit_vop_reduce(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::Mi
         let dd = lt == T_F64;
         let rd = (ins.dst - m::FP_BASE) as u8;
         shuf(c, cfg.avx, 0x66, SV1, cur, 0x4E);
+        if is_fminmax {
+            emit_fminmax_num(c, 16, cfg, dd, is_fmin, cur);
+            if !dd {
+                shuf(c, cfg.avx, 0x66, SV1, SV0, 0x55);
+                emit_fminmax_num(c, 16, cfg, false, is_fmin, SV0);
+            }
+            if rd != SV0 {
+                c.vmov(rd, SV0);
+            }
+            return true;
+        }
         fop(c, 16, cfg.avx, dd, 0x58, SV2, cur, SV1, SV0);
         if !dd {
             shuf(c, cfg.avx, 0x66, SV1, SV2, 0x55);
@@ -3666,11 +3884,20 @@ fn bias_u32_vsib_idx(c: &mut x::Code, inb: u32, ri: u8, scale: u8) {
 }
 
 fn emit_fma_vec(c: &mut x::Code, nb: u32, dd: bool, rd: u8, rx: u8, ry: u8, rz: u8) {
-    copy_vec(c, nb, rd, rz);
-    if nb == 64 {
-        c.evex_rr(0x66, 2, 0xB8, dd, rd, rx, ry);
+    let (opc, v, rm) = if rd == rz {
+        (0xB8u32, rx, ry)
+    } else if rd == rx {
+        (0xA8u32, ry, rz)
+    } else if rd == ry {
+        (0xA8u32, rx, rz)
     } else {
-        c.vex_rr(0x66, 2, 0xB8, dd, nb == 32, rd, rx, ry);
+        copy_vec(c, nb, rd, rz);
+        (0xB8u32, rx, ry)
+    };
+    if nb == 64 {
+        c.evex_rr(0x66, 2, opc, dd, rd, v, rm);
+    } else {
+        c.vex_rr(0x66, 2, opc, dd, nb == 32, rd, v, rm);
     }
 }
 
@@ -3784,12 +4011,47 @@ fn emit_vcmp_mem(mf: &m::MirFn, ms: &m::MirSimd, ins: &m::MInst, cr: &mut place:
     let rx = (ins.src0 - m::FP_BASE) as u8;
     let cc = (ms.aux & 0xFFFF) as u16;
     let lt = lane_type(ms.src_ty);
+    let eb = type_bytes(lt, 8);
     let nb = type_bytes(ms.src_ty, 8);
-    if !is_float(lt) || nb > 32 {
-        return false;
-    }
     let (ok, mem, has_rel, rkind, rsym, radd) = resolve_simd_mem(mf, ms, ins, cr, cfg);
     if !ok {
+        return false;
+    }
+    if nb == 64 {
+        emit_k_cmp_mem(c, cc, ms.src_ty, 2, rx, mem);
+        if has_rel {
+            reloc_rip(cr, c, rkind, rsym, radd);
+        }
+        let m_opc = ast::pick(eb <= 2, 0x28u32, 0x38u32);
+        c.evex_rr(0xF3, 2, m_opc, eb == 2 || eb == 8, rd, 0, 2);
+        return true;
+    }
+    if !is_float(lt) {
+        if cc != C_EQ && cc != C_SGT || nb > 32 {
+            return false;
+        }
+        let (mm, opc) = if eb == 8 {
+            if !(cfg.avx || nb == 32) {
+                return false;
+            }
+            (2u32, ast::pick(cc == C_EQ, 0x29u32, 0x37u32))
+        } else {
+            (1u32, ast::pick(cc == C_EQ, 0x74u32, 0x64u32) + eb.trailing_zeros() as u32)
+        };
+        if cfg.avx || nb == 32 {
+            c.vex_rm(0x66, mm, opc, false, nb == 32, rd, rx, mem);
+        } else {
+            if rd != rx {
+                c.vmov(rd, rx);
+            }
+            c.rm(0x66, 0x0F00 | opc, false, rd, mem, false);
+        }
+        if has_rel {
+            reloc_rip(cr, c, rkind, rsym, radd);
+        }
+        return true;
+    }
+    if nb > 32 {
         return false;
     }
     let imm: u32 = if cc == C_OEQ {
@@ -3822,7 +4084,7 @@ fn emit_vcmp_mem(mf: &m::MirFn, ms: &m::MirSimd, ins: &m::MInst, cr: &mut place:
     }
     c.byte(imm);
     if has_rel {
-        cr.rels.push(place::CRel { at: c.len() - 5, kind: rkind, sym: rsym, addend: radd - 5 });
+        reloc_rip(cr, c, rkind, rsym, radd);
     }
     return true;
 }
@@ -3903,7 +4165,7 @@ pub(package) fn emit_simd(mf: &m::MirFn, ins: &m::MInst, cr: &mut place::Core, c
     }
     let ms = &mf.simds[ins.imm_idx as usize];
     return switch ms.kind {
-        m::MS_VEC_BIN => emit_vec_bin(ms, ins, c, cfg),
+        m::MS_VEC_BIN => emit_vec_bin(ms, ins, cr, c, cfg),
         m::MS_VEC_BIN_MEM => emit_vec_bin_mem(mf, ms, ins, cr, c, cfg),
         m::MS_PTEST => emit_ptest(ms, ins, c, cfg),
         m::MS_VCMP_MEM => emit_vcmp_mem(mf, ms, ins, cr, c, cfg),
@@ -3916,15 +4178,18 @@ pub(package) fn emit_simd(mf: &m::MirFn, ins: &m::MInst, cr: &mut place::Core, c
             true
         },
         m::MS_VEC_FMA => {
-            emit_fma_vec(
-                c,
-                type_bytes(ms.ty, 8),
-                lane_type(ms.ty) == T_F64,
-                (ins.dst - m::FP_BASE) as u8,
-                (ins.src0 - m::FP_BASE) as u8,
-                (ins.src1 - m::FP_BASE) as u8,
-                (ins.base - m::FP_BASE) as u8,
-            );
+            let rd = (ins.dst - m::FP_BASE) as u8;
+            let s0 = (ins.src0 - m::FP_BASE) as u8;
+            let s1 = (ins.src1 - m::FP_BASE) as u8;
+            let sb = (ins.base - m::FP_BASE) as u8;
+            let (ra, rb, rc) = if ms.aux == 1 {
+                (s1, sb, s0)
+            } else if ms.aux == 3 {
+                (s1, s0, sb)
+            } else {
+                (s0, s1, sb)
+            };
+            emit_fma_vec(c, type_bytes(ms.ty, 8), lane_type(ms.ty) == T_F64, rd, ra, rb, rc);
             true
         },
         m::MS_VCMP => {
@@ -3935,7 +4200,7 @@ pub(package) fn emit_simd(mf: &m::MirFn, ins: &m::MInst, cr: &mut place::Core, c
             true
         },
         m::MS_VSEL => emit_vsel(ms, ins, c, cfg),
-        m::MS_SPLAT => emit_splat(ms, ins, c),
+        m::MS_SPLAT => emit_splat(ms, ins, c, cfg),
         m::MS_VINSERT => emit_vinsert(ms, ins, c, cfg),
         m::MS_VEXTRACT => emit_vextract(ms, ins, c, cfg),
         m::MS_VZIP => emit_vzip(ms, ins, cr, c, cfg),

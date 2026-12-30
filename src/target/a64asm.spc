@@ -971,8 +971,46 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
             tgt::asm_ws(s, i);
             return parse_list(s, i, k - t::K::T1B + 1, 1, &mut v[at]);
         },
-        t::K::IMM4X | t::K::SHL8 | t::K::SHL16 | t::K::SHL32 | t::K::IMM6X | t::K::BMASK => {
+        t::K::IMM4X | t::K::SHL8 | t::K::SHL16 | t::K::SHL32 | t::K::IMM6X | t::K::BMASK | t::K::VIMM8 => {
             return number(s, i, &mut v[at]);
+        },
+        t::K::VIMM8_H | t::K::VIMM8_S => {
+            if !number(s, i, &mut v[at]) {
+                return false;
+            }
+            let mut ty: i64 = 0;
+            let mut amt: i64 = 0;
+            let lsl: []str<'static> = ["lsl"];
+            if !shift_opt(s, i, lsl, &mut ty, &mut amt, true) {
+                return false;
+            }
+            v[at + 1] = amt;
+            return true;
+        },
+        t::K::VIMM8_MSL => {
+            if !number(s, i, &mut v[at]) {
+                return false;
+            }
+            let mut ty: i64 = 0;
+            let mut amt: i64 = 0;
+            let msl: []str<'static> = ["msl"];
+            if !shift_opt(s, i, msl, &mut ty, &mut amt, false) {
+                return false;
+            }
+            v[at + 1] = amt;
+            return true;
+        },
+        t::K::VFPIMM => {
+            let mut fv: f64 = 0.0;
+            if !float_lit(s, i, &mut fv) {
+                return false;
+            }
+            let m = a::fp_imm8(true, fv.to_bits());
+            if m == 0xFFFFFFFF {
+                return false;
+            }
+            v[at] = m;
+            return true;
         },
         t::K::V1QD => {
             tgt::asm_ws(s, i);
@@ -2007,7 +2045,18 @@ fn print_kind(r: t::Row, q: u32, x: bool, k: u8, v: &t::Vals, at: usize, has_sp:
             o.push_str(" }");
         },
         t::K::IMM4X | t::K::SHL8 | t::K::SHL16 | t::K::SHL32 | t::K::IMM6X => o.format_into("#{}", a),
-        t::K::BMASK => o.format_into("#0x{}", hex(a as u64)),
+        t::K::BMASK | t::K::VIMM8 => o.format_into("#0x{}", hex(a as u64)),
+        t::K::VIMM8_H | t::K::VIMM8_S => {
+            o.format_into("#0x{}", hex(a as u64));
+            if v[at + 1] != 0 {
+                o.format_into(", lsl #{}", v[at + 1]);
+            }
+        },
+        t::K::VIMM8_MSL => o.format_into("#0x{}, msl #{}", hex(a as u64), v[at + 1]),
+        t::K::VFPIMM => {
+            o.push_byte(b'#');
+            o.push_f64_prec(fp8_value(a as u32), 8);
+        },
         _ => {},
     }
 }

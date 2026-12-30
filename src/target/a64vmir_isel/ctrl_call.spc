@@ -2170,86 +2170,171 @@ extend Isel {
             vals.push(kv);
             tgts.push(tb);
         }
-        // Sparse switch: chain of `cmp` + `b.eq` (using split blocks so every MIR block has <= 2 succs).
-        for k in 0..n as usize {
-            let kv = vals[k];
-            let target = tgts[k];
-            let next_b = if k + 1 == n as usize {
-                def_mir
-            } else if k == 0 {
-                mf.blocks.len() as u32 + self.edge_blks.len() as u32
-            } else {
-                mf.blocks.len() as u32 + self.edge_blks.len() as u32 + 1
-            };
-            let mut case_insts = Vector::<m::MInst>::new();
-            let (ok, imm12, sh) = addsub_imm_enc(kv);
-            if ok {
-                let mut c = m::minit(m::AI_RAW, 8);
-                c.sub = m::RAW_RN | m::RAW_NO_WR;
-                c.imm_idx = a::addsub_imm(sf, 1, true, a::ZR, 0, imm12, sh);
-                c.src0 = val;
-                c.fl = fl64 | m::AIF_WFLAGS;
-                c.line_idx = self.cur_line;
-                case_insts.push(c);
-            } else {
-                let kr = mf.new_vreg(false, 8);
-                let mut mv = m::minit(
-                    m::AI_MOVI,
-                    if sf {
-                        8u8
-                    } else {
-                        4u8
-                    },
-                );
-                mv.dst = kr;
-                mv.imm_idx = mf.add_imm(kv as i64);
-                mv.fl = fl64;
-                mv.line_idx = self.cur_line;
-                case_insts.push(mv);
-                let mut c = m::minit(m::AI_RAW, 8);
-                c.sub = m::RAW_RN | m::RAW_RM | m::RAW_NO_WR;
-                c.imm_idx = a::addsub_reg(sf, 1, true, a::ZR, 0, 0, 0, 0);
-                c.src0 = val;
-                c.src1 = kr;
-                c.fl = fl64 | m::AIF_WFLAGS;
-                c.line_idx = self.cur_line;
-                case_insts.push(c);
-            }
-            let mut br = m::minit(m::AI_BCC, 8);
-            br.sub = a::EQ as u8;
-            br.disp = target as i32;
-            br.fl = m::AIF_RFLAGS;
-            br.line_idx = self.cur_line;
-            case_insts.push(br);
-            let mut jp = m::minit(m::AI_JMP, 8);
-            jp.disp = next_b as i32;
-            jp.line_idx = self.cur_line;
-            case_insts.push(jp);
-
-            if k == 0 {
-                for j in 0..case_insts.len() {
-                    mf.insts.push(case_insts[j]);
+        // Sort cases ascending for balanced binary search when >= 5 sparse arms.
+        if n >= 5 {
+            for k in 1..n as usize {
+                let kv = vals[k];
+                let kt = tgts[k];
+                let mut p = k;
+                while p > 0 && vals[p - 1] > kv {
+                    vals[p] = vals[p - 1];
+                    tgts[p] = tgts[p - 1];
+                    p -= 1;
                 }
-                mf.blocks.index_mut(self.cur_mblk as usize).succ0 = target;
-                mf.blocks.index_mut(self.cur_mblk as usize).succ1 = next_b;
-            } else {
-                let fbk = mf.blocks[self.cur_mblk as usize];
-                self.edge_blks.push(
-                    EdgeBlock {
-                        succ0: target,
-                        succ1: next_b,
-                        freq: if fbk.freq > 1 {
-                            fbk.freq / 2
-                        } else {
-                            1u32
-                        },
-                        loop_depth: fbk.loop_depth,
-                        flags: fbk.flags,
-                        insts: case_insts,
-                    },
-                );
+                vals[p] = kv;
+                tgts[p] = kt;
             }
         }
+        let freq = mf.blocks[self.cur_mblk as usize].freq;
+        self.emit_switch_tree(mf, self.cur_mblk, val, sf, fl64, &vals, &tgts, 0, n as usize, def_mir, freq);
+    }
+
+    fn emit_switch_cmp(
+        self: &Self,
+        mf: &mut m::MirFn,
+        out: &mut Vector<m::MInst>,
+        val: u32,
+        kv: u64,
+        sf: bool,
+        fl64: u16,
+    ) {
+        let (ok, imm12, sh) = addsub_imm_enc(kv);
+        if ok {
+            let mut c = m::minit(m::AI_RAW, 8);
+            c.sub = m::RAW_RN | m::RAW_NO_WR;
+            c.imm_idx = a::addsub_imm(sf, 1, true, a::ZR, 0, imm12, sh);
+            c.src0 = val;
+            c.fl = fl64 | m::AIF_WFLAGS;
+            c.line_idx = self.cur_line;
+            out.push(c);
+            return;
+        }
+        let kr = mf.new_vreg(false, 8);
+        let mut mv = m::minit(
+            m::AI_MOVI,
+            if sf {
+                8u8
+            } else {
+                4u8
+            },
+        );
+        mv.dst = kr;
+        mv.imm_idx = mf.add_imm(kv as i64);
+        mv.fl = fl64;
+        mv.line_idx = self.cur_line;
+        out.push(mv);
+        let mut c = m::minit(m::AI_RAW, 8);
+        c.sub = m::RAW_RN | m::RAW_RM | m::RAW_NO_WR;
+        c.imm_idx = a::addsub_reg(sf, 1, true, a::ZR, 0, 0, 0, 0);
+        c.src0 = val;
+        c.src1 = kr;
+        c.fl = fl64 | m::AIF_WFLAGS;
+        c.line_idx = self.cur_line;
+        out.push(c);
+    }
+
+    fn alloc_switch_blk(self: &mut Self, mf: &m::MirFn, freq: u32) u32 {
+        let fbk = mf.blocks[self.cur_mblk as usize];
+        let id = mf.blocks.len() as u32 + self.edge_blks.len() as u32;
+        self.edge_blks.push(
+            EdgeBlock {
+                succ0: m::NONE_BLK,
+                succ1: m::NONE_BLK,
+                freq: freq,
+                loop_depth: fbk.loop_depth,
+                flags: fbk.flags,
+                insts: Vector::<m::MInst>::new(),
+            },
+        );
+        return id;
+    }
+
+    fn finish_switch_blk(
+        self: &mut Self,
+        mf: &mut m::MirFn,
+        blk_id: u32,
+        insts: Vector<m::MInst>,
+        succ0: u32,
+        succ1: u32,
+    ) {
+        if blk_id == self.cur_mblk {
+            for j in 0..insts.len() {
+                mf.insts.push(insts[j]);
+            }
+            mf.blocks.index_mut(self.cur_mblk as usize).succ0 = succ0;
+            mf.blocks.index_mut(self.cur_mblk as usize).succ1 = succ1;
+        } else {
+            let ei = (blk_id - mf.blocks.len() as u32) as usize;
+            self.edge_blks[ei].succ0 = succ0;
+            self.edge_blks[ei].succ1 = succ1;
+            self.edge_blks[ei].insts = insts;
+        }
+    }
+
+    fn emit_switch_tree(
+        self: &mut Self,
+        mf: &mut m::MirFn,
+        blk_id: u32,
+        val: u32,
+        sf: bool,
+        fl64: u16,
+        vals: &Vector<u64>,
+        tgts: &Vector<u32>,
+        lo: usize,
+        hi: usize,
+        def_mir: u32,
+        freq: u32,
+    ) {
+        let count = hi - lo;
+        let sub_freq = if freq > 1 {
+            freq / 2
+        } else {
+            1u32
+        };
+        if count <= 4 {
+            let mut cur = blk_id;
+            for k in lo..hi {
+                let target = tgts[k];
+                let next_b = if k + 1 < hi {
+                    self.alloc_switch_blk(mf, sub_freq)
+                } else {
+                    def_mir
+                };
+                let mut case_insts = Vector::<m::MInst>::new();
+                self.emit_switch_cmp(mf, &mut case_insts, val, vals[k], sf, fl64);
+                let mut br = m::minit(m::AI_BCC, 8);
+                br.sub = a::EQ as u8;
+                br.disp = target as i32;
+                br.fl = m::AIF_RFLAGS;
+                br.line_idx = self.cur_line;
+                case_insts.push(br);
+                let mut jp = m::minit(m::AI_JMP, 8);
+                jp.disp = next_b as i32;
+                jp.line_idx = self.cur_line;
+                case_insts.push(jp);
+                self.finish_switch_blk(mf, cur, case_insts, target, next_b);
+                cur = next_b;
+            }
+            return;
+        }
+        let mid = lo + count / 2;
+        let left_b = self.alloc_switch_blk(mf, sub_freq);
+        let right_b = self.alloc_switch_blk(mf, sub_freq);
+        let mut node_insts = Vector::<m::MInst>::new();
+        self.emit_switch_cmp(mf, &mut node_insts, val, vals[mid], sf, fl64);
+        let mut br = m::minit(m::AI_BCC, 8);
+        br.sub = a::LO as u8;
+        br.disp = left_b as i32;
+        br.fl = m::AIF_RFLAGS;
+        br.line_idx = self.cur_line;
+        node_insts.push(br);
+        let mut jp = m::minit(m::AI_JMP, 8);
+        jp.disp = right_b as i32;
+        jp.line_idx = self.cur_line;
+        node_insts.push(jp);
+        self.finish_switch_blk(mf, blk_id, node_insts, left_b, right_b);
+        self.emit_switch_tree(mf, left_b, val, sf, fl64, vals, tgts, lo, mid, def_mir, sub_freq);
+        self.emit_switch_tree(mf, right_b, val, sf, fl64, vals, tgts, mid, hi, def_mir, sub_freq);
     }
 
     // ---- Calls, tail calls, returns, panics, inline asm, sys, va_start/va_arg ----
@@ -3058,9 +3143,130 @@ extend Isel {
                     self.emit_store(mf, r, m::MEM_OUT, loc.off as i32, sz, is_fp_ty(vty), 0);
                 }
             } else if loc.kind == ab::L_REF_STACK || loc.kind == ab::L_REF_REG {
-                // Check whether a wide-vector argument can lend its own stack home directly (no caller copy).
+                // Check whether a wide-vector or dead non-escaping local aggregate slot can lend
+                // its own stack home directly without allocating a fresh staging copy.
                 let mut lend_off: i32 = -1;
-                if !agg && is_mem_ty(vty) && loc.kind == ab::L_REF_REG {
+                if agg && (v & (VPARAM | VFLAG)) == 0 && v != VNONE && b.insts[v as usize].op == O_SLOTADDR {
+                    let s = b.insts[v as usize].a as usize;
+                    let (cpy_sz, cpy_al) = ab::size_align(b, pt, cr.ptr);
+                    if s < cr.slot_off.len() && cr.slot_off[s] != NONE && b.slots[s].size >= cpy_sz && (cr.slot_off[s] & cpy_al.max(
+                        1,
+                    ) - 1) == 0 && (s >= self.salias_ptr.len() || self.salias_ptr[s] == m::NO_REG) {
+                        let mut ok_lend = true;
+                        for q in 0..np {
+                            if q != k {
+                                let av = b.pool[(t.c + q) as usize];
+                                if (av & (VPARAM | VFLAG)) == 0 && av != VNONE && b.insts[av as usize].op == O_SLOTADDR && b.insts[av as usize].a as usize == s {
+                                    ok_lend = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok_lend && (rt & AGG) != 0 {
+                            let rv = b.pool[(t.c + np) as usize];
+                            if (rv & (VPARAM | VFLAG)) == 0 && rv != VNONE && b.insts[rv as usize].op == O_SLOTADDR && b.insts[rv as usize].a as usize == s {
+                                ok_lend = false;
+                            }
+                        }
+                        if ok_lend && !(s < cr.lv.slot_end.len() && cr.lv.slot_end[s] == i) {
+                            // Verify `s` never escapes (except as arg `k` of call `i`) and has no
+                            // use after `i` in `lir_blk` or in any block reachable from `lir_blk`'s
+                            // successors (conservatively requiring non-loop or single-block `s`).
+                            let nb = b.blocks.len();
+                            if b.insts.len() > 2048 || nb > 512 {
+                                ok_lend = false;
+                            } else {
+                                let mut reach = Vector::<bool>::new();
+                                reach.resize_default(nb);
+                                let mut wl = Vector::<u32>::new();
+                                let mut edges = Vector::<u32>::new();
+                                let term = b.insts[(bk.start + bk.len - 1) as usize];
+                                b.succ_edges(term, &mut edges);
+                                for ei in 0..edges.len() {
+                                    let tk = b.edge_target(edges[ei]) as usize;
+                                    if tk < nb && !reach[tk] {
+                                        reach[tk] = true;
+                                        wl.push(tk as u32);
+                                    }
+                                }
+                                while wl.len() != 0 {
+                                    let cur_b = wl.pop().unwrap() as usize;
+                                    let cbk = b.blocks[cur_b];
+                                    if cbk.len == 0 {
+                                        continue;
+                                    }
+                                    edges.truncate(0);
+                                    b.succ_edges(b.insts[(cbk.start + cbk.len - 1) as usize], &mut edges);
+                                    for ei in 0..edges.len() {
+                                        let tk = b.edge_target(edges[ei]) as usize;
+                                        if tk < nb && !reach[tk] {
+                                            reach[tk] = true;
+                                            wl.push(tk as u32);
+                                        }
+                                    }
+                                }
+                                // If `lir_blk` can reach itself (loop), reject unless all uses of `s`
+                                // are inside `lir_blk` at `<= i` AND we don't risk reading stale bytes.
+                                if reach[lir_blk as usize] {
+                                    ok_lend = false;
+                                }
+                                let mut us = Vector::<Value>::new();
+                                if ok_lend {
+                                    for bi in 0..nb {
+                                        if cr.lv.pos[bi] == NONE {
+                                            continue;
+                                        }
+                                        let bk2 = b.blocks[bi];
+                                        let in_after = reach[bi];
+                                        let same_bk = bi == lir_blk as usize;
+                                        for j in bk2.start..bk2.start + bk2.len {
+                                            let u = b.insts[j as usize];
+                                            if u.op == O_SLOTADDR && u.a as usize == s {
+                                                if in_after || same_bk && j > i {
+                                                    ok_lend = false;
+                                                    break;
+                                                }
+                                                continue;
+                                            }
+                                            us.truncate(0);
+                                            lv::each_use(b, u, &mut us);
+                                            let mut uses_s = false;
+                                            for ui in 0..us.len() {
+                                                let uv = us[ui];
+                                                if (uv & (VPARAM | VFLAG)) == 0 && uv != VNONE && b.insts[uv as usize].op == O_SLOTADDR && b.insts[uv as usize].a as usize == s {
+                                                    uses_s = true;
+                                                    break;
+                                                }
+                                            }
+                                            if !uses_s {
+                                                continue;
+                                            }
+                                            if in_after || same_bk && j > i {
+                                                ok_lend = false;
+                                                break;
+                                            }
+                                            if j == i {
+                                                continue;
+                                            }
+                                            // Only allow non-escaping memory accesses before `i`.
+                                            let safe_op = u.op == O_LOAD && u.a != VNONE && (u.a & (VPARAM | VFLAG)) == 0 && b.insts[u.a as usize].op == O_SLOTADDR && b.insts[u.a as usize].a as usize == s || u.op == O_STORE && u.a != u.b && (u.a & (VPARAM | VFLAG)) == 0 && b.insts[u.a as usize].op == O_SLOTADDR && b.insts[u.a as usize].a as usize == s || u.op == O_MEMSET && (u.a & (VPARAM | VFLAG)) == 0 && b.insts[u.a as usize].op == O_SLOTADDR && b.insts[u.a as usize].a as usize == s || u.op == O_MEMCPY;
+                                            if !safe_op {
+                                                ok_lend = false;
+                                                break;
+                                            }
+                                        }
+                                        if !ok_lend {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if ok_lend {
+                            lend_off = cr.slot_off[s] as i32;
+                        }
+                    }
+                } else if !agg && is_mem_ty(vty) && loc.kind == ab::L_REF_REG {
                     let vx = self.vx(v) as usize;
                     let soff = self.vslot[vx];
                     if soff >= 0 && cr.lv.pos[lir_blk as usize] != NONE && cr.lv.end[vx] == cr.lv.pos[lir_blk as usize] && !cr.lv.reads_after(
@@ -3093,7 +3299,13 @@ extend Isel {
                     }
                 }
                 if lend_off >= 0 {
-                    ref_slots[k as usize] = lend_off;
+                    if loc.kind == ab::L_REF_STACK {
+                        let ptr_v = mf.new_vreg(false, 8);
+                        self.emit_adroff(mf, ptr_v, m::MEM_SP_SLOT, lend_off, false);
+                        self.emit_store(mf, ptr_v, m::MEM_OUT, loc.off as i32, 8, false, 0);
+                    } else {
+                        ref_slots[k as usize] = lend_off;
+                    }
                 } else {
                     // AAPCS64 passes large aggregates / wide vectors by hidden copy in caller's frame.
                     let (cpy_sz, _) = ab::size_align(b, pt, cr.ptr);
@@ -3446,6 +3658,405 @@ extend Isel {
         return true;
     }
 
+    // Pack non-overlapping stores to the hidden return-aggregate slot directly into
+    // ARM64 return registers when `has_ret_stores` was false due to sub-word GP stores
+    // within an 8B return part (e.g. `pass_through_small`, `mixed_make`), deleting the
+    // dead `AI_STORE`s and reclaiming the unused stack slot once all returns succeed.
+    const fn sp_slot_overlaps(mf: &m::MirFn, ins: m::MInst, s_lo: i64, s_hi: i64) bool {
+        if ins.op == m::AI_MEMSET {
+            if ins.base == m::MEM_SP_SLOT {
+                let m0 = ((mf.imm_pool[ins.imm_idx as usize] as u32) as i32) as i64;
+                let m1 = m0 + ins.disp as i64;
+                return m0 < s_hi && s_lo < m1;
+            }
+            return false;
+        }
+        if ins.op == m::AI_MEM_COPY_SLOTS {
+            let packed = mf.imm_pool[ins.imm_idx as usize] as u64;
+            let len = ins.disp as i64;
+            if ins.base == m::MEM_SP_SLOT {
+                let m0 = ((packed as u32) as i32) as i64;
+                if m0 < s_hi && s_lo < m0 + len {
+                    return true;
+                }
+            }
+            if ins.src0 == m::MEM_SP_SLOT {
+                let m0 = (((packed >> 32) as u32) as i32) as i64;
+                if m0 < s_hi && s_lo < m0 + len {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if ins.op == m::AI_STP || ins.op == m::AI_LDP {
+            if ins.base == m::MEM_SP_SLOT {
+                let msz = ins.sz as i64 * 2;
+                return ins.disp as i64 < s_hi && s_lo < ins.disp as i64 + msz;
+            }
+            return false;
+        }
+        if ins.op == m::AI_ADROFF {
+            if ins.base == m::MEM_SP_SLOT {
+                return ins.disp as i64 >= s_lo && ins.disp as i64 < s_hi;
+            }
+            return false;
+        }
+        if ins.base == m::MEM_SP_SLOT {
+            let msz = if ins.sz > 0 {
+                ins.sz as i64
+            } else {
+                64i64
+            };
+            return ins.disp as i64 < s_hi && s_lo < ins.disp as i64 + msz;
+        }
+        return ins.src0 == m::MEM_SP_SLOT || ins.src1 == m::MEM_SP_SLOT || ins.src2 == m::MEM_SP_SLOT || ins.idx == m::MEM_SP_SLOT;
+    }
+
+    const fn uses_vreg(ins: m::MInst, r: u32) bool {
+        if r == m::NO_REG {
+            return false;
+        }
+        return ins.base == r || ins.src0 == r || ins.src1 == r || ins.src2 == r || ins.idx == r;
+    }
+
+    fn try_pack_ret_block(
+        self: &mut Self,
+        cr: &mut place::Core,
+        mf: &mut m::MirFn,
+        i: u32,
+        rl: ab::ALoc,
+        rt: u32,
+        np: u32,
+        rmask: &mut u64,
+    ) bool {
+        let b = cr.b();
+        if rl.n == 0 || rl.n > 4 {
+            return false;
+        }
+        let e0 = b.blocks[0].param_start;
+        let rx = self.ni + e0 + np;
+        let off = self.vslot[rx as usize];
+        if off < 0 {
+            return false;
+        }
+        let (agg_sz, _) = ab::size_align(b, rt, cr.ptr);
+        if agg_sz == 0 || agg_sz > 32 {
+            return false;
+        }
+        let pv = VPARAM | e0 + np;
+        let rx_vreg = self.vmap[rx as usize];
+        // Verify `pv` is write-only and only written inside `O_RET`-terminated blocks.
+        let mut us = Vector::<Value>::new();
+        let mut last_ret_inst = NONE;
+        for q in 0..cr.lv.order.len() {
+            let bk = b.blocks[cr.lv.order[q] as usize];
+            if bk.len == 0 {
+                continue;
+            }
+            let end = bk.start + bk.len - 1;
+            let ends_ret = b.insts[end as usize].op == O_RET;
+            if ends_ret {
+                last_ret_inst = end;
+            }
+            for j in bk.start..end + 1 {
+                let u = b.insts[j as usize];
+                if u.op == O_STORE && u.a == pv && u.b != pv && (u.aux & MEM_VOLATILE) == 0 {
+                    if !ends_ret {
+                        return false;
+                    }
+                    continue;
+                }
+                if j == end && u.op == O_RET {
+                    continue;
+                }
+                us.truncate(0);
+                lv::each_use(b, u, &mut us);
+                for ui in 0..us.len() {
+                    if cr.lv.seen(us[ui]) == pv {
+                        return false;
+                    }
+                }
+            }
+        }
+        // Scan current MIR block's emitted instructions since the last call/asm/mem block op.
+        let s_lo = off as i64;
+        let s_hi = s_lo + agg_sz as i64;
+        let blk_lo = mf.blocks[self.cur_mblk as usize].lo as usize;
+        let blk_hi = mf.insts.len();
+        let mut scan_lo = blk_hi;
+        while scan_lo > blk_lo {
+            let pins = mf.insts[scan_lo - 1];
+            let pop = pins.op;
+            if pop == m::AI_CALL || pop == m::AI_TAILCALL || pop == m::AI_ASM || pop == m::AI_MEMCPY || pop == m::AI_MEM_COPY_SLOTS || pop == m::AI_INTRIN || pop == m::AI_ATOMIC {
+                break;
+            }
+            if pop == m::AI_MEMSET {
+                let packed = mf.imm_pool[pins.imm_idx as usize] as u64;
+                let m0 = ((packed as u32) as i32) as i64;
+                let m1 = m0 + pins.disp as i64;
+                if !(pins.base == m::MEM_SP_SLOT && packed >> 32 == 0 && m0 >= s_lo && m1 <= s_hi) {
+                    break;
+                }
+            }
+            scan_lo -= 1;
+        }
+        for mi in blk_lo..scan_lo {
+            let ins = mf.insts[mi];
+            if (ins.fl & m::AIF_DEAD) != 0 {
+                continue;
+            }
+            if ins.op == m::AI_ADROFF && ins.base == m::MEM_SP_SLOT && ins.disp == off && ins.dst == rx_vreg {
+                continue;
+            }
+            if Self::uses_vreg(ins, rx_vreg) || Self::sp_slot_overlaps(mf, ins, s_lo, s_hi) {
+                return false;
+            }
+        }
+        let mut st_idx = Vector::<usize>::new();
+        let mut z_idx = Vector::<usize>::new();
+        for mi in scan_lo..blk_hi {
+            let ins = mf.insts[mi];
+            if (ins.fl & m::AIF_DEAD) != 0 {
+                continue;
+            }
+            if ins.op == m::AI_ADROFF && ins.base == m::MEM_SP_SLOT && ins.disp == off && ins.dst == rx_vreg {
+                continue;
+            }
+            if Self::uses_vreg(ins, rx_vreg) {
+                return false;
+            }
+            if !Self::sp_slot_overlaps(mf, ins, s_lo, s_hi) {
+                continue;
+            }
+            if ins.op == m::AI_MEMSET {
+                let packed = mf.imm_pool[ins.imm_idx as usize] as u64;
+                let m0 = ((packed as u32) as i32) as i64;
+                let m1 = m0 + ins.disp as i64;
+                if ins.base == m::MEM_SP_SLOT && packed >> 32 == 0 && m0 >= s_lo && m1 <= s_hi && st_idx.len() == 0 {
+                    z_idx.push(mi);
+                    continue;
+                }
+                return false;
+            }
+            let m0 = ins.disp as i64;
+            let m1 = m0 + ins.sz as i64;
+            if ins.op != m::AI_STORE || ins.base != m::MEM_SP_SLOT || (ins.fl & m::AIF_VOLATILE) != 0 || m0 < s_lo || m1 > s_hi || ins.sz != 1 && ins.sz != 2 && ins.sz != 4 && ins.sz != 8 {
+                return false;
+            }
+            st_idx.push(mi);
+        }
+        // Validate every part `q` has non-overlapping, class-compatible stores cleanly contained in it.
+        for q in 0..rl.n as u32 {
+            let pa = cr.self_lay.parts[(rl.p0 + q) as usize];
+            let plo = s_lo + pa.off as i64;
+            let phi = plo + pa.size as i64;
+            let mut bmask: u8 = 0;
+            let mut cnt: u32 = 0;
+            for si in 0..st_idx.len() {
+                let ins = mf.insts[st_idx[si]];
+                let m0 = ins.disp as i64;
+                let m1 = m0 + ins.sz as i64;
+                if m1 <= plo || m0 >= phi {
+                    continue;
+                }
+                if m0 < plo || m1 > phi {
+                    return false;
+                }
+                let is_fp_st = (ins.fl & m::AIF_FP) != 0;
+                if pa.v {
+                    if !is_fp_st || m0 != plo || ins.sz != pa.size || cnt != 0 {
+                        return false;
+                    }
+                } else if is_fp_st {
+                    if m0 != plo || ins.sz != pa.size || cnt != 0 {
+                        return false;
+                    }
+                } else {
+                    let rel = (m0 - plo) as u32;
+                    let bm = ((1u32 << ins.sz as u32) - 1 << rel) as u8;
+                    if (bmask & bm) != 0 {
+                        return false;
+                    }
+                    bmask |= bm;
+                }
+                cnt += 1;
+            }
+        }
+        // All parts validated! Mark the stores dead, pack every part into a fresh vreg first
+        // (so no physical return-register write can clobber an unread physical `src0` of a
+        // later part), then move the packed vregs into physical return registers.
+        for si in 0..st_idx.len() {
+            mf.insts.index_mut(st_idx[si]).fl |= m::AIF_DEAD;
+        }
+        for zi in 0..z_idx.len() {
+            mf.insts.index_mut(z_idx[zi]).fl |= m::AIF_DEAD;
+        }
+        let mut p_vreg: [u32; 4] = [m::NO_REG; 4];
+        let mut p_pr: [u32; 4] = [0; 4];
+        let mut p_fp: [bool; 4] = [false; 4];
+        let mut p_sz: [u8; 4] = [0; 4];
+        for q in 0..rl.n as u32 {
+            let pa = cr.self_lay.parts[(rl.p0 + q) as usize];
+            let pr = if pa.v {
+                m::FP_BASE + pa.reg as u32
+            } else {
+                pa.reg as u32
+            };
+            p_pr[q as usize] = pr;
+            p_fp[q as usize] = pa.v;
+            p_sz[q as usize] = if pa.v {
+                pa.size
+            } else if pa.size == 8 {
+                8u8
+            } else {
+                4u8
+            };
+            let plo = s_lo + pa.off as i64;
+            let phi = plo + pa.size as i64;
+            let mut cnt: u32 = 0;
+            let mut first_mi: usize = 0;
+            for si in 0..st_idx.len() {
+                let ins = mf.insts[st_idx[si]];
+                let m0 = ins.disp as i64;
+                let m1 = m0 + ins.sz as i64;
+                if m0 >= plo && m1 <= phi {
+                    if cnt == 0 {
+                        first_mi = st_idx[si];
+                    }
+                    cnt += 1;
+                }
+            }
+            if cnt == 0 {
+                let tv = mf.new_vreg(pa.v, p_sz[q as usize]);
+                if !pa.v {
+                    self.emit_movi(mf, tv, 0, pa.size == 8, false);
+                } else {
+                    let mut fi = m::minit(m::AI_FMOVI, pa.size);
+                    fi.dst = tv;
+                    fi.imm_idx = mf.add_imm(0);
+                    fi.fl = m::AIF_FP;
+                    self.push_ins(mf, fi);
+                }
+                p_vreg[q as usize] = tv;
+                continue;
+            }
+            let f0 = mf.insts[first_mi];
+            if cnt == 1 && f0.disp as i64 == plo {
+                let is_fp_st = (f0.fl & m::AIF_FP) != 0;
+                let tv = mf.new_vreg(pa.v, p_sz[q as usize]);
+                if pa.v {
+                    self.emit_copy(mf, tv, f0.src0, true, pa.size);
+                } else if is_fp_st {
+                    self.emit_raw1(
+                        mf,
+                        a::fmov_gv(f0.sz == 8, false, 0, 0),
+                        tv,
+                        f0.src0,
+                        if f0.sz == 8 {
+                            m::AIF_64
+                        } else {
+                            0u16
+                        },
+                    );
+                } else if f0.src0 == a::ZR {
+                    self.emit_movi(mf, tv, 0, pa.size == 8, false);
+                } else if f0.sz == 1 && pa.size > 1 {
+                    self.emit_raw1(mf, a::uxt(0, 0, 8), tv, f0.src0, 0);
+                } else if f0.sz == 2 && pa.size > 2 {
+                    self.emit_raw1(mf, a::uxt(0, 0, 16), tv, f0.src0, 0);
+                } else if f0.sz == 4 && pa.size == 8 {
+                    self.emit_raw1(mf, a::uxt(0, 0, 32), tv, f0.src0, 0);
+                } else {
+                    self.emit_copy(mf, tv, f0.src0, false, p_sz[q as usize]);
+                }
+                p_vreg[q as usize] = tv;
+                continue;
+            }
+            // Pack multiple GP sub-word stores (or shifted single store) into a fresh vreg.
+            let mut acc = m::NO_REG;
+            for si in 0..st_idx.len() {
+                let ins = mf.insts[st_idx[si]];
+                let m0 = ins.disp as i64;
+                let m1 = m0 + ins.sz as i64;
+                if m0 < plo || m1 > phi {
+                    continue;
+                }
+                if ins.src0 == a::ZR {
+                    continue;
+                }
+                let rel = (m0 - plo) as u32;
+                let z = if ins.sz == 1 {
+                    let tv = mf.new_vreg(false, 8);
+                    self.emit_raw1(mf, a::uxt(0, 0, 8), tv, ins.src0, 0);
+                    tv
+                } else if ins.sz == 2 {
+                    let tv = mf.new_vreg(false, 8);
+                    self.emit_raw1(mf, a::uxt(0, 0, 16), tv, ins.src0, 0);
+                    tv
+                } else if ins.sz == 4 {
+                    let tv = mf.new_vreg(false, 8);
+                    self.emit_raw1(mf, a::uxt(0, 0, 32), tv, ins.src0, 0);
+                    tv
+                } else {
+                    ins.src0
+                };
+                if acc == m::NO_REG {
+                    if rel == 0 {
+                        acc = z;
+                    } else {
+                        let tv = mf.new_vreg(false, 8);
+                        self.emit_raw1(mf, a::lsl_imm(true, 0, 0, 8 * rel), tv, z, m::AIF_64);
+                        acc = tv;
+                    }
+                } else {
+                    let nv = mf.new_vreg(false, 8);
+                    self.emit_raw2(mf, a::logic_reg(true, 1, false, 0, 0, 0, 0, 8 * rel), nv, acc, z, m::AIF_64);
+                    acc = nv;
+                }
+            }
+            if acc == m::NO_REG {
+                let tv = mf.new_vreg(false, p_sz[q as usize]);
+                self.emit_movi(mf, tv, 0, pa.size == 8, false);
+                p_vreg[q as usize] = tv;
+            } else {
+                p_vreg[q as usize] = acc;
+            }
+        }
+        for q in 0..rl.n as u32 {
+            self.emit_copy(mf, p_pr[q as usize], p_vreg[q as usize], p_fp[q as usize], p_sz[q as usize]);
+            *rmask |= bit(p_pr[q as usize]);
+        }
+        // On the final `O_RET`, reclaim the unused return-aggregate stack slot when no live access remains.
+        if i == last_ret_inst {
+            let mut any_live = false;
+            let mut adroff_mi: usize = NONE as usize;
+            for mi in 0..mf.insts.len() {
+                let ins = mf.insts[mi];
+                if (ins.fl & m::AIF_DEAD) != 0 {
+                    continue;
+                }
+                if ins.op == m::AI_ADROFF && ins.base == m::MEM_SP_SLOT && ins.disp == off && ins.dst == rx_vreg {
+                    adroff_mi = mi;
+                    continue;
+                }
+                if Self::uses_vreg(ins, rx_vreg) || Self::sp_slot_overlaps(mf, ins, s_lo, s_hi) {
+                    any_live = true;
+                    break;
+                }
+            }
+            if !any_live {
+                if adroff_mi != NONE as usize {
+                    mf.insts.index_mut(adroff_mi).fl |= m::AIF_DEAD;
+                }
+                let alloc_sz = agg_sz.max(8);
+                if off as u32 >= cr.spill_base && off as u32 + alloc_sz == cr.spill_base + cr.spill_top {
+                    cr.spill_top = off as u32 - cr.spill_base;
+                }
+            }
+        }
+        return true;
+    }
+
     pub(module) fn lower_ret(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn, i: u32, t: Inst) {
         if i == self.tail_ret {
             return;
@@ -3479,7 +4090,7 @@ extend Isel {
                             rmask |= bit(pr);
                         }
                     }
-                } else {
+                } else if !self.try_pack_ret_block(cr, mf, i, rl, rt, np, &mut rmask) {
                     let rx = self.ni + b.blocks[0].param_start + np;
                     let off = self.vslot[rx as usize];
                     for q in 0..rl.n as u32 {

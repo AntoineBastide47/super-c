@@ -35,6 +35,7 @@ extend Opt {
                 return false;
             }
         }
+        let loop_e = self.inner[e as usize];
         let b0 = blks.len();
         let i0 = insts.len();
         let o0 = boff.len();
@@ -88,16 +89,20 @@ extend Opt {
                         break;
                     }
                     if rpos[s as usize] == NONE {
-                        if s == 0 || b.blocks[s as usize].param_len != 0 || self.inner[s as usize] != NONE || blks.len() - b0 >= TAIL_BLOCKS_MAX {
+                        if s == 0 || b.blocks[s as usize].param_len != 0 || self.inner[s as usize] != loop_e || self.inner[s as usize] == s || blks.len() - b0 >= TAIL_BLOCKS_MAX {
                             ok = false;
                             break;
                         }
                         rpos[s as usize] = (blks.len() - b0) as u32;
                         blks.push(s);
                     }
-                } else if s == 0 || self.inner[s as usize] != NONE && (b.blocks[e as usize].flags & BLOCK_RARE) == 0 {
-                    ok = false;
-                    break;
+                } else {
+                    let ls = self.inner[s as usize];
+                    let safe_loop = ls == NONE || ls == loop_e || loop_e != NONE && self.dominates(ls, loop_e);
+                    if s == 0 || !safe_loop && (b.blocks[e as usize].flags & BLOCK_RARE) == 0 {
+                        ok = false;
+                        break;
+                    }
                 }
             }
             if !ok {
@@ -1307,7 +1312,7 @@ extend Opt {
         let n_ord = self.order.len();
         for q in 0..n_ord {
             let e = self.order[q];
-            if e == 0 || dead[e as usize] || b.blocks[e as usize].param_len != 0 || self.inner[e as usize] != NONE {
+            if e == 0 || dead[e as usize] || b.blocks[e as usize].param_len != 0 || self.inner[e as usize] == e {
                 continue;
             }
             if self.pred_at[e as usize + 1] - self.pred_at[e as usize] == 0 {
@@ -1338,7 +1343,10 @@ extend Opt {
                         }
                     }
                 }
-                if e1 != e && alive && !self.dominates(e1, e) && !self.dominates(e, e1) && Opt::tail_equal(
+                if e1 != e && alive && self.inner[e1 as usize] == self.inner[e as usize] && !self.dominates(e1, e) && !self.dominates(
+                    e,
+                    e1,
+                ) && Opt::tail_equal(
                     pk,
                     b,
                     &blks,
@@ -1456,6 +1464,9 @@ extend Opt {
                         ch = true;
                     }
                     if ch {
+                        if same_edge(b, t.b, t.c) {
+                            t = jump(t.b);
+                        }
                         b.insts[ti as usize] = t;
                     }
                 } else if t.op == O_SWITCH {

@@ -29,10 +29,6 @@ const fn reg_size(n: u32) bool {
     return n == 1 || n == 2 || n == 4 || n == 8;
 }
 
-const fn odd_reg_size(n: u32) bool {
-    return n > 0 && n <= 8 && !reg_size(n);
-}
-
 const fn pair_size(n: u32) bool {
     return n > 8 && n <= 16;
 }
@@ -41,7 +37,58 @@ const fn sc_small_size(n: u32) bool {
     return n > 0 && n <= 16 && !reg_size(n);
 }
 
-/// Return true when `sig` passes or returns a non-power-of-two or 9–16 byte aggregate that `sc` keeps in GP registers instead of Win64 by-ref/sret.
+// Classify each 8-byte chunk of aggregate `pt` (`<= 32` B) under Super-C's internal Win64 ABI:
+// bit `e` is 1 when eightbyte `e` contains only aligned `f32`/`f64` leaves (and has size 4 or 8).
+// Integer/pointer/vector/unaligned leaves dominate float within an eightbyte (matching SysV).
+const fn agg_sse_mask(b: &Body, pt: u32, ptr: u32) u8 {
+    if (pt & AGG) == 0 {
+        return 0;
+    }
+    let l = (pt & ~AGG) as usize;
+    let size = b.pool[l];
+    if size == 0 || size > 32 {
+        return 0;
+    }
+    let nl = b.pool[l + 2];
+    let mut cls: [u8; 4] = [0; 4];
+    for k in 0..nl {
+        let off = b.pool[l + 3 + 2 * k as usize];
+        let lt = b.pool[l + 4 + 2 * k as usize] as u8;
+        if off % type_align(lt, ptr) != 0 {
+            return 0;
+        }
+        let lb = type_bytes(lt, ptr);
+        if is_float(lt) {
+            let e = (off / 8) as usize;
+            if e < 4 && cls[e] == 0 {
+                cls[e] = 2;
+            }
+        } else {
+            let n8 = (lb + 7) / 8;
+            for j in 0..n8 {
+                let e = ((off + 8 * j) / 8) as usize;
+                if e < 4 {
+                    cls[e] = 1;
+                }
+            }
+        }
+    }
+    let nr = (size + 7) / 8;
+    let mut mask: u8 = 0;
+    for e in 0..nr {
+        let s = if size - 8 * e < 8 {
+            size - 8 * e
+        } else {
+            8
+        };
+        if cls[e as usize] == 2 && (s == 4 || s == 8) {
+            mask |= 1u8 << e as u8;
+        }
+    }
+    return mask;
+}
+
+/// Return true when `sig` passes or returns a non-power-of-two, 9–16 byte, or float aggregate that `sc` classifies differently from Microsoft x64 C ABI.
 pub(package) const fn pairs_in(b: &Body, sig: u32) bool {
     if (b.pool[sig as usize + 1] & SIG_VARIADIC) != 0 {
         return false;
@@ -49,8 +96,11 @@ pub(package) const fn pairs_in(b: &Body, sig: u32) bool {
     let np = b.pool[sig as usize];
     for k in 0..np + 1 {
         let pt = b.pool[(sig + 2 + k) as usize];
-        if (pt & AGG) != 0 && sc_small_size(b.pool[(pt & ~AGG) as usize]) {
-            return true;
+        if (pt & AGG) != 0 {
+            let n = b.pool[(pt & ~AGG) as usize];
+            if sc_small_size(n) || reg_size(n) && agg_sse_mask(b, pt, 8) != 0 {
+                return true;
+            }
         }
     }
     return false;
@@ -130,31 +180,37 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, sc: bool, sc_wide: bool, 
             r.kind = L_REG;
             r.n = 1;
             out.parts.push(Part { reg: 0, v: true, size: n as u8, off: 0 });
-        } else if reg_size(n) {
-            r.kind = L_REG;
-            r.n = 1;
-            out.parts.push(Part { reg: 0, v: false, size: n as u8, off: 0 });
-        } else if two && (rt & AGG) != 0 && odd_reg_size(n) {
-            r.kind = L_REG;
-            r.n = 1;
-            out.parts.push(Part { reg: 0, v: false, size: n as u8, off: 0 });
-        } else if two && (rt & AGG) != 0 && pair_size(n) {
-            r.kind = L_REG;
-            r.n = 2;
-            out.parts.push(Part { reg: 0, v: false, size: 8, off: 0 });
-            out.parts.push(Part { reg: 2, v: false, size: (n - 8) as u8, off: 8 });
-        } else if wide && (rt & AGG) != 0 && n > 16 && n <= 32 {
+        } else if (two && n > 0 && n <= 16 || wide && n > 16 && n <= 32) && (rt & AGG) != 0 {
             let nr = (n + 7) / 8;
+            let raw_sm = agg_sse_mask(b, rt, ptr);
+            let all_sse = (1u8 << nr as u8) - 1;
+            let sm = if n <= 16 || raw_sm == all_sse {
+                raw_sm
+            } else {
+                0u8
+            };
             r.kind = L_REG;
             r.n = nr as u8;
+            let mut rg: u32 = 0;
+            let mut rv: u32 = 0;
             for k in 0..nr {
                 let s = if n - 8 * k < 8 {
                     n - 8 * k
                 } else {
                     8
                 };
-                out.parts.push(Part { reg: gp_ret(k), v: false, size: s as u8, off: 8 * k });
+                if (sm >> k as u8 & 1) != 0 {
+                    out.parts.push(Part { reg: rv as u8, v: true, size: s as u8, off: 8 * k });
+                    rv += 1;
+                } else {
+                    out.parts.push(Part { reg: gp_ret(rg), v: false, size: s as u8, off: 8 * k });
+                    rg += 1;
+                }
             }
+        } else if reg_size(n) {
+            r.kind = L_REG;
+            r.n = 1;
+            out.parts.push(Part { reg: 0, v: false, size: n as u8, off: 0 });
         } else if (rt & AGG) == 0 && t == T_I128 || (rt & AGG) != 0 && int128(b, (rt & ~AGG) as usize) {
             // mingw-w64 returns `__int128` in `xmm0`.
             r.kind = L_REG;
@@ -182,26 +238,16 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, sc: bool, sc_wide: bool, 
             t == T_I128 || is_vec(t) && !reg_size(n)
         };
         let flt = !agg && is_float(t);
-        if two && agg && odd_reg_size(n) && at < 4 {
-            loc.kind = L_REG;
-            loc.n = 1;
-            out.parts.push(Part { reg: gp_arg(at), v: false, size: n as u8, off: 0 });
-            at += 1;
-            out.locs.push(loc);
-            continue;
-        }
-        if two && agg && pair_size(n) && at + 1 < 4 {
-            loc.kind = L_REG;
-            loc.n = 2;
-            out.parts.push(Part { reg: gp_arg(at), v: false, size: 8, off: 0 });
-            out.parts.push(Part { reg: gp_arg(at + 1), v: false, size: (n - 8) as u8, off: 8 });
-            at += 2;
-            out.locs.push(loc);
-            continue;
-        }
-        if wide && agg && n > 16 && n <= 32 {
+        if agg && (two && n > 0 && n <= 16 || wide && n > 16 && n <= 32) {
             let nr = (n + 7) / 8;
             if at + nr <= 4 {
+                let raw_sm = agg_sse_mask(b, pt, ptr);
+                let all_sse = (1u8 << nr as u8) - 1;
+                let sm = if n <= 16 || raw_sm == all_sse {
+                    raw_sm
+                } else {
+                    0u8
+                };
                 loc.kind = L_REG;
                 loc.n = nr as u8;
                 for j in 0..nr {
@@ -210,7 +256,11 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, sc: bool, sc_wide: bool, 
                     } else {
                         8
                     };
-                    out.parts.push(Part { reg: gp_arg(at + j), v: false, size: s as u8, off: 8 * j });
+                    if (sm >> j as u8 & 1) != 0 {
+                        out.parts.push(Part { reg: (at + j) as u8, v: true, size: s as u8, off: 8 * j });
+                    } else {
+                        out.parts.push(Part { reg: gp_arg(at + j), v: false, size: s as u8, off: 8 * j });
+                    }
                 }
                 at += nr;
                 out.locs.push(loc);

@@ -189,9 +189,16 @@ extend Opt {
                 continue;
             }
             let u = self.edge_ub(pk, b, h, q, p, ast::pick(one_in, th.a, VNONE), tin);
-            let c = ast::pick(u.is_some(), self.known_const(b, b.type_of(p), u.unwrap_or(0)), NONE);
-            if u.is_some() && c != NONE && u.unwrap() < width_mask(b.type_of(p), pk.ptr_bytes) {
-                self.enter(LOG_UB, p, c << 1);
+            if u.is_some() && u.unwrap() < width_mask(b.type_of(p), pk.ptr_bytes) {
+                let c = self.known_const(b, b.type_of(p), u.unwrap());
+                if c != NONE {
+                    self.enter(LOG_UB, p, c << 1);
+                } else {
+                    let c1 = self.known_const(b, b.type_of(p), u.unwrap() + 1);
+                    if c1 != NONE {
+                        self.enter(LOG_UB, p, c1 << 1 | 1);
+                    }
+                }
             }
         }
         for q in 0..hb.param_len as u32 {
@@ -305,21 +312,30 @@ extend Opt {
             if hn.is_some() && fits(hn.unwrap()) {
                 if !up {
                     self.enter(LOG_UB, SHV_KEY | p as u64, e);
+                    if let Some(ehi) = self.ub.get(&(SHI_KEY | e as u64)) {
+                        self.note_signed_raw(pk, b, p, false, *ehi);
+                    }
                 } else if lo != VNONE {
                     self.enter(LOG_UB, SLO_KEY | p as u64, lo);
                 }
                 return;
             }
-            if !edges_ok || ek == VNONE || int_bits(b, ek).is_none() || self.entry_limit(b, h, e, up) != (ek, ea) {
+            if !edges_ok || ek == VNONE || int_bits(b, ek).is_none() {
                 return;
             }
             let bv = sign_extend(int_bits(b, ek).unwrap(), w) as i128 + ea;
-            if !fits(bv) {
+            let entry_ok = self.entry_limit(b, h, e, up) == (ek, ea) || self.srange(pk, b, e, UB_DEPTH).is_some_and(
+                |r| ast::pick(up, r.1 as i128 <= bv, r.0 as i128 >= bv),
+            );
+            if !entry_ok || !fits(bv) {
                 return;
             }
             self.note_signed(pk, b, p, !up, ek, ea);
             if !up {
                 self.enter(LOG_UB, SHV_KEY | p as u64, e);
+                if let Some(ehi) = self.ub.get(&(SHI_KEY | e as u64)) {
+                    self.note_signed_raw(pk, b, p, false, *ehi);
+                }
                 self.shv_le(pk, b, p);
             } else if lo != VNONE {
                 self.enter(LOG_UB, SLO_KEY | p as u64, lo);
@@ -721,17 +737,41 @@ extend Opt {
             let lc = ast::pick(f.lo > 0, self.known_const(b, ty, f.lo), NONE);
             let sl = ast::pick(f.sk && f.slo > -tmax - 1, self.known_const(b, ty, f.slo as u64 & m), NONE);
             let sh = ast::pick(f.sk && f.shi < tmax, self.known_const(b, ty, f.shi as u64 & m), NONE);
-            if hc != NONE && self.ub.get(&(p as u64)).is_none() {
-                self.enter(LOG_UB, p, hc << 1);
+            if self.ub.get(&(p as u64)).is_none() && f.hi < m {
+                if hc != NONE {
+                    self.enter(LOG_UB, p, hc << 1);
+                } else {
+                    let hc1 = self.known_const(b, ty, f.hi + 1);
+                    if hc1 != NONE {
+                        self.enter(LOG_UB, p, hc1 << 1 | 1);
+                    }
+                }
             }
-            if lc != NONE && self.ub.get(&(LB_KEY | p as u64)).is_none() {
-                self.enter(LOG_UB, LB_KEY | p as u64, lc << 1);
+            if self.ub.get(&(LB_KEY | p as u64)).is_none() && f.lo > 0 {
+                if lc != NONE {
+                    self.enter(LOG_UB, LB_KEY | p as u64, lc << 1);
+                } else {
+                    let lc1 = self.known_const(b, ty, f.lo - 1);
+                    if lc1 != NONE {
+                        self.enter(LOG_UB, LB_KEY | p as u64, lc1 << 1 | 1);
+                    }
+                }
             }
             if sl != NONE {
                 self.note_signed(pk, b, p, true, sl, 0);
+            } else if f.sk && f.slo > -tmax - 1 {
+                let sl1 = self.known_const(b, ty, (f.slo - 1) as u64 & m);
+                if sl1 != NONE {
+                    self.note_signed(pk, b, p, true, sl1, 1);
+                }
             }
             if sh != NONE {
                 self.note_signed(pk, b, p, false, sh, 0);
+            } else if f.sk && f.shi < tmax {
+                let sh1 = self.known_const(b, ty, (f.shi + 1) as u64 & m);
+                if sh1 != NONE {
+                    self.note_signed(pk, b, p, false, sh1, -1);
+                }
             }
             if f.sw != NONE && f.sw != VNONE {
                 self.enter(LOG_UB, SHV_KEY | p as u64, f.sw);
@@ -1008,9 +1048,25 @@ extend Opt {
                 f = ((int_bits(b, x).unwrap() & m) + 1, x << 1 | 1);
             } else if x != VNONE && !lt && (x == a || x == a0) && int_bits(b, y).is_some() {
                 f = (int_bits(b, y).unwrap() & m, y << 1);
-            } else if !inl && int_bits(b, a).is_some() {
+            } else {
+                let (sx, sy, sneg) = Opt::as_slt(b, c);
+                let slt = sx != VNONE && holds != sneg;
+                let w = type_bits(b.type_of(a), pk.ptr_bytes);
+                if slt && (sy == a || sy == a0) && int_bits(b, sx).is_some() {
+                    let sv = sign_extend(int_bits(b, sx).unwrap(), w);
+                    if sv >= 0 && sv as u64 < m >> 1 {
+                        f = (sv as u64 + 1, sx << 1 | 1);
+                    }
+                } else if sx != VNONE && !slt && (sx == a || sx == a0) && int_bits(b, sy).is_some() {
+                    let sv = sign_extend(int_bits(b, sy).unwrap(), w);
+                    if sv > 0 {
+                        f = (sv as u64, sy << 1);
+                    }
+                }
+            }
+            if f.0 == 0 && !inl && int_bits(b, a).is_some() {
                 f = (int_bits(b, a).unwrap() & m, a << 1);
-            } else if !inl {
+            } else if f.0 == 0 && !inl {
                 if let Some(e) = self.ub.get(&(LB_KEY | a as u64)) {
                     let c = int_bits(b, *e >> 1).unwrap() & m;
                     if (*e & 1) == 0 || c < m {
@@ -1567,18 +1623,13 @@ extend Opt {
         if b.type_of(x) == T_I128 {
             return None;
         }
-        let ch = self.chunk_end(pk, b, y);
-        if ch.0 != VNONE {
-            let w = Inst { op: O_LSHR, ty: b.type_of(x), aux: 0, a: x, b: ch.1, c: VNONE };
-            if let Some(z) = self.pure.get(&value_hash(b, w)) {
-                if same_value(b, b.insts[(*z) as usize], w) {
-                    if let Some(r) = self.rel.get(&rel_key(ch.0, *z)) {
-                        if *r != 0 {
-                            return Some(neg as u64);
-                        }
-                    }
-                }
-            }
+        let (yi, yk, yd) = self.scaled_affine(pk, b, y);
+        if yi != VNONE && yd <= yk && self.div_bound_le(pk, b, yi, yk, x, true) {
+            return Some(neg as u64);
+        }
+        let (xi, xk, xd) = self.scaled_affine(pk, b, x);
+        if xi != VNONE && xd < xk && self.div_bound_le(pk, b, xi, xk, y, true) {
+            return Some((!neg) as u64);
         }
         let (p, strict) = self.at_most_of(pk, b, x);
         if p != VNONE {
@@ -1652,14 +1703,52 @@ extend Opt {
                 return Some(neg as u64);
             }
         }
-        if is_op(b, x, O_SUB) && !is_vec(b.type_of(x)) {
+        if (x & (VPARAM | VFLAG)) == 0 && !is_vec(b.type_of(x)) {
             let d = b.insts[x as usize];
-            if is_op(b, d.a, O_SUB) && b.insts[d.a as usize].a == y && int_bits(b, b.insts[d.a as usize].b) == Some(
-                1u64,
-            ) {
-                if let Some(r) = self.rel.get(&rel_key(d.b, y)) {
-                    if *r != 0 {
-                        return Some((!neg) as u64);
+            if d.op == O_SUB || d.op == O_SUBO && (d.aux & OV_SIGNED) == 0 {
+                let da = self.val_known(d.a);
+                let db = self.val_known(d.b);
+                if da != VNONE && (da & (VPARAM | VFLAG)) == 0 {
+                    let dt = b.insts[da as usize];
+                    if dt.op == O_SUB || dt.op == O_SUBO && (dt.aux & OV_SIGNED) == 0 {
+                        let base = self.val_known(dt.a);
+                        if let Some(kv) = int_bits(b, dt.b) {
+                            let km = kv & width_mask(dt.ty, pk.ptr_bytes);
+                            if km >= 1 && (base == y || self.known_le(base, y) || self.le_holds(pk, b, base, y, 2)) {
+                                if km == 1 && self.lt_holds(pk, b, db, base, 3) {
+                                    return Some((!neg) as u64);
+                                }
+                                let base_ok = dt.op == O_SUBO && (switch self.cond.get(&((VFLAG | da) as u64)) {
+                                    Some(f) => *f == 0,
+                                    None => false,
+                                }) || self.lbound(pk, b, base, UB_DEPTH).is_some_and(|lb| lb >= km);
+                                if base_ok && self.le_holds(pk, b, db, da, 3) {
+                                    return Some((!neg) as u64);
+                                }
+                            }
+                        }
+                    }
+                }
+                if db != VNONE && (db & (VPARAM | VFLAG)) == 0 && (da == y || self.known_le(da, y) || self.le_holds(
+                    pk,
+                    b,
+                    da,
+                    y,
+                    2,
+                )) {
+                    let bt = b.insts[db as usize];
+                    if (bt.op == O_ADD || bt.op == O_ADDO && (bt.aux & OV_SIGNED) == 0) && !is_vec(bt.ty) {
+                        let m = width_mask(bt.ty, pk.ptr_bytes);
+                        let (idx, one_ok) = if int_bits(b, bt.b).is_some_and(|kv| (*kv & m) == 1) {
+                            (bt.a, true)
+                        } else if int_bits(b, bt.a).is_some_and(|kv| (*kv & m) == 1) {
+                            (bt.b, true)
+                        } else {
+                            (VNONE, false)
+                        };
+                        if one_ok && self.lt_holds(pk, b, idx, da, 3) {
+                            return Some((!neg) as u64);
+                        }
                     }
                 }
             }

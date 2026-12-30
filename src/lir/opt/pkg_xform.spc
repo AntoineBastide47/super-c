@@ -1843,16 +1843,24 @@ pub(package) fn find_dead_own_internal(pk: &Package, finals: &Vector<Option<Box<
             wk.push(s as u32);
         }
     };
+    let mut data_prunable = Vector::<bool>::new();
+    fill(&mut data_prunable, pk.data.len(), false);
     for s in 0..ns {
         let y = pk.syms[s];
-        if y.kind != SK_FUNC || y.def == NONE {
+        if y.def == NONE {
             continue;
         }
-        let nm = pk.spell(y.name);
-        let prunable = y.own && y.def < held && y.internal && !y.used && y.sect == NONE && !y.ext && nm != "main" && nm != "__sc_user_main" && (pk.unit_closed(
-            y.unit,
-        ) || y.synth);
-        if !prunable {
+        if y.kind == SK_FUNC {
+            let nm = pk.spell(y.name);
+            let prunable = y.own && y.def < held && y.internal && !y.used && y.sect == NONE && !y.ext && nm != "main" && nm != "__sc_user_main" && (pk.unit_closed(
+                y.unit,
+            ) || y.synth);
+            if !prunable {
+                push_root(s, &mut live, &mut work);
+            }
+        } else if y.kind == SK_DATA && !y.own && y.pkg_internal && !y.used && y.sect == NONE && !y.ext {
+            data_prunable[y.def as usize] = true;
+        } else {
             push_root(s, &mut live, &mut work);
         }
     }
@@ -1862,16 +1870,22 @@ pub(package) fn find_dead_own_internal(pk: &Package, finals: &Vector<Option<Box<
     for q in 0..pk.held.emit_refs.len() {
         push_root(pk.held.emit_refs[q] as usize, &mut live, &mut work);
     }
+    for q in 0..pk.held.emit_data_refs.len() {
+        push_root(pk.held.emit_data_refs[q] as usize, &mut live, &mut work);
+    }
     for q in 0..pk.held.pm_calls.len() {
         push_root(pk.held.pm_calls[q] as usize, &mut live, &mut work);
     }
     for d in 0..pk.data.len() {
+        if data_prunable[d] {
+            continue;
+        }
         let dd = pk.data[d];
         for r in dd.relocs..dd.relocs + dd.nrelocs {
             push_root(pk.relocs[r as usize].sym as usize, &mut live, &mut work);
         }
     }
-    let scan_body = |b: &Body, pk: &Package, lv: &mut Vector<bool>, wk: &mut Vector<u32>| {
+    let scan_body = |b: &Body, lv: &mut Vector<bool>, wk: &mut Vector<u32>| {
         let mut has_asm = false;
         for bk_i in 0..b.blocks.len() {
             let bk = b.blocks[bk_i];
@@ -1879,11 +1893,9 @@ pub(package) fn find_dead_own_internal(pk: &Package, finals: &Vector<Option<Box<
                 let t = b.insts[i as usize];
                 if t.op == O_CALL || t.op == O_SYMADDR {
                     let cs = b.syms[t.a as usize] as usize;
-                    if cs < lv.len() && pk.syms[cs].own && (pk.unit_closed(pk.syms[cs].unit) || pk.syms[cs].synth) {
-                        if !lv[cs] {
-                            lv[cs] = true;
-                            wk.push(cs as u32);
-                        }
+                    if cs < lv.len() && !lv[cs] {
+                        lv[cs] = true;
+                        wk.push(cs as u32);
                     }
                 } else if t.op == O_ASM {
                     has_asm = true;
@@ -1893,7 +1905,7 @@ pub(package) fn find_dead_own_internal(pk: &Package, finals: &Vector<Option<Box<
         if has_asm {
             for x in 0..b.syms.len() {
                 let cs = b.syms[x] as usize;
-                if cs < lv.len() && pk.syms[cs].own && (pk.unit_closed(pk.syms[cs].unit) || pk.syms[cs].synth) && !lv[cs] {
+                if cs < lv.len() && !lv[cs] {
                     lv[cs] = true;
                     wk.push(cs as u32);
                 }
@@ -1906,13 +1918,20 @@ pub(package) fn find_dead_own_internal(pk: &Package, finals: &Vector<Option<Box<
         }
         let s = work.pop().unwrap() as usize;
         let y = pk.syms[s];
-        if y.kind != SK_FUNC || y.def == NONE {
+        if y.def == NONE {
             continue;
         }
-        scan_body(&pk.bodies[y.def as usize], pk, &mut live, &mut work);
-        if y.def as usize < finals.len() {
-            if let Some(fb) = finals.at(y.def as usize) {
-                scan_body(fb.deref(), pk, &mut live, &mut work);
+        if y.kind == SK_FUNC {
+            scan_body(&pk.bodies[y.def as usize], &mut live, &mut work);
+            if y.def as usize < finals.len() {
+                if let Some(fb) = finals.at(y.def as usize) {
+                    scan_body(fb.deref(), &mut live, &mut work);
+                }
+            }
+        } else if y.kind == SK_DATA {
+            let dd = pk.data[y.def as usize];
+            for r in dd.relocs..dd.relocs + dd.nrelocs {
+                push_root(pk.relocs[r as usize].sym as usize, &mut live, &mut work);
             }
         }
     }
@@ -1935,6 +1954,16 @@ fn detach_func(pk: &mut Package, s: usize) {
     let d = pk.syms[s].def;
     if d != NONE {
         pk.bodies.set(d as usize, Body::empty());
+        pk.syms.index_mut(s).def = NONE;
+    }
+    pk.syms.index_mut(s).linkage = SL_LOCAL;
+    pk.syms.index_mut(s).unit = NONE;
+}
+
+fn detach_data(pk: &mut Package, s: usize) {
+    let d = pk.syms[s].def;
+    if d != NONE {
+        pk.data.index_mut(d as usize).nrelocs = 0;
         pk.syms.index_mut(s).def = NONE;
     }
     pk.syms.index_mut(s).linkage = SL_LOCAL;
@@ -1975,17 +2004,28 @@ pub(package) fn internalize_and_prune(pk: &mut Package, held_ref: &Vector<bool>,
             wk.push(s as u32);
         }
     };
+    let mut data_prunable = Vector::<bool>::new();
+    fill(&mut data_prunable, pk.data.len(), false);
     for s in 0..ns {
         let y = pk.syms[s];
-        if y.kind != SK_FUNC || y.def == NONE {
+        if y.def == NONE {
             continue;
         }
         let h = s < held_ref.len() && held_ref[s];
-        if !y.pkg_internal || y.used || y.sect != NONE || y.ext || y.own || h {
+        if y.kind == SK_FUNC {
+            if !y.pkg_internal || y.used || y.sect != NONE || y.ext || y.own || h {
+                push_root(s, &mut live, &mut work);
+            }
+        } else if y.kind == SK_DATA && !y.own && y.pkg_internal && !y.used && y.sect == NONE && !y.ext && !h {
+            data_prunable[y.def as usize] = true;
+        } else {
             push_root(s, &mut live, &mut work);
         }
     }
     for d in 0..pk.data.len() {
+        if data_prunable[d] {
+            continue;
+        }
         let dd = pk.data[d];
         for r in dd.relocs..dd.relocs + dd.nrelocs {
             push_root(pk.relocs[r as usize].sym as usize, &mut live, &mut work);
@@ -1997,25 +2037,32 @@ pub(package) fn internalize_and_prune(pk: &mut Package, held_ref: &Vector<bool>,
         }
         let s = work.pop().unwrap() as usize;
         let y = pk.syms[s];
-        if y.kind != SK_FUNC || y.def == NONE {
+        if y.def == NONE {
             continue;
         }
-        let b = &pk.bodies[y.def as usize];
-        let mut has_asm = false;
-        for bk_i in 0..b.blocks.len() {
-            let bk = b.blocks[bk_i];
-            for i in bk.start..bk.start + bk.len {
-                let t = b.insts[i as usize];
-                if t.op == O_CALL || t.op == O_SYMADDR {
-                    push_root(b.syms[t.a as usize] as usize, &mut live, &mut work);
-                } else if t.op == O_ASM {
-                    has_asm = true;
+        if y.kind == SK_FUNC {
+            let b = &pk.bodies[y.def as usize];
+            let mut has_asm = false;
+            for bk_i in 0..b.blocks.len() {
+                let bk = b.blocks[bk_i];
+                for i in bk.start..bk.start + bk.len {
+                    let t = b.insts[i as usize];
+                    if t.op == O_CALL || t.op == O_SYMADDR {
+                        push_root(b.syms[t.a as usize] as usize, &mut live, &mut work);
+                    } else if t.op == O_ASM {
+                        has_asm = true;
+                    }
                 }
             }
-        }
-        if has_asm {
-            for x in 0..b.syms.len() {
-                push_root(b.syms[x] as usize, &mut live, &mut work);
+            if has_asm {
+                for x in 0..b.syms.len() {
+                    push_root(b.syms[x] as usize, &mut live, &mut work);
+                }
+            }
+        } else if y.kind == SK_DATA {
+            let dd = pk.data[y.def as usize];
+            for r in dd.relocs..dd.relocs + dd.nrelocs {
+                push_root(pk.relocs[r as usize].sym as usize, &mut live, &mut work);
             }
         }
     }
@@ -2071,7 +2118,7 @@ pub(package) fn internalize_and_prune(pk: &mut Package, held_ref: &Vector<bool>,
     }
     for s in 0..ns {
         let y = pk.syms[s];
-        if y.kind == SK_FUNC || y.def == NONE {
+        if y.kind == SK_FUNC || y.def == NONE || !live[s] && !keep_dead_units {
             continue;
         }
         let dd = pk.data[y.def as usize];
@@ -2085,7 +2132,16 @@ pub(package) fn internalize_and_prune(pk: &mut Package, held_ref: &Vector<bool>,
     }
     for s in 0..ns {
         let y = pk.syms[s];
-        if y.kind != SK_FUNC || y.def == NONE || !y.pkg_internal || y.used || y.sect != NONE || y.ext {
+        if y.def == NONE || !y.pkg_internal || y.used || y.sect != NONE || y.ext {
+            continue;
+        }
+        if y.kind == SK_DATA {
+            if !live[s] && !y.own && !keep_dead_units {
+                detach_data(pk, s);
+            }
+            continue;
+        }
+        if y.kind != SK_FUNC {
             continue;
         }
         if !live[s] {
@@ -2305,7 +2361,27 @@ const fn same_code_body_nocpu(a: &Body, b: &Body, keep_debug: bool) bool {
     if keep_debug && (a.locs != b.locs || a.lines != b.lines) {
         return false;
     }
-    return a.insts == b.insts && a.blocks == b.blocks && a.params == b.params && a.pool == b.pool && a.words == b.words && a.slots == b.slots && a.syms == b.syms && a.msgs == b.msgs && a.sig == b.sig && a.fmath == b.fmath && a.ct == b.ct && a.sec_params == b.sec_params && a.naked == b.naked && a.tail_call == b.tail_call;
+    if a.insts.len() != b.insts.len() || a.blocks != b.blocks || a.params != b.params || a.pool != b.pool || a.words != b.words || a.slots != b.slots || a.msgs != b.msgs || a.sig != b.sig || a.fmath != b.fmath || a.ct != b.ct || a.sec_params != b.sec_params || a.naked != b.naked || a.tail_call != b.tail_call {
+        return false;
+    }
+    let mut has_asm = false;
+    for i in 0..a.insts.len() {
+        let ta = a.insts[i];
+        let tb = b.insts[i];
+        if ta.op == O_CALL || ta.op == O_SYMADDR {
+            if ta.op != tb.op || ta.ty != tb.ty || ta.aux != tb.aux || ta.b != tb.b || ta.c != tb.c || a.syms[ta.a as usize] != b.syms[tb.a as usize] {
+                return false;
+            }
+            continue;
+        }
+        if ta != tb {
+            return false;
+        }
+        if ta.op == O_ASM {
+            has_asm = true;
+        }
+    }
+    return !has_asm || a.syms == b.syms;
 }
 
 const fn cpu_rank(c: Cpu) u32 {
@@ -2435,24 +2511,28 @@ const fn merge_body_hash(b: &Body, mask_entry_consts: bool) u64 {
     } else {
         0u32
     };
+    let mut has_asm = false;
     for i in 0..b.insts.len() {
         let t = b.insts[i];
         if mask_entry_consts && i as u32 < e_end && is_merge_const_inst(t) {
             h = mix(h, t.op as u64 | t.ty as u64 << 8 | t.aux as u64 << 16);
-        } else if mask_entry_consts && (t.op == O_CALL || t.op == O_SYMADDR) {
+        } else if t.op == O_CALL || t.op == O_SYMADDR {
             let ps = b.syms[t.a as usize];
             h = mix(
                 mix(h, t.op as u64 | t.ty as u64 << 8 | t.aux as u64 << 16 | ps as u64 << 32),
                 t.b as u64 | t.c as u64 << 32,
             );
         } else {
+            if t.op == O_ASM {
+                has_asm = true;
+            }
             h = mix(
                 mix(h, t.op as u64 | t.ty as u64 << 8 | t.aux as u64 << 16 | t.a as u64 << 32),
                 t.b as u64 | t.c as u64 << 32,
             );
         }
     }
-    if !mask_entry_consts {
+    if !mask_entry_consts && has_asm {
         for i in 0..b.syms.len() {
             h = mix(h, b.syms[i]);
         }
@@ -2628,17 +2708,37 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
     }
     let owner = pk.body_owners();
     let mut addr_taken = Vector::<bool>::new();
+    let mut vtbl_ref = Vector::<bool>::new();
+    let mut vtbl_data = Vector::<bool>::new();
     let mut called_by_own = Vector::<bool>::new();
     let mut has_self_call = Vector::<bool>::new();
     let mut bad_callsite = Vector::<bool>::new();
     fill(&mut addr_taken, ns, false);
+    fill(&mut vtbl_ref, ns, false);
+    fill(&mut vtbl_data, pk.data.len(), false);
     fill(&mut called_by_own, ns, false);
     fill(&mut has_self_call, ns, false);
     fill(&mut bad_callsite, ns, false);
+    for s in 0..ns {
+        let y = pk.syms[s];
+        if y.kind == SK_DATA && y.def != NONE && !y.own && y.pkg_internal && !y.used && y.sect == NONE && !y.ext && pk.data[y.def as usize].readonly {
+            vtbl_data[y.def as usize] = true;
+        }
+    }
     for d in 0..pk.data.len() {
         let dd = pk.data[d];
         for r in dd.relocs..dd.relocs + dd.nrelocs {
-            addr_taken[pk.relocs[r as usize].sym as usize] = true;
+            let ts = pk.relocs[r as usize].sym as usize;
+            if vtbl_data[d] {
+                let ty = pk.syms[ts];
+                if ty.kind == SK_FUNC && !ty.own && ty.pkg_internal && !ty.used && ty.sect == NONE && !ty.ext {
+                    vtbl_ref[ts] = true;
+                } else {
+                    addr_taken[ts] = true;
+                }
+            } else {
+                addr_taken[ts] = true;
+            }
         }
     }
     for s in 0..held_ref.len().min(ns) {
@@ -2693,7 +2793,7 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
     let mut nelig: usize = 0;
     for s in 0..ns {
         let y = pk.syms[s];
-        if y.kind != SK_FUNC || y.def == NONE || y.ext || y.used || y.sect != NONE || addr_taken[s] {
+        if y.kind != SK_FUNC || y.def == NONE || y.ext || y.used || y.sect != NONE || addr_taken[s] || vtbl_ref[s] && called_by_own[s] {
             continue;
         }
         if y.own && y.linkage != SL_LOCAL || !y.own && !y.pkg_internal && y.linkage != SL_LOCAL {
@@ -2800,6 +2900,18 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
                 }
             }
         }
+        for d in 0..pk.data.len() {
+            if !vtbl_data[d] {
+                continue;
+            }
+            let dd = pk.data[d];
+            for r in dd.relocs..dd.relocs + dd.nrelocs {
+                let ts = pk.relocs[r as usize].sym as usize;
+                if redirect[ts] != NONE {
+                    pk.relocs.index_mut(r as usize).sym = redirect[ts];
+                }
+            }
+        }
         for s in 0..ns {
             if redirect[s] != NONE {
                 elig[s] = false;
@@ -2815,7 +2927,7 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
     fill(&mut pel, ns, false);
     let mut npel: usize = 0;
     for s in 0..ns {
-        if !elig[s] || has_self_call[s] || bad_callsite[s] {
+        if !elig[s] || vtbl_ref[s] || has_self_call[s] || bad_callsite[s] {
             continue;
         }
         let y = pk.syms[s];

@@ -114,8 +114,208 @@ extend Isel {
             if loc.kind == ab::L_STACK {
                 let dst_m = MemOp { base: m::MEM_OUT, idx: m::NO_REG, scale: 0, disp: loc.off as i32 };
                 if agg {
-                    let src_m = self.resolve_addr(cr, mf, v, 0);
-                    self.copy_mem_inline(mf, dst_m, src_m, loc.size, false);
+                    let mut elided_copy = false;
+                    if (v & (VPARAM | VFLAG)) == 0 && v != VNONE && b.insts[v as usize].op == O_SLOTADDR {
+                        let s = b.insts[v as usize].a as usize;
+                        if s < self.slot_off.len() && self.slot_off[s] != NONE && b.slots[s].size >= loc.size {
+                            let soff = self.slot_off[s] as i64;
+                            let send = soff + loc.size as i64;
+                            // Verify no other slot shares bytes with `s` in `[soff .. send)`.
+                            let mut ok_elide = true;
+                            for s2 in 0..self.slot_off.len() {
+                                if s2 != s && self.slot_off[s2] != NONE {
+                                    let o2 = self.slot_off[s2] as i64;
+                                    let e2 = o2 + b.slots[s2].size as i64;
+                                    if o2 < send && soff < e2 {
+                                        ok_elide = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            // Verify every use of `s` in the body is a non-volatile write in `bk` before `i`
+                            // (or this single argument `k` of call `i`), with no intervening call/asm.
+                            let mut first_use = i;
+                            if ok_elide {
+                                for a2 in 0..np {
+                                    if a2 != k {
+                                        let av2 = b.pool[(t.c + a2) as usize];
+                                        if (av2 & (VPARAM | VFLAG)) == 0 && av2 != VNONE && b.insts[av2 as usize].op == O_SLOTADDR && b.insts[av2 as usize].a as usize == s {
+                                            ok_elide = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if ok_elide && (rt & AGG) != 0 {
+                                let rv2 = b.pool[(t.c + np) as usize];
+                                if (rv2 & (VPARAM | VFLAG)) == 0 && rv2 != VNONE && b.insts[rv2 as usize].op == O_SLOTADDR && b.insts[rv2 as usize].a as usize == s {
+                                    ok_elide = false;
+                                }
+                            }
+                            if ok_elide {
+                                for q2 in 0..cr.lv.order.len() {
+                                    let bk2 = b.blocks[cr.lv.order[q2] as usize];
+                                    let same_bk = bk2.start == bk.start && bk2.len == bk.len;
+                                    for j2 in bk2.start..bk2.start + bk2.len {
+                                        let u2 = b.insts[j2 as usize];
+                                        if u2.op == O_SLOTADDR && u2.a as usize == s {
+                                            if !same_bk || j2 > i {
+                                                ok_elide = false;
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        self.tmp_uses.truncate(0);
+                                        lv::each_use(b, u2, &mut self.tmp_uses);
+                                        let mut touches = false;
+                                        for ui2 in 0..self.tmp_uses.len() {
+                                            let uv2 = self.tmp_uses[ui2];
+                                            if (uv2 & (VPARAM | VFLAG)) == 0 && uv2 != VNONE && b.insts[uv2 as usize].op == O_SLOTADDR && b.insts[uv2 as usize].a as usize == s {
+                                                touches = true;
+                                                break;
+                                            }
+                                        }
+                                        if !touches {
+                                            continue;
+                                        }
+                                        if !same_bk || j2 > i {
+                                            ok_elide = false;
+                                            break;
+                                        }
+                                        if j2 == i {
+                                            continue;
+                                        }
+                                        if u2.op != O_STORE || (u2.aux & MEM_VOLATILE) != 0 || (u2.a & (VPARAM | VFLAG)) != 0 || b.insts[u2.a as usize].op != O_SLOTADDR || b.insts[u2.a as usize].a as usize != s || u2.b == u2.a {
+                                            ok_elide = false;
+                                            break;
+                                        }
+                                        if j2 < first_use {
+                                            first_use = j2;
+                                        }
+                                    }
+                                    if !ok_elide {
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok_elide && first_use < i {
+                                for j2 in first_use..i {
+                                    let op2 = b.insts[j2 as usize].op;
+                                    if op2 == O_CALL || op2 == O_CALLIND || op2 == O_ASM || op2 == O_MEMCPY || op2 == O_MEMSET {
+                                        ok_elide = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok_elide && first_use < i {
+                                // Scan current staging block's emitted MIR instructions since the last call/asm.
+                                let sb_lo = self.sblks[self.cur_sb as usize].insts_lo as usize;
+                                let sb_hi = self.sinsts.len();
+                                let mut scan_lo = sb_hi;
+                                while scan_lo > sb_lo {
+                                    let prev_op = self.sinsts[scan_lo - 1].op;
+                                    if prev_op == m::MI_CALL || prev_op == m::MI_TAILCALL || prev_op == m::MI_ASM {
+                                        break;
+                                    }
+                                    scan_lo -= 1;
+                                }
+                                let out_lo = loc.off as i64;
+                                let out_hi = out_lo + loc.size as i64;
+                                let mut saw_st = false;
+                                let mut mir_ok = true;
+                                let slot_vreg = self.inst_vreg[v as usize];
+                                for mi in scan_lo..sb_hi {
+                                    let ins = self.sinsts[mi];
+                                    if ins.base == m::MEM_OUT {
+                                        let msz = if ins.sz > 0 {
+                                            ins.sz as i64
+                                        } else {
+                                            64i64
+                                        };
+                                        if ins.idx != m::NO_REG || ins.disp as i64 < out_hi && out_lo < ins.disp as i64 + msz {
+                                            mir_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if ins.base != m::MEM_RSP {
+                                        continue;
+                                    }
+                                    if ins.op == m::MI_LEA && ins.idx == m::NO_REG && ins.disp as i64 == soff && ins.dst == slot_vreg {
+                                        continue;
+                                    }
+                                    let is_st = ins.op == m::MI_STORE || ins.op == m::MI_STOREI || ins.op == m::MI_FP_STORE;
+                                    let msz = if ins.sz > 0 {
+                                        ins.sz as i64
+                                    } else {
+                                        64i64
+                                    };
+                                    let m0 = ins.disp as i64;
+                                    let m1 = m0 + msz;
+                                    if ins.idx != m::NO_REG || m0 < send && soff < m1 {
+                                        if !is_st || ins.idx != m::NO_REG || (ins.fl & m::MIF_VOLATILE) != 0 || m0 < soff || m1 > send {
+                                            mir_ok = false;
+                                            break;
+                                        }
+                                        saw_st = true;
+                                    }
+                                }
+                                // Also ensure no instruction BEFORE `scan_lo` in `sb` touched `[soff .. send)`
+                                // (which would mean an earlier call intervened).
+                                if mir_ok && saw_st {
+                                    for mi in sb_lo..scan_lo {
+                                        let ins = self.sinsts[mi];
+                                        if ins.base == m::MEM_RSP {
+                                            let msz = if ins.sz > 0 {
+                                                ins.sz as i64
+                                            } else {
+                                                64i64
+                                            };
+                                            if ins.idx != m::NO_REG || ins.disp as i64 < send && soff < ins.disp as i64 + msz {
+                                                mir_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if mir_ok && saw_st {
+                                    let delta = loc.off as i32 - self.slot_off[s] as i32;
+                                    for mi in scan_lo..sb_hi {
+                                        let ins = self.sinsts[mi];
+                                        if ins.base == m::MEM_RSP && ins.op == m::MI_LEA && ins.idx == m::NO_REG && ins.disp as i64 == soff && ins.dst == slot_vreg {
+                                            self.sinsts.index_mut(mi).fl |= m::MIF_DEAD;
+                                        } else if ins.base == m::MEM_RSP && ins.disp as i64 >= soff && ins.disp as i64 + ins.sz as i64 <= send {
+                                            self.sinsts.index_mut(mi).base = m::MEM_OUT;
+                                            self.sinsts.index_mut(mi).disp = ins.disp + delta;
+                                        }
+                                    }
+                                    // Reclaim `s` from `cr.spill_base` when `s` is the topmost allocated slot.
+                                    let mut max_other: u32 = cfg.out_size;
+                                    for s2 in 0..self.slot_off.len() {
+                                        if s2 != s && self.slot_off[s2] != NONE {
+                                            let end2 = self.slot_off[s2] + b.slots[s2].size.max(1);
+                                            if end2 > max_other {
+                                                max_other = end2;
+                                            }
+                                        }
+                                    }
+                                    if self.ret_agg_buf_off != NONE && self.ret_agg_buf_off >= max_other {
+                                        max_other = cr.spill_base;
+                                    }
+                                    let new_base = max_other + 15 & ~15u32;
+                                    if new_base < cr.spill_base && self.slot_off[s] >= new_base {
+                                        cr.spill_base = new_base;
+                                        mf.spill_base = new_base;
+                                        self.slot_off[s] = NONE;
+                                    }
+                                    elided_copy = true;
+                                }
+                            }
+                        }
+                    }
+                    if !elided_copy {
+                        let src_m = self.resolve_addr(cr, mf, v, 0);
+                        self.copy_mem_inline(mf, dst_m, src_m, loc.size, false);
+                    }
                 } else {
                     let vty = b.type_of(v);
                     if vty == T_I128 {
@@ -336,11 +536,101 @@ extend Isel {
                         if b.insts[st.a as usize].a != s {
                             continue;
                         }
-                        let pq = place::arg_part(b, &self.call_lay, cr.ptr, loc, st);
+                        let pq = place::arg_part_ex(
+                            b,
+                            &self.call_lay,
+                            cr.ptr,
+                            loc,
+                            st,
+                            cfg.cpu.vector >= 16,
+                            cfg.cpu.vector >= 16,
+                        );
                         if pq == NONE {
                             continue;
                         }
                         relayed = true;
+                        if (pq & place::SPAN4) != 0 {
+                            let q0 = pq & ~place::SPAN4;
+                            let vty = b.type_of(st.b);
+                            let pa0 = self.call_lay.parts[(loc.p0 + q0) as usize];
+                            let pa1 = self.call_lay.parts[(loc.p0 + q0 + 1) as usize];
+                            let pa2 = self.call_lay.parts[(loc.p0 + q0 + 2) as usize];
+                            let pa3 = self.call_lay.parts[(loc.p0 + q0 + 3) as usize];
+                            let p0 = m::FP_BASE + pa0.reg as u32;
+                            let p1 = m::FP_BASE + pa1.reg as u32;
+                            let p2 = m::FP_BASE + pa2.reg as u32;
+                            let p3 = m::FP_BASE + pa3.reg as u32;
+                            if vec_is_pair(cfg.cpu, vty) {
+                                let sv_lo = self.use_vreg(st.b);
+                                let sv_hi = self.use_vreg_hi(st.b);
+                                let v0 = mf.new_vreg(true);
+                                self.emit_copy(v0, sv_lo, 8, true);
+                                let v1 = mf.new_vreg(true);
+                                self.emit_vec_shuf(m::FP_PSHUFD, v1, sv_lo, 0xEEu8);
+                                let v2 = mf.new_vreg(true);
+                                self.emit_copy(v2, sv_hi, 8, true);
+                                let v3 = mf.new_vreg(true);
+                                self.emit_vec_shuf(m::FP_PSHUFD, v3, sv_hi, 0xEEu8);
+                                reg_arg_vals.push((p0, v0, 8, true, 0));
+                                reg_arg_vals.push((p1, v1, 8, true, 0));
+                                reg_arg_vals.push((p2, v2, 8, true, 0));
+                                reg_arg_vals.push((p3, v3, 8, true, 0));
+                            } else {
+                                let sv = self.use_vreg(st.b);
+                                let v0 = mf.new_vreg(true);
+                                self.emit_copy(v0, sv, 8, true);
+                                let v1 = mf.new_vreg(true);
+                                self.emit_vec_shuf(m::FP_PSHUFD, v1, sv, 0xEEu8);
+                                let v2 = mf.new_vreg(true);
+                                let ms2 = m::MirSimd {
+                                    kind: m::MS_VEXTRACT,
+                                    ty: T_F64,
+                                    src_ty: vec_type(T_F64, 4),
+                                    src_ty2: T_NONE,
+                                    aux: 2,
+                                    clob: xsimd::CLOB_V1,
+                                    imm0: 0,
+                                    imm1: 0,
+                                    w_lo: 0,
+                                    w_len: 0,
+                                };
+                                self.emit_simd(
+                                    mf,
+                                    ms2,
+                                    16,
+                                    v2,
+                                    sv,
+                                    m::NO_REG,
+                                    m::NO_REG,
+                                    m::NO_REG,
+                                    m::MIF_FP | m::MIF_EARLY_CLOB,
+                                );
+                                let v3 = mf.new_vreg(true);
+                                self.emit_vec_shuf(m::FP_PSHUFD, v3, v2, 0xEEu8);
+                                reg_arg_vals.push((p0, v0, 8, true, 0));
+                                reg_arg_vals.push((p1, v1, 8, true, 0));
+                                reg_arg_vals.push((p2, v2, 8, true, 0));
+                                reg_arg_vals.push((p3, v3, 8, true, 0));
+                            }
+                            arg_mask |= bit(p0) | bit(p1) | bit(p2) | bit(p3);
+                            continue;
+                        }
+                        if (pq & place::SPAN) != 0 {
+                            let q0 = pq & ~place::SPAN;
+                            let pa0 = self.call_lay.parts[(loc.p0 + q0) as usize];
+                            let pa1 = self.call_lay.parts[(loc.p0 + q0 + 1) as usize];
+                            let p0 = m::FP_BASE + pa0.reg as u32;
+                            let p1 = m::FP_BASE + pa1.reg as u32;
+                            let sv = self.use_vreg(st.b);
+                            let v0 = mf.new_vreg(true);
+                            self.emit_copy(v0, sv, 8, true);
+                            let v1 = mf.new_vreg(true);
+                            self.emit_vec_shuf(m::FP_PSHUFD, v1, sv, 0xEEu8);
+                            reg_arg_vals.push((p0, v0, 8, true, 0));
+                            reg_arg_vals.push((p1, v1, 8, true, 0));
+                            arg_mask |= bit(p0) | bit(p1);
+                            continue;
+                        }
                         let pa = self.call_lay.parts[(loc.p0 + pq) as usize];
                         let phys = if pa.v {
                             m::FP_BASE + pa.reg as u32
@@ -610,12 +900,19 @@ extend Isel {
         if ymm_parts(&self.call_lay) {
             ci.fl |= m::MIF_YMM_CALL;
         }
+        let sret_fwd_call = !is_tail && self.call_lay.ret.kind == ab::L_SRET && (rt & AGG) != 0 && b.sig != NONE && cr.self_lay.ret.kind == ab::L_SRET && (b.pool[b.sig as usize + 2] & AGG) != 0 && unwrap_ptradd0(
+            b,
+            b.pool[(t.c + np) as usize],
+        ) == (VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize]);
         self.emit(ci);
         // Phase 3: unpack return value(s) from physical ABI return registers or sret buffer.
         if is_tail {
             return true;
         }
         mf.called = true;
+        if sret_fwd_call {
+            self.sret_rax_ok = true;
+        }
         if vec_sret_off >= 0 && t.ty != T_NONE {
             self.vec_from_slot(cfg, mf, i, t.ty, vec_sret_off);
             return false;
@@ -857,7 +1154,7 @@ extend Isel {
         return false;
     }
 
-    fn emit_switch_cmp(self: &mut Self, mf: &mut m::MirFn, val_v: u32, bits: u32, sz: u8, cval: u64) {
+    fn emit_switch_cmp(self: &mut Self, mf: &mut m::MirFn, val_v: u32, bits: u32, sz: u8, cval: u64) u32 {
         let sv = sign_extend(cval, bits);
         if bits < 64 || sv >= -2147483648 && sv <= 2147483647 {
             let mut cmp = m::minit(m::MI_CMP_RI, sz);
@@ -866,6 +1163,7 @@ extend Isel {
             cmp.disp = sv as i32;
             cmp.fl |= m::MIF_WFLAGS;
             self.emit(cmp);
+            return m::NO_REG;
         } else {
             let kv = mf.new_vreg(false);
             self.emit_movi(mf, kv, cval as i64, 8, true);
@@ -874,6 +1172,7 @@ extend Isel {
             cmp.src1 = kv;
             cmp.fl |= m::MIF_WFLAGS;
             self.emit(cmp);
+            return kv;
         }
     }
 
@@ -902,15 +1201,15 @@ extend Isel {
             let mut cur = sb;
             for idx in lo..hi {
                 let tgt = case_tgts[idx];
+                if cur != sb {
+                    self.begin_sb(cur);
+                }
+                let _ = self.emit_switch_cmp(mf, val_v, bits, sz, cases[idx].val);
                 let nxt = if idx + 1 < hi {
                     self.alloc_sb(m::NONE_BLK, freq, depth, 0, self.cur_ord)
                 } else {
                     def_tgt
                 };
-                if cur != sb {
-                    self.begin_sb(cur);
-                }
-                self.emit_switch_cmp(mf, val_v, bits, sz, cases[idx].val);
                 self.emit_jcc(x::CC_E, tgt);
                 self.emit_jmp(nxt);
                 self.end_sb(tgt, nxt);
@@ -953,16 +1252,32 @@ extend Isel {
             }
         }
         let mid = lo + count / 2;
+        let cmp_rhs = self.emit_switch_cmp(mf, val_v, bits, sz, cases[mid].val);
+        let split_sb = self.alloc_sb(m::NONE_BLK, freq, depth, 0, self.cur_ord);
         let left_sb = self.alloc_sb(m::NONE_BLK, freq, depth, 0, self.cur_ord);
         let right_sb = self.alloc_sb(m::NONE_BLK, freq, depth, 0, self.cur_ord);
-        self.emit_switch_cmp(mf, val_v, bits, sz, cases[mid].val);
-        self.emit_jcc(x::CC_B, left_sb);
-        self.emit_jmp(right_sb);
-        self.end_sb(left_sb, right_sb);
+        self.emit_jcc(x::CC_E, case_tgts[mid]);
+        self.emit_jmp(split_sb);
+        self.end_sb(case_tgts[mid], split_sb);
+        self.begin_sb(split_sb);
+        if cmp_rhs == m::NO_REG {
+            let _ = self.emit_switch_cmp(mf, val_v, bits, sz, cases[mid].val);
+        } else {
+            let mut cmp = m::minit(m::MI_CMP_RR, 8);
+            cmp.src0 = val_v;
+            cmp.src1 = cmp_rhs;
+            cmp.fl |= m::MIF_WFLAGS;
+            self.emit(cmp);
+        }
+        self.emit_jcc(x::CC_A, right_sb);
+        self.emit_jmp(left_sb);
+        self.end_sb(right_sb, left_sb);
         self.begin_sb(left_sb);
         self.emit_switch_tree(mf, left_sb, val_v, bits, sz, cases, case_tgts, lo, mid, def_tgt, freq, depth);
+        self.sblks.index_mut(right_sb as usize).seq = self.next_seq;
+        self.next_seq += 1;
         self.begin_sb(right_sb);
-        self.emit_switch_tree(mf, right_sb, val_v, bits, sz, cases, case_tgts, mid, hi, def_tgt, freq, depth);
+        self.emit_switch_tree(mf, right_sb, val_v, bits, sz, cases, case_tgts, mid + 1, hi, def_tgt, freq, depth);
     }
 
     // Attempt to lower a dense `O_SWITCH` whose arms all pass constants to a
@@ -1264,12 +1579,21 @@ extend Isel {
             self.end_sb(dt, m::NONE_BLK);
             return;
         }
-        let disp_sb = self.alloc_sb(m::NONE_BLK, freq, depth, 0, self.cur_ord);
-        self.emit_jmp(disp_sb);
-        self.end_sb(disp_sb, m::NONE_BLK);
         let mut uniq_edges = Vector::<u32>::new();
         let mut uniq_tgts = Vector::<u32>::new();
-        let def_tgt = self.edge_target_or_tramp(cr, cfg, b, mf, def_e, freq, depth);
+        let mut tramp_sbs = Vector::<u32>::new();
+        let mut tramp_edges = Vector::<u32>::new();
+        let mut tramp_reals = Vector::<u32>::new();
+        let def_real = self.lir_to_sb[b.edge_target(def_e) as usize];
+        let def_tgt = if self.edge_has_copies(cfg, b, def_e) {
+            let tb = self.alloc_sb(m::NONE_BLK, freq, depth, 0, self.cur_ord);
+            tramp_sbs.push(tb);
+            tramp_edges.push(def_e);
+            tramp_reals.push(def_real);
+            tb
+        } else {
+            def_real
+        };
         uniq_edges.push(def_e);
         uniq_tgts.push(def_tgt);
         let mut case_tgts = Vector::<u32>::with_capacity(cases.len());
@@ -1283,13 +1607,21 @@ extend Isel {
                 }
             }
             if found == m::NONE_BLK {
-                found = self.edge_target_or_tramp(cr, cfg, b, mf, e, freq, depth);
+                let real_t = self.lir_to_sb[b.edge_target(e) as usize];
+                found = if self.edge_has_copies(cfg, b, e) {
+                    let tb = self.alloc_sb(m::NONE_BLK, freq, depth, 0, self.cur_ord);
+                    tramp_sbs.push(tb);
+                    tramp_edges.push(e);
+                    tramp_reals.push(real_t);
+                    tb
+                } else {
+                    real_t
+                };
                 uniq_edges.push(e);
                 uniq_tgts.push(found);
             }
             case_tgts.push(found);
         }
-        self.begin_sb(disp_sb);
         let mut jt_es = Vector::<u32>::new();
         let (jt_ok, min_v, span, cover) = gc::jump_table_plan(b, t, bits, &mut jt_es);
         if jt_ok && span <= 1024 {
@@ -1326,9 +1658,35 @@ extend Isel {
             jt.fl |= m::MIF_WFLAGS;
             self.emit(jt);
             self.end_sb(jt_def, m::NONE_BLK);
-            return;
+        } else {
+            let root_sb = self.cur_sb;
+            self.emit_switch_tree(
+                mf,
+                root_sb,
+                val_v,
+                bits,
+                sz,
+                &cases,
+                &case_tgts,
+                0,
+                cases.len(),
+                def_tgt,
+                freq,
+                depth,
+            );
         }
-        self.emit_switch_tree(mf, disp_sb, val_v, bits, sz, &cases, &case_tgts, 0, cases.len(), def_tgt, freq, depth);
+        // Emit deferred switch edge-copy trampolines after root_sb and all dispatch blocks are closed.
+        for ti in 0..tramp_sbs.len() {
+            let tb = tramp_sbs[ti];
+            let te = tramp_edges[ti];
+            let tr = tramp_reals[ti];
+            self.sblks.index_mut(tb as usize).seq = self.next_seq;
+            self.next_seq += 1;
+            self.begin_sb(tb);
+            self.emit_edge_copies(cr, cfg, b, mf, te);
+            self.emit_jmp(tr);
+            self.end_sb(tr, m::NONE_BLK);
+        }
     }
 
     // Lower `O_RET`: copy scalar, `i128`, vector, or aggregate return values into
@@ -1342,8 +1700,10 @@ extend Isel {
         let e0 = b.blocks[0].param_start;
         if rl.kind == ab::L_SRET {
             if (rt & AGG) != 0 {
-                let sret_v = self.param_vreg[(e0 + np) as usize];
-                self.emit_copy(x::RAX, sret_v, 8, false);
+                if !self.sret_rax_ok {
+                    let sret_v = self.param_vreg[(e0 + np) as usize];
+                    self.emit_copy(x::RAX, sret_v, 8, false);
+                }
                 mf.ret_mask |= bit(x::RAX);
             } else {
                 let sret_v = self.sret_vec_vreg;

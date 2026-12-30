@@ -494,7 +494,7 @@ pub(module) const fn is_supported_vcmp_cond(eb: u32, cond: u16) bool {
     return (eb == 1 || eb == 2 || eb == 4) && cond >= C_EQ && cond <= C_UGE;
 }
 
-const fn unwrap_ptradd0(b: &Body, mut v: Value) Value {
+pub(module) const fn unwrap_ptradd0(b: &Body, mut v: Value) Value {
     for _ in 0..8 {
         if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
             break;
@@ -550,6 +550,26 @@ pub(module) const fn alloc_slot(cr: &mut place::Core, mf: &mut m::MirFn, size: u
     return at;
 }
 
+/// Return exact unrounded stack-argument byte extent required by `lay` (including Win64 32B shadow space).
+pub(package) const fn exact_stack_bytes(win: bool, lay: &ab::CallLayout) u32 {
+    let mut max_end: u32 = ast::pick(win, 32u32, 0u32);
+    for k in 0..lay.locs.len() {
+        let loc = lay.locs[k];
+        if loc.kind == ab::L_STACK {
+            let end = loc.off + loc.size.max(8);
+            if end > max_end {
+                max_end = end;
+            }
+        } else if loc.kind == ab::L_REF_STACK {
+            let end = loc.off + 8;
+            if end > max_end {
+                max_end = end;
+            }
+        }
+    }
+    return max_end;
+}
+
 /// Return true when call instruction `t` (`O_CALL`/`O_CALLIND`) in `b` qualifies for sibling tail-call lowering under `(win, sc_self, sc_wide_self)`.
 pub(package) const fn is_tail_shape(
     b: &Body,
@@ -576,8 +596,14 @@ pub(package) const fn is_tail_shape(
     if r.op != O_RET {
         return false;
     }
-    let max_stk = ast::pick(win, 32u32, 0u32);
-    if lay.stack_bytes > max_stk {
+    let self_var = b.sig != NONE && (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0;
+    let caller_stk = if b.sig != NONE && !cr.self_lay.unknown && !self_var {
+        exact_stack_bytes(win, &cr.self_lay)
+    } else {
+        ast::pick(win, 32u32, 0u32)
+    };
+    let callee_stk = exact_stack_bytes(win, lay);
+    if callee_stk > caller_stk {
         return false;
     }
     let rt = b.pool[sig as usize + 2];
@@ -627,11 +653,14 @@ pub(package) const fn is_tail_shape(
     }
     for k in 0..na {
         let loc = lay.locs[k as usize];
-        if loc.kind == ab::L_STACK || loc.kind == ab::L_REF_STACK {
+        if loc.kind == ab::L_REF_STACK {
             return false;
         }
         let v = b.pool[(t.c + k) as usize];
         let pt = b.pool[(sig + 3 + k) as usize];
+        if loc.kind == ab::L_STACK && ((pt & AGG) != 0 || is_vec(b.type_of(v))) {
+            return false;
+        }
         let by_val_reg_agg = (pt & AGG) != 0 && loc.kind == ab::L_REG;
         if !by_val_reg_agg && slot_of(b, v) != NONE || cr.self_lay.ret.kind == ab::L_REG && (self_rt & AGG) != 0 && v == sret_param {
             return false;
@@ -716,6 +745,8 @@ pub(module) struct Isel {
     pub(module) param_vreg: Vector<u32>, // LIR block param -> primary vreg
     pub(module) param_vreg_hi: Vector<u32>, // LIR block param -> high 64-bit vreg for `i128` params
     pub(module) param_vec_slot: Vector<u32>, // LIR block param -> stack offset for memory-passed vectors
+    pub(module) use_avx: bool, // True when target CPU enables AVX/AVX2 32-byte YMM vectors
+    pub(module) sret_rax_ok: bool, // True when `%rax` holds current body's `sret` pointer from a forwarding call
     pub(module) sret_vec_vreg: u32, // Hidden sret pointer vreg for oversized vector returns
     pub(module) lir_to_sb: Vector<u32>, // LIR block index -> staging block index in `sblks`
     pub(module) i128_tmp_off: u32, // Stack scratch offset for 128-bit helper calls (`NONE` until allocated)
@@ -743,6 +774,8 @@ pub(module) struct Isel {
     pub(module) bsr_src: Vector<Value>, // Matched `clz`/`bsr` source value for single-instruction folding
     pub(module) bit_hi8_src: Vector<Value>, // Matched high-byte extract (`(x >> 8) & 0xff`) source value
     pub(module) add_lea_shl: Vector<u32>, // `add` inst -> folded shift inst lowered as scaled `lea`
+    pub(module) add_lea_extra: Vector<u32>, // Optional secondary folded node for 3-operand scaled `lea` (`a + b*scale + disp`)
+    pub(module) param_zext32: Vector<bool>, // True for non-entry 32-bit `VPARAM`s guaranteed zero-extended on all incoming edges
     pub(module) ptradd_sh_base: Vector<u32>, // Shared `ptradd` addressing-mode base value
     pub(module) ptradd_sh_idx: Vector<u32>, // Shared `ptradd` addressing-mode index value
     pub(module) ptradd_sh_scale: Vector<u8>, // Shared `ptradd` addressing-mode SIB scale
@@ -780,6 +813,7 @@ pub(module) struct Isel {
     pub(module) pend_ovf_cc: u32, // Condition code for `pend_ovf_inst`
     pub(module) last_sub_a: Value, // LHS of most recent `sub` for redundant `cmp` flag reuse
     pub(module) last_sub_b: Value, // RHS of most recent `sub` for redundant `cmp` flag reuse
+    pub(module) last_sub_res: Value, // Result value of most recent flag-setting `sub`/`add` for ZF (`== 0`/`!= 0`) reuse
     pub(module) last_sub_ty: u16, // Type of most recent `sub`
     pub(module) k1_cc: u16, // Cached condition code currently held in AVX-512 opmask `k1`
     pub(module) k1_a: Value, // Cached LHS currently compared in `k1`
@@ -804,6 +838,8 @@ extend Isel {
             param_vreg: Vector::<u32>::new(),
             param_vreg_hi: Vector::<u32>::new(),
             param_vec_slot: Vector::<u32>::new(),
+            use_avx: false,
+            sret_rax_ok: false,
             sret_vec_vreg: m::NO_REG,
             lir_to_sb: Vector::<u32>::new(),
             i128_tmp_off: NONE,
@@ -831,6 +867,8 @@ extend Isel {
             bsr_src: Vector::<Value>::new(),
             bit_hi8_src: Vector::<Value>::new(),
             add_lea_shl: Vector::<u32>::new(),
+            add_lea_extra: Vector::<u32>::new(),
+            param_zext32: Vector::<bool>::new(),
             ptradd_sh_base: Vector::<u32>::new(),
             ptradd_sh_idx: Vector::<u32>::new(),
             ptradd_sh_scale: Vector::<u8>::new(),
@@ -868,6 +906,7 @@ extend Isel {
             pend_ovf_cc: 0,
             last_sub_a: VNONE,
             last_sub_b: VNONE,
+            last_sub_res: VNONE,
             last_sub_ty: T_NONE,
             k1_cc: 0,
             k1_a: VNONE,
@@ -902,6 +941,8 @@ extend Isel {
         fill(&mut s.bsr_src, ni, VNONE);
         fill(&mut s.bit_hi8_src, ni, VNONE);
         fill(&mut s.add_lea_shl, ni, NONE);
+        fill(&mut s.add_lea_extra, ni, NONE);
+        fill(&mut s.param_zext32, np, false);
         fill(&mut s.ptradd_sh_base, ni, m::NO_REG);
         fill(&mut s.ptradd_sh_idx, ni, m::NO_REG);
         fill(&mut s.ptradd_sh_scale, ni, 0);
@@ -935,6 +976,10 @@ extend Isel {
         if (ins.fl & m::MIF_WFLAGS) != 0 {
             self.last_sub_a = VNONE;
             self.last_sub_b = VNONE;
+            self.last_sub_res = VNONE;
+        }
+        if ins.dst == x::RAX || ins.op == m::MI_CALL || ins.op == m::MI_TAILCALL || ins.op == m::MI_ASM || ins.op == m::MI_SYS || ins.op == m::MI_IDIV || ins.op == m::MI_ATOMIC {
+            self.sret_rax_ok = false;
         }
         if ins.op == m::MI_CALL || ins.op == m::MI_TAILCALL || ins.op == m::MI_ASM || ins.op == m::MI_SYS {
             self.k1_ty = T_NONE;
@@ -968,6 +1013,8 @@ extend Isel {
         self.cur_sb = sb;
         self.last_sub_a = VNONE;
         self.last_sub_b = VNONE;
+        self.last_sub_res = VNONE;
+        self.sret_rax_ok = false;
         self.k1_a = VNONE;
         self.k1_b = VNONE;
         self.k1_ty = T_NONE;
@@ -1206,6 +1253,7 @@ extend Isel {
         if clobbers_k1 {
             self.k1_ty = T_NONE;
         }
+        let rax_clob = (ms.clob & bit(x::RAX)) != 0;
         let sid = mf.simds.len() as u32;
         mf.simds.push(ms);
         let mut ins = m::minit(m::MI_SIMD, sz);
@@ -1217,6 +1265,9 @@ extend Isel {
         ins.imm_idx = sid;
         ins.fl |= fl;
         self.emit(ins);
+        if rax_clob {
+            self.sret_rax_ok = false;
+        }
     }
 
     pub(module) fn emit_simd_mem(
@@ -1232,6 +1283,7 @@ extend Isel {
         if ms.kind == m::MS_VOP_IDIOM {
             self.k1_ty = T_NONE;
         }
+        let rax_clob = (ms.clob & bit(x::RAX)) != 0;
         let sid = mf.simds.len() as u32;
         mf.simds.push(ms);
         let mut ins = m::minit(m::MI_SIMD, sz);
@@ -1244,6 +1296,9 @@ extend Isel {
         ins.imm_idx = sid;
         ins.fl |= fl;
         self.emit(ins);
+        if rax_clob {
+            self.sret_rax_ok = false;
+        }
     }
 
     pub(module) fn store_vec_to_mem(
@@ -1540,15 +1595,95 @@ extend Isel {
                 let mut sum = (it.c as i32) as i64 + off;
                 if (sc == 1 || sc == 2 || sc == 4 || sc == 8) && type_bytes(idx_ty, 8) == 8 && sum >= -2147483648 && sum <= 2147483647 {
                     let base_v = it.a;
-                    let mut idx_reg = self.use_vreg(it.b);
+                    let mut raw_idx = it.b;
                     let mut shift_sc = sc.trailing_zeros() as u8;
-                    if sc == 1 && (it.b & (VPARAM | VFLAG)) == 0 && b.insts[it.b as usize].op == O_SHL {
-                        let sh = b.insts[it.b as usize];
+                    if sc == 1 && (raw_idx & (VPARAM | VFLAG)) == 0 && b.insts[raw_idx as usize].op == O_SHL {
+                        let sh = b.insts[raw_idx as usize];
                         let mut k: u64 = 0;
                         if lv::const_of(b, sh.b, &mut k) && k <= 3 && type_bytes(b.type_of(sh.a), 8) == 8 {
-                            idx_reg = self.use_vreg(sh.a);
+                            raw_idx = sh.a;
                             shift_sc = k as u8;
                         }
+                    }
+                    let eff_sc = (1u64 << shift_sc as u64) as i64;
+                    if (raw_idx & (VPARAM | VFLAG)) == 0 && raw_idx != VNONE {
+                        let rt = b.insts[raw_idx as usize];
+                        if (rt.op == O_ADD || rt.op == O_SUB) && type_bytes(rt.ty, 8) == 8 {
+                            let mut ck: u64 = 0;
+                            let kb = lv::const_of(b, rt.b, &mut ck);
+                            let ka = !kb && rt.op == O_ADD && lv::const_of(b, rt.a, &mut ck);
+                            if kb || ka {
+                                let k64 = ck as i64;
+                                if k64 >= -2147483648 && k64 <= 2147483647 {
+                                    let delta = if rt.op == O_ADD {
+                                        k64 * eff_sc
+                                    } else {
+                                        -(k64 * eff_sc)
+                                    };
+                                    let sum2 = sum + delta;
+                                    if sum2 >= -2147483648 && sum2 <= 2147483647 {
+                                        raw_idx = if kb {
+                                            rt.a
+                                        } else {
+                                            rt.b
+                                        };
+                                        sum = sum2;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut idx_reg = m::NO_REG;
+                    if (raw_idx & (VPARAM | VFLAG)) == 0 && raw_idx != VNONE && b.insts[raw_idx as usize].op == O_ZEXT {
+                        let zx = b.insts[raw_idx as usize];
+                        if type_bytes(b.type_of(zx.a), 8) == 4 {
+                            if (zx.a & (VPARAM | VFLAG)) == 0 && zx.a != VNONE {
+                                let at = b.insts[zx.a as usize];
+                                if (at.op == O_ADD || at.op == O_SUB) && type_bytes(at.ty, 8) == 4 {
+                                    let mut ck: u64 = 0;
+                                    let kb = lv::const_of(b, at.b, &mut ck);
+                                    let ka = !kb && at.op == O_ADD && lv::const_of(b, at.a, &mut ck);
+                                    if kb || ka {
+                                        let inner_i = if kb {
+                                            at.a
+                                        } else {
+                                            at.b
+                                        };
+                                        let k32 = ck as u32;
+                                        let no_wrap = if at.op == O_ADD {
+                                            (at.aux & ARITH_NUW) != 0 || u32_add_no_wrap(b, inner_i, k32)
+                                        } else {
+                                            (at.aux & ARITH_NUW) != 0
+                                        };
+                                        if no_wrap {
+                                            let delta = if at.op == O_ADD {
+                                                k32 as i64 * eff_sc
+                                            } else {
+                                                -(k32 as i64 * eff_sc)
+                                            };
+                                            let sum2 = sum + delta;
+                                            if sum2 >= -2147483648 && sum2 <= 2147483647 {
+                                                if is_val_zext32(b, self, inner_i) {
+                                                    idx_reg = self.use_vreg(inner_i);
+                                                    sum = sum2;
+                                                } else if self.use_cnt[raw_idx as usize] == 1 && self.use_cnt[zx.a as usize] == 1 {
+                                                    let tv = mf.new_vreg(false);
+                                                    self.emit_movzx(tv, self.use_vreg(inner_i), 4, 8);
+                                                    idx_reg = tv;
+                                                    sum = sum2;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if idx_reg == m::NO_REG && is_val_zext32(b, self, zx.a) {
+                                idx_reg = self.use_vreg(zx.a);
+                            }
+                        }
+                    }
+                    if idx_reg == m::NO_REG {
+                        idx_reg = self.use_vreg(raw_idx);
                     }
                     let mut base_reg = m::NO_REG;
                     if (base_v & (VPARAM | VFLAG)) == 0 && b.insts[base_v as usize].op == O_SLOTADDR {
@@ -1709,55 +1844,77 @@ extend Isel {
             dst = MemOp { base: dv, idx: m::NO_REG, scale: 0, disp: 0 };
         }
         if !overlap {
+            let mut tmps: [u32; 4] = [m::NO_REG; 4];
+            let mut steps: [u8; 4] = [0; 4];
+            let mut offs: [i32; 4] = [0; 4];
             let mut at: u32 = 0;
             while at < n {
-                let left = n - at;
-                if left >= 16 {
-                    let tmp = mf.new_vreg(true);
-                    let mut ld = m::minit(m::MI_FP_LOAD, 16);
+                let mut cnt: usize = 0;
+                while cnt < 4 && at < n {
+                    let left = n - at;
+                    let step: u32 = if self.use_avx && left >= 32 {
+                        32
+                    } else if left >= 16 {
+                        16
+                    } else if left >= 8 {
+                        8
+                    } else if left >= 4 {
+                        4
+                    } else if left >= 2 {
+                        2
+                    } else {
+                        1
+                    };
+                    let tmp = if step == 32 {
+                        mf.new_vec_vreg(32)
+                    } else if step == 16 {
+                        mf.new_vreg(true)
+                    } else {
+                        mf.new_vreg(false)
+                    };
+                    let mut ld = m::minit(
+                        if step >= 16 {
+                            m::MI_FP_LOAD
+                        } else {
+                            m::MI_LOAD
+                        },
+                        step as u8,
+                    );
                     ld.dst = tmp;
                     ld.base = src.base;
                     ld.idx = src.idx;
                     ld.scale = src.scale;
                     ld.disp = src.disp + at as i32;
-                    ld.fl |= m::MIF_FP;
+                    if step >= 16 {
+                        ld.fl |= m::MIF_FP;
+                    }
                     self.emit(ld);
-                    let mut st = m::minit(m::MI_FP_STORE, 16);
-                    st.src0 = tmp;
+                    tmps[cnt] = tmp;
+                    steps[cnt] = step as u8;
+                    offs[cnt] = at as i32;
+                    cnt += 1;
+                    at += step;
+                }
+                for q in 0..cnt {
+                    let step = steps[q];
+                    let mut st = m::minit(
+                        if step >= 16 {
+                            m::MI_FP_STORE
+                        } else {
+                            m::MI_STORE
+                        },
+                        step,
+                    );
+                    st.src0 = tmps[q];
                     st.base = dst.base;
                     st.idx = dst.idx;
                     st.scale = dst.scale;
-                    st.disp = dst.disp + at as i32;
-                    st.fl |= m::MIF_FP;
+                    st.disp = dst.disp + offs[q];
+                    if step >= 16 {
+                        st.fl |= m::MIF_FP;
+                    }
                     self.emit(st);
-                    at += 16;
-                    continue;
                 }
-                let step: u32 = if left >= 8 {
-                    8
-                } else if left >= 4 {
-                    4
-                } else if left >= 2 {
-                    2
-                } else {
-                    1
-                };
-                let tmp = mf.new_vreg(false);
-                let mut ld = m::minit(m::MI_LOAD, step as u8);
-                ld.dst = tmp;
-                ld.base = src.base;
-                ld.idx = src.idx;
-                ld.scale = src.scale;
-                ld.disp = src.disp + at as i32;
-                self.emit(ld);
-                let mut st = m::minit(m::MI_STORE, step as u8);
-                st.src0 = tmp;
-                st.base = dst.base;
-                st.idx = dst.idx;
-                st.scale = dst.scale;
-                st.disp = dst.disp + at as i32;
-                self.emit(st);
-                at += step;
             }
             return;
         }
@@ -1766,22 +1923,11 @@ extend Isel {
         let mut at: u32 = 0;
         while at < n {
             let left = n - at;
-            if left >= 16 {
-                let tmp = mf.new_vreg(true);
-                let mut ld = m::minit(m::MI_FP_LOAD, 16);
-                ld.dst = tmp;
-                ld.base = src.base;
-                ld.idx = src.idx;
-                ld.scale = src.scale;
-                ld.disp = src.disp + at as i32;
-                ld.fl |= m::MIF_FP;
-                self.emit(ld);
-                tmps.push(tmp);
-                steps.push(16u8);
-                at += 16;
-                continue;
-            }
-            let step: u32 = if left >= 8 {
+            let step: u32 = if self.use_avx && left >= 32 {
+                32
+            } else if left >= 16 {
+                16
+            } else if left >= 8 {
                 8
             } else if left >= 4 {
                 4
@@ -1790,13 +1936,29 @@ extend Isel {
             } else {
                 1
             };
-            let tmp = mf.new_vreg(false);
-            let mut ld = m::minit(m::MI_LOAD, step as u8);
+            let tmp = if step == 32 {
+                mf.new_vec_vreg(32)
+            } else if step == 16 {
+                mf.new_vreg(true)
+            } else {
+                mf.new_vreg(false)
+            };
+            let mut ld = m::minit(
+                if step >= 16 {
+                    m::MI_FP_LOAD
+                } else {
+                    m::MI_LOAD
+                },
+                step as u8,
+            );
             ld.dst = tmp;
             ld.base = src.base;
             ld.idx = src.idx;
             ld.scale = src.scale;
             ld.disp = src.disp + at as i32;
+            if step >= 16 {
+                ld.fl |= m::MIF_FP;
+            }
             self.emit(ld);
             tmps.push(tmp);
             steps.push(step as u8);
@@ -1805,24 +1967,23 @@ extend Isel {
         at = 0;
         for q in 0..tmps.len() {
             let step = steps[q];
-            if step == 16 {
-                let mut st = m::minit(m::MI_FP_STORE, 16);
-                st.src0 = tmps[q];
-                st.base = dst.base;
-                st.idx = dst.idx;
-                st.scale = dst.scale;
-                st.disp = dst.disp + at as i32;
+            let mut st = m::minit(
+                if step >= 16 {
+                    m::MI_FP_STORE
+                } else {
+                    m::MI_STORE
+                },
+                step,
+            );
+            st.src0 = tmps[q];
+            st.base = dst.base;
+            st.idx = dst.idx;
+            st.scale = dst.scale;
+            st.disp = dst.disp + at as i32;
+            if step >= 16 {
                 st.fl |= m::MIF_FP;
-                self.emit(st);
-            } else {
-                let mut st = m::minit(m::MI_STORE, step);
-                st.src0 = tmps[q];
-                st.base = dst.base;
-                st.idx = dst.idx;
-                st.scale = dst.scale;
-                st.disp = dst.disp + at as i32;
-                self.emit(st);
             }
+            self.emit(st);
             at += step;
         }
     }
@@ -2111,30 +2272,6 @@ extend Isel {
         }
     }
 
-    pub(module) fn edge_target_or_tramp(
-        self: &mut Self,
-        cr: &mut place::Core,
-        cfg: &m::MirCfg,
-        b: &Body,
-        mf: &mut m::MirFn,
-        edge: u32,
-        freq: u32,
-        depth: u16,
-    ) u32 {
-        let real_tgt = self.lir_to_sb[b.edge_target(edge) as usize];
-        if !self.edge_has_copies(cfg, b, edge) {
-            return real_tgt;
-        }
-        let saved_sb = self.cur_sb;
-        let tramp = self.alloc_sb(m::NONE_BLK, freq, depth, 0, self.cur_ord);
-        self.begin_sb(tramp);
-        self.emit_edge_copies(cr, cfg, b, mf, edge);
-        self.emit_jmp(real_tgt);
-        self.end_sb(real_tgt, m::NONE_BLK);
-        self.cur_sb = saved_sb;
-        return tramp;
-    }
-
     // Pre-lowering whole-body analysis pass that populates `Isel` fusion tables
     // before emitting any MIR: counts uses/last-uses, detects call-result SROA
     // and relay slots, matches scaled-`lea`, `bt`, `bsr`, `ptest`, EVEX broadcast,
@@ -2179,4 +2316,59 @@ pub(module) fn rebuild_vreg_defs(mf: &mut m::MirFn) {
             }
         }
     }
+}
+
+pub(module) const fn is_inst_zext32(b: &Body, isel: &Isel, v: Value) bool {
+    let st = b.insts[v as usize];
+    let sop = st.op;
+    let zext32 = sop == O_ICONST || sop >= O_ADD && sop <= O_XOR || sop >= O_NEG && sop <= O_SUBO || (sop == O_SHL || sop == O_LSHR || sop == O_ASHR) && {
+        let mut sh_k: u64 = 0;
+        !lv::const_of(b, st.b, &mut sh_k) || (sh_k & 31) != 0
+    } || sop == O_CLZ || sop == O_CTZ || sop == O_POPCNT || sop == O_BSWAP || sop == O_SELECT || sop == O_ZEXT || sop == O_SEXT;
+    return zext32 || sop == O_ICMP || sop == O_FCMP || (sop == O_LOAD || sop == O_ALOAD) && !isel.res_relayed_load[v as usize] && isel.res_sroa_load_slot[v as usize] == NONE;
+}
+
+pub(module) const fn is_val_zext32(b: &Body, isel: &Isel, v: Value) bool {
+    if v == VNONE {
+        return false;
+    }
+    if (v & VFLAG) != 0 {
+        return true;
+    }
+    if (v & VPARAM) != 0 {
+        let pk = (v & ~VPARAM) as usize;
+        return pk < isel.param_zext32.len() && isel.param_zext32[pk];
+    }
+    return type_bytes(b.type_of(v), 8) == 4 && is_inst_zext32(b, isel, v);
+}
+
+pub(module) const fn u32_add_no_wrap(b: &Body, v: Value, k32: u32) bool {
+    if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+        return false;
+    }
+    let t = b.insts[v as usize];
+    if t.op == O_ZEXT {
+        let fb = type_bytes(b.type_of(t.a), 8);
+        let max_v: u64 = if fb == 1 {
+            0xFFu64
+        } else if fb == 2 {
+            0xFFFFu64
+        } else {
+            0xFFFFFFFFu64
+        };
+        return max_v + k32 as u64 <= 0xFFFFFFFFu64;
+    }
+    if t.op == O_AND {
+        let mut mk: u64 = 0;
+        if lv::const_of(b, t.b, &mut mk) || lv::const_of(b, t.a, &mut mk) {
+            return (mk & 0xFFFFFFFFu64) + k32 as u64 <= 0xFFFFFFFFu64;
+        }
+    }
+    if t.op == O_LSHR {
+        let mut sh: u64 = 0;
+        if lv::const_of(b, t.b, &mut sh) && sh >= 1 && sh < 32 {
+            return (0xFFFFFFFFu64 >> sh) + k32 as u64 <= 0xFFFFFFFFu64;
+        }
+    }
+    return false;
 }

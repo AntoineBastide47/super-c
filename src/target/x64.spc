@@ -163,6 +163,7 @@ pub(package) struct Code {
     pub(package) rip_at: u32,
     pub(package) jumps: Vector<u32>,
     pub(package) dead: Vector<u32>,
+    pub(package) cuts: Vector<u64>,
     pub(package) in_at: Vector<u32>,
     pub(package) stack_at: u32,
     pub(package) call_at: u32,
@@ -188,6 +189,7 @@ struct Relax {
     jcc: Vector<bool>,
     pre: Vector<bool>, // true if a forward jump lands before an insertion at `ins_at`
     save: Vector<u32>, // bytes saved per jump (0, 3/4 for rel8, or 5/6 for deleted)
+    cut_len: Vector<u32>, // non-zero for fixed dead-byte cuts
     cut: Vector<u32>, // exclusive prefix sum of `save`
     to_idx: Vector<u32>,
     jpad: Vector<i64>, // max padding between jump and target used to keep rel8 relaxation sound
@@ -210,6 +212,7 @@ extend Relax {
         self.jcc.truncate(0);
         self.pre.truncate(0);
         self.save.truncate(0);
+        self.cut_len.truncate(0);
         self.cut.truncate(0);
         self.to_idx.truncate(0);
         self.jpad.truncate(0);
@@ -225,6 +228,7 @@ extend Code {
             rip_at: 0,
             jumps: Vector::<u32>::new(),
             dead: Vector::<u32>::new(),
+            cuts: Vector::<u64>::new(),
             in_at: Vector::<u32>::new(),
             stack_at: 0xFFFFFFFF,
             call_at: 0xFFFFFFFF,
@@ -245,6 +249,7 @@ extend Code {
         self.b.truncate(0);
         self.jumps.truncate(0);
         self.dead.truncate(0);
+        self.cuts.truncate(0);
         self.in_at.truncate(0);
         self.stack_at = 0xFFFFFFFF;
         self.call_at = 0xFFFFFFFF;
@@ -393,11 +398,19 @@ extend Code {
         }
     }
 
+    /// Record a dead byte range (`at..at+len`) to be excised during `relax`.
+    pub(package) fn cut(self: &mut Self, at: u32, len: u32) {
+        if len != 0 {
+            self.cuts.push(at as u64 << 32 | len as u64);
+        }
+    }
+
     /// Shorten 32-bit jumps that reach in 8 bits, drop `dead` and fallthrough jumps, insert `ins` before `ins_at` (`NO_INS` for none), and 16-byte align each ascending position in `heads` (assuming `lead` prologue bytes), remapping every offset in `at`.
     /// Fixed-point shortening accounts conservatively for worst-case alignment padding (`jpad`) before
     /// computing exact NOP padding and rewriting jump displacements and caller offset tables in one pass.
     pub(package) fn relax(self: &mut Self, at: &mut Vector<u32>, heads: &Vector<u32>, lead: u32, ins_at: u32, ins: []u8) {
         let nj = self.jumps.len();
+        let nc = self.cuts.len();
         let mut r = replace(&mut self.rs, Relax::new());
         r.clear();
         // Merge `ins_at` with 16-byte alignment points `heads` and compute conservative prefix padding bounds.
@@ -422,36 +435,77 @@ extend Code {
                 r.bound.push(r.bound[r.bound.len() - 1] + 15);
             }
         }
-        if nj == 0 && r.hs.len() == 0 {
+        if nj == 0 && nc == 0 && r.hs.len() == 0 {
             self.rs = r;
             return;
         }
-        r.op.reserve(nj);
-        r.to.reserve(nj);
-        r.jcc.reserve(nj);
-        r.pre.reserve(nj);
-        r.save.resize_default(nj);
+        if nc > 1 {
+            self.cuts.sort();
+        }
+        let ne = nj + nc;
+        r.op.reserve(ne);
+        r.to.reserve(ne);
+        r.jcc.reserve(ne);
+        r.pre.reserve(ne);
+        r.save.resize_default(ne);
+        r.cut_len.resize_default(ne);
         let mut l: usize = 0;
-        for k in 0..nj {
-            let d = self.jumps[k];
-            let c = self.b[d as usize - 1] != 0xE9;
-            r.op.push(d - 1 - c as u32);
-            r.to.push((d as i64 + 4 + (read32(&self.b, d) as i32) as i64) as u32);
-            r.jcc.push(c);
-            r.pre.push(ins_at != NO_INS && r.to[k] == ins_at && r.op[k] < ins_at);
-            while l < self.dead.len() && self.dead[l] < d {
-                l += 1;
+        let mut j: usize = 0;
+        let mut ci: usize = 0;
+        while j < nj || ci < nc {
+            let mut take_cut = ci < nc;
+            if j < nj && ci < nc {
+                let d = self.jumps[j];
+                let c = self.b[d as usize - 1] != 0xE9;
+                let jop = d - 1 - c as u32;
+                let cop = (self.cuts[ci] >> 32) as u32;
+                take_cut = cop < jop;
+            } else if j < nj {
+                take_cut = false;
             }
-            if l < self.dead.len() && self.dead[l] == d {
-                r.save[k] = 5 + c as u32;
+            if take_cut {
+                let cop = (self.cuts[ci] >> 32) as u32;
+                let clen = self.cuts[ci] as u32;
+                let idx = r.op.len();
+                r.op.push(cop);
+                r.to.push(0);
+                r.jcc.push(false);
+                r.pre.push(false);
+                r.save[idx] = clen;
+                r.cut_len[idx] = clen;
+                ci += 1;
+            } else {
+                let d = self.jumps[j];
+                let c = self.b[d as usize - 1] != 0xE9;
+                let op_j = d - 1 - c as u32;
+                let to_j = (d as i64 + 4 + (read32(&self.b, d) as i32) as i64) as u32;
+                let idx = r.op.len();
+                r.op.push(op_j);
+                r.to.push(to_j);
+                r.jcc.push(c);
+                r.pre.push(ins_at != NO_INS && to_j == ins_at && op_j < ins_at);
+                while l < self.dead.len() && self.dead[l] < d {
+                    l += 1;
+                }
+                if l < self.dead.len() && self.dead[l] == d {
+                    r.save[idx] = 5 + c as u32;
+                }
+                j += 1;
             }
         }
         let nh = r.hs.len();
-        r.to_idx.reserve(nj);
+        r.to_idx.reserve(ne);
         if nh != 0 {
-            r.jpad.reserve(nj);
+            r.jpad.reserve(ne);
         }
-        for k in 0..nj {
+        for k in 0..ne {
+            if r.cut_len[k] != 0 {
+                r.to_idx.push(0);
+                if nh != 0 {
+                    r.jpad.push(0);
+                }
+                continue;
+            }
             let tk = r.to[k];
             r.to_idx.push(upto(&r.op, tk));
             if nh != 0 {
@@ -465,13 +519,16 @@ extend Code {
             }
         }
         // Fixed-point loop: delete zero-distance fallthroughs and shorten jumps whose +/-`jpad` range fits in rel8.
-        r.cut.resize_default(nj + 1);
-        for _ in 0..nj + 1 {
-            for k in 0..nj {
+        r.cut.resize_default(ne + 1);
+        for _ in 0..ne + 1 {
+            for k in 0..ne {
                 r.cut[k + 1] = r.cut[k] + r.save[k];
             }
             let mut changed = false;
-            for k in 0..nj {
+            for k in 0..ne {
+                if r.cut_len[k] != 0 {
+                    continue;
+                }
                 let full = 5 + r.jcc[k] as u32;
                 if r.save[k] == full {
                     continue;
@@ -494,7 +551,7 @@ extend Code {
                 break;
             }
         }
-        for k in 0..nj {
+        for k in 0..ne {
             r.cut[k + 1] = r.cut[k] + r.save[k];
         }
         // Compute exact alignment padding bytes and rebuild `Code.b` with relaxed jumps, NOPs, and remapped `at`.
@@ -512,11 +569,11 @@ extend Code {
             }
             r.pad_at.push(r.pad_at[h] + n);
         }
-        r.nb.reserve(self.b.len() - r.cut[nj] as usize + r.pad_at[nh] as usize);
+        r.nb.reserve(self.b.len() - r.cut[ne] as usize + r.pad_at[nh] as usize);
         let mut from: u32 = 0;
         let mut h: usize = 0;
-        for k in 0..nj + 1 {
-            let end = if k < nj {
+        for k in 0..ne + 1 {
+            let end = if k < ne {
                 r.op[k]
             } else {
                 self.b.len() as u32
@@ -542,10 +599,14 @@ extend Code {
             if cur < end {
                 r.nb.extend_from_slice(&self.b[cur as usize..end as usize]);
             }
-            if k == nj {
+            if k == ne {
                 break;
             }
-            let full = 5 + r.jcc[k] as u32;
+            let full = if r.cut_len[k] != 0 {
+                r.cut_len[k]
+            } else {
+                5 + r.jcc[k] as u32
+            };
             from = r.op[k] + full;
             if r.save[k] == full {
                 continue;
@@ -600,6 +661,7 @@ extend Code {
         self.rs = r;
         self.jumps.truncate(0);
         self.dead.truncate(0);
+        self.cuts.truncate(0);
     }
 
     pub(package) const fn len(self: &Self) u32 {
@@ -1377,6 +1439,29 @@ extend Code {
         self.byte(k);
     }
 
+    pub(package) fn shrd_ri(self: &mut Self, sz: u32, dst: u8, src: u8, k: u32) {
+        let at = self.len();
+        self.wgp(dst);
+        self.osize(sz);
+        self.rr_raw(0, 0x0FAC, sz == 8, src, dst, false);
+        self.byte(k);
+        if self.rec_ops {
+            self.rec_push(at, gbit(dst) | gbit(src), gbit(dst), 0, 0, 0, dst, src, sz as u8);
+        }
+    }
+
+    pub(package) fn mulx_rr(self: &mut Self, sz: u32, hi_dst: u8, lo_dst: u8, src: u8) {
+        self.wgp(hi_dst);
+        self.wgp(lo_dst);
+        self.vex_rr_raw(0xF2, 2, 0xF6, sz == 8, false, hi_dst, lo_dst, src);
+    }
+
+    pub(package) fn mulx_rm(self: &mut Self, sz: u32, hi_dst: u8, lo_dst: u8, m: Mem) {
+        self.wgp(hi_dst);
+        self.wgp(lo_dst);
+        self.vex_rm_raw(0xF2, 2, 0xF6, sz == 8, false, hi_dst, lo_dst, m);
+    }
+
     pub(package) fn xchg_m(self: &mut Self, sz: u32, r: u8, m: Mem) {
         self.wgp(r);
         self.osize(sz);
@@ -1812,6 +1897,21 @@ extend Code {
         self.modrm_rr(kreg, rm);
     }
 
+    pub(package) fn evex_cmp_km(
+        self: &mut Self,
+        pfx: u32,
+        mm: u32,
+        op: u32,
+        w: bool,
+        ll: u32,
+        kreg: u8,
+        v: u8,
+        m: Mem,
+        n: i32,
+    ) {
+        self.evex_m(pfx, mm, op, w, ll, kreg, v, m, n);
+    }
+
     /// Emit masked AVX-512 `vmovdqu{8,16,32,64}` load (`!store`, optional zero-masking `z`) or store (`store`, `z` must be false) with Full-Mem `disp8*(16 << ll)` scaling.
     pub(package) fn evex_mk(self: &mut Self, eb: u32, store: bool, ll: u32, reg: u8, m: Mem, km: u8, z: bool) {
         if !store {
@@ -2073,6 +2173,23 @@ extend Code {
             self.byte(inv_bit(dst, 3) << 7 | 1u32 << 6 | inv_bit(b, 3) << 5 | 2);
             self.byte(ast::pick(d, 0x80u32, 0u32) | inv_vvvv(a) << 3 | 1);
             self.byte(0xB9);
+            self.modrm_rr(dst, b);
+        }
+        if self.rec_ops {
+            self.rec_push(at, vbit(dst) | vbit(a) | vbit(b), vbit(dst), 0, 0, XOP_FP, 16 + dst, 0xFF, 8);
+        }
+    }
+
+    pub(package) fn vfma213(self: &mut Self, d: bool, dst: u8, a: u8, b: u8) {
+        let at = self.len();
+        self.wvec(dst);
+        if (dst | a | b) >= 16 {
+            self.evex_r_raw(0x66, 2, 0xA9, d, 0, dst, a, b);
+        } else {
+            self.byte(0xC4);
+            self.byte(inv_bit(dst, 3) << 7 | 1u32 << 6 | inv_bit(b, 3) << 5 | 2);
+            self.byte(ast::pick(d, 0x80u32, 0u32) | inv_vvvv(a) << 3 | 1);
+            self.byte(0xA9);
             self.modrm_rr(dst, b);
         }
         if self.rec_ops {

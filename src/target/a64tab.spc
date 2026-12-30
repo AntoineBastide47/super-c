@@ -276,7 +276,12 @@ extend K {
     pub(package) const L2D: u8 = 215;
     pub(package) const L3D: u8 = 216;
     pub(package) const L4D: u8 = 217;
-    pub(package) const COUNT: u8 = 218;
+    pub(package) const VIMM8: u8 = 218;
+    pub(package) const VIMM8_H: u8 = 219;
+    pub(package) const VIMM8_S: u8 = 220;
+    pub(package) const VIMM8_MSL: u8 = 221;
+    pub(package) const VFPIMM: u8 = 222;
+    pub(package) const COUNT: u8 = 223;
 }
 
 pub(package) const FL_SPMOV: u8 = 1;
@@ -316,7 +321,7 @@ pub(package) const fn kind_at(ops: u64, i: u32) u8 {
 
 // ---- The table ----
 
-pub(package) const ROWS: [Row; 739] = [
+pub(package) const ROWS: [Row; 756] = [
     // Add and subtract, immediate.
     rf("mov", 0x11000000, Q::SF, QWX, k2(K::RDS, K::RNS), FL_SPMOV),
     r("cmp", 0x7100001F, Q::SF, QWX, k2(K::RNS, K::AIMM)),
@@ -879,6 +884,23 @@ pub(package) const ROWS: [Row; 739] = [
     r("ushll2", 0x6F20A400, Q::NONE, 0, k3(K::V2DD, K::V4SN, K::SHL32)),
     r("movi", 0x6F00E400, Q::NONE, 0, k2(K::V2DD, K::BMASK)),
     r("movi", 0x2F00E400, Q::NONE, 0, k2(K::DD, K::BMASK)),
+    r("movi", 0x0F00E400, Q::NONE, 0, k2(K::V8BD, K::VIMM8)),
+    r("movi", 0x4F00E400, Q::NONE, 0, k2(K::V16BD, K::VIMM8)),
+    r("movi", 0x0F008400, Q::NONE, 0, k2(K::V4HD, K::VIMM8_H)),
+    r("movi", 0x4F008400, Q::NONE, 0, k2(K::V8HD, K::VIMM8_H)),
+    r("mvni", 0x2F008400, Q::NONE, 0, k2(K::V4HD, K::VIMM8_H)),
+    r("mvni", 0x6F008400, Q::NONE, 0, k2(K::V8HD, K::VIMM8_H)),
+    r("movi", 0x0F000400, Q::NONE, 0, k2(K::V2SD, K::VIMM8_S)),
+    r("movi", 0x4F000400, Q::NONE, 0, k2(K::V4SD, K::VIMM8_S)),
+    r("mvni", 0x2F000400, Q::NONE, 0, k2(K::V2SD, K::VIMM8_S)),
+    r("mvni", 0x6F000400, Q::NONE, 0, k2(K::V4SD, K::VIMM8_S)),
+    r("movi", 0x0F00C400, Q::NONE, 0, k2(K::V2SD, K::VIMM8_MSL)),
+    r("movi", 0x4F00C400, Q::NONE, 0, k2(K::V4SD, K::VIMM8_MSL)),
+    r("mvni", 0x2F00C400, Q::NONE, 0, k2(K::V2SD, K::VIMM8_MSL)),
+    r("mvni", 0x6F00C400, Q::NONE, 0, k2(K::V4SD, K::VIMM8_MSL)),
+    r("fmov", 0x0F00F400, Q::NONE, 0, k2(K::V2SD, K::VFPIMM)),
+    r("fmov", 0x4F00F400, Q::NONE, 0, k2(K::V4SD, K::VFPIMM)),
+    r("fmov", 0x6F00F400, Q::NONE, 0, k2(K::V2DD, K::VFPIMM)),
     r("dup", 0x0E010C00, Q::NONE, 0, k2(K::V8BD, K::WN)),
     r("dup", 0x4E010C00, Q::NONE, 0, k2(K::V16BD, K::WN)),
     r("dup", 0x0E020C00, Q::NONE, 0, k2(K::V4HD, K::WN)),
@@ -1179,7 +1201,7 @@ pub(package) const fn reg_pos(k: u8) u32 {
 
 pub(package) const fn slots(k: u8) u32 {
     return switch k {
-        K::AIMM | K::MOVW | K::BFX | K::BFIZ | K::LSH | K::ASH | K::EXT | K::MU12 | K::MS9 | K::MPRE9 | K::MPOST9 | K::MP7 | K::MPRE7 | K::MPOST7 | K::ZAARR | K::MSV | K::MSVR | K::ELB | K::ELH | K::ELS | K::ELD | K::EDD | K::EN4D | K::LNB | K::LNH | K::LNS | K::LND => 2u32,
+        K::AIMM | K::MOVW | K::BFX | K::BFIZ | K::LSH | K::ASH | K::EXT | K::MU12 | K::MS9 | K::MPRE9 | K::MPOST9 | K::MP7 | K::MPRE7 | K::MPOST7 | K::ZAARR | K::MSV | K::MSVR | K::ELB | K::ELH | K::ELS | K::ELD | K::EDD | K::EN4D | K::LNB | K::LNH | K::LNS | K::LND | K::VIMM8_H | K::VIMM8_S | K::VIMM8_MSL => 2u32,
         K::MREG | K::ZASL => 4u32,
         _ => 1u32,
     };
@@ -1275,7 +1297,10 @@ const fn kmask(k: u8, q: u32) u32 {
         K::LSH | K::ASH => 3u32 << 22 | 0x3Fu32 << 10,
         K::EXT => 7u32 << 13 | 7u32 << 10,
         K::CONDI => 15u32 << 12,
-        K::BMASK => 7u32 << 16 | 31u32 << 5,
+        K::BMASK | K::VIMM8 | K::VFPIMM => 7u32 << 16 | 31u32 << 5,
+        K::VIMM8_H => 7u32 << 16 | 31u32 << 5 | 1u32 << 13,
+        K::VIMM8_S => 7u32 << 16 | 31u32 << 5 | 3u32 << 13,
+        K::VIMM8_MSL => 7u32 << 16 | 31u32 << 5 | 1u32 << 12,
         K::ADR | K::ADRP => 3u32 << 29 | 0x7FFFFu32 << 5,
         K::TBIT => 1u32 << 31 | 31u32 << 19,
         K::MU12 => 31u32 << 5 | 0xFFFu32 << 10,
@@ -1534,6 +1559,26 @@ pub(package) const fn encode(r: Row, q0: u32, v: &Vals, out: &mut u32) bool {
                 }
                 w |= m >> 5 << 16 | (m & 31) << 5;
             },
+            K::VIMM8 | K::VFPIMM => {
+                let m = a as u32;
+                ok = within(a, 0, 255);
+                w |= (m >> 5 & 7) << 16 | (m & 31) << 5;
+            },
+            K::VIMM8_H => {
+                let m = a as u32;
+                ok = within(a, 0, 255) && (b == 0 || b == 8);
+                w |= (m >> 5 & 7) << 16 | (m & 31) << 5 | b as u32 >> 3 << 13;
+            },
+            K::VIMM8_S => {
+                let m = a as u32;
+                ok = within(a, 0, 255) && (b == 0 || b == 8 || b == 16 || b == 24);
+                w |= (m >> 5 & 7) << 16 | (m & 31) << 5 | b as u32 >> 3 << 13;
+            },
+            K::VIMM8_MSL => {
+                let m = a as u32;
+                ok = within(a, 0, 255) && (b == 8 || b == 16);
+                w |= (m >> 5 & 7) << 16 | (m & 31) << 5 | ast::pick(b == 16, 1u32, 0u32) << 12;
+            },
             K::FZERO | K::SMSM | K::SMZA => {
                 ok = a == 0;
             },
@@ -1760,6 +1805,21 @@ pub(package) const fn decode_row(r: Row, w: u32, qo: &mut u32, v: &mut Vals) boo
                     }
                 }
                 v[at] = x as i64;
+            },
+            K::VIMM8 | K::VFPIMM => {
+                v[at] = (w >> 16 & 7) << 5 | w >> 5 & 31;
+            },
+            K::VIMM8_H => {
+                v[at] = (w >> 16 & 7) << 5 | w >> 5 & 31;
+                v[at + 1] = (w >> 13 & 1) << 3;
+            },
+            K::VIMM8_S => {
+                v[at] = (w >> 16 & 7) << 5 | w >> 5 & 31;
+                v[at + 1] = (w >> 13 & 3) << 3;
+            },
+            K::VIMM8_MSL => {
+                v[at] = (w >> 16 & 7) << 5 | w >> 5 & 31;
+                v[at + 1] = ast::pick((w >> 12 & 1) != 0, 16i64, 8i64);
             },
             K::FZERO | K::SMSM | K::SMZA => {
                 v[at] = 0;

@@ -578,3 +578,44 @@ pub(package) const fn build_ra_config(mf: &MirFn, cfg: &MirCfg) gra::RaConfig {
         allow_fold: true,
     };
 }
+
+/// True when `ins` may emit a VEX-only (non-EVEX) opcode that cannot encode `xmm16..xmm31`.
+pub(package) const fn inst_forbids_upper_xmm(mf: &MirFn, ins: &MInst) bool {
+    if ins.op == MI_ASM {
+        return true;
+    }
+    if ins.op == MI_FP_ALU_RR {
+        let s = ins.sub;
+        return s == FP_ROUND || s == FP_PINSR || s == FP_PSHUFD || s == FP_PSHUFLW || s == FP_PCMPEQB || s == FP_PCMPEQW || s == FP_PCMPEQD || s == FP_PCMPGTB || s == FP_PCMPGTW || s == FP_PCMPGTD;
+    }
+    if ins.op == MI_FP_ALU_RM {
+        return ins.sub == FP_PCMPEQB;
+    }
+    if ins.op == MI_FP_CVT {
+        return ins.sub == CVT_PMOVMSKB || ins.sub == CVT_MOVMSKPS || ins.sub == CVT_MOVMSKPD;
+    }
+    if ins.op == MI_SIMD {
+        if ins.imm_idx as usize >= mf.simds.len() {
+            return true;
+        }
+        let ms = mf.simds[ins.imm_idx as usize];
+        let k = ms.kind;
+        if k == MS_VEC_FMA || k == MS_SPLAT || k == MS_SPLAT_MEM || k == MS_VEC_BIN_BCST {
+            return false;
+        }
+        if k == MS_VEC_BIN || k == MS_VEC_BIN_MEM {
+            if (ms.aux & 0x400) != 0 || ms.aux == 0x101 || ms.aux == 0x102 || ms.aux == 0x103 {
+                return false;
+            }
+            if (ms.aux & ~0x200u32) >= 0x100 {
+                return true;
+            }
+            let eb = type_bytes(lane_type(ms.ty), 8);
+            let vop = (ms.aux & 0xFF) as u8;
+            let ok = vop == O_ADD || vop == O_SUB || vop == O_AND || vop == O_OR || vop == O_XOR || vop == O_FADD || vop == O_FSUB || vop == O_FMUL || vop == O_FDIV || eb >= 2 && (vop == O_MUL || vop == O_SHL || vop == O_LSHR || vop == O_ASHR);
+            return !ok;
+        }
+        return true;
+    }
+    return false;
+}

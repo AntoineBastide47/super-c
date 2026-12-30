@@ -534,6 +534,28 @@ extend Lowerer {
         let eb = type_bytes(lt, self.ptr);
         let n = lanes(vt);
         let fl = is_float(lt);
+        if c == core::SIMD_IOTA && is_vec(t.ty) && (fl && (lt == T_F32 || lt == T_F64) || is_int(lt) && lt != T_I128) {
+            let lb = eb * 8;
+            let nw = (type_bytes(t.ty, self.ptr) + 7) / 8;
+            let w0 = o.words.len() as u32;
+            o.words.resize_default(w0 as usize + nw as usize);
+            let lm = if lb == 64 {
+                ~0u64
+            } else {
+                (1u64 << lb as u64) - 1
+            };
+            for k in 0..n {
+                let lv = if fl {
+                    pl::float_bits(lt, k)
+                } else {
+                    k as u64 & lm
+                };
+                let bit = (k * lb) as u64;
+                let at = (w0 as u64 + bit / 64) as usize;
+                o.words[at] = o.words[at] | lv << bit % 64;
+            }
+            return self.put(o, Inst { op: O_WCONST, ty: t.ty, aux: 0, a: w0, b: nw, c: VNONE });
+        }
         if rule == core::SR_BITCAST || rule == core::SR_HALF || rule == core::SR_CONCAT {
             let rb = type_bytes(t.ty, self.ptr);
             if rule == core::SR_CONCAT {

@@ -9,7 +9,6 @@ import target::assembler as asmr;
 import target::intrin as intrin;
 import target::x64mir_emit::ra_apply as *;
 
-const TAIL_REG: u32 = 0xFFFFFF00;
 fn reloc_rip(cr: &mut place::Core, c: &x::Code, kind: u8, sym: u32, addend: i64) {
     let at = c.rip_at;
     let end = c.len();
@@ -740,6 +739,10 @@ struct MemReloc {
 extend MemReloc as Copy {}
 
 fn resolve_mem(mf: &m::MirFn, ins: &m::MInst, cr: &mut place::Core, cfg: &m::MirCfg) (bool, x::Mem, MemReloc) {
+    return resolve_mem_fb(mf, ins, cr, cfg.fb);
+}
+
+fn resolve_mem_fb(mf: &m::MirFn, ins: &m::MInst, cr: &mut place::Core, fb: u8) (bool, x::Mem, MemReloc) {
     let no_rel = MemReloc { has: false, kind: 0, sym: 0, addend: 0 };
     if ins.base == m::MEM_SPILL {
         if ins.disp < 0 || ins.disp as usize >= mf.slot_off.len() {
@@ -750,7 +753,7 @@ fn resolve_mem(mf: &m::MirFn, ins: &m::MInst, cr: &mut place::Core, cfg: &m::Mir
     }
     if ins.base == m::MEM_RSP || ins.base == m::MEM_OUT || ins.base == m::MEM_FB {
         let base_r: u8 = if ins.base == m::MEM_FB {
-            cfg.fb
+            fb
         } else {
             x::RSP
         };
@@ -827,6 +830,48 @@ fn resolve_mem(mf: &m::MirFn, ins: &m::MInst, cr: &mut place::Core, cfg: &m::Mir
         return (true, x::ix(x::NOREG, ins.idx as u8, ins.scale, ins.disp), no_rel);
     }
     return (false, x::at(x::RSP, 0), no_rel);
+}
+
+pub(package) fn emit_tail_mem(mf: &m::MirFn, cr: &mut place::Core, c: &mut x::Code, inst_idx: u32) bool {
+    if inst_idx as usize >= mf.insts.len() {
+        return false;
+    }
+    let ins = mf.insts[inst_idx as usize];
+    if ins.base == m::MEM_FB {
+        return false;
+    }
+    let (ok, mem, rel) = resolve_mem_fb(mf, &ins, cr, x::RSP);
+    if !ok {
+        return false;
+    }
+    c.rm(0, 0xFF, false, 4, mem, false);
+    if rel.has {
+        reloc_rip(cr, c, rel.kind, rel.sym, rel.addend);
+    }
+    return true;
+}
+
+pub(package) fn tail_mem_inline(mf: &m::MirFn, cr: &mut place::Core, inst_idx: u32, buf: &mut [u8; 5]) u32 {
+    if inst_idx as usize >= mf.insts.len() {
+        return 0;
+    }
+    let ins = mf.insts[inst_idx as usize];
+    if ins.base == m::MEM_FB {
+        return 0;
+    }
+    let (ok, mem, rel) = resolve_mem_fb(mf, &ins, cr, x::RSP);
+    if !ok || rel.has {
+        return 0;
+    }
+    let mut tc = x::Code::new();
+    tc.rm(0, 0xFF, false, 4, mem, false);
+    if tc.b.len() == 0 || tc.b.len() > 5 {
+        return 0;
+    }
+    for k in 0..tc.b.len() {
+        buf[k] = tc.b[k];
+    }
+    return tc.b.len() as u32;
 }
 
 const fn pick_two_gp(avoid0: u8, avoid1: u8) (u8, u8) {
@@ -930,6 +975,16 @@ fn emit_bit_op(c: &mut x::Code, ins: &m::MInst, cfg: &m::MirCfg) bool {
         return true;
     }
     if ins.sub == m::BIT_CLZ_NZ {
+        if cfg.cpu.lzcnt {
+            if sz < 4 {
+                c.ext(sz, 4, false, dst, src);
+                c.rr(0xF3, 0x0FBD, false, dst, dst, false);
+                c.alu_ri(x::SUB, 4, dst, (32 - bits) as i32);
+            } else {
+                c.rr(0xF3, 0x0FBD, wsz == 8, dst, src, false);
+            }
+            return true;
+        }
         c.bsx(true, wsz, dst, src);
         c.alu_ri(x::XOR, 4, dst, (bits - 1) as i32);
         return true;
@@ -1266,14 +1321,26 @@ fn emit_fp_cvt(cr: &mut place::Core, c: &mut x::Code, ins: &m::MInst) bool {
         if !is_fp(ins.dst) || !is_fp(ins.src0) {
             return false;
         }
-        c.sse_rr(0xF3, 0x0F5A, (ins.dst - m::FP_BASE) as u8, (ins.src0 - m::FP_BASE) as u8);
+        let xd = (ins.dst - m::FP_BASE) as u8;
+        let xs = (ins.src0 - m::FP_BASE) as u8;
+        if c.vex {
+            c.vex_rr(0xF3, 1, 0x5A, false, false, xd, xs, xs);
+        } else {
+            c.sse_rr(0xF3, 0x0F5A, xd, xs);
+        }
         return true;
     }
     if ins.sub == m::CVT_F64_F32 {
         if !is_fp(ins.dst) || !is_fp(ins.src0) {
             return false;
         }
-        c.sse_rr(0xF2, 0x0F5A, (ins.dst - m::FP_BASE) as u8, (ins.src0 - m::FP_BASE) as u8);
+        let xd = (ins.dst - m::FP_BASE) as u8;
+        let xs = (ins.src0 - m::FP_BASE) as u8;
+        if c.vex {
+            c.vex_rr(0xF2, 1, 0x5A, false, false, xd, xs, xs);
+        } else {
+            c.sse_rr(0xF2, 0x0F5A, xd, xs);
+        }
         return true;
     }
     if ins.sub == m::CVT_GP_XMM {
@@ -1495,6 +1562,7 @@ pub(package) fn emit(
         }
     }
 
+    let blk_in_z32 = compute_blk_in_z32(mf);
     for b in 0..nblk {
         let blk = mf.blocks[b];
         if cr.shrink && cr.fat == NONE && (blk.flags & m::MBF_AFTER) != 0 {
@@ -1570,7 +1638,11 @@ pub(package) fn emit(
             }
         }
 
-        let mut z32_e: u32 = 0;
+        let mut z32_e: u32 = if b < blk_in_z32.len() {
+            blk_in_z32[b]
+        } else {
+            0
+        };
         let mut setcc_prezeroed: usize = hi;
         for i in lo..hi {
             let ins = mf.insts[i];
@@ -2184,7 +2256,15 @@ pub(package) fn emit(
                         31u32
                     };
                     let amt = imm_of(mf, &ins) as u32 & mask;
-                    c.shift_ri(ins.sub, ins.sz, ins.dst as u8, amt);
+                    if ins.sub == SHIFT_SHRD {
+                        if !is_gp(ins.src1) {
+                            cr.err.format_into("MI_SHIFT_RI shrd bad src1={}", ins.src1);
+                            return false;
+                        }
+                        c.shrd_ri(ins.sz, ins.dst as u8, ins.src1 as u8, amt);
+                    } else {
+                        c.shift_ri(ins.sub, ins.sz, ins.dst as u8, amt);
+                    }
                 },
                 m::MI_SHIFT_CL => {
                     if !is_gp(ins.dst) {
@@ -2241,12 +2321,35 @@ pub(package) fn emit(
                     c.imul_ri(sz, ins.dst as u8, ins.src0 as u8, imm);
                 },
                 m::MI_IDIV => {
-                    let is_mul = ins.sub == m::DIV_UMUL || ins.sub == m::DIV_SMUL;
                     let sz = if ins.sz <= 4 {
                         4u32
                     } else {
                         8u32
                     };
+                    if ins.sub == DIV_MULX {
+                        if !is_gp(ins.dst) || ins.imm_idx >= 16 {
+                            return false;
+                        }
+                        let hi_dst = ins.dst as u8;
+                        let lo_dst = ins.imm_idx as u8;
+                        if ins.src0 == m::NO_REG && ins.base != m::NO_REG {
+                            let (ok, mem, rel) = resolve_mem(mf, &ins, cr, cfg);
+                            if !ok {
+                                return false;
+                            }
+                            c.mulx_rm(sz, hi_dst, lo_dst, mem);
+                            if rel.has {
+                                reloc_rip(cr, c, rel.kind, rel.sym, rel.addend);
+                            }
+                        } else {
+                            if !is_gp(ins.src0) {
+                                return false;
+                            }
+                            c.mulx_rr(sz, hi_dst, lo_dst, ins.src0 as u8);
+                        }
+                        continue;
+                    }
+                    let is_mul = ins.sub == m::DIV_UMUL || ins.sub == m::DIV_SMUL;
                     if is_mul && ins.src0 == m::NO_REG && ins.base != m::NO_REG {
                         let (ok, mem, rel) = resolve_mem(mf, &ins, cr, cfg);
                         if !ok {
@@ -2466,9 +2569,6 @@ pub(package) fn emit(
                     };
                     let xd = (ins.dst - m::FP_BASE) as u8;
                     if ins.sub == m::FP_NEG || ins.sub == m::FP_ABS {
-                        if is_fp(ins.src0) && ins.dst != ins.src0 {
-                            c.vmov(xd, (ins.src0 - m::FP_BASE) as u8);
-                        }
                         let w: u64 = if ins.sub == m::FP_ABS {
                             if d {
                                 0x7FFFFFFFFFFFFFFFu64
@@ -2486,7 +2586,14 @@ pub(package) fn emit(
                             0x0F57u32
                         };
                         let k = cr.const_sym("__sc_tab.", [w, w]);
-                        c.rm(0, opc, false, xd, x::rip(), false);
+                        if c.vex && is_fp(ins.src0) {
+                            c.vex_rm(0, 1, opc & 0xFF, false, false, xd, (ins.src0 - m::FP_BASE) as u8, x::rip());
+                        } else {
+                            if is_fp(ins.src0) && ins.dst != ins.src0 {
+                                c.vmov(xd, (ins.src0 - m::FP_BASE) as u8);
+                            }
+                            c.rm(0, opc, false, xd, x::rip(), false);
+                        }
                         reloc_rip(cr, c, x::R_PC32, k, 0);
                     } else if ins.sub == m::FP_ROUND {
                         if xd == xsimd::SV0 {
@@ -2534,7 +2641,12 @@ pub(package) fn emit(
                         if !is_fp(ins.src0) {
                             return false;
                         }
-                        c.sse_rr(pfx, 0x0F51, xd, (ins.src0 - m::FP_BASE) as u8);
+                        let xs = (ins.src0 - m::FP_BASE) as u8;
+                        if c.vex {
+                            c.vex_rr(pfx, 1, 0x51, false, false, xd, xs, xs);
+                        } else {
+                            c.sse_rr(pfx, 0x0F51, xd, xs);
+                        }
                     } else if ins.sub == m::FP_PINSR {
                         if !is_gp(ins.src1) {
                             return false;
@@ -2620,7 +2732,20 @@ pub(package) fn emit(
                                 return false;
                             },
                         };
-                        c.sse_rr(pfx, opc, xd, (ins.src1 - m::FP_BASE) as u8);
+                        if c.vex && is_fp(ins.src0) {
+                            c.vex_rr(
+                                pfx,
+                                1,
+                                opc & 0xFF,
+                                false,
+                                false,
+                                xd,
+                                (ins.src0 - m::FP_BASE) as u8,
+                                (ins.src1 - m::FP_BASE) as u8,
+                            );
+                        } else {
+                            c.sse_rr(pfx, opc, xd, (ins.src1 - m::FP_BASE) as u8);
+                        }
                     }
                 },
                 m::MI_FP_ALU_RM => {
@@ -2661,7 +2786,11 @@ pub(package) fn emit(
                                 return false;
                             },
                         };
-                        c.rm(pfx, opc, false, xd, mem, false);
+                        if c.vex && is_fp(ins.src0) {
+                            c.vex_rm(pfx, 1, opc & 0xFF, false, false, xd, (ins.src0 - m::FP_BASE) as u8, mem);
+                        } else {
+                            c.rm(pfx, opc, false, xd, mem, false);
+                        }
                     }
                     if rel.has {
                         reloc_rip(cr, c, rel.kind, rel.sym, rel.addend);
@@ -2708,8 +2837,9 @@ pub(package) fn emit(
                         return false;
                     }
                     let mc = mf.calls[ins.imm_idx as usize];
+                    let is_ind_mem = mc.is_indirect && ins.src0 == m::NO_REG && ins.base != m::NO_REG;
                     let mut tgt_reg: u8 = x::R11;
-                    if mc.is_indirect {
+                    if mc.is_indirect && !is_ind_mem {
                         if !is_gp(ins.src0) {
                             return false;
                         }
@@ -2745,7 +2875,18 @@ pub(package) fn emit(
                         out.called = true;
                         continue;
                     }
-                    if mc.is_indirect {
+                    if is_ind_mem {
+                        out.has_ind_call = true;
+                        let (ok, mem, rel) = resolve_mem(mf, &ins, cr, cfg);
+                        if !ok {
+                            return false;
+                        }
+                        c.rm(0, 0xFF, false, 2, mem, false);
+                        if rel.has {
+                            reloc_rip(cr, c, rel.kind, rel.sym, rel.addend);
+                        }
+                        c.set_last_call(mc.arg_mask, mc.clob_mask);
+                    } else if mc.is_indirect {
                         out.has_ind_call = true;
                         c.call_r(tgt_reg);
                         c.set_last_call(mc.arg_mask, mc.clob_mask);
@@ -2830,7 +2971,16 @@ pub(package) fn emit(
                         let at = c.jcc32(x::CC_AE);
                         cr.fix.push(at as u64 << 32 | jtbl.def_blk as u64);
                     }
-                    c.mov_rr(4, x::R10, src);
+                    let z32_safe = (prev_z32_e & 1u32 << src) != 0 || sz == 8 && jtbl.def_blk != m::NONE_BLK;
+                    let direct_idx = z32_safe && src != x::R11 && src != x::RSP;
+                    let idx_reg = if direct_idx {
+                        src
+                    } else {
+                        x::R10
+                    };
+                    if !direct_idx {
+                        c.mov_rr(4, x::R10, src);
+                    }
                     if span >= 16 && span <= 256 {
                         let mut zs = Vector::<u8>::new();
                         zs.resize_default(span as usize);
@@ -2840,11 +2990,11 @@ pub(package) fn emit(
                         let rel_idx = cr.rels.len() as u32;
                         reloc_rip(cr, c, x::R_PC32, tk, 0);
                         let from = c.len();
-                        c.byte(0x47);
+                        c.byte(0x45u32 | (idx_reg as u32 >> 3 & 1) << 1);
                         c.byte(0x0F);
                         c.byte(0xB6);
                         c.byte(0x14);
-                        c.byte(0x13);
+                        c.byte((idx_reg as u32 & 7) << 3 | 3);
                         c.lea(x::R11, x::rip());
                         let lea_disp_at = c.len() - 4;
                         c.alu_rr(x::ADD, 8, x::R10, x::R11);
@@ -2868,7 +3018,7 @@ pub(package) fn emit(
                         c.lea(x::R11, x::rip());
                         reloc_rip(cr, c, x::R_PC32, tk, 0);
                         let from = c.len();
-                        c.rm(0, 0x63, true, x::R10, x::ix(x::R11, x::R10, 2, 0), false);
+                        c.rm(0, 0x63, true, x::R10, x::ix(x::R11, idx_reg, 2, 0), false);
                         c.alu_rr(x::ADD, 8, x::R10, x::R11);
                         c.byte(0x41);
                         c.byte(0xFF);
@@ -2893,8 +3043,9 @@ pub(package) fn emit(
                         return false;
                     }
                     let mc = mf.calls[ins.imm_idx as usize];
+                    let is_ind_mem = mc.is_indirect && ins.src0 == m::NO_REG && ins.base != m::NO_REG;
                     let mut tgt_reg: u8 = x::R11;
-                    if mc.is_indirect {
+                    if mc.is_indirect && !is_ind_mem {
                         if !is_gp(ins.src0) {
                             return false;
                         }
@@ -2911,7 +3062,12 @@ pub(package) fn emit(
                             c.mov_ri(x::RAX, mc.al_count);
                         }
                     }
-                    let os: u32 = if mc.is_indirect {
+                    let os: u32 = if is_ind_mem {
+                        if i >= 0x00FFFFFFusize {
+                            return false;
+                        }
+                        TAIL_MEM | i as u32
+                    } else if mc.is_indirect {
                         TAIL_REG | tgt_reg as u32
                     } else {
                         let (ok, sym) = resolve_call_sym(cr, cfg, &mc, mem_stubs);
@@ -2939,12 +3095,14 @@ pub(package) fn emit(
                     if !is_fp(ins.dst) || !is_fp(ins.src1) || !is_fp(ins.base) {
                         return false;
                     }
-                    c.vfma231(
-                        ins.sz == 8,
-                        (ins.dst - m::FP_BASE) as u8,
-                        (ins.src1 - m::FP_BASE) as u8,
-                        (ins.base - m::FP_BASE) as u8,
-                    );
+                    let xd = (ins.dst - m::FP_BASE) as u8;
+                    let xs1 = (ins.src1 - m::FP_BASE) as u8;
+                    let xb = (ins.base - m::FP_BASE) as u8;
+                    if ins.sub == 1 {
+                        c.vfma213(ins.sz == 8, xd, xs1, xb);
+                    } else {
+                        c.vfma231(ins.sz == 8, xd, xs1, xb);
+                    }
                 },
                 m::MI_SIMD => {
                     if ins.imm_idx as usize >= mf.simds.len() {

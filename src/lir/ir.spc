@@ -2491,6 +2491,7 @@ pub(package) struct Held {
     pub(package) calls: Vector<u32>,
     pub(package) pm_calls: Vector<u32>,
     pub(package) emit_refs: Vector<u32>,
+    pub(package) emit_data_refs: Vector<u32>,
     pub(package) keys: Vector<u128>,
     pub(package) dsyms: Vector<u32>,
     pub(package) dalign: Map<u32, u8>,

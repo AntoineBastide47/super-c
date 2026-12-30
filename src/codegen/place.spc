@@ -594,15 +594,30 @@ pub(package) fn arg_relays_with<T>(
                         continue;
                     }
                     let cr_p = cr_of(g);
-                    let pq = arg_part(b, &cr_p.lay, cr_p.ptr, loc, u);
+                    let allow_sp = !cr_p.p().hfa_regs && cr_p.p().cpu.vector >= 16;
+                    let allow_sp4 = allow_sp;
+                    let pq = arg_part_ex(b, &cr_p.lay, cr_p.ptr, loc, u, allow_sp, allow_sp4);
                     if pq == NONE {
                         whole = false;
                         break;
                     }
-                    if (seen >> pq & 1) == 0 {
+                    let (q0, pmask) = if (pq & SPAN4) != 0 {
+                        let q0 = pq & ~SPAN4;
+                        (q0, 15u32 << q0)
+                    } else if (pq & SPAN) != 0 {
+                        let q0 = pq & ~SPAN;
+                        (q0, 3u32 << q0)
+                    } else {
+                        (pq, 1u32 << pq)
+                    };
+                    let _ = q0;
+                    if (seen & pmask) == 0 {
                         stores.push(j);
+                    } else if (seen & pmask) != pmask {
+                        whole = false;
+                        break;
                     }
-                    seen |= 1u32 << pq;
+                    seen |= pmask;
                     stores.push(j | 0x80000000);
                 }
                 if !whole || seen != (1u32 << loc.n as u32) - 1 {
@@ -716,6 +731,7 @@ pub(package) fn relay_parts<G: RegGen>(g: &mut G, i: u32, v: Value, loc: ab::ALo
 }
 
 pub(package) const SPAN: u32 = 0x80000000;
+pub(package) const SPAN4: u32 = 0x10000000;
 
 pub(package) const fn span_part(lay: &ab::CallLayout, ptr: u32, loc: ab::ALoc, ty: u8, off: u32) u32 {
     if !is_vec(ty) || type_bytes(ty, ptr) != 16 {
@@ -726,6 +742,22 @@ pub(package) const fn span_part(lay: &ab::CallLayout, ptr: u32, loc: ab::ALoc, t
         let p1 = lay.parts[(loc.p0 + q + 1) as usize];
         if p0.v && p1.v && p0.size == 8 && p1.size == 8 && p0.off == off && p1.off == off + 8 {
             return q | SPAN;
+        }
+    }
+    return NONE;
+}
+
+pub(package) const fn span4_part(lay: &ab::CallLayout, ptr: u32, loc: ab::ALoc, ty: u8, off: u32) u32 {
+    if !is_vec(ty) || type_bytes(ty, ptr) != 32 || loc.n < 4 {
+        return NONE;
+    }
+    for q in 0..loc.n as u32 - 3 {
+        let p0 = lay.parts[(loc.p0 + q) as usize];
+        let p1 = lay.parts[(loc.p0 + q + 1) as usize];
+        let p2 = lay.parts[(loc.p0 + q + 2) as usize];
+        let p3 = lay.parts[(loc.p0 + q + 3) as usize];
+        if p0.v && p1.v && p2.v && p3.v && p0.size == 8 && p1.size == 8 && p2.size == 8 && p3.size == 8 && p0.off == off && p1.off == off + 8 && p2.off == off + 16 && p3.off == off + 24 {
+            return q | SPAN4;
         }
     }
     return NONE;
@@ -763,23 +795,12 @@ pub(package) fn parts_taken(
             taken.truncate(mark);
             return false;
         }
+        let sz = type_bytes(t.ty, ptr);
         let mut part = span_part(lay, ptr, loc, t.ty, t.c);
         for q in 0..loc.n as u32 {
             let pa = lay.parts[(loc.p0 + q) as usize];
-            if pa.off == t.c && pa.size as u32 == type_bytes(t.ty, ptr) && pa.v == is_v(t.ty) && type_bytes(t.ty, ptr) >= 4 && !is_vec(
-                t.ty,
-            ) {
+            if pa.off == t.c && sz <= pa.size as u32 && pa.v == is_v(t.ty) && !is_vec(t.ty) {
                 part = q;
-            }
-        }
-        let lo = part & ~SPAN;
-        let hi = lo + ((part & SPAN) != 0) as u32;
-        for q in mark..taken.len() {
-            let o = (taken[q] >> 32) as u32;
-            let olo = o & ~SPAN;
-            let ohi = olo + ((o & SPAN) != 0) as u32;
-            if part != NONE && olo <= hi && lo <= ohi {
-                part = NONE;
             }
         }
         if part == NONE {
@@ -903,11 +924,31 @@ pub(package) const fn half_part(lay: &ab::CallLayout, ptr: u32, loc: ab::ALoc, t
     return NONE;
 }
 
-pub(package) const fn arg_part(b: &Body, lay: &ab::CallLayout, ptr: u32, loc: ab::ALoc, u: Inst) u32 {
+pub(package) const fn arg_part_ex(
+    b: &Body,
+    lay: &ab::CallLayout,
+    ptr: u32,
+    loc: ab::ALoc,
+    u: Inst,
+    allow_span: bool,
+    allow_span4: bool,
+) u32 {
     if (u.aux & MEM_VOLATILE) != 0 || (u.b & VFLAG) != 0 {
         return NONE;
     }
     let ty = b.type_of(u.b);
+    if allow_span {
+        let sp = span_part(lay, ptr, loc, ty, u.c);
+        if sp != NONE {
+            return sp;
+        }
+    }
+    if allow_span4 {
+        let sp4 = span4_part(lay, ptr, loc, ty, u.c);
+        if sp4 != NONE {
+            return sp4;
+        }
+    }
     for q in 0..loc.n as u32 {
         let pa = lay.parts[(loc.p0 + q) as usize];
         if pa.off == u.c && pa.size as u32 == type_bytes(ty, ptr) && pa.v == is_v(ty) && !in_mem(ty) {
@@ -915,6 +956,10 @@ pub(package) const fn arg_part(b: &Body, lay: &ab::CallLayout, ptr: u32, loc: ab
         }
     }
     return NONE;
+}
+
+pub(package) const fn arg_part(b: &Body, lay: &ab::CallLayout, ptr: u32, loc: ab::ALoc, u: Inst) u32 {
+    return arg_part_ex(b, lay, ptr, loc, u, false, false);
 }
 
 pub(package) const SLOT_RET: u32 = NONE - 1; /// `Core.salias` sentinel: slot aliases caller's sret memory

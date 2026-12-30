@@ -1253,9 +1253,132 @@ extend Gen {
             }
             return true;
         }
+        let dst = self.local_of[i as usize];
+        let mut kc: u64 = 0;
+        let kb = self.const_of(t.b, &mut kc);
+        let ka = !kb && self.const_of(t.a, &mut kc);
+        if kb || ka {
+            let va = ast::pick(kb, t.a, t.b);
+            if kc == 0 {
+                self.c.i32_const(0);
+                self.c.local(w::LOCAL_SET, fl);
+                self.value_write(fx);
+                if dst != NONE {
+                    self.c.i64_const(0);
+                    self.c.local(w::LOCAL_SET, dst);
+                    self.value_write(i);
+                }
+                return true;
+            }
+            if kc == 1 {
+                self.c.i32_const(0);
+                self.c.local(w::LOCAL_SET, fl);
+                self.value_write(fx);
+                if dst != NONE {
+                    self.get(va);
+                    self.c.local(w::LOCAL_SET, dst);
+                    self.value_write(i);
+                }
+                return true;
+            }
+            let la = self.local_for(va, self.plain_local(va));
+            let is_pow2 = (kc & kc - 1) == 0;
+            if !signed {
+                let limit = ~0u64 / kc;
+                self.c.local(w::LOCAL_GET, la);
+                self.c.i64_const(limit as i64);
+                self.c.op(w::I64_GT_U);
+                self.c.local(w::LOCAL_SET, fl);
+                self.value_write(fx);
+                if dst != NONE {
+                    self.c.local(w::LOCAL_GET, la);
+                    if is_pow2 {
+                        self.c.i64_const(kc.trailing_zeros() as i64);
+                        self.c.op(w::I64_SHL);
+                    } else {
+                        self.c.i64_const(kc as i64);
+                        self.c.op(w::I64_MUL);
+                    }
+                    self.c.local(w::LOCAL_SET, dst);
+                    self.value_write(i);
+                }
+                return true;
+            }
+            let cs = kc as i64;
+            if cs == -1 {
+                self.c.local(w::LOCAL_GET, la);
+                self.c.i64_const(i64::MIN);
+                self.c.op(w::I64_EQ);
+                self.c.local(w::LOCAL_SET, fl);
+                self.value_write(fx);
+                if dst != NONE {
+                    self.c.i64_const(0);
+                    self.c.local(w::LOCAL_GET, la);
+                    self.c.op(w::I64_SUB);
+                    self.c.local(w::LOCAL_SET, dst);
+                    self.value_write(i);
+                }
+                return true;
+            }
+            if cs > 1 && is_pow2 {
+                let s = kc.trailing_zeros() as i64;
+                let lp = if dst != NONE && dst != la {
+                    dst
+                } else {
+                    self.tmp(w::I64)
+                };
+                self.c.local(w::LOCAL_GET, la);
+                self.c.i64_const(s);
+                self.c.op(w::I64_SHL);
+                self.c.local(w::LOCAL_SET, lp);
+                if lp == dst {
+                    self.value_write(i);
+                }
+                self.c.local(w::LOCAL_GET, lp);
+                self.c.i64_const(s);
+                self.c.op(w::I64_SHR_S);
+                self.c.local(w::LOCAL_GET, la);
+                self.c.op(w::I64_NE);
+                self.c.local(w::LOCAL_SET, fl);
+                self.value_write(fx);
+                if dst != NONE && lp != dst {
+                    self.c.local(w::LOCAL_GET, lp);
+                    self.c.local(w::LOCAL_SET, dst);
+                    self.value_write(i);
+                }
+                return true;
+            }
+            let lo = if cs > 0 {
+                i64::MIN / cs
+            } else {
+                i64::MAX / cs
+            };
+            let hi = if cs > 0 {
+                i64::MAX / cs
+            } else {
+                i64::MIN / cs
+            };
+            let span = (hi as u64).wrapping_sub(lo as u64);
+            self.c.local(w::LOCAL_GET, la);
+            if lo != 0 {
+                self.c.i64_const(lo);
+                self.c.op(w::I64_SUB);
+            }
+            self.c.i64_const(span as i64);
+            self.c.op(w::I64_GT_U);
+            self.c.local(w::LOCAL_SET, fl);
+            self.value_write(fx);
+            if dst != NONE {
+                self.c.local(w::LOCAL_GET, la);
+                self.c.i64_const(cs);
+                self.c.op(w::I64_MUL);
+                self.c.local(w::LOCAL_SET, dst);
+                self.value_write(i);
+            }
+            return true;
+        }
         let la = self.local_for(t.a, self.plain_local(t.a));
         let lb = self.local_for(t.b, self.plain_local(t.b));
-        let dst = self.local_of[i as usize];
         let lp = if dst != NONE && dst != la && dst != lb {
             dst
         } else {

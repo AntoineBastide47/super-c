@@ -1333,9 +1333,10 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             has_after_pred[s1 as usize] = true;
         }
     }
+    let mut warm_has_loop = false;
     for b in 0..first_after {
         if mf.blocks[b].loop_depth > 0 {
-            return;
+            warm_has_loop = true;
         }
         let s0 = mf.blocks[b].succ0;
         let s1 = mf.blocks[b].succ1;
@@ -1402,10 +1403,12 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     }
     let mut def_warm = Vector::<bool>::new();
     let mut def_warm_non0 = Vector::<bool>::new();
+    let mut use_warm = Vector::<bool>::new();
     let mut def_after = Vector::<bool>::new();
     let mut use_after = Vector::<bool>::new();
     fill(&mut def_warm, nv, false);
     fill(&mut def_warm_non0, nv, false);
+    fill(&mut use_warm, nv, false);
     fill(&mut def_after, nv, false);
     fill(&mut use_after, nv, false);
     for b in 0..nb {
@@ -1431,20 +1434,74 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     }
                 }
             }
-            if is_a {
-                if is_vreg(ins.src0) {
-                    use_after[(ins.src0 - m::VREG_BASE) as usize] = true;
-                }
-                if is_vreg(ins.src1) {
-                    use_after[(ins.src1 - m::VREG_BASE) as usize] = true;
-                }
-                if is_vreg(ins.base) {
-                    use_after[(ins.base - m::VREG_BASE) as usize] = true;
-                }
-                if is_vreg(ins.idx) {
-                    use_after[(ins.idx - m::VREG_BASE) as usize] = true;
+            let rds: [u32; 4] = [ins.src0, ins.src1, ins.base, ins.idx];
+            for rk in 0..4usize {
+                if is_vreg(rds[rk]) {
+                    let rv = (rds[rk] - m::VREG_BASE) as usize;
+                    if is_a {
+                        use_after[rv] = true;
+                    } else {
+                        use_warm[rv] = true;
+                    }
                 }
             }
+        }
+    }
+    // Sink warm-defined pure `MI_SYMADDR` with zero warm uses into a unique non-loop `MBF_AFTER`
+    // entry block so warm paths skip the `lea` and cold loops can hold the symbol address in a CSR.
+    let mut n_entries: usize = 0;
+    let mut sole_entry: usize = 0;
+    for b in first_after..nb {
+        if is_entry[b] {
+            n_entries += 1;
+            sole_entry = b;
+        }
+    }
+    if n_entries == 1 && !has_after_pred[sole_entry] && mf.blocks[sole_entry].loop_depth == 0 {
+        let mut sym_sink = Vector::<bool>::new();
+        fill(&mut sym_sink, nv, false);
+        let mut any_sym_sink = false;
+        for v in 0..nv {
+            if def_warm[v] && !def_after[v] && !use_warm[v] && use_after[v] && mf.vreg_remat[v] {
+                let di = mf.vreg_def[v];
+                if di != m::NO_REG && di as usize < mf.insts.len() {
+                    let dins = mf.insts[di as usize];
+                    if (dins.fl & m::MIF_DEAD) == 0 && dins.op == m::MI_SYMADDR && (dins.sub == 0 || dins.sub == 3) {
+                        sym_sink[v] = true;
+                        any_sym_sink = true;
+                    }
+                }
+            }
+        }
+        if any_sym_sink {
+            let mut sunk = Vector::<m::MInst>::new();
+            let mut out_s = Vector::<m::MInst>::with_capacity(mf.insts.len());
+            for b in 0..nb {
+                let bk = mf.blocks[b];
+                let new_lo = out_s.len() as u32;
+                if b == sole_entry {
+                    for k in 0..sunk.len() {
+                        out_s.push(sunk[k]);
+                    }
+                }
+                for i in bk.lo as usize..bk.hi as usize {
+                    let ins = mf.insts[i];
+                    if b < first_after && (ins.fl & m::MIF_DEAD) == 0 && is_vreg(ins.dst) {
+                        let dv = (ins.dst - m::VREG_BASE) as usize;
+                        if dv < nv && sym_sink[dv] {
+                            sunk.push(ins);
+                            def_warm[dv] = false;
+                            def_after[dv] = true;
+                            continue;
+                        }
+                    }
+                    out_s.push(ins);
+                }
+                mf.blocks.index_mut(b).lo = new_lo;
+                mf.blocks.index_mut(b).hi = out_s.len() as u32;
+            }
+            mf.insts = out_s;
+            rebuild_vreg_defs(mf);
         }
     }
     let mut warm_has_jtbl = false;
@@ -1493,71 +1550,37 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     if n_gp > gp_cap || n_fp > fp_cap {
         return;
     }
-    let warm_end = mf.blocks[first_after - 1].hi as usize;
-    let mut w_lo = Vector::<u32>::new();
-    let mut w_hi = Vector::<u32>::new();
-    fill(&mut w_lo, nv, m::NO_REG);
-    fill(&mut w_hi, nv, 0);
-    for b in 0..first_after {
-        let bk = mf.blocks[b];
-        for i in bk.lo as usize..bk.hi as usize {
-            let ins = mf.insts[i];
-            if (ins.fl & m::MIF_DEAD) != 0 {
-                continue;
-            }
-            let ops: [u32; 5] = [ins.dst, ins.src0, ins.src1, ins.base, ins.idx];
-            for k in 0..5usize {
-                let r = ops[k];
-                if is_vreg(r) {
-                    let v = (r - m::VREG_BASE) as usize;
-                    if w_lo[v] == m::NO_REG {
-                        w_lo[v] = i as u32;
-                    }
-                    w_hi[v] = i as u32;
-                }
-            }
-        }
-    }
-    let mut d_gp = Vector::<i32>::new();
-    let mut d_fp = Vector::<i32>::new();
-    fill(&mut d_gp, warm_end + 2, 0);
-    fill(&mut d_fp, warm_end + 2, 0);
+    // Compute exact CFG backward liveness and per-instruction simultaneous GP/FP live pressure
+    // across `0..first_after` (seeded by exact live-in at `MBF_AFTER` successors) so disjoint warm
+    // branches or cold-only `use_after` values never inflate warm pressure.
+    let mut track_id = Vector::<u32>::new();
+    fill(&mut track_id, nv, m::NO_REG);
+    let mut track_fp = Vector::<bool>::new();
     for v in 0..nv {
-        if w_lo[v] == m::NO_REG || mf.vreg_remat[v] {
-            continue;
-        }
-        let lo = w_lo[v] as usize;
-        let hi = if use_after[v] {
-            warm_end
-        } else {
-            w_hi[v] as usize + 1
-        };
-        if mf.vreg_fp[v] {
-            d_fp[lo] += 1;
-            d_fp[hi] -= 1;
-        } else {
-            d_gp[lo] += 1;
-            d_gp[hi] -= 1;
+        if (def_warm[v] || use_warm[v]) && !mf.vreg_remat[v] {
+            track_id[v] = track_fp.len() as u32;
+            track_fp.push(mf.vreg_fp[v]);
         }
     }
+    let nt = track_fp.len();
     let max_warm_gp: i32 = if cfg.win {
-        if nb >= 20 {
-            7
-        } else {
+        if warm_has_loop {
             6
+        } else {
+            7
         }
-    } else if nb >= 20 {
-        12
+    } else if warm_has_loop {
+        8
     } else {
         9
     };
     let max_warm_fp: i32 = if cfg.win {
         5
-    } else {
+    } else if warm_has_loop {
         14
+    } else {
+        15
     };
-    let mut cur_gp: i32 = 0;
-    let mut cur_fp: i32 = 0;
     let gp_cal: u64 = if cfg.win {
         0x0F07u64
     } else {
@@ -1568,14 +1591,142 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     } else {
         0xFFFF0000u64
     };
-    for i in 0..warm_end + 1 {
-        cur_gp += d_gp[i];
-        cur_fp += d_fp[i];
-        let mut clob_gp: i32 = 0;
-        let mut clob_fp: i32 = 0;
-        if i < warm_end {
-            let ins = mf.insts[i];
-            if (ins.fl & m::MIF_DEAD) == 0 {
+    if nt > 0 {
+        let words = (nt + 63) / 64;
+        if nb * words > 16384 {
+            return;
+        }
+        let mut use_bv = Vector::<u64>::new();
+        let mut def_bv = Vector::<u64>::new();
+        let mut in_bv = Vector::<u64>::new();
+        fill(&mut use_bv, nb * words, 0u64);
+        fill(&mut def_bv, nb * words, 0u64);
+        fill(&mut in_bv, nb * words, 0u64);
+        for b in 0..nb {
+            let bk = mf.blocks[b];
+            let base = b * words;
+            for i in bk.lo as usize..bk.hi as usize {
+                let ins = mf.insts[i];
+                if (ins.fl & m::MIF_DEAD) != 0 {
+                    continue;
+                }
+                let rds: [u32; 4] = [ins.src0, ins.src1, ins.base, ins.idx];
+                for rk in 0..4usize {
+                    if is_vreg(rds[rk]) {
+                        let tid = track_id[(rds[rk] - m::VREG_BASE) as usize];
+                        if tid != m::NO_REG {
+                            let w = (tid / 64) as usize;
+                            let mbit = 1u64 << (tid & 63) as u64;
+                            if (def_bv[base + w] & mbit) == 0 {
+                                use_bv[base + w] |= mbit;
+                            }
+                        }
+                    }
+                }
+                if is_vreg(ins.dst) {
+                    let tid = track_id[(ins.dst - m::VREG_BASE) as usize];
+                    if tid != m::NO_REG {
+                        let w = (tid / 64) as usize;
+                        def_bv[base + w] |= 1u64 << (tid & 63) as u64;
+                    }
+                }
+            }
+            for w in 0..words {
+                in_bv[base + w] = use_bv[base + w];
+            }
+        }
+        for _iter in 0..nb + 2 {
+            let mut chg = false;
+            let mut b = nb;
+            while b > 0 {
+                b -= 1;
+                let base = b * words;
+                let s0 = mf.blocks[b].succ0;
+                let s1 = mf.blocks[b].succ1;
+                let jt_idx = blk_jtbl[b];
+                for w in 0..words {
+                    let mut out_w: u64 = 0;
+                    if s0 != m::NONE_BLK && s0 as usize < nb {
+                        out_w |= in_bv[s0 as usize * words + w];
+                    }
+                    if s1 != m::NONE_BLK && s1 as usize < nb {
+                        out_w |= in_bv[s1 as usize * words + w];
+                    }
+                    if jt_idx != m::NONE_BLK {
+                        let jt = mf.jtbls[jt_idx as usize];
+                        if jt.def_blk != m::NONE_BLK && jt.def_blk as usize < nb {
+                            out_w |= in_bv[jt.def_blk as usize * words + w];
+                        }
+                        for k in jt.tgt_lo..jt.tgt_lo + jt.tgt_len {
+                            let t = mf.jt_targets[k as usize] as usize;
+                            if t < nb {
+                                out_w |= in_bv[t * words + w];
+                            }
+                        }
+                    }
+                    let ni_w = use_bv[base + w] | out_w & ~def_bv[base + w];
+                    if ni_w != in_bv[base + w] {
+                        in_bv[base + w] = ni_w;
+                        chg = true;
+                    }
+                }
+            }
+            if !chg {
+                break;
+            }
+        }
+        let mut cur_bv = Vector::<u64>::new();
+        fill(&mut cur_bv, words, 0u64);
+        for b in 0..first_after {
+            let bk = mf.blocks[b];
+            let s0 = bk.succ0;
+            let s1 = bk.succ1;
+            let jt_idx = blk_jtbl[b];
+            for w in 0..words {
+                let mut out_w: u64 = 0;
+                if s0 != m::NONE_BLK && s0 as usize < nb {
+                    out_w |= in_bv[s0 as usize * words + w];
+                }
+                if s1 != m::NONE_BLK && s1 as usize < nb {
+                    out_w |= in_bv[s1 as usize * words + w];
+                }
+                if jt_idx != m::NONE_BLK {
+                    let jt = mf.jtbls[jt_idx as usize];
+                    if jt.def_blk != m::NONE_BLK && jt.def_blk as usize < nb {
+                        out_w |= in_bv[jt.def_blk as usize * words + w];
+                    }
+                    for k in jt.tgt_lo..jt.tgt_lo + jt.tgt_len {
+                        let t = mf.jt_targets[k as usize] as usize;
+                        if t < nb {
+                            out_w |= in_bv[t * words + w];
+                        }
+                    }
+                }
+                cur_bv[w] = out_w;
+            }
+            let mut cur_gp: i32 = 0;
+            let mut cur_fp: i32 = 0;
+            for ti in 0..nt {
+                if (cur_bv[ti / 64] >> (ti & 63) as u64 & 1u64) != 0 {
+                    if track_fp[ti] {
+                        cur_fp += 1;
+                    } else {
+                        cur_gp += 1;
+                    }
+                }
+            }
+            if cur_gp > max_warm_gp || cur_fp > max_warm_fp {
+                return;
+            }
+            let mut i = bk.hi as usize;
+            while i > bk.lo as usize {
+                i -= 1;
+                let ins = mf.insts[i];
+                if (ins.fl & m::MIF_DEAD) != 0 {
+                    continue;
+                }
+                let mut clob_gp: i32 = 0;
+                let mut clob_fp: i32 = 0;
                 let mut cm: u64 = 0;
                 if ins.op == m::MI_SIMD && ins.imm_idx as usize < mf.simds.len() {
                     cm = mf.simds[ins.imm_idx as usize].clob;
@@ -1591,10 +1742,72 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     clob_gp = (cm & gp_cal).count_ones() as i32;
                     clob_fp = (cm & fp_cal).count_ones() as i32;
                 }
+                let mut d_tid = m::NO_REG;
+                if is_vreg(ins.dst) {
+                    d_tid = track_id[(ins.dst - m::VREG_BASE) as usize];
+                    if d_tid != m::NO_REG {
+                        let w = (d_tid / 64) as usize;
+                        let mbit = 1u64 << (d_tid & 63) as u64;
+                        if (cur_bv[w] & mbit) == 0 {
+                            cur_bv[w] |= mbit;
+                            if track_fp[d_tid as usize] {
+                                cur_fp += 1;
+                            } else {
+                                cur_gp += 1;
+                            }
+                        }
+                    }
+                }
+                if cur_gp + clob_gp > max_warm_gp || cur_fp + clob_fp > max_warm_fp {
+                    return;
+                }
+                let is_ec = (ins.fl & m::MIF_EARLY_CLOB) != 0;
+                if !is_ec && d_tid != m::NO_REG {
+                    let w = (d_tid / 64) as usize;
+                    let mbit = 1u64 << (d_tid & 63) as u64;
+                    if (cur_bv[w] & mbit) != 0 {
+                        cur_bv[w] &= ~mbit;
+                        if track_fp[d_tid as usize] {
+                            cur_fp -= 1;
+                        } else {
+                            cur_gp -= 1;
+                        }
+                    }
+                }
+                let rds: [u32; 4] = [ins.src0, ins.src1, ins.base, ins.idx];
+                for rk in 0..4usize {
+                    if is_vreg(rds[rk]) {
+                        let tid = track_id[(rds[rk] - m::VREG_BASE) as usize];
+                        if tid != m::NO_REG {
+                            let w = (tid / 64) as usize;
+                            let mbit = 1u64 << (tid & 63) as u64;
+                            if (cur_bv[w] & mbit) == 0 {
+                                cur_bv[w] |= mbit;
+                                if track_fp[tid as usize] {
+                                    cur_fp += 1;
+                                } else {
+                                    cur_gp += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if cur_gp + clob_gp > max_warm_gp || cur_fp + clob_fp > max_warm_fp {
+                    return;
+                }
+                if is_ec && d_tid != m::NO_REG {
+                    let w = (d_tid / 64) as usize;
+                    let mbit = 1u64 << (d_tid & 63) as u64;
+                    if (cur_bv[w] & mbit) != 0 {
+                        cur_bv[w] &= ~mbit;
+                        if track_fp[d_tid as usize] {
+                            cur_fp -= 1;
+                        } else {
+                            cur_gp -= 1;
+                        }
+                    }
+                }
             }
-        }
-        if cur_gp + clob_gp > max_warm_gp || cur_fp + clob_fp > max_warm_fp {
-            return;
         }
     }
     if n_gp + n_fp == 0 {
@@ -2267,16 +2480,75 @@ fn pre_ra_kill_narrow_alias(mf: &mut m::MirFn) {
     if !any_cand {
         return;
     }
+    // Convert redundant `MI_MOVZX(sub=4, sz=8)` of any GP vreg whose every
+    // definition already zero-extends bits 32..63 into a coalescible `MI_COPY(8)`.
+    let mut vreg_zext32 = Vector::<bool>::new();
+    fill(&mut vreg_zext32, nv, false);
+    for v in 0..nv {
+        if def_cnt[v] > 0 && !mf.vreg_fp[v] {
+            vreg_zext32[v] = true;
+        }
+    }
+    let mut z_conv = false;
+    for _zi in 0..8usize {
+        let mut chg = false;
+        for b in 0..nb {
+            let lo = mf.blocks[b].lo as usize;
+            let hi = mf.blocks[b].hi as usize;
+            for i in lo..hi {
+                let ins = mf.insts[i];
+                if (ins.fl & m::MIF_DEAD) != 0 || !is_vreg(ins.dst) {
+                    continue;
+                }
+                let dv = (ins.dst - m::VREG_BASE) as usize;
+                if dv >= nv || !vreg_zext32[dv] {
+                    continue;
+                }
+                let ok_z = ins.op == m::MI_SETCC || ins.op == m::MI_MOVZX && ins.sub <= 4 || ins.sz == 4 && (ins.op == m::MI_MOVI || ins.op == m::MI_LOAD || ins.op == m::MI_ALU_RR || ins.op == m::MI_ALU_RI || ins.op == m::MI_ALU_RM || ins.op == m::MI_SHIFT_RI || ins.op == m::MI_SHIFT_CL || ins.op == m::MI_SHX || ins.op == m::MI_IMUL_RR || ins.op == m::MI_IMUL_RRI || ins.op == m::MI_IMUL_RM || ins.op == m::MI_UNARY || ins.op == m::MI_BIT || ins.op == m::MI_CMOV_RR || ins.op == m::MI_CMOV_RM || ins.op == m::MI_LEA || ins.op == m::MI_MOVZX_M || ins.op == m::MI_MOVSX || ins.op == m::MI_MOVSX_M) || ins.op == m::MI_COPY && (ins.sz == 4 || ins.sz == 8) && is_vreg(
+                    ins.src0,
+                ) && (ins.src0 - m::VREG_BASE) as usize < nv && vreg_zext32[(ins.src0 - m::VREG_BASE) as usize];
+                if !ok_z {
+                    vreg_zext32[dv] = false;
+                    chg = true;
+                }
+            }
+        }
+        if !chg {
+            z_conv = true;
+            break;
+        }
+    }
+    if z_conv {
+        let mut still_any = false;
+        for s in 0..nv {
+            if alias_v[s] == NONE {
+                continue;
+            }
+            let ai = alias_i[s] as usize;
+            if alias_sub[s] == 4 && mf.insts[ai].sz == 8 && vreg_zext32[s] {
+                mf.insts.index_mut(ai).op = m::MI_COPY;
+                mf.insts.index_mut(ai).sub = 0;
+                alias_v[s] = NONE;
+            } else {
+                still_any = true;
+            }
+        }
+        if !still_any {
+            return;
+        }
+    }
     let mut ok = Vector::<bool>::new();
     let mut dom_out = Vector::<bool>::new();
     let mut need_hoist = Vector::<bool>::new();
     let mut is_alias_dst = Vector::<bool>::new();
     let mut other_uses = Vector::<u32>::new();
+    let mut redef_after = Vector::<u32>::new();
     fill(&mut ok, nv, false);
     fill(&mut dom_out, nv, false);
     fill(&mut need_hoist, nv, false);
     fill(&mut is_alias_dst, nv, false);
     fill(&mut other_uses, nv, 0u32);
+    fill(&mut redef_after, nv, NONE);
     for s in 0..nv {
         let d = alias_v[s];
         if d != NONE && d as usize < nv {
@@ -2285,7 +2557,22 @@ fn pre_ra_kill_narrow_alias(mf: &mut m::MirFn) {
     }
     for s in 0..nv {
         let d = alias_v[s];
-        if d != NONE && def_cnt[s] == 1 && def_cnt[d as usize] == 1 {
+        if d != NONE && def_cnt[s] >= 1 && def_cnt[d as usize] == 1 {
+            if def_cnt[s] > 1 {
+                let ab = alias_b[s] as usize;
+                let hi = mf.blocks[ab].hi as usize;
+                let mut ra = hi as u32;
+                for q in alias_i[s] as usize + 1..hi {
+                    let qins = mf.insts[q];
+                    if (qins.fl & m::MIF_DEAD) == 0 && qins.dst == m::VREG_BASE + s as u32 {
+                        ra = q as u32;
+                        break;
+                    }
+                }
+                ok[s] = true;
+                redef_after[s] = ra;
+                continue;
+            }
             let def_ins = mf.insts[def_idx[s] as usize];
             let hoistable_def = !is_alias_dst[s] && def_ins.op != m::MI_JMP && def_ins.op != m::MI_JCC && def_ins.op != m::MI_JTBL && def_ins.op != m::MI_RET && def_ins.op != m::MI_TRAP && def_ins.op != m::MI_TAILCALL && def_ins.op != m::MI_CALL && def_ins.op != m::MI_ASM;
             if def_blk[s] == alias_b[s] && def_idx[s] < alias_i[s] || def_blk[s] == 0 && alias_b[s] != 0 || hoistable_def {
@@ -2493,16 +2780,24 @@ fn pre_ra_kill_narrow_alias(mf: &mut m::MirFn) {
                     continue;
                 }
                 let ab = alias_b[v] as usize;
-                let dom_ok = b == ab && i as u32 > alias_i[v] || dom_out[v] && b != ab;
-                if !dom_ok {
-                    let def_ins = mf.insts[def_idx[v] as usize];
-                    let hoistable = !is_alias_dst[v] && def_ins.op != m::MI_JMP && def_ins.op != m::MI_JCC && def_ins.op != m::MI_JTBL && def_ins.op != m::MI_RET && def_ins.op != m::MI_TRAP && def_ins.op != m::MI_TAILCALL && def_ins.op != m::MI_CALL && def_ins.op != m::MI_ASM && !(b as u32 == def_blk[v] && i as u32 <= def_idx[v]);
-                    if hoistable {
-                        need_hoist[v] = true;
-                    } else {
+                if def_cnt[v] > 1 {
+                    if b != ab || i as u32 <= alias_i[v] || i as u32 >= redef_after[v] {
                         wide_uses[v] += 1;
                         wide_oi[v] = 255u8;
                         continue;
+                    }
+                } else {
+                    let dom_ok = b == ab && i as u32 > alias_i[v] || dom_out[v] && b != ab;
+                    if !dom_ok {
+                        let def_ins = mf.insts[def_idx[v] as usize];
+                        let hoistable = !is_alias_dst[v] && def_ins.op != m::MI_JMP && def_ins.op != m::MI_JCC && def_ins.op != m::MI_JTBL && def_ins.op != m::MI_RET && def_ins.op != m::MI_TRAP && def_ins.op != m::MI_TAILCALL && def_ins.op != m::MI_CALL && def_ins.op != m::MI_ASM && !(b as u32 == def_blk[v] && i as u32 <= def_idx[v]);
+                        if hoistable {
+                            need_hoist[v] = true;
+                        } else {
+                            wide_uses[v] += 1;
+                            wide_oi[v] = 255u8;
+                            continue;
+                        }
                     }
                 }
                 let sub = alias_sub[v];
@@ -2545,7 +2840,7 @@ fn pre_ra_kill_narrow_alias(mf: &mut m::MirFn) {
             if need_hoist[s] {
                 any_hoist = true;
             }
-        } else if ok[s] && wide_uses[s] == 1 && wide_oi[s] < 2 && other_uses[s] >= 4 && wide_inst[s] != NONE && wide_inst[s] != alias_i[s] && !fl_live_before[wide_inst[s] as usize] {
+        } else if ok[s] && def_cnt[s] == 1 && wide_uses[s] == 1 && wide_oi[s] < 2 && other_uses[s] >= 4 && wide_inst[s] != NONE && wide_inst[s] != alias_i[s] && !fl_live_before[wide_inst[s] as usize] {
             let def_ins = mf.insts[def_idx[s] as usize];
             if def_ins.op == m::MI_SHIFT_RI && (def_ins.sub == x::SHR as u8 || def_ins.sub == x::SAR as u8) && is_vreg(
                 def_ins.src0,
@@ -2677,8 +2972,288 @@ fn pre_ra_kill_narrow_alias(mf: &mut m::MirFn) {
     }
 }
 
+// Rewrite outgoing stack-argument stores (`MEM_OUT`) preceding `MI_TAILCALL` to target
+// the caller's incoming stack parameter area (`MEM_FB + 16 + off`), and disable `vreg_remat`
+// on incoming `MEM_FB` loads so no read is ever sunk/rematerialized after a tail store.
+fn rewrite_tail_stack_args(mf: &mut m::MirFn) {
+    let mut rewrote = false;
+    for b in 0..mf.blocks.len() {
+        let bk = mf.blocks[b];
+        let mut tail_i = m::NO_REG;
+        let mut i = bk.hi as usize;
+        while i > bk.lo as usize {
+            i -= 1;
+            let ins = mf.insts[i];
+            if (ins.fl & m::MIF_DEAD) != 0 {
+                continue;
+            }
+            if ins.op == m::MI_TAILCALL {
+                tail_i = i as u32;
+            }
+            break;
+        }
+        if tail_i == m::NO_REG {
+            continue;
+        }
+        let mut j = tail_i as usize;
+        while j > bk.lo as usize {
+            j -= 1;
+            let ins = mf.insts[j];
+            if (ins.fl & m::MIF_DEAD) != 0 {
+                continue;
+            }
+            if ins.op == m::MI_CALL || ins.op == m::MI_TAILCALL || ins.op == m::MI_ASM || ins.op == m::MI_SYS {
+                break;
+            }
+            if (ins.op == m::MI_STORE || ins.op == m::MI_STOREI || ins.op == m::MI_FP_STORE) && ins.base == m::MEM_OUT {
+                mf.insts.index_mut(j).base = m::MEM_FB;
+                mf.insts.index_mut(j).disp += 16;
+                rewrote = true;
+            }
+        }
+    }
+    if rewrote {
+        for i in 0..mf.insts.len() {
+            let ins = mf.insts[i];
+            if (ins.fl & m::MIF_DEAD) != 0 || ins.base != m::MEM_FB {
+                continue;
+            }
+            if ins.op == m::MI_LOAD || ins.op == m::MI_FP_LOAD || ins.op == m::MI_MOVSX_M || ins.op == m::MI_MOVZX_M {
+                mf.insts.index_mut(i).fl &= ~m::MIF_REMAT;
+                if is_vreg(ins.dst) {
+                    let dv = (ins.dst - m::VREG_BASE) as usize;
+                    if dv < mf.vreg_remat.len() {
+                        mf.vreg_remat[dv] = false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Move warm-only pure `noreturn` panic/trap blocks in `MBF_AFTER` to the tail of `mf.blocks`
+// so `x64gen::finish_in` can emit them with minimal frame setup (zero CSR saves).
+fn partition_shrink_noret(mf: &mut m::MirFn, cfg: &m::MirCfg) {
+    let nb = mf.blocks.len();
+    if nb < 2 {
+        return;
+    }
+    let mut first_after: usize = nb;
+    for b in 0..nb {
+        if (mf.blocks[b].flags & m::MBF_AFTER) != 0 {
+            first_after = b;
+            break;
+        }
+    }
+    if first_after == 0 || first_after >= nb {
+        return;
+    }
+    for b in first_after..nb {
+        if (mf.blocks[b].flags & m::MBF_AFTER) == 0 {
+            return;
+        }
+    }
+    let gp_cal: u64 = if cfg.win {
+        0x0F07u64
+    } else {
+        0x0FC7u64
+    };
+    let mut has_warm_pred = Vector::<bool>::new();
+    let mut has_after_pred = Vector::<bool>::new();
+    let mut has_jtbl_tgt = Vector::<bool>::new();
+    fill(&mut has_warm_pred, nb, false);
+    fill(&mut has_after_pred, nb, false);
+    fill(&mut has_jtbl_tgt, nb, false);
+    for b in 0..nb {
+        let bk = mf.blocks[b];
+        let is_a = b >= first_after;
+        let s0 = bk.succ0 as usize;
+        let s1 = bk.succ1 as usize;
+        if s0 < nb {
+            if is_a {
+                has_after_pred[s0] = true;
+            } else {
+                has_warm_pred[s0] = true;
+            }
+        }
+        if s1 < nb {
+            if is_a {
+                has_after_pred[s1] = true;
+            } else {
+                has_warm_pred[s1] = true;
+            }
+        }
+    }
+    for q in 0..mf.jtbls.len() {
+        let jt = mf.jtbls[q];
+        if jt.def_blk != m::NONE_BLK && jt.def_blk as usize < nb {
+            has_jtbl_tgt[jt.def_blk as usize] = true;
+        }
+        for k in jt.tgt_lo..jt.tgt_lo + jt.tgt_len {
+            let t = mf.jt_targets[k as usize] as usize;
+            if t < nb {
+                has_jtbl_tgt[t] = true;
+            }
+        }
+    }
+    let mut is_noret_blk = Vector::<bool>::new();
+    fill(&mut is_noret_blk, nb, false);
+    let mut n_noret: usize = 0;
+    for b in first_after..nb {
+        let bk = mf.blocks[b];
+        if !has_warm_pred[b] || has_after_pred[b] || has_jtbl_tgt[b] || bk.succ0 != m::NONE_BLK || bk.succ1 != m::NONE_BLK {
+            continue;
+        }
+        let mut ok = true;
+        let mut n_calls: u32 = 0;
+        let mut saw_call = false;
+        for i in bk.lo as usize..bk.hi as usize {
+            let ins = mf.insts[i];
+            if (ins.fl & m::MIF_DEAD) != 0 {
+                continue;
+            }
+            if saw_call {
+                if ins.op != m::MI_TRAP {
+                    ok = false;
+                    break;
+                }
+                continue;
+            }
+            if ins.op == m::MI_CALL {
+                if ins.imm_idx as usize >= mf.calls.len() {
+                    ok = false;
+                    break;
+                }
+                let mc = mf.calls[ins.imm_idx as usize];
+                if !mc.is_noret || mc.is_indirect {
+                    ok = false;
+                    break;
+                }
+                n_calls += 1;
+                saw_call = true;
+                continue;
+            }
+            if (ins.fl & m::MIF_FP) != 0 || ins.base == m::MEM_RSP || ins.base == m::MEM_FB || ins.base == m::MEM_SPILL || ins.base == m::MEM_OUT {
+                ok = false;
+                break;
+            }
+            if is_vreg(ins.dst) || is_vreg(ins.src0) || is_vreg(ins.src1) || is_vreg(ins.base) || is_vreg(ins.idx) {
+                ok = false;
+                break;
+            }
+            let pure_setup = ins.op == m::MI_MOVI || ins.op == m::MI_SYMADDR && (ins.sub == 0 || ins.sub == 3);
+            if !pure_setup || ins.dst >= 16 || (gp_cal >> ins.dst & 1u64) == 0 {
+                ok = false;
+                break;
+            }
+        }
+        if ok && n_calls == 1 {
+            is_noret_blk[b] = true;
+            n_noret += 1;
+        }
+    }
+    if n_noret == 0 {
+        return;
+    }
+    let mut need_reorder = false;
+    let mut seen_noret = false;
+    for b in first_after..nb {
+        if is_noret_blk[b] {
+            seen_noret = true;
+        } else if seen_noret {
+            need_reorder = true;
+            break;
+        }
+    }
+    if !need_reorder {
+        return;
+    }
+    let mut order = Vector::<u32>::with_capacity(nb);
+    let mut remap = Vector::<u32>::new();
+    fill(&mut remap, nb, m::NONE_BLK);
+    for b in 0..first_after {
+        remap[b] = order.len() as u32;
+        order.push(b as u32);
+    }
+    for b in first_after..nb {
+        if !is_noret_blk[b] {
+            remap[b] = order.len() as u32;
+            order.push(b as u32);
+        }
+    }
+    for b in first_after..nb {
+        if is_noret_blk[b] {
+            remap[b] = order.len() as u32;
+            order.push(b as u32);
+        }
+    }
+    let mut new_blocks = Vector::<m::MBlock>::with_capacity(nb);
+    let mut new_insts = Vector::<m::MInst>::with_capacity(mf.insts.len() + 8);
+    for ni in 0..nb {
+        let ob_idx = order[ni] as usize;
+        let ob = mf.blocks[ob_idx];
+        let lo = new_insts.len() as u32;
+        let mut last_op: u8 = m::MI_NOP;
+        for i in ob.lo as usize..ob.hi as usize {
+            let mut ins = mf.insts[i];
+            if (ins.fl & m::MIF_DEAD) == 0 {
+                last_op = ins.op;
+                if (ins.op == m::MI_JMP || ins.op == m::MI_JCC) && ins.disp >= 0 && ins.disp as usize < nb {
+                    ins.disp = remap[ins.disp as usize] as i32;
+                }
+            }
+            new_insts.push(ins);
+        }
+        let s0 = if ob.succ0 as usize < nb {
+            remap[ob.succ0 as usize]
+        } else {
+            ob.succ0
+        };
+        let s1 = if ob.succ1 as usize < nb {
+            remap[ob.succ1 as usize]
+        } else {
+            ob.succ1
+        };
+        // Preserve implicit fallthrough if moving blocks separated `ob_idx` from `ob_idx + 1`.
+        if s0 != m::NONE_BLK && s0 != (ni + 1) as u32 && last_op != m::MI_JMP && last_op != m::MI_RET && last_op != m::MI_TAILCALL && last_op != m::MI_TRAP && last_op != m::MI_JTBL {
+            let mut jmp = m::minit(m::MI_JMP, 0);
+            jmp.disp = s0 as i32;
+            new_insts.push(jmp);
+        }
+        let hi = new_insts.len() as u32;
+        new_blocks.push(
+            m::MBlock {
+                lo: lo,
+                hi: hi,
+                succ0: s0,
+                succ1: s1,
+                lir_blk: ob.lir_blk,
+                freq: ob.freq,
+                loop_depth: ob.loop_depth,
+                flags: ob.flags,
+            },
+        );
+    }
+    for q in 0..mf.jtbls.len() {
+        let jt = mf.jtbls[q];
+        if jt.def_blk != m::NONE_BLK && jt.def_blk as usize < nb {
+            mf.jtbls.index_mut(q).def_blk = remap[jt.def_blk as usize];
+        }
+        for k in jt.tgt_lo..jt.tgt_lo + jt.tgt_len {
+            let t = mf.jt_targets[k as usize] as usize;
+            if t < nb {
+                mf.jt_targets[k as usize] = remap[t];
+            }
+        }
+    }
+    mf.blocks = new_blocks;
+    mf.insts = new_insts;
+    rebuild_vreg_defs(mf);
+}
+
 /// Run pre-RA virtual-register passes on `mf` (DCE, copy propagation, CSE, remat sinking, pressure-bounded LICM, local scheduling, commute swap, two-address copies, and shrink-wrap split).
 pub(package) fn pre_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
+    rewrite_tail_stack_args(mf);
     if mf.uses_ymm {
         if cfg.win {
             for k in 0..mf.calls.len() {
@@ -2722,6 +3297,9 @@ pub(package) fn pre_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     pre_ra_two_addr(mf);
     if has_after && nb >= 2 && nv > 0 {
         pre_ra_shrink_split(mf, cfg);
+    }
+    if has_after && mf.blocks.len() >= 2 {
+        partition_shrink_noret(mf, cfg);
     }
 }
 
@@ -2863,25 +3441,7 @@ pub(package) fn build_ra_func(mf: &m::MirFn, ra: &mut gra::RaFunc) {
             if (ins.fl & m::MIF_DEAD) != 0 {
                 continue;
             }
-            let mut forbid = false;
-            if ins.op == m::MI_ASM || ins.op == m::MI_FP_ALU_RR && (ins.sub == m::FP_ROUND || ins.sub == m::FP_PINSR || ins.sub == m::FP_PSHUFD || ins.sub == m::FP_PSHUFLW) {
-                forbid = true;
-            } else if ins.op == m::MI_SIMD && ins.imm_idx as usize < mf.simds.len() {
-                let ms = mf.simds[ins.imm_idx as usize];
-                let evex_ok = switch ms.kind {
-                    m::MS_VEC_FMA | m::MS_SPLAT | m::MS_SPLAT_MEM | m::MS_VEC_BIN_BCST => true,
-                    m::MS_VEC_BIN | m::MS_VEC_BIN_MEM => {
-                        let eb = type_bytes(lane_type(ms.ty), 8);
-                        let vop = ms.aux as u8;
-                        vop == O_ADD || vop == O_SUB || vop == O_AND || vop == O_OR || vop == O_XOR || vop == O_FADD || vop == O_FSUB || vop == O_FMUL || vop == O_FDIV || eb >= 2 && (vop == O_MUL || vop == O_SHL || vop == O_LSHR || vop == O_ASHR)
-                    },
-                    _ => false,
-                };
-                if !evex_ok {
-                    forbid = true;
-                }
-            }
-            if forbid {
+            if m::inst_forbids_upper_xmm(mf, &ins) {
                 if !any_no_upper {
                     fill(&mut ra.vreg_no_upper, mf.nvregs as usize, false);
                     any_no_upper = true;
@@ -2977,9 +3537,18 @@ pub(package) fn build_ra_func(mf: &m::MirFn, ra: &mut gra::RaFunc) {
             },
             m::MI_MOVI | m::MI_FP_MOVI | m::MI_SETCC | m::MI_SPILL_LD => {
                 push_wr(&mut ri, ins.dst);
+                if ins.op == m::MI_MOVI && (ins.fl & m::MIF_REMAT) != 0 && ins.sz == 8 && ins.imm_idx as usize < mf.imm_pool.len() {
+                    let v64 = mf.imm_pool[ins.imm_idx as usize];
+                    if v64 < -2147483648i64 || v64 > 4294967295i64 {
+                        ri.fl |= gra::RAF_REMAT_HEAVY;
+                    }
+                }
             },
             m::MI_SYMADDR => {
                 push_wr(&mut ri, ins.dst);
+                if (ins.fl & m::MIF_REMAT) != 0 {
+                    ri.fl |= gra::RAF_REMAT_HEAVY;
+                }
                 if ins.sub == 1 {
                     ri.clob |= 1u64 << x::R10 as u64;
                 }
@@ -2995,6 +3564,9 @@ pub(package) fn build_ra_func(mf: &m::MirFn, ra: &mut gra::RaFunc) {
                 push_wr(&mut ri, ins.dst);
                 push_rd(&mut ri, ins.base);
                 push_rd(&mut ri, ins.idx);
+                if (ins.fl & m::MIF_REMAT) != 0 && ins.base == m::MEM_FB && (ins.op == m::MI_LOAD || ins.op == m::MI_FP_LOAD) {
+                    ri.fl |= gra::RAF_REMAT_HEAVY;
+                }
             },
             m::MI_STORE | m::MI_FP_STORE => {
                 push_rd(&mut ri, ins.src0);

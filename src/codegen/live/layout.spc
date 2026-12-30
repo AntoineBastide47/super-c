@@ -2579,6 +2579,7 @@ extend Live {
             let t = b.insts[i as usize];
             let sub = t.op == O_SUB || t.op == O_SUBO;
             let j = self.join_of(b, i, sub);
+            let is_or8 = j == i + 1;
             let fl = j == NONE && self.flag_link(b, i, sub);
             if j == NONE && !fl && !self.wrapping(b, i, sub) {
                 continue;
@@ -2599,10 +2600,16 @@ extend Live {
                 }
                 let zh = if j == NONE {
                     NONE
+                } else if is_or8 {
+                    ast::pick(b.insts[j as usize].a == (VFLAG | i), b.insts[j as usize].b, b.insts[j as usize].a)
                 } else {
                     ast::pick(b.insts[j as usize].a == i + 1, b.insts[j as usize].b, b.insts[j as usize].a)
                 };
-                let folded = is_inst(h) && self.count[h as usize] == 1 && (j == NONE && !fl && self.wrapping(b, h, sub) || j != NONE && self.flag_ext(
+                let folded = is_inst(h) && self.count[h as usize] == 1 && (j == NONE && !fl && self.wrapping(b, h, sub) || is_or8 && h == i - 1 && zh == (VFLAG | h) && b.insts[h as usize].op == ast::pick(
+                    sub,
+                    O_SUBO,
+                    O_ADDO,
+                ) && b.insts[h as usize].aux != OV_SIGNED && b.insts[h as usize].ty == t.ty && self.cnd[h as usize] == 1 || !is_or8 && j != NONE && self.flag_ext(
                     b,
                     zh,
                     h,
@@ -2632,7 +2639,10 @@ extend Live {
                 }
                 let mut ok = lo < z && z < i && (!folded || lo < h && h < i);
                 for k in lo + 1..i {
-                    ok = ok && (k == z || folded && k == h || k == zh || link && k == lo + 1 || flagless(b, k));
+                    ok = ok && (k == z || folded && k == h || !is_or8 && k == zh || link && k == lo + 1 || flagless(
+                        b,
+                        k,
+                    ));
                 }
                 if ok {
                     self.pfold[z as usize] = true;
@@ -2648,10 +2658,12 @@ extend Live {
                     }
                     self.carry[i as usize] = ast::pick(j == NONE && !fl, CARRY_ADC, CARRY_ADCS);
                     if j != NONE {
-                        self.pfold[i as usize + 1] = true;
-                        self.pfold[zh as usize] = true;
-                        self.carry[i as usize + 1] = CARRY_PART;
-                        self.carry[zh as usize] = CARRY_PART;
+                        if !is_or8 {
+                            self.pfold[i as usize + 1] = true;
+                            self.pfold[zh as usize] = true;
+                            self.carry[i as usize + 1] = CARRY_PART;
+                            self.carry[zh as usize] = CARRY_PART;
+                        }
                         self.carry[j as usize] = CARRY_JOIN;
                         if self.count[j as usize] == 1 && self.zero_test(b, j + 1, j) {
                             self.pfold[j as usize] = true;
@@ -2681,10 +2693,16 @@ extend Live {
     const fn join_of(self: &Self, b: &Body, i: u32, sub: bool) u32 {
         let t = b.insts[i as usize];
         let bits = type_bits(t.ty, 8);
-        if t.op != ast::pick(sub, O_SUBO, O_ADDO) || t.aux == OV_SIGNED || self.cnd[i as usize] != 1 || !is_int(t.ty) || bits != 32 && bits != 64 || i as usize + 2 >= b.insts.len() {
+        if t.op != ast::pick(sub, O_SUBO, O_ADDO) || t.aux == OV_SIGNED || self.cnd[i as usize] != 1 || !is_int(t.ty) || bits != 32 && bits != 64 || i as usize + 1 >= b.insts.len() {
             return NONE;
         }
         let e = b.insts[i as usize + 1];
+        if e.op == O_OR && e.ty == T_I8 && !self.pfold[i as usize + 1] && (e.a == (VFLAG | i) && (e.b & (VPARAM | VFLAG)) == VFLAG || e.b == (VFLAG | i) && (e.a & (VPARAM | VFLAG)) == VFLAG) {
+            return i + 1;
+        }
+        if i as usize + 2 >= b.insts.len() {
+            return NONE;
+        }
         let j = b.insts[i as usize + 2];
         if e.op != O_ZEXT || e.a != (VFLAG | i) || e.ty != t.ty || self.count[i as usize + 1] != 1 || self.pfold[i as usize + 1] || j.op != O_OR || j.ty != t.ty || self.pfold[i as usize + 2] || j.a != i + 1 && j.b != i + 1 {
             return NONE;
@@ -2699,7 +2717,7 @@ extend Live {
             return false;
         }
         let e = b.insts[i as usize + 1];
-        return e.op == O_ZEXT && e.a == (VFLAG | i) && e.ty == t.ty && self.count[i as usize + 1] == 1 && !self.pfold[i as usize + 1];
+        return e.op == O_ZEXT && e.a == (VFLAG | i) && (e.ty == t.ty || e.ty == T_I8) && self.count[i as usize + 1] == 1 && !self.pfold[i as usize + 1];
     }
 
     const fn zero_test(self: &Self, b: &Body, k: u32, v: Value) bool {

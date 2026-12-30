@@ -28,6 +28,12 @@ pub(module) fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
         return simplify_wide(b, i);
     }
     if is_vec(t.ty) {
+        if t.op == O_VOP && (t.aux & VOP_CODE) as u32 == core::OP_SIMD + core::SIMD_IOTA as u32 && fold_iota_wconst(
+            b,
+            i,
+        ) {
+            return VNONE;
+        }
         if t.op == O_BITCAST && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_BITCAST && b.type_of(
             b.insts[t.a as usize].a,
         ) == t.ty {
@@ -518,11 +524,86 @@ pub(module) fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
                 t.ty,
                 (c == C_EQ || c == C_SLE || c == C_SGE || c == C_ULE || c == C_UGE) as u64,
             );
-        } else if (t.aux == C_EQ || t.aux == C_NE) && (t.a & (VPARAM | VFLAG)) == 0 && (t.b & (VPARAM | VFLAG)) == 0 {
+        } else if (t.a & (VPARAM | VFLAG)) == 0 && (t.b & (VPARAM | VFLAG)) == 0 && t.a != VNONE && t.b != VNONE {
             let la = b.insts[t.a as usize];
             let lb = b.insts[t.b as usize];
-            if la.op == lb.op && (la.op == O_NOT || la.op == O_NEG) {
+            if (t.aux == C_EQ || t.aux == C_NE) && la.op == lb.op && (la.op == O_NOT || la.op == O_NEG) {
                 b.insts[i as usize] = Inst { op: O_ICMP, ty: t.ty, aux: t.aux, a: la.a, b: lb.a, c: VNONE };
+            } else if la.op == O_ICMP && lb.op == O_ICMP && t.aux <= C_UGE && la.aux <= C_UGE && lb.aux <= C_UGE && b.type_of(
+                la.a,
+            ) == b.type_of(lb.a) && (la.a == lb.a && la.b == lb.b || la.a == lb.b && la.b == lb.a) {
+                let ab = if la.a == lb.a && la.b == lb.b {
+                    lb.aux
+                } else {
+                    mirror(lb.aux)
+                };
+                let sa = la.aux >= C_SLT && la.aux <= C_SGE;
+                let ua = la.aux >= C_ULT;
+                let sb = ab >= C_SLT && ab <= C_SGE;
+                let ub = ab >= C_ULT;
+                if !(sa && ub || ua && sb) {
+                    let oa = outcomes(la.aux);
+                    let ob = outcomes(ab);
+                    let mut holds: u32 = 0;
+                    for o in 0..3 {
+                        let va = oa >> o as u32 & 1;
+                        let vb = ob >> o as u32 & 1;
+                        let ok = if t.aux == C_EQ {
+                            va == vb
+                        } else if t.aux == C_NE {
+                            va != vb
+                        } else if t.aux == C_SLT || t.aux == C_ULT {
+                            va < vb
+                        } else if t.aux == C_SLE || t.aux == C_ULE {
+                            va <= vb
+                        } else if t.aux == C_SGT || t.aux == C_UGT {
+                            va > vb
+                        } else {
+                            va >= vb
+                        };
+                        holds |= ok as u32 << o as u32;
+                    }
+                    if holds == 0 || holds == 7 {
+                        b.insts[i as usize] = iconst(t.ty, (holds == 7) as u64);
+                        return VNONE;
+                    }
+                    let base = ast::pick(sa || sb, C_SLT, C_ULT);
+                    let codes: [u16; 6] = [C_EQ, C_NE, base, base + 1, base + 2, base + 3];
+                    for q in 0..6 {
+                        if outcomes(codes[q]) == holds {
+                            b.insts[i as usize] = Inst {
+                                op: O_ICMP,
+                                ty: t.ty,
+                                aux: codes[q],
+                                a: la.a,
+                                b: la.b,
+                                c: VNONE,
+                            };
+                            return VNONE;
+                        }
+                    }
+                }
+            } else if t.aux == C_EQ || t.aux == C_NE {
+                let (sa, oa) = sym_addr_off(b, t.a);
+                let (sb, ob) = sym_addr_off(b, t.b);
+                if sa != NONE && sb != NONE {
+                    if sa == sb {
+                        if oa == ob {
+                            b.insts[i as usize] = iconst(t.ty, (t.aux == C_EQ) as u64);
+                        } else {
+                            let d = if oa > ob {
+                                oa - ob
+                            } else {
+                                ob - oa
+                            };
+                            if d < 1i64 << 31 {
+                                b.insts[i as usize] = iconst(t.ty, (t.aux == C_NE) as u64);
+                            }
+                        }
+                    } else if distinct_sym_addrs(pk, sa, oa, sb, ob) {
+                        b.insts[i as usize] = iconst(t.ty, (t.aux == C_NE) as u64);
+                    }
+                }
             }
         }
         return VNONE;
@@ -915,8 +996,16 @@ const fn simplify_float_cast(b: &mut Body, i: u32, t: Inst, ptr: u32) Value {
                     b.insts[i as usize] = iconst(t.ty, 0);
                     return VNONE;
                 }
-                if t.aux == C_UEQ {
+                if t.aux == C_UEQ || t.aux == C_ULE || t.aux == C_UGE {
                     b.insts[i as usize] = iconst(t.ty, 1);
+                    return VNONE;
+                }
+                if t.aux == C_UNE || t.aux == C_ULT || t.aux == C_UGT {
+                    b.insts.index_mut(i as usize).aux = C_UNO;
+                    return VNONE;
+                }
+                if t.aux == C_OLE || t.aux == C_OGE {
+                    b.insts.index_mut(i as usize).aux = C_OEQ;
                     return VNONE;
                 }
             }
@@ -1741,8 +1830,8 @@ const fn three_way(b: &Body, v: Value) (Value, Value, bool) {
         } else {
             return none;
         };
-        if xc == C_SGT && gc == C_SLT || xc == C_UGT && gc == C_ULT {
-            return (xa, xb, xc == C_SGT);
+        if xc == C_SGT && gc == C_SLT || xc == C_UGT && gc == C_ULT || xc == C_SGE && gc == C_SLE || xc == C_UGE && gc == C_ULE {
+            return (xa, xb, xc == C_SGT || xc == C_SGE);
         }
         return none;
     }
@@ -1836,7 +1925,11 @@ pub(module) const fn order_test(b: &Body, t: Inst, ptr: u32) Option<Inst> {
     } else {
         return None;
     };
-    let (x, y, signed) = three_way(b, v);
+    let mut w = v;
+    if (w & (VPARAM | VFLAG)) == 0 && w != VNONE && b.insts[w as usize].op == O_SEXT {
+        w = b.insts[w as usize].a;
+    }
+    let (x, y, signed) = three_way(b, w);
     if x == VNONE {
         return None;
     }
@@ -2759,4 +2852,51 @@ pub(module) const fn field_range_of(b: &Body, t: Inst) Option<(bool, u64, u64)> 
         }
     }
     return None;
+}
+
+const fn sym_addr_off(b: &Body, v0: Value) (u32, i64) {
+    let mut v = v0;
+    let mut off: i64 = 0;
+    for _ in 0..4usize {
+        if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+            return (NONE, 0);
+        }
+        let u = b.insts[v as usize];
+        if u.op == O_SYMADDR {
+            return (b.syms[u.a as usize], off.wrapping_add(u.b as i32));
+        }
+        if u.op != O_PTRADD {
+            return (NONE, 0);
+        }
+        if u.b == VNONE {
+            off = off.wrapping_add(u.c as i32);
+        } else {
+            let kb = int_bits(b, u.b);
+            if kb.is_none() {
+                return (NONE, 0);
+            }
+            off = off.wrapping_add((kb.unwrap() as i64).wrapping_mul(u.c as i32));
+        }
+        v = u.a;
+    }
+    return (NONE, 0);
+}
+
+const fn in_defined_data(pk: &Package, s: u32, off: i64) bool {
+    let y = pk.syms[s as usize];
+    return (y.kind == SK_DATA || y.kind == SK_TLS) && y.def != NONE && !y.ext && y.sect == NONE && off >= 0 && off < pk.data[y.def as usize].size as i64;
+}
+
+const fn is_defined_func_base(pk: &Package, s: u32, off: i64) bool {
+    let y = pk.syms[s as usize];
+    return y.kind == SK_FUNC && pk.defines(s) && !y.ext && y.sect == NONE && off == 0;
+}
+
+const fn distinct_sym_addrs(pk: &Package, sa: u32, oa: i64, sb: u32, ob: i64) bool {
+    let da = in_defined_data(pk, sa, oa);
+    let db = in_defined_data(pk, sb, ob);
+    if da && db {
+        return true;
+    }
+    return da && is_defined_func_base(pk, sb, ob) || db && is_defined_func_base(pk, sa, oa);
 }

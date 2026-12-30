@@ -1139,9 +1139,10 @@ extend Lower {
                 if fa == VNONE {
                     return false;
                 }
+                self.mark_dyn_param(c, b, t.a, fa, 0);
                 let d = self.load(T_PTR, fa, 0, false);
                 let vt = self.load(T_PTR, fa, pb, false);
-                fv = self.load(T_PTR, vt, pb, false);
+                fv = self.load_tagged(T_PTR, vt, pb, false, self.tag_of(T_PTR, false));
                 args.push(d);
                 tys.push(T_PTR);
             } else if cy.kind == TypeKind::TYPE_FUNCTION && !cy.fn_sig() && Lower::ast(c, cy.module).closure_fact_ref(
@@ -1195,9 +1196,10 @@ extend Lower {
                     return self.fail("dyn-call");
                 }
                 self.dyn_use(dyn_key(ast::fnv(&stem), slot));
+                self.mark_dyn_param(c, b, recv, fa, stars);
                 let d = self.load(T_PTR, fa, 0, false);
                 let vt = self.load(T_PTR, fa, pb, false);
-                fv = self.load(T_PTR, vt, slot * pb, false);
+                fv = self.load_tagged(T_PTR, vt, slot * pb, false, self.tag_of(T_PTR, false));
                 let mut th = String::new();
                 let mut tab = String::new();
                 if slot >= 2 && c.sole_slot(om, ot, t.callee, &mut tab, &mut th) {
@@ -1406,13 +1408,14 @@ extend Lower {
             args[0],
         ) == ti.mty && self.vty(args[1]) == ti.mty && self.vty(args[2]) == ti.mty {
             r = self.inst(O_FMA, ti.mty, 0, args[0], args[1], args[2]);
-        } else if fv != VNONE || !self.rt_prim(nm, &*args, &mut r) && !self.mem_intrin(c, nm, &*args, &*tys, ti, &mut r) && !self.lanes_intrin(
+        } else if fv != VNONE || !self.rt_prim(nm, &*args, &mut r) && !self.panic_call(nm, &*args) && !self.mem_intrin(
             c,
             nm,
             &*args,
+            &*tys,
             ti,
             &mut r,
-        ) {
+        ) && !self.lanes_intrin(c, nm, &*args, ti, &mut r) {
             r = if gfn != VNONE {
                 self.guarded_call(nm, goff, gvt, gtab, gfn, &*args, &*tys, nfixed, variadic, ti, c, b.module, dty, dst)
             } else {
@@ -1435,8 +1438,20 @@ extend Lower {
                 self.memcpy(dplace.addr, r, ti.size);
             }
         }
-        if ext && fv == VNONE && (nm == "abort" || nm == "exit" || nm == "_Exit" || nm == "quick_exit") {
-            let _ = self.inst(O_UNREACHABLE, T_NONE, 0, VNONE, VNONE, VNONE);
+        if ext && fv == VNONE && (nm == "abort" || nm == "exit" || nm == "_Exit" || nm == "quick_exit" || nm == "__sc_panic" || nm == "__sc_panic_str" || nm == "__sc_panic_str2" || nm == "__sc_assert_fail") {
+            let cb = self.b.current();
+            if nm == "__sc_panic" || nm == "__sc_panic_str" || nm == "__sc_panic_str2" || nm == "__sc_assert_fail" {
+                self.b.blocks.index_mut(cb as usize).flags |= BLOCK_COLD;
+            }
+            let cbk = self.b.blocks[cb as usize];
+            if cbk.len == 0 || !is_terminator(self.b.insts[(cbk.start + cbk.len - 1) as usize].op) {
+                let _ = self.inst(O_UNREACHABLE, T_NONE, 0, VNONE, VNONE, VNONE);
+            }
+            return true;
+        }
+        let cb = self.b.current();
+        let cbk = self.b.blocks[cb as usize];
+        if cbk.len != 0 && is_terminator(self.b.insts[(cbk.start + cbk.len - 1) as usize].op) {
             return true;
         }
         self.after_call(c, t);
@@ -1746,7 +1761,7 @@ extend Lower {
         }
         if n == 1 && (name == "sc_int_overflow" || name == "sc_int_div_zero" || name == "sc_int_div_overflow") {
             if !self.wrap || name != "sc_int_overflow" {
-                let _ = self.call_sym("__sc_panic", a[0..1], [T_PTR as u32][0..1], T_NONE);
+                self.emit_panic(a[0]);
             }
             return true;
         }
@@ -1900,6 +1915,61 @@ extend Lower {
         return self.inst(O_TRUNC, T_I64, 0, self.high_wide(v), VNONE, VNONE);
     }
 
+    fn const_cstr(self: &Self, v: Value, out: &mut String) bool {
+        if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || v as usize >= self.b.insts.len() {
+            return false;
+        }
+        let t = self.b.insts[v as usize];
+        if t.op != O_SYMADDR || t.b != 0 || t.a as usize >= self.b.syms.len() {
+            return false;
+        }
+        let sym = self.pkg.syms[self.b.syms[t.a as usize] as usize];
+        if sym.kind != SK_DATA || sym.def == NONE || sym.def as usize >= self.pkg.data.len() {
+            return false;
+        }
+        let dd = self.pkg.data[sym.def as usize];
+        if !dd.readonly || dd.nrelocs != 0 || dd.nbytes == 0 || dd.bytes as usize + dd.nbytes as usize > self.pkg.bytes.len() {
+            return false;
+        }
+        let start = dd.bytes as usize;
+        let len = dd.nbytes as usize;
+        if self.pkg.bytes[start + len - 1] != 0 {
+            return false;
+        }
+        out.clear();
+        for i in 0..len - 1 {
+            let b = self.pkg.bytes[start + i];
+            if b == 0 {
+                return false;
+            }
+            out.push_byte(b);
+        }
+        return true;
+    }
+
+    fn emit_panic(self: &mut Self, msg_ptr: Value) {
+        let cb = self.b.current();
+        self.b.blocks.index_mut(cb as usize).flags |= BLOCK_COLD;
+        let mut msg = String::new();
+        if self.const_cstr(msg_ptr, &mut msg) {
+            let mid = self.b.ref_msg(self.pkg.add_message(&msg));
+            let _ = self.inst(O_PANIC, T_NONE, 0, mid, VNONE, VNONE);
+        } else {
+            let args: []Value = [msg_ptr];
+            let tys: []u32 = [T_PTR as u32];
+            let _ = self.call_sym("__sc_panic", args, tys, T_NONE);
+            let _ = self.inst(O_UNREACHABLE, T_NONE, 0, VNONE, VNONE, VNONE);
+        }
+    }
+
+    fn panic_call(self: &mut Self, name: str, a: &Vector<Value>) bool {
+        if name == "__sc_panic" && a.len() == 1 {
+            self.emit_panic(a[0]);
+            return true;
+        }
+        return false;
+    }
+
     fn after_call(self: &mut Self, c: &cbe::CEmit, t: irc::Terminator) {
         let m = t.callee.module as usize;
         let pk = Lower::p(c);
@@ -1924,11 +1994,55 @@ extend Lower {
         return false;
     }
 
-    fn closure_caps(c: &cbe::CEmit, y: Ty) u32 {
+    pub(module) fn closure_caps(c: &cbe::CEmit, y: Ty) u32 {
         return switch Lower::ast(c, y.module).closure_fact_ref(y.as_data.decl) {
             Some(cf) => cf.ncaps,
             None => 0,
         };
+    }
+
+    // Mark immutable entry parameters holding a `dyn` fat pointer (`&dyn`, `&mut dyn`, `Box<dyn>`,
+    // `&Box<dyn>`, `&&dyn`) as `REF_READONLY` with an owned vtable slot at offset `ptr_bytes`, so
+    // vtable loads become `CL_FROZEN` and hoist across indirect calls without freezing `.data`.
+    fn mark_dyn_param(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, opid: u32, fa: Value, stars: u32) {
+        if fa == VNONE || (fa & VPARAM) == 0 || stars > 1 || self.b.blocks.len() == 0 {
+            return;
+        }
+        let p0 = self.b.blocks[0].param_start;
+        let p = fa & ~VPARAM;
+        if p < p0 || p >= p0 + self.b.refs.len() as u32 {
+            return;
+        }
+        let op = b.operand(opid);
+        if op.kind != irc::OP_COPY && op.kind != irc::OP_MOVE {
+            return;
+        }
+        let pl = b.place(op.data);
+        if pl.proj_len != 0 || pl.base < b.returns || pl.base >= b.returns + b.args {
+            return;
+        }
+        let l = pl.base;
+        if stars == 0 {
+            if b.local(l).is_mutable {
+                return;
+            }
+        } else {
+            let mut pm = b.module;
+            let mut pt = TYPE_NONE;
+            let py = Lower::resolved(c, b.module, b.local(l).ty, &mut pm, &mut pt);
+            if py.kind != TypeKind::TYPE_REFERENCE || py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
+                return;
+            }
+        }
+        let k = p - p0;
+        self.b.refs[k as usize] |= REF_READONLY;
+        let key = k as u64 << 32 | self.pkg.ptr_bytes as u64;
+        for q in 0..self.b.owned.len() {
+            if self.b.owned[q] == key {
+                return;
+            }
+        }
+        self.b.owned.push(key);
     }
 
     fn record_proved_bce(self: &mut Self, c: &cbe::CEmit, b: &irc::CoreBody, sp: tok::Span, is_range: bool) {

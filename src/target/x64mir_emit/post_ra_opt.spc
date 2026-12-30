@@ -5,6 +5,320 @@ import target::x64 as x;
 import target::x64mir as m;
 import target::x64mir_emit::ra_apply as *;
 
+// Promote packed 8B `MI_FP_STORE` -> `MI_FP_LOAD`/`MI_FP_ALU_RM` (`+0` / `+4` f32x2 lane reads)
+// on `MEM_RSP` in single-block leaf functions into unused volatile XMM registers (`xmm0..xmm5` on
+// Win64, `xmm0..xmm15` on SysV), eliminating stack round-trips in `Vec4` functions (`take_vec4`,
+// `vec4_dot`, `vec4_get_y`).
+fn forward_fp_rsp_leaf(mf: &mut m::MirFn, cfg: &m::MirCfg) {
+    if mf.blocks.len() != 1 || mf.called || mf.asms.len() != 0 || mf.va_save_off >= 0 || mf.uses_ymm || mf.uses_zmm {
+        return;
+    }
+    let lo = mf.blocks[0].lo as usize;
+    let hi = mf.blocks[0].hi as usize;
+    if hi <= lo || hi != mf.insts.len() {
+        return;
+    }
+    let mut used_xmm: u32 = 0;
+    let mut st_idx = Vector::<usize>::new();
+    let mut st_off = Vector::<i32>::new();
+    let mut st_reg = Vector::<u32>::new();
+    for i in lo..hi {
+        let ins = mf.insts[i];
+        if (ins.fl & m::MIF_DEAD) != 0 {
+            continue;
+        }
+        if ins.op == m::MI_CALL || ins.op == m::MI_TAILCALL || ins.op == m::MI_ASM || ins.op == m::MI_CANARY_ST || ins.op == m::MI_ATOMIC || (ins.fl & m::MIF_VOLATILE) != 0 {
+            return;
+        }
+        let rm = inst_reads_mask(mf, &ins, cfg) | inst_writes_mask(mf, &ins);
+        used_xmm |= (rm >> 16 & 0xFFFFu64) as u32;
+        if ins.base != m::MEM_RSP {
+            continue;
+        }
+        if ins.op == m::MI_LEA || ins.idx != m::NO_REG {
+            return;
+        }
+        if ins.op == m::MI_FP_STORE && is_fp(ins.src0) && ins.sz == 8 {
+            st_idx.push(i);
+            st_off.push(ins.disp);
+            st_reg.push(ins.src0);
+        }
+    }
+    if st_idx.len() == 0 || st_idx.len() > 8 {
+        return;
+    }
+    // Check each 8B FP store `si`: unique store to `[off..off+8)`, all reads occur after it and are
+    // `MI_FP_LOAD (sz=4/8 at +0, sz=4 at +4)` or `MI_FP_ALU_RM (sub<=FP_DIV, sz=4/8 at +0, sz=4 at +4)`.
+    let nst = st_idx.len();
+    let mut ok = Vector::<bool>::with_capacity(nst);
+    let mut last_read = Vector::<usize>::with_capacity(nst);
+    let mut clob_before_last = Vector::<bool>::with_capacity(nst);
+    let mut need_tmp_hi = Vector::<bool>::with_capacity(nst);
+    let mut home = Vector::<u32>::with_capacity(nst);
+    for si in 0..nst {
+        ok.push(true);
+        last_read.push(0);
+        clob_before_last.push(false);
+        need_tmp_hi.push(false);
+        home.push(m::NO_REG);
+    }
+    for a in 0..nst {
+        let a0 = st_off[a] as i64;
+        let a1 = a0 + 8;
+        for b in a + 1..nst {
+            let b0 = st_off[b] as i64;
+            let b1 = b0 + 8;
+            if a0 < b1 && b0 < a1 {
+                ok[a] = false;
+                ok[b] = false;
+            }
+            if st_reg[a] == st_reg[b] {
+                clob_before_last[a] = true;
+                clob_before_last[b] = true;
+            }
+        }
+    }
+    for i in lo..hi {
+        let ins = mf.insts[i];
+        if (ins.fl & m::MIF_DEAD) != 0 || ins.base != m::MEM_RSP {
+            continue;
+        }
+        let rsz: i64 = if ins.op == m::MI_MOVZX_M || ins.op == m::MI_MOVSX_M {
+            ins.sub
+        } else if ins.sz > 0 {
+            ins.sz
+        } else {
+            64i64
+        };
+        let m0 = ins.disp as i64;
+        let m1 = m0 + rsz;
+        for si in 0..nst {
+            if !ok[si] || i == st_idx[si] {
+                continue;
+            }
+            let s0 = st_off[si] as i64;
+            let s1 = s0 + 8;
+            if !(m0 < s1 && s0 < m1) {
+                continue;
+            }
+            if i < st_idx[si] {
+                ok[si] = false;
+                continue;
+            }
+            let valid_ld = ins.op == m::MI_FP_LOAD && is_fp(ins.dst) && (m0 == s0 && (ins.sz == 4 || ins.sz == 8) || m0 == s0 + 4 && ins.sz == 4);
+            let valid_alu = ins.op == m::MI_FP_ALU_RM && is_fp(ins.dst) && ins.sub <= m::FP_DIV && (m0 == s0 && (ins.sz == 4 || ins.sz == 8) || m0 == s0 + 4 && ins.sz == 4);
+            if !valid_ld && !valid_alu {
+                ok[si] = false;
+                continue;
+            }
+            last_read[si] = i;
+        }
+    }
+    for si in 0..nst {
+        if !ok[si] || last_read[si] <= st_idx[si] {
+            ok[si] = false;
+            continue;
+        }
+        let sr = st_reg[si];
+        let sbit = 1u64 << sr as u64;
+        for i in st_idx[si] + 1..last_read[si] {
+            let ins = mf.insts[i];
+            if (ins.fl & m::MIF_DEAD) != 0 {
+                continue;
+            }
+            if (inst_writes_mask(mf, &ins) & sbit) != 0 {
+                clob_before_last[si] = true;
+                break;
+            }
+        }
+        // Check whether any non-final `+4` `MI_FP_ALU_RM` needs a scratch XMM reg (final read can shuffle in-place).
+        let s0 = st_off[si] as i64;
+        for i in st_idx[si] + 1..last_read[si] {
+            let ins = mf.insts[i];
+            if (ins.fl & m::MIF_DEAD) != 0 || ins.base != m::MEM_RSP {
+                continue;
+            }
+            if ins.op == m::MI_FP_ALU_RM && ins.disp as i64 == s0 + 4 {
+                need_tmp_hi[si] = true;
+                break;
+            }
+        }
+        // Also if `home == sr` (not clobbered), shuffling `sr` in-place on `last_read` is only safe
+        // if `sr` is NOT live-out (e.g. `xmm0` return reg!) and NOT read by `last_read` itself as `dst`.
+        if !clob_before_last[si] {
+            let last_ins = mf.insts[last_read[si]];
+            if last_ins.op == m::MI_FP_ALU_RM && last_ins.disp as i64 == s0 + 4 {
+                let mut sr_live_after = sr == m::FP_BASE;
+                for j in last_read[si] + 1..hi {
+                    let u = mf.insts[j];
+                    if (u.fl & m::MIF_DEAD) != 0 {
+                        continue;
+                    }
+                    if (inst_reads_mask(mf, &u, cfg) & sbit) != 0 {
+                        sr_live_after = true;
+                        break;
+                    }
+                    if (inst_writes_mask(mf, &u) & sbit) != 0 {
+                        break;
+                    }
+                }
+                if sr_live_after || last_ins.dst == sr {
+                    need_tmp_hi[si] = true;
+                }
+            }
+        }
+    }
+    let vol_limit: u32 = if cfg.win {
+        6u32
+    } else {
+        16u32
+    };
+    let mut free_mask: u32 = (1u32 << vol_limit) - 1 & ~used_xmm;
+    let mut any_promote = false;
+    let mut any_need_tmp = false;
+    for si in 0..nst {
+        if !ok[si] {
+            continue;
+        }
+        if clob_before_last[si] {
+            if free_mask == 0 {
+                ok[si] = false;
+                continue;
+            }
+            let r = free_mask.trailing_zeros() as u32;
+            free_mask &= ~(1u32 << r);
+            home[si] = m::FP_BASE + r;
+        } else {
+            home[si] = st_reg[si];
+        }
+        if need_tmp_hi[si] {
+            any_need_tmp = true;
+        }
+        any_promote = true;
+    }
+    if !any_promote {
+        return;
+    }
+    let mut scratch_xmm = m::NO_REG;
+    if any_need_tmp {
+        if free_mask != 0 {
+            let r = free_mask.trailing_zeros() as u32;
+            free_mask &= ~(1u32 << r);
+            scratch_xmm = m::FP_BASE + r;
+        } else {
+            for si in 0..nst {
+                if ok[si] && need_tmp_hi[si] {
+                    ok[si] = false;
+                }
+            }
+        }
+    }
+    let mut did_any = false;
+    for si in 0..nst {
+        if ok[si] {
+            did_any = true;
+            break;
+        }
+    }
+    if !did_any {
+        return;
+    }
+    let mut out_insts = Vector::<m::MInst>::with_capacity(hi - lo + nst * 2);
+    for i in lo..hi {
+        let ins = mf.insts[i];
+        if (ins.fl & m::MIF_DEAD) != 0 {
+            out_insts.push(ins);
+            continue;
+        }
+        let mut handled = false;
+        for si in 0..nst {
+            if !ok[si] {
+                continue;
+            }
+            if i == st_idx[si] {
+                if home[si] != st_reg[si] {
+                    let mut cp = m::minit(m::MI_COPY, 8);
+                    cp.dst = home[si];
+                    cp.src0 = st_reg[si];
+                    cp.fl = m::MIF_FP;
+                    out_insts.push(cp);
+                }
+                handled = true;
+                break;
+            }
+            if ins.base == m::MEM_RSP && (ins.disp == st_off[si] || ins.disp == st_off[si] + 4) {
+                let h = home[si];
+                if ins.op == m::MI_FP_LOAD {
+                    if ins.disp == st_off[si] {
+                        if ins.dst != h || ins.sz == 4 && h != st_reg[si] {
+                            let mut cp = m::minit(m::MI_COPY, ins.sz);
+                            cp.dst = ins.dst;
+                            cp.src0 = h;
+                            cp.fl = m::MIF_FP;
+                            out_insts.push(cp);
+                        }
+                    } else {
+                        let mut sh = m::minit(m::MI_FP_ALU_RR, 16);
+                        sh.sub = m::FP_PSHUFD;
+                        sh.dst = ins.dst;
+                        sh.src0 = h;
+                        sh.disp = 0x55;
+                        sh.fl = m::MIF_FP;
+                        out_insts.push(sh);
+                    }
+                    handled = true;
+                    break;
+                }
+                if ins.op == m::MI_FP_ALU_RM {
+                    if ins.disp == st_off[si] {
+                        let mut rr = ins;
+                        rr.op = m::MI_FP_ALU_RR;
+                        rr.src0 = ins.dst;
+                        rr.src1 = h;
+                        rr.base = m::NO_REG;
+                        rr.idx = m::NO_REG;
+                        rr.disp = 0;
+                        rr.fl |= m::MIF_FP | m::MIF_TIED;
+                        out_insts.push(rr);
+                    } else {
+                        let t_reg = if i == last_read[si] && !need_tmp_hi[si] {
+                            h
+                        } else {
+                            scratch_xmm
+                        };
+                        let mut sh = m::minit(m::MI_FP_ALU_RR, 16);
+                        sh.sub = m::FP_PSHUFD;
+                        sh.dst = t_reg;
+                        sh.src0 = h;
+                        sh.disp = 0x55;
+                        sh.fl = m::MIF_FP;
+                        out_insts.push(sh);
+                        let mut rr = ins;
+                        rr.op = m::MI_FP_ALU_RR;
+                        rr.src0 = ins.dst;
+                        rr.src1 = t_reg;
+                        rr.base = m::NO_REG;
+                        rr.idx = m::NO_REG;
+                        rr.disp = 0;
+                        rr.fl |= m::MIF_FP | m::MIF_TIED;
+                        out_insts.push(rr);
+                    }
+                    handled = true;
+                    break;
+                }
+            }
+        }
+        if !handled {
+            out_insts.push(ins);
+        }
+    }
+    mf.insts.truncate(lo);
+    for q in 0..out_insts.len() {
+        mf.insts.push(out_insts[q]);
+    }
+    mf.blocks.index_mut(0).hi = mf.insts.len() as u32;
+}
+
 /// Run physical-register MIR peepholes (copy/const/spill forwarding, flag reuse, dead writes, spill compaction, and trampoline cleanup) on `mf`.
 /// Executes nine ordered sub-passes after `apply_ra`: predecessor snapshot setup,
 /// forward value/flag/spill propagation, dead spill-store trimming, dataflow
@@ -12,6 +326,7 @@ import target::x64mir_emit::ra_apply as *;
 /// folding, byte-`test` narrowing, hot-slot stack compaction, trampoline/stub
 /// merging, and `post_ra_layout`.
 pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
+    forward_fp_rsp_leaf(mf, cfg);
     // Phase 1: compute predecessor graph and snapshot eligibility for forward propagation.
     let nb = mf.blocks.len();
     let nslots = mf.slot_off.len();
@@ -149,6 +464,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     let mut end_copy_of = Vector::<u32>::with_capacity(nsnaps * 48);
     let mut end_copy_full = Vector::<bool>::with_capacity(nsnaps * 48);
     let mut end_z32 = Vector::<u32>::with_capacity(nsnaps);
+    let mut end_gp_zero = Vector::<u32>::with_capacity(nsnaps);
     let mut end_xmm_zero = Vector::<u32>::with_capacity(nsnaps);
     let mut end_const_idx = Vector::<u32>::with_capacity(
         if track_const_snap {
@@ -209,6 +525,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     end_copy_of.resize_default(nsnaps * 48);
     end_copy_full.resize_default(nsnaps * 48);
     end_z32.resize_default(nsnaps);
+    end_gp_zero.resize_default(nsnaps);
     end_xmm_zero.resize_default(nsnaps);
     if track_const_snap {
         end_const_idx.resize_default(nsnaps * 16);
@@ -238,6 +555,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         let mut const_disp: [i32; 16] = [0; 16];
         let mut mat_key: [u64; 16] = [0; 16];
         let mut z32: u32 = 0;
+        let mut gp_zero: u32 = 0;
         let mut xmm_zero: u32 = 0;
         let mut fb_off: [i32; 4] = [0; 4];
         let mut fb_reg: [u32; 4] = [m::NO_REG; 4];
@@ -256,6 +574,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 copy_full[r] = end_copy_full[cbase0 + r];
             }
             z32 = end_z32[sid0];
+            gp_zero = end_gp_zero[sid0];
             xmm_zero = end_xmm_zero[sid0];
             if track_const_snap {
                 let kbase0 = sid0 * 16;
@@ -295,6 +614,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     }
                 }
                 z32 &= end_z32[sid];
+                gp_zero &= end_gp_zero[sid];
                 xmm_zero &= end_xmm_zero[sid];
                 if track_const_snap {
                     let kbase = sid * 16;
@@ -344,6 +664,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     end_copy_full[cbase + r] = copy_full[r];
                 }
                 end_z32[sid] = z32;
+                end_gp_zero[sid] = gp_zero;
                 end_xmm_zero[sid] = xmm_zero;
                 if track_const_snap {
                     let kbase = sid * 16;
@@ -369,13 +690,33 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                         end_slot_sz[sbase + s] = slot_sz[s];
                     }
                 }
+                if !pred_bad[b] && pred_cnt[b] >= 1 {
+                    let p0 = pred_list[b * 4] as usize;
+                    if p0 < b && (mf.blocks[p0].flags & m::MBF_AFTER) == (mf.blocks[b].flags & m::MBF_AFTER) {
+                        let mut b8c = out_b8_clean[p0];
+                        let mut b16c = out_b16_clean[p0];
+                        for k in 1..pred_cnt[b] as usize {
+                            let pk = pred_list[b * 4 + k] as usize;
+                            if pk < b && (mf.blocks[pk].flags & m::MBF_AFTER) == (mf.blocks[b].flags & m::MBF_AFTER) {
+                                b8c &= out_b8_clean[pk];
+                                b16c &= out_b16_clean[pk];
+                            } else {
+                                b8c = 0;
+                                b16c = 0;
+                                break;
+                            }
+                        }
+                        out_b8_clean[b] = b8c;
+                        out_b16_clean[b] = b16c;
+                    }
+                }
             }
             continue;
         }
 
-        let mut rsp_off: [i32; 4] = [0; 4];
-        let mut rsp_reg: [u32; 4] = [m::NO_REG; 4];
-        let mut rsp_sz: [u8; 4] = [0; 4];
+        let mut rsp_off: [i32; 8] = [0; 8];
+        let mut rsp_reg: [u32; 8] = [m::NO_REG; 8];
+        let mut rsp_sz: [u8; 8] = [0; 8];
         let mut rsp_n: usize = 0;
 
         for i in lo..hi {
@@ -387,7 +728,9 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             if ins.op == m::MI_COPY && is_phys(ins.dst) && is_phys(ins.src0) {
                 let same_val = ins.dst == ins.src0 || copy_of[ins.dst as usize] == ins.src0 && (is_fp(ins.dst) && copy_full[ins.dst as usize] || !is_fp(
                     ins.dst,
-                ) && (ins.sz >= 8 && copy_full[ins.dst as usize] || ins.sz <= 4 && (z32 & 1u32 << ins.dst) != 0));
+                ) && (ins.sz >= 8 && copy_full[ins.dst as usize] || ins.sz <= 4 && (z32 & 1u32 << ins.dst) != 0)) || is_gp(
+                    ins.dst,
+                ) && is_gp(ins.src0) && ins.sz >= 4 && (gp_zero & 1u32 << ins.dst) != 0 && (gp_zero & 1u32 << ins.src0) != 0;
                 if same_val {
                     mf.insts.index_mut(i).fl |= m::MIF_DEAD;
                     continue;
@@ -400,6 +743,10 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     ins.fl |= m::MIF_REMAT;
                     mf.insts[i] = ins;
                 }
+            }
+            if ins.op == m::MI_MOVI && is_gp(ins.dst) && !inst_writes_flags(&ins) && imm_of(mf, &ins) == 0 && (gp_zero & 1u32 << ins.dst) != 0 {
+                mf.insts.index_mut(i).fl |= m::MIF_DEAD;
+                continue;
             }
             if is_fp_zero_imm(mf, &ins) {
                 let fbit = 1u32 << ins.dst - m::FP_BASE;
@@ -512,15 +859,115 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             }
 
             if rsp_n != 0 && ins.base == m::MEM_RSP && ins.idx == m::NO_REG && (ins.fl & m::MIF_VOLATILE) == 0 {
-                let mut hit: usize = 4;
+                let mut hit: usize = 8;
+                let mut hit_hi4: usize = 8;
+                let mut hit_pack_hi: usize = 8;
                 for rk in 0..rsp_n {
-                    if rsp_off[rk] == ins.disp && is_gp(rsp_reg[rk]) {
+                    let rr = rsp_reg[rk];
+                    if rr == m::NO_REG {
+                        continue;
+                    }
+                    if rsp_off[rk] == ins.disp {
                         hit = rk;
-                        break;
+                    } else if is_fp(rr) && rsp_sz[rk] == 8 && rsp_off[rk] + 4 == ins.disp {
+                        hit_hi4 = rk;
+                    } else if is_fp(rr) && rsp_sz[rk] == 4 && rsp_off[rk] == ins.disp + 4 {
+                        hit_pack_hi = rk;
                     }
                 }
-                if hit < 4 && forward_mem_gp(mf, i, &mut ins, rsp_reg[hit], rsp_sz[hit], z32, false) {
-                    continue;
+                if hit < 8 {
+                    let rr = rsp_reg[hit];
+                    let rsz = rsp_sz[hit];
+                    if is_fp(rr) && rsz == 4 && hit_pack_hi < 8 && ins.op == m::MI_FP_LOAD && is_fp(ins.dst) && ins.sz == 8 {
+                        let rb = rsp_reg[hit_pack_hi];
+                        if cfg.avx || ins.dst != rb || ins.dst == rr {
+                            let ms_idx = mf.simds.len() as u32;
+                            let v4f = vec_type(T_F32, 4);
+                            mf.simds.push(
+                                m::MirSimd {
+                                    kind: m::MS_VZIP,
+                                    ty: v4f,
+                                    src_ty: v4f,
+                                    src_ty2: T_NONE,
+                                    aux: 0,
+                                    clob: 0,
+                                    imm0: 0,
+                                    imm1: 0,
+                                    w_lo: 0,
+                                    w_len: 0,
+                                },
+                            );
+                            ins.op = m::MI_SIMD;
+                            ins.sub = 0;
+                            ins.sz = 16;
+                            ins.src0 = rr;
+                            ins.src1 = rb;
+                            ins.base = m::NO_REG;
+                            ins.idx = m::NO_REG;
+                            ins.disp = 0;
+                            ins.imm_idx = ms_idx;
+                            ins.fl = m::MIF_FP;
+                            mf.insts[i] = ins;
+                        }
+                    } else if is_gp(rr) {
+                        if ins.op == m::MI_FP_LOAD && is_fp(ins.dst) && ins.sz == 8 && rsz >= 8 {
+                            ins.op = m::MI_FP_CVT;
+                            ins.sub = m::CVT_GP_XMM;
+                            ins.scale = 8;
+                            ins.src0 = rr;
+                            ins.base = m::NO_REG;
+                            ins.idx = m::NO_REG;
+                            ins.disp = 0;
+                            ins.fl |= m::MIF_FP;
+                            mf.insts[i] = ins;
+                        } else if forward_mem_gp(mf, i, &mut ins, rr, rsz, z32, true) {
+                            continue;
+                        }
+                    } else if is_fp(rr) {
+                        if ins.op == m::MI_FP_LOAD && is_fp(ins.dst) && (ins.sz == 4 || ins.sz == 8) && rsz >= ins.sz {
+                            if ins.dst == rr && (ins.sz == 8 || rsz == 4) {
+                                mf.insts.index_mut(i).fl |= m::MIF_DEAD;
+                                continue;
+                            }
+                            ins.op = m::MI_COPY;
+                            ins.src0 = rr;
+                            ins.base = m::NO_REG;
+                            ins.idx = m::NO_REG;
+                            ins.disp = 0;
+                            ins.fl |= m::MIF_FP;
+                            mf.insts[i] = ins;
+                        } else if ins.op == m::MI_FP_ALU_RM && is_fp(ins.dst) && ins.sub <= m::FP_DIV && (ins.sz == 4 || ins.sz == 8) && rsz >= ins.sz {
+                            ins.op = m::MI_FP_ALU_RR;
+                            ins.src0 = ins.dst;
+                            ins.src1 = rr;
+                            ins.base = m::NO_REG;
+                            ins.idx = m::NO_REG;
+                            ins.disp = 0;
+                            ins.fl |= m::MIF_FP | m::MIF_TIED;
+                            mf.insts[i] = ins;
+                        } else if ins.op == m::MI_LOAD && is_gp(ins.dst) && ins.sz == 8 && rsz >= 8 {
+                            ins.op = m::MI_FP_CVT;
+                            ins.sub = m::CVT_XMM_GP;
+                            ins.scale = 8;
+                            ins.src0 = rr;
+                            ins.base = m::NO_REG;
+                            ins.idx = m::NO_REG;
+                            ins.disp = 0;
+                            ins.fl |= m::MIF_FP;
+                            mf.insts[i] = ins;
+                        }
+                    }
+                } else if hit_hi4 < 8 && ins.op == m::MI_FP_LOAD && is_fp(ins.dst) && ins.sz == 4 {
+                    ins.op = m::MI_FP_ALU_RR;
+                    ins.sub = m::FP_PSHUFD;
+                    ins.sz = 16;
+                    ins.src0 = rsp_reg[hit_hi4];
+                    ins.src1 = m::NO_REG;
+                    ins.base = m::NO_REG;
+                    ins.idx = m::NO_REG;
+                    ins.disp = 0x55;
+                    ins.fl |= m::MIF_FP;
+                    mf.insts[i] = ins;
                 }
             }
 
@@ -660,7 +1107,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                         ins.sz > 4
                     };
                     let ps = can_prop_read(ins.src0, &copy_of, &copy_full, need_full);
-                    let no_up = ins.op == m::MI_SIMD || ins.op == m::MI_FP_ALU_RR && (ins.sub == m::FP_ROUND || ins.sub == m::FP_PINSR || ins.sub == m::FP_PSHUFD || ins.sub == m::FP_PSHUFLW);
+                    let no_up = ins.op == m::MI_SIMD || m::inst_forbids_upper_xmm(mf, &ins);
                     if ps != m::NO_REG && !(ps >= 32 && no_up) && (ec_forbid & rbit(ps)) == 0 {
                         ins.src0 = ps;
                         mf.insts[i] = ins;
@@ -669,7 +1116,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 if is_phys(ins.src1) && ins.op != m::MI_SHIFT_CL {
                     let need_full = is_fp(ins.src1) || ins.sz > 4;
                     let ps = can_prop_read(ins.src1, &copy_of, &copy_full, need_full);
-                    let no_up = ins.op == m::MI_SIMD || ins.op == m::MI_FP_ALU_RR && (ins.sub == m::FP_ROUND || ins.sub == m::FP_PINSR || ins.sub == m::FP_PSHUFD || ins.sub == m::FP_PSHUFLW);
+                    let no_up = ins.op == m::MI_SIMD || m::inst_forbids_upper_xmm(mf, &ins);
                     if ps != m::NO_REG && !(ps >= 32 && no_up) && (ec_forbid & rbit(ps)) == 0 {
                         ins.src1 = ps;
                         mf.insts[i] = ins;
@@ -855,6 +1302,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             }
 
             let prev_z32 = z32;
+            let prev_gp_zero = gp_zero;
             let wr = inst_writes_mask(mf, &ins);
 
             if wr != 0 {
@@ -892,7 +1340,35 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                         slot_reg[s] = repl;
                     }
                 }
-                transfer_gp_aliases(&mut rsp_reg, &rsp_sz, rsp_n, wr, &copy_of, &copy_full);
+                for rk in 0..rsp_n {
+                    let rr = rsp_reg[rk];
+                    if rr < 48 && (wr & 1u64 << rr as u64) != 0 {
+                        let need_full = is_fp(rr) || rsp_sz[rk] > 4;
+                        let mut repl = m::NO_REG;
+                        let c0 = copy_of[rr as usize];
+                        if c0 < 48 && (wr & 1u64 << c0 as u64) == 0 && is_fp(c0) == is_fp(rr) && (!need_full || copy_full[rr as usize]) {
+                            repl = c0;
+                        } else {
+                            let lo_r: usize = if is_fp(rr) {
+                                16
+                            } else {
+                                0
+                            };
+                            let hi_r: usize = if is_fp(rr) {
+                                48
+                            } else {
+                                16
+                            };
+                            for r in lo_r..hi_r {
+                                if copy_of[r] == rr && (wr & 1u64 << r as u64) == 0 && (!need_full || copy_full[r]) {
+                                    repl = r as u32;
+                                    break;
+                                }
+                            }
+                        }
+                        rsp_reg[rk] = repl;
+                    }
+                }
                 transfer_gp_aliases(&mut fb_reg, &fb_sz, fb_n, wr, &copy_of, &copy_full);
                 for r in 0..48usize {
                     if (wr & 1u64 << r as u64) != 0 {
@@ -904,6 +1380,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     }
                 }
                 z32 &= ~(wr as u32 & 0xFFFFu32);
+                gp_zero &= ~(wr as u32 & 0xFFFFu32);
                 xmm_zero &= (~(wr >> 16)) as u32;
                 for r in 0..16usize {
                     if (wr & 1u64 << r as u64) != 0 {
@@ -951,7 +1428,9 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 fb_sz[w] = rsz;
                 fb_n = w + 1;
             }
-            if (ins.op == m::MI_STORE && is_gp(ins.src0) || ins.op == m::MI_STOREI) && ins.base == m::MEM_RSP && ins.idx == m::NO_REG && (ins.fl & m::MIF_VOLATILE) == 0 && ins.sz > 0 {
+            if (ins.op == m::MI_STORE && is_gp(ins.src0) || ins.op == m::MI_STOREI || ins.op == m::MI_FP_STORE && is_fp(
+                ins.src0,
+            ) && (ins.sz == 4 || ins.sz == 8)) && ins.base == m::MEM_RSP && ins.idx == m::NO_REG && (ins.fl & m::MIF_VOLATILE) == 0 && ins.sz > 0 {
                 let s0 = ins.disp as i64;
                 let s1 = s0 + ins.sz as i64;
                 let mut w: usize = 0;
@@ -969,14 +1448,14 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     rsp_sz[w] = rsp_sz[rk];
                     w += 1;
                 }
-                if ins.op == m::MI_STORE {
-                    if w == 4 {
-                        for rk in 0..3usize {
+                if ins.op == m::MI_STORE || ins.op == m::MI_FP_STORE {
+                    if w == 8 {
+                        for rk in 0..7usize {
                             rsp_off[rk] = rsp_off[rk + 1];
                             rsp_reg[rk] = rsp_reg[rk + 1];
                             rsp_sz[rk] = rsp_sz[rk + 1];
                         }
-                        w = 3;
+                        w = 7;
                     }
                     rsp_off[w] = ins.disp;
                     rsp_reg[w] = ins.src0;
@@ -984,7 +1463,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     w += 1;
                 }
                 rsp_n = w;
-            } else if ins.op == m::MI_STORE || ins.op == m::MI_STOREI || ins.op == m::MI_RMW_MR || ins.op == m::MI_RMW_MI || ins.op == m::MI_FP_STORE || ins.op == m::MI_ATOMIC || ins.op == m::MI_FENCE || ins.op == m::MI_CALL || ins.op == m::MI_TAILCALL || ins.op == m::MI_SIMD || ins.op == m::MI_ASM || ins.op == m::MI_SYS {
+            } else if ins.op == m::MI_STORE || ins.op == m::MI_STOREI || ins.op == m::MI_RMW_MR || ins.op == m::MI_RMW_MI || ins.op == m::MI_FP_STORE || ins.op == m::MI_ATOMIC || ins.op == m::MI_FENCE || ins.op == m::MI_CALL || ins.op == m::MI_TAILCALL || ins.op == m::MI_SIMD && (ins.imm_idx as usize >= mf.simds.len() || mf.simds[ins.imm_idx as usize].kind != m::MS_VZIP) || ins.op == m::MI_ASM || ins.op == m::MI_SYS {
                 rsp_n = 0;
             }
 
@@ -1021,6 +1500,14 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 copy_full[ins.dst as usize] = (prev_z32 & 1u32 << ins.src0) != 0;
             }
 
+            if is_gp(ins.dst) {
+                let is_gpz = ins.op == m::MI_MOVI && imm_of(mf, &ins) == 0 || ins.op == m::MI_ALU_RR && (ins.sub == x::XOR as u8 || ins.sub == x::SUB as u8) && ins.sz >= 4 && ins.src0 == ins.src1 || (ins.op == m::MI_COPY || ins.op == m::MI_MOVZX) && ins.sz >= 4 && is_gp(
+                    ins.src0,
+                ) && (prev_gp_zero & 1u32 << ins.src0) != 0;
+                if is_gpz {
+                    gp_zero |= 1u32 << ins.dst;
+                }
+            }
             if inst_produces_z32(mf, &ins, prev_z32) {
                 z32 |= 1u32 << ins.dst;
             }
@@ -1033,6 +1520,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 end_copy_full[cbase + r] = copy_full[r];
             }
             end_z32[sid] = z32;
+            end_gp_zero[sid] = gp_zero;
             end_xmm_zero[sid] = xmm_zero;
             if track_const_snap {
                 let kbase = sid * 16;
@@ -1133,6 +1621,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             }
             if can_lea {
                 let mut fdead = true;
+                let mut dst_clob = false;
                 for k15 in j15 + 1..hi {
                     let u = mf.insts[k15];
                     if (u.fl & m::MIF_DEAD) != 0 {
@@ -1143,7 +1632,48 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                         break;
                     }
                     if inst_writes_flags(&u) {
+                        if !dst_clob && nj.op == m::MI_ALU_RI && (nj.sub == x::SUB as u8 || nj.sub == x::ADD as u8) && u.sz == nj.sz && (u.op == m::MI_TEST_RR && u.src0 == nj.dst && u.src1 == nj.dst || u.op == m::MI_CMP_RI && u.src0 == nj.dst && imm_of(
+                            mf,
+                            &u,
+                        ) == 0) {
+                            let mut zf_ok = true;
+                            let mut ended = false;
+                            for k2 in k15 + 1..hi {
+                                let u2 = mf.insts[k2];
+                                if (u2.fl & m::MIF_DEAD) != 0 {
+                                    continue;
+                                }
+                                if inst_reads_flags(&u2) {
+                                    let cc_op = u2.op == m::MI_JCC || u2.op == m::MI_CMOV_RR || u2.op == m::MI_CMOV_RM || u2.op == m::MI_SETCC;
+                                    if !cc_op || !is_zf_sf_pf_cc(u2.sub) {
+                                        zf_ok = false;
+                                        break;
+                                    }
+                                }
+                                if inst_writes_flags(&u2) || u2.op == m::MI_RET || u2.op == m::MI_TRAP || u2.op == m::MI_TAILCALL || u2.op == m::MI_JTBL {
+                                    ended = true;
+                                    break;
+                                }
+                            }
+                            if zf_ok && !ended {
+                                let mut last_live = m::MI_NOP;
+                                for k2 in k15 + 1..hi {
+                                    if (mf.insts[k2].fl & m::MIF_DEAD) == 0 {
+                                        last_live = mf.insts[k2].op;
+                                    }
+                                }
+                                if last_live != m::MI_JCC && last_live != m::MI_JMP {
+                                    zf_ok = false;
+                                }
+                            }
+                            if zf_ok {
+                                fdead = false;
+                            }
+                        }
                         break;
+                    }
+                    if (inst_writes_mask(mf, &u) & rbit(nj.dst)) != 0 {
+                        dst_clob = true;
                     }
                 }
                 if fdead {
@@ -1170,25 +1700,36 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         let mut live_cmp_b: u32 = m::NO_REG;
         let mut live_cmp_imm: i64 = 0;
         let mut cmp_pred: u32 = m::NONE_BLK;
-        if !pred_bad[b] && pred_cnt[b] == 1 {
-            let p = pred_list[b * 4] as usize;
-            if p < b {
-                b8_clean = out_b8_clean[p];
-                b16_clean = out_b16_clean[p];
-                if (mf.blocks[p].flags & m::MBF_AFTER) == (mf.blocks[b].flags & m::MBF_AFTER) {
-                    if out_flag_reg[p] != m::NO_REG {
-                        flag_reg = out_flag_reg[p];
-                        flag_sz = out_flag_sz[p];
-                        flag_logic = out_flag_logic[p];
-                        flag_pred = p as u32;
+        if !pred_bad[b] && pred_cnt[b] >= 1 {
+            let p0 = pred_list[b * 4] as usize;
+            if p0 < b && (mf.blocks[p0].flags & m::MBF_AFTER) == (mf.blocks[b].flags & m::MBF_AFTER) {
+                b8_clean = out_b8_clean[p0];
+                b16_clean = out_b16_clean[p0];
+                for k in 1..pred_cnt[b] as usize {
+                    let pk = pred_list[b * 4 + k] as usize;
+                    if pk < b && (mf.blocks[pk].flags & m::MBF_AFTER) == (mf.blocks[b].flags & m::MBF_AFTER) {
+                        b8_clean &= out_b8_clean[pk];
+                        b16_clean &= out_b16_clean[pk];
+                    } else {
+                        b8_clean = 0;
+                        b16_clean = 0;
+                        break;
                     }
-                    if out_cmp_op[p] != 0 {
-                        live_cmp_op = out_cmp_op[p];
-                        live_cmp_sz = out_cmp_sz[p];
-                        live_cmp_a = out_cmp_a[p];
-                        live_cmp_b = out_cmp_b[p];
-                        live_cmp_imm = out_cmp_imm[p];
-                        cmp_pred = p as u32;
+                }
+                if pred_cnt[b] == 1 {
+                    if out_flag_reg[p0] != m::NO_REG {
+                        flag_reg = out_flag_reg[p0];
+                        flag_sz = out_flag_sz[p0];
+                        flag_logic = out_flag_logic[p0];
+                        flag_pred = p0 as u32;
+                    }
+                    if out_cmp_op[p0] != 0 {
+                        live_cmp_op = out_cmp_op[p0];
+                        live_cmp_sz = out_cmp_sz[p0];
+                        live_cmp_a = out_cmp_a[p0];
+                        live_cmp_b = out_cmp_b[p0];
+                        live_cmp_imm = out_cmp_imm[p0];
+                        cmp_pred = p0 as u32;
                     }
                 }
             }
@@ -1401,6 +1942,8 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     ins.src0,
                 ) && (prev_b8 & 1u32 << ins.src0) != 0 {
                     true
+                } else if ins.op == m::MI_CMOV_RR && ins.sz >= 4 && is_gp(ins.src1) && (prev_b8 & 1u32 << ins.dst) != 0 && (prev_b8 & 1u32 << ins.src1) != 0 {
+                    true
                 } else {
                     false
                 };
@@ -1422,6 +1965,8 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                         mf,
                         &ins,
                     ) >= 48) {
+                        true
+                    } else if ins.op == m::MI_CMOV_RR && ins.sz >= 4 && is_gp(ins.src1) && (prev_b16 & 1u32 << ins.dst) != 0 && (prev_b16 & 1u32 << ins.src1) != 0 {
                         true
                     } else {
                         false
@@ -1657,7 +2202,11 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     wr |= (mc.clob_mask | mc.ret_mask) & X64_PHYS_MASK;
                 }
             } else if ins.op == m::MI_IDIV {
-                wr |= rbit(x::RAX) | rbit(x::RDX);
+                if ins.sub == DIV_MULX {
+                    wr |= rbit(ins.imm_idx);
+                } else {
+                    wr |= rbit(x::RAX) | rbit(x::RDX);
+                }
             } else if ins.op == m::MI_TRAP || ins.op == m::MI_TAILCALL || ins.op == m::MI_RET {
                 wr |= X64_PHYS_MASK;
             }
@@ -1864,7 +2413,9 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     } else {
                         0u64
                     };
-                    if !can_rewrite_read_reg(&uk, r) || (uk_forbid & rbit(d)) != 0 || n_rew >= 16 {
+                    if !can_rewrite_read_reg(&uk, r) || d >= 32 && m::inst_forbids_upper_xmm(mf, &uk) || (uk_forbid & rbit(
+                        d,
+                    )) != 0 || n_rew >= 16 {
                         ok = false;
                         break;
                     }
@@ -1958,6 +2509,58 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             let mut ins = mf.insts[idx];
             if (ins.fl & m::MIF_DEAD) != 0 {
                 continue;
+            }
+            if try_fold_mulx(mf, cfg, lo, hi, idx, flags_dead, &mut overwritten, &cp_idx, &cp_dst, &cp_sz) {
+                next_idx = hi;
+                ov_after_next = overwritten;
+                wl_after_next = wide_live;
+                fd_after_next = flags_dead;
+                for s in 0..48usize {
+                    cp_idx[s] = hi;
+                }
+                continue;
+            }
+            if (ins.op == m::MI_CALL || ins.op == m::MI_TAILCALL) && try_fold_call_load(
+                mf,
+                cfg,
+                lo,
+                hi,
+                idx,
+                overwritten,
+            ) {
+                ins = mf.insts[idx];
+            } else if ins.op == m::MI_ALU_RR && ins.sub == x::OR as u8 && ins.sz == 8 && try_fold_shrd(
+                mf,
+                cfg,
+                lo,
+                idx,
+                overwritten,
+                flags_dead,
+            ) {
+                ins = mf.insts[idx];
+            } else if (ins.op == m::MI_ALU_RI || ins.op == m::MI_LEA) && next_idx < hi {
+                let fuse_rc = try_fuse_alu_cmp(mf, hi, idx, next_idx, ov_after_next, flags_live_out[b]);
+                if fuse_rc == 1 {
+                    let saved_nxt = next_idx;
+                    overwritten = ov_after_next;
+                    wide_live = wl_after_next;
+                    flags_dead = fd_after_next;
+                    next_idx = hi;
+                    for s in 0..48usize {
+                        cp_idx[s] = hi;
+                    }
+                    idx = saved_nxt + 1;
+                    continue;
+                } else if fuse_rc == 2 {
+                    ins = mf.insts[idx];
+                    overwritten = ov_after_next;
+                    wide_live = wl_after_next;
+                    flags_dead = fd_after_next;
+                    next_idx = hi;
+                    for s in 0..48usize {
+                        cp_idx[s] = hi;
+                    }
+                }
             }
             let wfl = inst_writes_flags(&ins);
             if is_pure_write(&ins) && (overwritten & rbit(ins.dst)) != 0 && (!wfl || flags_dead) {
@@ -3456,6 +4059,80 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
     }
 
+    // Phase 7.5: delete dead `MEM_RSP` stores whose byte range is never read (when
+    // no instruction takes the address of or indexes into `MEM_RSP`).
+    if mf.asms.len() == 0 && mf.va_save_off < 0 {
+        let mut rsp_dse_ok = true;
+        let mut rsp_read_lo = Vector::<i64>::new();
+        let mut rsp_read_hi = Vector::<i64>::new();
+        let mut rsp_st_idx = Vector::<usize>::new();
+        let mut rsp_st_lo = Vector::<i64>::new();
+        let mut rsp_st_hi = Vector::<i64>::new();
+        for b in 0..nblk_l {
+            let blk = mf.blocks[b];
+            for i in blk.lo as usize..blk.hi as usize {
+                let ins = mf.insts[i];
+                if (ins.fl & m::MIF_DEAD) != 0 {
+                    continue;
+                }
+                if ins.op == m::MI_CANARY_ST {
+                    rsp_dse_ok = false;
+                    break;
+                }
+                if ins.base != m::MEM_RSP {
+                    continue;
+                }
+                if ins.op == m::MI_LEA || ins.idx != m::NO_REG || (ins.fl & m::MIF_VOLATILE) != 0 || ins.op == m::MI_ATOMIC {
+                    rsp_dse_ok = false;
+                    break;
+                }
+                let is_pure_st = ins.op == m::MI_STORE || ins.op == m::MI_STOREI || ins.op == m::MI_FP_STORE;
+                if is_pure_st {
+                    if ins.sz == 0 {
+                        rsp_dse_ok = false;
+                        break;
+                    }
+                    rsp_st_idx.push(i);
+                    rsp_st_lo.push(ins.disp);
+                    rsp_st_hi.push(ins.disp as i64 + ins.sz as i64);
+                } else {
+                    let rsz: i64 = if ins.op == m::MI_MOVZX_M || ins.op == m::MI_MOVSX_M {
+                        ins.sub
+                    } else if ins.sz > 0 {
+                        ins.sz
+                    } else {
+                        64i64
+                    };
+                    if rsz <= 0 {
+                        rsp_dse_ok = false;
+                        break;
+                    }
+                    rsp_read_lo.push(ins.disp);
+                    rsp_read_hi.push(ins.disp as i64 + rsz);
+                }
+            }
+            if !rsp_dse_ok {
+                break;
+            }
+        }
+        if rsp_dse_ok && rsp_st_idx.len() > 0 {
+            for si in 0..rsp_st_idx.len() {
+                let s0 = rsp_st_lo[si];
+                let s1 = rsp_st_hi[si];
+                let mut live = false;
+                for ri in 0..rsp_read_lo.len() {
+                    if rsp_read_lo[ri] < s1 && s0 < rsp_read_hi[ri] {
+                        live = true;
+                        break;
+                    }
+                }
+                if !live {
+                    mf.insts.index_mut(rsp_st_idx[si]).fl |= m::MIF_DEAD;
+                }
+            }
+        }
+    }
+
     // Phase 8: compact active spill slots ordered by loop-weighted access frequency
     // so hot slots stay within 1-byte `disp8` of `RSP`, shrinking frame size.
     if nslots_c > 0 {
@@ -3589,6 +4266,40 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Phase 8.5: reclaim the local stack-slot region when no live `MEM_RSP` reference remains.
+    if mf.asms.len() == 0 && mf.va_save_off < 0 {
+        let mut any_rsp_or_canary = false;
+        for b in 0..nblk_l {
+            let blk = mf.blocks[b];
+            for i in blk.lo as usize..blk.hi as usize {
+                let ins = mf.insts[i];
+                if (ins.fl & m::MIF_DEAD) != 0 {
+                    continue;
+                }
+                if ins.base == m::MEM_RSP || ins.op == m::MI_CANARY_ST {
+                    any_rsp_or_canary = true;
+                    break;
+                }
+            }
+            if any_rsp_or_canary {
+                break;
+            }
+        }
+        if !any_rsp_or_canary {
+            let mut new_base = cfg.out_size;
+            if mf.spill_bytes > 0 && mf.max_slot_align > 16 {
+                new_base = new_base + mf.max_slot_align - 1 & ~(mf.max_slot_align - 1);
+            }
+            if new_base < mf.spill_base || mf.frame_bytes != 0 {
+                mf.spill_base = new_base;
+                mf.frame_bytes = 0;
+            }
+            if mf.spill_bytes == 0 && mf.max_slot_align > 16 {
+                mf.max_slot_align = 16;
             }
         }
     }

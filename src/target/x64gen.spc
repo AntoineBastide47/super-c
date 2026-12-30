@@ -43,7 +43,8 @@ const PM_X_WIN: u64 = 0x0F02;
 const ABI_CLOB_SYSV: u64 = 0xFFFFFFFF0FC7;
 const ABI_CLOB_WIN: u64 = 0xFFFF003F0F07;
 const PM_CALLEE_CLOB: u64 = 0xFFFFFFFF0005;
-const TAIL_REG: u32 = 0xFFFFFF00;
+const TAIL_MEM: u32 = xemit::TAIL_MEM;
+const TAIL_REG: u32 = xemit::TAIL_REG;
 const TAIL_YMM: u64 = 1u64 << 63;
 const DWARF_REG: [u8; 16] = [0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15];
 
@@ -91,8 +92,8 @@ const fn is_noret_name(nm: str) bool {
     return nm == "abort" || nm == "__stack_chk_fail" || nm == "__sc_panic" || nm == "__sc_panic_str" || nm == "__sc_panic_str2" || nm == "__sc_assert_fail";
 }
 
-const fn jmp_reg(r: u8, win: bool) [u8; 5] {
-    if win {
+const fn jmp_reg(r: u8, seh_epi: bool) [u8; 5] {
+    if seh_epi {
         return [0x48 | r >> 3, 0xFF, 0xE0 | r & 7, 0xCC, 0xCC];
     }
     if r >= 8 {
@@ -1139,7 +1140,7 @@ extend Gen {
         let ps = p.syms[s as usize];
         let base = format("{}.base", p.spell(ps.name));
         let bs = self.cr.obj().sym(&base);
-        self.tail_jump(bs);
+        self.tail_jump(bs, false);
         let o = self.cr.obj();
         let k2 = o.sym(p.spell(ps.name));
         let sec = place::text_section(o, p, ps, self.cold_text());
@@ -1346,6 +1347,10 @@ extend Gen {
             return false;
         }
         self.cr.csr |= mout.used_csr & (self.xfix | self.vsave());
+        let fb = mout.frame_bytes.max(self.out_size);
+        if fb < self.cr.spill_base {
+            self.cr.spill_base = fb;
+        }
         self.cr.spill_top = if mout.frame_bytes > self.cr.spill_base {
             mout.frame_bytes - self.cr.spill_base
         } else {
@@ -1360,7 +1365,90 @@ extend Gen {
         if self.cr.shrink {
             let ra0 = self.cr.rare_at(self.c.len());
             let csr_m = self.xfix | self.vsave();
-            if self.cr.fat != NONE && (mout.warm_csr & csr_m) == 0 && self.c.call_at >= ra0 && (self.fb == x::IN || self.c.rbp_at >= ra0) {
+            let mut win_after_ok = true;
+            if self.win {
+                let mf = &self.mir.mf;
+                let nb_m = mf.blocks.len();
+                let mut fa_m = nb_m;
+                for mb in 0..nb_m {
+                    if (mf.blocks[mb].flags & xmir::MBF_AFTER) != 0 {
+                        fa_m = mb;
+                        break;
+                    }
+                }
+                for mb in fa_m..nb_m {
+                    let mbk = mf.blocks[mb];
+                    if (mbk.flags & xmir::MBF_AFTER) == 0 {
+                        win_after_ok = false;
+                        break;
+                    }
+                    if mbk.succ0 != xmir::NONE_BLK && mbk.succ0 as usize < fa_m || mbk.succ1 != xmir::NONE_BLK && mbk.succ1 as usize < fa_m {
+                        win_after_ok = false;
+                        break;
+                    }
+                }
+                if win_after_ok && fa_m < nb_m {
+                    for mb in fa_m..nb_m {
+                        let mbk = mf.blocks[mb];
+                        let mut bi = mbk.hi as usize;
+                        while bi > mbk.lo as usize {
+                            bi -= 1;
+                            let ins = mf.insts[bi];
+                            if (ins.fl & xmir::MIF_DEAD) != 0 {
+                                continue;
+                            }
+                            if ins.op == xmir::MI_JTBL && ins.imm_idx as usize < mf.jtbls.len() {
+                                let jt = mf.jtbls[ins.imm_idx as usize];
+                                if jt.def_blk != xmir::NONE_BLK && jt.def_blk as usize < fa_m {
+                                    win_after_ok = false;
+                                }
+                                for k in jt.tgt_lo..jt.tgt_lo + jt.tgt_len {
+                                    if mf.jt_targets[k as usize] as usize < fa_m {
+                                        win_after_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        if !win_after_ok {
+                            break;
+                        }
+                    }
+                }
+            }
+            // If `shrink_split` forced a spill inside a warm loop, retry without shrink-wrapping so CSRs stay available.
+            if self.mir.mf.shrink_split && self.mir.ra_res.spills > 0 {
+                let mf = &self.mir.mf;
+                let mut warm_loop_spill = false;
+                for ei in 0..self.mir.ra_res.edits.len() {
+                    let ed = self.mir.ra_res.edits[ei];
+                    if ed.kind != gra::EDIT_RELOAD && ed.kind != gra::EDIT_STORE && ed.kind != gra::EDIT_STORE_BEFORE {
+                        continue;
+                    }
+                    for mb in 0..mf.blocks.len() {
+                        let mbk = mf.blocks[mb];
+                        if (mbk.flags & xmir::MBF_AFTER) != 0 {
+                            break;
+                        }
+                        if mbk.loop_depth > 0 && ed.inst >= mbk.lo && ed.inst < mbk.hi {
+                            warm_loop_spill = true;
+                            break;
+                        }
+                    }
+                    if warm_loop_spill {
+                        break;
+                    }
+                }
+                if warm_loop_spill {
+                    self.cr.no_shrink = true;
+                    self.cr.again = true;
+                    let ok = self.func_body(s, local);
+                    self.cr.no_shrink = false;
+                    return ok;
+                }
+            }
+            if win_after_ok && self.cr.fat != NONE && (mout.warm_csr & csr_m) == 0 && self.c.call_at >= ra0 && (self.fb == x::IN || self.c.rbp_at >= ra0) {
                 if self.c.stack_at < ra0 {
                     let csr_need = self.cr.csr != 0 || self.fb != x::IN;
                     let warm_local = self.cr.spill_base + self.cr.spill_top;
@@ -1455,8 +1543,11 @@ extend Gen {
                 for e in 0..es.len() {
                     let tgt = b.edge_target(es[e]) as usize;
                     if !self.cr.lv.after[tgt] {
+                        // Win64 SEH forbids framed->warm returns unless `pre_ra_shrink_split` can clone
+                        // the warm exit block (`O_RET`/`O_UNREACHABLE`, including non-constant register
+                        // returns) into `MBF_AFTER`.
                         let tbk = b.blocks[tgt];
-                        let mut pure_ret = tbk.param_len == 0 && tbk.len >= 1 && tbk.len <= 4;
+                        let mut pure_ret = tbk.len >= 1 && tbk.len <= 8;
                         if pure_ret {
                             let ti = b.insts[(tbk.start + tbk.len - 1) as usize];
                             if ti.op != O_RET && ti.op != O_UNREACHABLE {
@@ -1464,15 +1555,9 @@ extend Gen {
                             } else {
                                 for j in tbk.start..tbk.start + tbk.len - 1 {
                                     let opj = b.insts[j as usize].op;
-                                    if opj != O_ICONST && opj != O_FCONST {
+                                    if opj == O_CALL || opj == O_CALLIND || opj == O_PANIC || opj == O_ASM || opj == O_SYS || opj == O_STORE || opj == O_ASTORE || opj == O_ARMW || opj == O_ACAS || opj == O_FENCE || opj == O_MEMCPY || opj == O_MEMSET || opj == O_VAARG || opj == O_VASTART {
                                         pure_ret = false;
                                         break;
-                                    }
-                                }
-                                if pure_ret && ti.op == O_RET && ti.a != VNONE {
-                                    let mut cv: u64 = 0;
-                                    if !lv::const_of(b, ti.a, &mut cv) {
-                                        pure_ret = false;
                                     }
                                 }
                             }
@@ -1499,6 +1584,21 @@ extend Gen {
                     for i in bk.start..bk.start + bk.len {
                         let t = b.insts[i as usize];
                         let is_intrin = t.op == O_CALL && (self.cr.intrinsic(t.a).len() != 0 || self.float_fn(t.a).0 != FF_NONE);
+                        if !is_intrin && self.cr.tail_ok && (t.op == O_CALL || t.op == O_CALLIND) && i + 2 == bk.start + bk.len && b.insts[i as usize + 1].op == O_RET {
+                            self.call_layout(t);
+                            if !self.cr.lay.unknown && xisel::is_tail_shape(
+                                b,
+                                &self.cr,
+                                self.win,
+                                self.cr.tail_ok,
+                                bk,
+                                i,
+                                t,
+                                &self.cr.lay,
+                            ) {
+                                continue;
+                            }
+                        }
                         if t.op == O_CALLIND || t.op == O_PANIC || t.op == O_VAARG || !is_intrin && (t.op == O_CALL || self.calls(
                             t,
                         )) {
@@ -1539,6 +1639,18 @@ extend Gen {
                     self.call_layout(t);
                     if self.cr.lay.unknown {
                         let _ = self.cr.refuse("a call passes an aggregate whose C class is unknown");
+                    }
+                    if self.cr.tail_ok && !self.cr.lay.unknown && xisel::is_tail_shape(
+                        b,
+                        &self.cr,
+                        self.win,
+                        self.cr.tail_ok,
+                        bk,
+                        k,
+                        t,
+                        &self.cr.lay,
+                    ) {
+                        continue;
                     }
                     if self.cr.lay.stack_bytes > out {
                         out = self.cr.lay.stack_bytes;
@@ -1603,9 +1715,14 @@ extend Gen {
         let cold = self.cold_text();
         gc::tick_thunks(self.cr.obj(), win, cold, tick_thunk);
     }
-    fn tail_jump(self: &mut Self, os: u32) {
+    fn tail_jump(self: &mut Self, os: u32, seh_epi: bool) {
+        if os >= TAIL_MEM && os < TAIL_REG {
+            let ok = xemit::emit_tail_mem(&self.mir.mf, &mut self.cr, &mut self.c, os - TAIL_MEM);
+            assert(ok, "x64gen: valid TAIL_MEM");
+            return;
+        }
         if os == NONE || os >= TAIL_REG {
-            let jr = jmp_reg(ast::pick(os == NONE, S1, os as u8), self.win);
+            let jr = jmp_reg(ast::pick(os == NONE, S1, os as u8), seh_epi);
             let n: u32 = ast::pick(jr[0] != 0xFF, 3, 2);
             for k in 0..n {
                 self.c.byte(jr[k as usize]);
@@ -3238,12 +3355,198 @@ extend Gen {
         } else {
             pl
         };
-        let body_n = self.c.len();
+        let mut body_n = self.c.len();
+        let old_body_n = body_n;
+        // Extract contiguous tail warm-only pure `noreturn` trap blocks out of the framed region so
+        // pre-prologue cold panic edges use minimal frame setup (0 CSR saves, 0 trampoline jumps).
+        let mut noret_at: u32 = body_n;
+        let mut nr_lo = Vector::<u32>::new();
+        let mut nr_hi = Vector::<u32>::new();
+        let mut nr_bytes = Vector::<u8>::new();
+        let mut nr_rels = Vector::<u64>::new();
+        let mut nr_rows = Vector::<u64>::new();
+        let mut nr_entry = Vector::<u32>::new();
+        let mut nr_spans = Vector::<u32>::new();
+        let mut nr_pro_len: u32 = 0;
+        let mut nr_rbp_at: u32 = 0;
+        if sw && self.cr.canary < 0 && self.c.dead.len() == 0 && !ends && self.jt.len() == 0 && self.cjt.len() == 0 {
+            let mf = &self.mir.mf;
+            let nb_m = mf.blocks.len();
+            let mut fa_m = nb_m;
+            for mb in 0..nb_m {
+                if (mf.blocks[mb].flags & xmir::MBF_AFTER) != 0 {
+                    fa_m = mb;
+                    break;
+                }
+            }
+            if fa_m > 0 && fa_m < nb_m {
+                let gp_cal: u64 = if self.win {
+                    0x0F07u64
+                } else {
+                    0x0FC7u64
+                };
+                let mut fnr = nb_m;
+                let mut mb = nb_m;
+                while mb > fa_m {
+                    mb -= 1;
+                    let bk = mf.blocks[mb];
+                    if (bk.flags & xmir::MBF_AFTER) == 0 || bk.succ0 != xmir::NONE_BLK || bk.succ1 != xmir::NONE_BLK || mb >= self.cr.blk_at.len() || self.cr.blk_at[mb] == NONE || self.cr.blk_at[mb] < ra || self.cr.blk_at[mb] >= body_n {
+                        break;
+                    }
+                    let mut ok_nr = true;
+                    let mut n_calls: u32 = 0;
+                    let mut saw_call = false;
+                    for ii in bk.lo as usize..bk.hi as usize {
+                        let ins = mf.insts[ii];
+                        if (ins.fl & xmir::MIF_DEAD) != 0 {
+                            continue;
+                        }
+                        if saw_call {
+                            if ins.op != xmir::MI_TRAP {
+                                ok_nr = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if ins.op == xmir::MI_CALL {
+                            if ins.imm_idx as usize >= mf.calls.len() {
+                                ok_nr = false;
+                                break;
+                            }
+                            let mc = mf.calls[ins.imm_idx as usize];
+                            if !mc.is_noret || mc.is_indirect {
+                                ok_nr = false;
+                                break;
+                            }
+                            n_calls += 1;
+                            saw_call = true;
+                            continue;
+                        }
+                        if (ins.fl & xmir::MIF_FP) != 0 || ins.base == xmir::MEM_RSP || ins.base == xmir::MEM_FB || ins.base == xmir::MEM_SPILL || ins.base == xmir::MEM_OUT {
+                            ok_nr = false;
+                            break;
+                        }
+                        let pure_setup = ins.op == xmir::MI_MOVI || ins.op == xmir::MI_SYMADDR && (ins.sub == 0 || ins.sub == 3);
+                        if !pure_setup || ins.dst >= 16 || (gp_cal >> ins.dst & 1u64) == 0 {
+                            ok_nr = false;
+                            break;
+                        }
+                    }
+                    if !ok_nr || n_calls != 1 {
+                        break;
+                    }
+                    fnr = mb;
+                }
+                if fnr < nb_m {
+                    let cand_at = self.cr.blk_at[fnr];
+                    let mut valid_nr = !(cand_at == ra && self.warm_fall);
+                    if valid_nr && cand_at > ra {
+                        let prev_e9 = self.c.jumps.len() != 0 && self.c.jumps[self.c.jumps.len() - 1] + 4 <= cand_at && cand_at >= 5 && self.c.b[cand_at as usize - 5] == 0xE9 && self.c.jumps.binary_search(
+                            &(cand_at - 4),
+                        ).is_ok();
+                        let prev_term = self.stop == cand_at || self.c.b[cand_at as usize - 1] == 0xC3 || prev_e9;
+                        if !prev_term {
+                            valid_nr = false;
+                        }
+                    }
+                    let mut prev_a = cand_at;
+                    for mb2 in fnr..nb_m {
+                        let ba = self.cr.blk_at[mb2];
+                        if ba == NONE || ba < prev_a || ba >= body_n || mb2 > fnr && ba == prev_a {
+                            valid_nr = false;
+                            break;
+                        }
+                        prev_a = ba;
+                    }
+                    if valid_nr {
+                        for q in 0..self.cr.epi.len() {
+                            if self.cr.epi[q] >= cand_at {
+                                valid_nr = false;
+                                break;
+                            }
+                        }
+                    }
+                    if valid_nr {
+                        for q in 0..self.cr.tails.len() {
+                            let tat = (self.cr.tails[q] >> 32) as u32 & 0x7FFFFFFFu32;
+                            if tat >= cand_at {
+                                valid_nr = false;
+                                break;
+                            }
+                        }
+                    }
+                    if valid_nr {
+                        for q in 0..self.c.jumps.len() {
+                            if self.c.jumps[q] >= cand_at {
+                                valid_nr = false;
+                                break;
+                            }
+                        }
+                    }
+                    let mut seen_ref = Vector::<bool>::new();
+                    fill(&mut seen_ref, nb_m - fnr, false);
+                    if valid_nr {
+                        for q in 0..self.cr.fix.len() {
+                            let at = (self.cr.fix[q] >> 32) as u32;
+                            let k = self.cr.fix[q] as u32;
+                            let ba = self.cr.blk_at[k as usize];
+                            if ba >= cand_at && ba < body_n {
+                                if at >= ra || k as usize < fnr || k as usize >= nb_m {
+                                    valid_nr = false;
+                                    break;
+                                }
+                                seen_ref[k as usize - fnr] = true;
+                            }
+                        }
+                    }
+                    if valid_nr {
+                        for sr in 0..seen_ref.len() {
+                            if !seen_ref[sr] {
+                                valid_nr = false;
+                                break;
+                            }
+                        }
+                    }
+                    if valid_nr {
+                        noret_at = cand_at;
+                        for mb2 in fnr..nb_m {
+                            let lo = self.cr.blk_at[mb2];
+                            let hi = if mb2 + 1 < nb_m {
+                                self.cr.blk_at[mb2 + 1]
+                            } else {
+                                body_n
+                            };
+                            nr_lo.push(lo);
+                            nr_hi.push(hi);
+                            nr_entry.push(NONE);
+                        }
+                        nr_bytes.extend_from_slice(self.c.b[noret_at as usize..body_n as usize]);
+                        for q in 0..self.cr.rels.len() {
+                            if self.cr.rels[q].at >= noret_at && self.cr.rels[q].at < body_n {
+                                nr_rels.push(q as u64 << 32 | (self.cr.rels[q].at - noret_at) as u64);
+                            }
+                        }
+                        for q in 0..self.cr.rows.len() {
+                            let rat = (self.cr.rows[q] >> 32) as u32;
+                            if rat >= noret_at && rat < body_n {
+                                nr_rows.push(q as u64 << 32 | (rat - noret_at) as u64);
+                            }
+                        }
+                        self.cut(noret_at as usize);
+                        body_n = noret_at;
+                        if self.stop > body_n {
+                            self.stop = body_n;
+                        }
+                    }
+                }
+            }
+        }
+        let nr_n = nr_lo.len();
         let nj = self.c.jumps.len();
         let last_e9 = nj != 0 && self.c.jumps[nj - 1] + 4 == body_n && self.c.b[body_n as usize - 5] == 0xE9 && self.c.dead.binary_search(
             &self.c.jumps[nj - 1],
         ).is_err();
-        let falls = body_n == 0 || self.stop != body_n && !last_e9;
+        let falls = nr_n == 0 && (body_n == 0 || self.stop != body_n && !last_e9);
         if !ymm_ret_parts(&self.cr.self_lay) && !(ends && last_ymm) {
             self.upper_clear();
         }
@@ -3326,7 +3629,7 @@ extend Gen {
         }
         let core_end = self.c.len();
         if ends {
-            self.tail_jump(last);
+            self.tail_jump(last, self.win && core_end > core_at);
         } else {
             self.c.ret();
         }
@@ -3357,17 +3660,16 @@ extend Gen {
                     continue;
                 }
                 if wn <= 5 {
-                    for k in 0..5u32 {
+                    for k in 0..wn {
                         self.c.b[(at - 1 + k) as usize] = if k < vzu_n {
                             f.tpl[k as usize]
                         } else if k < vzu_n + sp_n {
                             f.tpl[(csr_end - body_n + k - vzu_n) as usize]
-                        } else if k == vzu_n + sp_n {
-                            0xC3
                         } else {
-                            0xCC
+                            0xC3
                         };
                     }
+                    self.c.cut(at - 1 + wn, 5 - wn);
                     self.drop_jump(at);
                 } else {
                     wepi.push(at);
@@ -3375,13 +3677,13 @@ extend Gen {
             }
             self.cr.epi.truncate(w);
         }
-        let mut ind_tail = ends && (last == NONE || last >= TAIL_REG);
+        let mut ind_tail = ends && (last == NONE || last >= TAIL_MEM);
         let mut wtails = Vector::<u64>::new();
         for q in 0..self.cr.tails.len() {
             let ty = (self.cr.tails[q] & TAIL_YMM) != 0;
             let at = (self.cr.tails[q] >> 32) as u32 & 0x7FFFFFFFu32;
             let os = self.cr.tails[q] as u32;
-            if os == NONE || os >= TAIL_REG {
+            if os == NONE || os >= TAIL_MEM {
                 ind_tail = true;
             }
             if csr_sw && at < ra {
@@ -3390,32 +3692,36 @@ extend Gen {
             }
             let tail_from = ast::pick(ty, core_at, body_n);
             let need_vzu = self.ymm && !ty;
-            if sw && at < ra {
-                if !need_vzu {
+            let inline_tail = !need_vzu && (sw && at < ra || core_end == tail_from);
+            if inline_tail {
+                if os >= TAIL_MEM && os < TAIL_REG {
+                    let mut tb: [u8; 5] = [0; 5];
+                    let tn = xemit::tail_mem_inline(&self.mir.mf, &mut self.cr, os - TAIL_MEM, &mut tb);
+                    if tn != 0 {
+                        self.drop_jump(at);
+                        for k in 0..tn {
+                            self.c.b[(at - 1 + k) as usize] = tb[k as usize];
+                        }
+                        self.c.cut(at - 1 + tn, 5 - tn);
+                        continue;
+                    }
+                } else {
                     self.drop_jump(at);
                     if os == NONE || os >= TAIL_REG {
-                        let jr = jmp_reg(ast::pick(os == NONE, S1, os as u8), self.win);
-                        for k in 0..5u32 {
+                        let jr = jmp_reg(ast::pick(os == NONE, S1, os as u8), false);
+                        let jn: u32 = ast::pick(jr[0] != 0xFF, 3, 2);
+                        for k in 0..jn {
                             self.c.b[(at - 1 + k) as usize] = jr[k as usize];
                         }
+                        self.c.cut(at - 1 + jn, 5 - jn);
                     } else {
                         self.cr.rels.push(CRel { at: at, kind: x::R_PLT32, sym: os, addend: -4 });
                     }
                     continue;
                 }
-                wtails.push(self.cr.tails[q]);
-                continue;
             }
-            if core_end == tail_from && !need_vzu {
-                self.drop_jump(at);
-                if os == NONE || os >= TAIL_REG {
-                    let jr = jmp_reg(ast::pick(os == NONE, S1, os as u8), self.win);
-                    for k in 0..5u32 {
-                        self.c.b[(at - 1 + k) as usize] = jr[k as usize];
-                    }
-                } else {
-                    self.cr.rels.push(CRel { at: at, kind: x::R_PLT32, sym: os, addend: -4 });
-                }
+            if sw && at < ra {
+                wtails.push(self.cr.tails[q]);
                 continue;
             }
             let to = self.c.len();
@@ -3426,7 +3732,7 @@ extend Gen {
             for k in tail_from..core_end {
                 self.c.byte(f.tpl[(k - body_n) as usize]);
             }
-            self.tail_jump(os);
+            self.tail_jump(os, self.win && core_end > tail_from);
         }
         // Inline tiny epilogues (<= 5 bytes) directly over their 5-byte `jmp rel32` sites.
         if en <= 5 && self.cr.canary < 0 && self.cr.epi.len() != 0 {
@@ -3435,13 +3741,10 @@ extend Gen {
             for j in 0..self.c.jumps.len() {
                 let at = self.c.jumps[j];
                 if q < self.cr.epi.len() && self.cr.epi[q] == at {
-                    for k in 0..5u32 {
-                        self.c.b[(at - 1 + k) as usize] = if k < en {
-                            f.tpl[k as usize]
-                        } else {
-                            0xCC
-                        };
+                    for k in 0..en {
+                        self.c.b[(at - 1 + k) as usize] = f.tpl[k as usize];
                     }
+                    self.c.cut(at - 1 + en, 5 - en);
                     q += 1;
                 } else {
                     self.c.jumps[w] = at;
@@ -3489,7 +3792,7 @@ extend Gen {
                         self.c.byte(f.tpl[(k - body_n) as usize]);
                     }
                 }
-                self.tail_jump(os);
+                self.tail_jump(os, self.win && csr_sw && core_end > csr_end);
             }
         }
         if csr_sw {
@@ -3550,6 +3853,65 @@ extend Gen {
                     },
                 }
             }
+            if to == old_body_n {
+                to = body_n;
+            } else if nr_n > 0 && to >= noret_at && to < old_body_n {
+                let mut nidx: usize = nr_n;
+                for ni in 0..nr_n {
+                    if nr_lo[ni] == to {
+                        nidx = ni;
+                        break;
+                    }
+                }
+                if nidx < nr_n {
+                    if nr_entry[nidx] == NONE {
+                        let e = self.c.len();
+                        if csr_sw {
+                            if !omit {
+                                self.c.store(8, x::RBP, x::at(x::RSP, rbp_off as i32));
+                                nr_rbp_at = self.c.len() - e;
+                                self.c.lea(x::RBP, x::at(x::RSP, rbp_off as i32));
+                            }
+                        } else if self.win {
+                            self.c.alu_ri(x::SUB, 8, x::RSP, 40);
+                        } else if omit {
+                            self.c.alu_ri(x::SUB, 8, x::RSP, 8);
+                        } else {
+                            self.c.push(x::RBP);
+                            self.c.mov_rr(8, x::RBP, x::RSP);
+                        }
+                        nr_pro_len = self.c.len() - e;
+                        let bl = (nr_lo[nidx] - noret_at) as usize;
+                        let bh = (nr_hi[nidx] - noret_at) as usize;
+                        for bi in bl..bh {
+                            self.c.byte(nr_bytes[bi]);
+                        }
+                        if self.win && !csr_sw && (bh == bl || nr_bytes[bh - 1] != 0xCC && nr_bytes[bh - 1] != 0x0B) {
+                            self.c.byte(0xCC);
+                        }
+                        for rq in 0..nr_rels.len() {
+                            let ridx = (nr_rels[rq] >> 32) as usize;
+                            let roff = nr_rels[rq] as u32;
+                            if roff >= bl as u32 && roff < bh as u32 {
+                                self.cr.rels.index_mut(ridx).at = e + nr_pro_len + (roff - bl as u32);
+                            }
+                        }
+                        for rq in 0..nr_rows.len() {
+                            let ridx = (nr_rows[rq] >> 32) as usize;
+                            let roff = nr_rows[rq] as u32;
+                            if roff >= bl as u32 && roff < bh as u32 {
+                                self.cr.rows[ridx] = (e + nr_pro_len + (roff - bl as u32)) as u64 << 32 | self.cr.rows[ridx] & 0xFFFFFFFF;
+                            }
+                        }
+                        nr_entry[nidx] = e;
+                        nr_spans.push(e);
+                        nr_spans.push(self.c.len());
+                    }
+                    to = nr_entry[nidx];
+                    self.c.land(at, to);
+                    continue;
+                }
+            }
             if to > body_n {
                 to = body_n;
             }
@@ -3604,9 +3966,7 @@ extend Gen {
             }
             if !sw && self.c.b[at as usize - 1] == 0xE9 && to < self.c.len() && self.c.b[to as usize] == 0xC3 {
                 self.c.b[at as usize - 1] = 0xC3;
-                for k in 0..4u32 {
-                    self.c.b[(at + k) as usize] = 0xCC;
-                }
+                self.c.cut(at, 4);
                 f.rets.push(at);
                 continue;
             }
@@ -3704,8 +4064,13 @@ extend Gen {
         for q in 0..self.cr.rels.len() {
             f.ats.push(self.cr.rels[q].at);
         }
+        let row_lim = if nr_n > 0 {
+            self.c.len()
+        } else {
+            body_n
+        };
         for q in 0..self.cr.rows.len() {
-            f.ats.push(((self.cr.rows[q] >> 32) as u32).min(body_n));
+            f.ats.push(((self.cr.rows[q] >> 32) as u32).min(row_lim));
         }
         f.ats.extend_from_slice(&f.jto);
         let cjt0 = f.ats.len();
@@ -3784,6 +4149,7 @@ extend Gen {
             }
         }
         let nlp = (f.ats.len() - lp0) / 2;
+        f.ats.extend_from_slice(&nr_spans);
         f.ats.extend_from_slice(&f.stubs);
         f.ats.extend_from_slice(&f.lstubs);
         f.ats.push(wstub_start);
@@ -3894,11 +4260,8 @@ extend Gen {
                     ro.bytes[ro_off as usize + x] = (f.jto[jt_start as usize + x] - min_off) as u8;
                 }
             } else if range <= 65535 {
-                self.c.b[movzx_at] = 0x47;
-                self.c.b[movzx_at + 1] = 0x0F;
                 self.c.b[movzx_at + 2] = 0xB7;
-                self.c.b[movzx_at + 3] = 0x14;
-                self.c.b[movzx_at + 4] = 0x53;
+                self.c.b[movzx_at + 4] |= 0x40;
                 let mut bs = Vector::<u8>::new();
                 for x in 0..span as usize {
                     let v = f.jto[jt_start as usize + x] - min_off;
@@ -3908,10 +4271,9 @@ extend Gen {
                 let new_tk = self.cr.rodata_sym("__sc_tab.", &bs, 1);
                 self.cr.rels.index_mut(rel_idx as usize).sym = new_tk;
             } else {
-                self.c.b[movzx_at] = 0x47;
                 self.c.b[movzx_at + 1] = 0x8B;
                 self.c.b[movzx_at + 2] = 0x14;
-                self.c.b[movzx_at + 3] = 0x93;
+                self.c.b[movzx_at + 3] = 0x80 | self.c.b[movzx_at + 4];
                 self.c.b[movzx_at + 4] = 0x90;
                 let mut bs = Vector::<u8>::new();
                 for x in 0..span as usize {
@@ -3937,6 +4299,10 @@ extend Gen {
         let ns = f.stubs.len();
         for q in 0..ns {
             f.stubs[q] = f.ats[f.ats.len() - 5 - nls - ns + q];
+        }
+        let nnr = nr_spans.len();
+        for q in 0..nnr {
+            nr_spans[q] = f.ats[f.ats.len() - 5 - nls - ns - nnr + q];
         }
         let p = self.cr.p();
         let ps = p.syms[s as usize];
@@ -4123,37 +4489,67 @@ extend Gen {
                     },
                 );
             }
+            for q in 0..nnr / 2 {
+                let c5 = o.cfi.len() as u32;
+                let n0 = lead + nr_spans[2 * q];
+                let n1 = lead + nr_spans[2 * q + 1];
+                if omit {
+                    win_unwind_csr(&mut o.cfi, 0, 0, total, 0, NONE, &empty_u32, &empty_u8, 0, &empty_u32, &empty_u8, 0);
+                } else {
+                    win_unwind_csr(
+                        &mut o.cfi,
+                        nr_pro_len,
+                        0,
+                        total,
+                        nr_rbp_at,
+                        rbp_off,
+                        &empty_u32,
+                        &empty_u8,
+                        0,
+                        &empty_u32,
+                        &empty_u8,
+                        0,
+                    );
+                }
+                o.frames.push(
+                    ob::OFrame { sym: k2, size: n1 - n0, cfi_at: c5, cfi_len: o.cfi.len() as u32 - c5, off: n0 },
+                );
+            }
             return true;
         }
         if self.win && sw {
-            if inl {
-                win_unwind(
-                    &mut o.cfi,
-                    pl,
-                    !omit,
-                    &f.push_at,
-                    &f.regs,
-                    alloc_end,
-                    local,
-                    &f.xsave_at,
-                    &f.xregs,
-                    xsave,
-                    fp,
-                    fp_at,
-                );
-            } else {
-                f.zs.resize_default(f.regs.len());
-                f.zx.resize_default(f.xregs.len());
-                win_unwind(&mut o.cfi, 0, !omit, &f.zs, &f.regs, 0, local, &f.zx, &f.xregs, xsave, fp, 0);
-            }
+            let empty_u32 = Vector::<u32>::new();
+            let empty_u8 = Vector::<u8>::new();
             let fa = if inl {
                 self.c.ins_placed
             } else {
                 framed_at
             };
-            o.frames.push(
-                ob::OFrame { sym: k2, size: framed_end - fa, cfi_at: c0, cfi_len: o.cfi.len() as u32 - c0, off: fa },
-            );
+            if framed_end > fa {
+                if inl {
+                    win_unwind(
+                        &mut o.cfi,
+                        pl,
+                        !omit,
+                        &f.push_at,
+                        &f.regs,
+                        alloc_end,
+                        local,
+                        &f.xsave_at,
+                        &f.xregs,
+                        xsave,
+                        fp,
+                        fp_at,
+                    );
+                } else {
+                    f.zs.resize_default(f.regs.len());
+                    f.zx.resize_default(f.xregs.len());
+                    win_unwind(&mut o.cfi, 0, !omit, &f.zs, &f.regs, 0, local, &f.zx, &f.xregs, xsave, fp, 0);
+                }
+                o.frames.push(
+                    ob::OFrame { sym: k2, size: framed_end - fa, cfi_at: c0, cfi_len: o.cfi.len() as u32 - c0, off: fa },
+                );
+            }
             for q in 0..ns / 2 {
                 let c1 = o.cfi.len() as u32;
                 win_unwind(
@@ -4197,6 +4593,15 @@ extend Gen {
                     },
                 );
             }
+            for q in 0..nnr / 2 {
+                let c3 = o.cfi.len() as u32;
+                let n0 = nr_spans[2 * q];
+                let n1 = nr_spans[2 * q + 1];
+                win_unwind(&mut o.cfi, 4, false, &empty_u32, &empty_u8, 4, 40, &empty_u32, &empty_u8, 0, NOREG, 0);
+                o.frames.push(
+                    ob::OFrame { sym: k2, size: n1 - n0, cfi_at: c3, cfi_len: o.cfi.len() as u32 - c3, off: n0 },
+                );
+            }
             return true;
         }
         if self.win {
@@ -4221,38 +4626,48 @@ extend Gen {
             cfa_advance(&mut o.cfi, lead);
             o.cfi.push(0x0E);
             ob::uleb(&mut o.cfi, 8 + total);
-            cfa_advance(&mut o.cfi, framed_at);
-            o.cfi.push(0x0A);
+            let mut cur_pc = lead;
             let dr: []u8 = DWARF_REG;
-            if !omit {
-                o.cfi.push(0x80 | 6);
-                ob::uleb(&mut o.cfi, (8 + total - rbp_off) / 8);
-            }
-            for k in 0..f.regs.len() {
-                o.cfi.push(0x80 | dr[f.regs[k] as usize]);
-                ob::uleb(&mut o.cfi, (8 + total - (gp_save + 8 * k as u32)) / 8);
-            }
-            let mut cur_pc = lead + framed_at;
-            if lead + framed_end > cur_pc && lead + framed_end < size {
-                cfa_advance(&mut o.cfi, lead + framed_end - cur_pc);
-                o.cfi.push(0x0B);
-                cur_pc = lead + framed_end;
+            if framed_end > framed_at {
+                cfa_advance(&mut o.cfi, framed_at);
+                o.cfi.push(0x0A);
+                if !omit {
+                    o.cfi.push(0x80 | 6);
+                    ob::uleb(&mut o.cfi, (8 + total - rbp_off) / 8);
+                }
+                for k in 0..f.regs.len() {
+                    o.cfi.push(0x80 | dr[f.regs[k] as usize]);
+                    ob::uleb(&mut o.cfi, (8 + total - (gp_save + 8 * k as u32)) / 8);
+                }
+                cur_pc = lead + framed_at;
+                if lead + framed_end > cur_pc && lead + framed_end < size {
+                    cfa_advance(&mut o.cfi, lead + framed_end - cur_pc);
+                    o.cfi.push(0x0B);
+                    cur_pc = lead + framed_end;
+                }
             }
             let mut spans = Vector::<u64>::new();
             for q in 0..ns / 2 {
-                spans.push((lead + f.stubs[2 * q]) as u64 << 33 | (lead + f.stubs[2 * q + 1]) as u64 << 1 | 1u64);
+                spans.push((lead + f.stubs[2 * q]) as u64 << 34 | (lead + f.stubs[2 * q + 1]) as u64 << 2 | 1u64);
             }
             for q in 0..nls / 2 {
-                spans.push((lead + f.lstubs[2 * q]) as u64 << 33 | (lead + f.lstubs[2 * q + 1]) as u64 << 1);
+                spans.push((lead + f.lstubs[2 * q]) as u64 << 34 | (lead + f.lstubs[2 * q + 1]) as u64 << 2);
+            }
+            if !omit {
+                for q in 0..nnr / 2 {
+                    spans.push((lead + nr_spans[2 * q]) as u64 << 34 | (lead + nr_spans[2 * q + 1]) as u64 << 2 | 2u64);
+                }
             }
             spans.sort();
             for si in 0..spans.len() {
                 let sp = spans[si];
-                let s0 = (sp >> 33) as u32;
-                let s1 = (sp >> 1 & 0xFFFFFFFFu64) as u32;
-                let is_en = (sp & 1) != 0;
-                let st = if is_en && s0 + pl < s1 {
+                let s0 = (sp >> 34) as u32;
+                let s1 = (sp >> 2 & 0xFFFFFFFFu64) as u32;
+                let kind = sp & 3;
+                let st = if kind == 1 && s0 + pl < s1 {
                     s0 + pl
+                } else if kind == 2 && s0 + nr_pro_len < s1 {
+                    s0 + nr_pro_len
                 } else {
                     s0
                 };
@@ -4263,9 +4678,11 @@ extend Gen {
                         o.cfi.push(0x80 | 6);
                         ob::uleb(&mut o.cfi, (8 + total - rbp_off) / 8);
                     }
-                    for k in 0..f.regs.len() {
-                        o.cfi.push(0x80 | dr[f.regs[k] as usize]);
-                        ob::uleb(&mut o.cfi, (8 + total - (gp_save + 8 * k as u32)) / 8);
+                    if kind != 2 {
+                        for k in 0..f.regs.len() {
+                            o.cfi.push(0x80 | dr[f.regs[k] as usize]);
+                            ob::uleb(&mut o.cfi, (8 + total - (gp_save + 8 * k as u32)) / 8);
+                        }
                     }
                     cfa_advance(&mut o.cfi, s1 - st);
                     o.cfi.push(0x0B);
@@ -4276,65 +4693,87 @@ extend Gen {
             return true;
         }
         if sw {
-            cfa_advance(&mut o.cfi, framed_at);
-            o.cfi.push(0x0A);
+            let mut cur_pc: u32 = 0;
             let dr: []u8 = DWARF_REG;
-            if !omit {
-                o.cfi.push(0x0E);
-                o.cfi.push(16);
-                o.cfi.push(0x80 | 6);
-                o.cfi.push(2);
-                o.cfi.push(0x0D);
-                o.cfi.push(6);
-            } else if local != 0 || npush != 0 {
-                o.cfi.push(0x0E);
-                ob::uleb(&mut o.cfi, 8 + 8 * npush + local);
-            }
-            for k in 0..f.regs.len() {
-                o.cfi.push(0x80 | dr[f.regs[k] as usize]);
-                o.cfi.push((ast::pick(omit, 2u32, 3u32) + k as u32) as u8);
-            }
-            let mut cur_pc = framed_at;
-            if framed_end > cur_pc && framed_end < size {
-                cfa_advance(&mut o.cfi, framed_end - cur_pc);
-                o.cfi.push(0x0B);
-                cur_pc = framed_end;
+            if framed_end > framed_at {
+                cfa_advance(&mut o.cfi, framed_at);
+                o.cfi.push(0x0A);
+                if !omit {
+                    o.cfi.push(0x0E);
+                    o.cfi.push(16);
+                    o.cfi.push(0x80 | 6);
+                    o.cfi.push(2);
+                    o.cfi.push(0x0D);
+                    o.cfi.push(6);
+                } else if local != 0 || npush != 0 {
+                    o.cfi.push(0x0E);
+                    ob::uleb(&mut o.cfi, 8 + 8 * npush + local);
+                }
+                for k in 0..f.regs.len() {
+                    o.cfi.push(0x80 | dr[f.regs[k] as usize]);
+                    o.cfi.push((ast::pick(omit, 2u32, 3u32) + k as u32) as u8);
+                }
+                cur_pc = framed_at;
+                if framed_end > cur_pc && framed_end < size {
+                    cfa_advance(&mut o.cfi, framed_end - cur_pc);
+                    o.cfi.push(0x0B);
+                    cur_pc = framed_end;
+                }
             }
             let mut spans = Vector::<u64>::new();
             for q in 0..ns / 2 {
-                spans.push(f.stubs[2 * q] as u64 << 33 | f.stubs[2 * q + 1] as u64 << 1 | 1u64);
+                spans.push(f.stubs[2 * q] as u64 << 34 | f.stubs[2 * q + 1] as u64 << 2 | 1u64);
             }
             for q in 0..nls / 2 {
-                spans.push(f.lstubs[2 * q] as u64 << 33 | f.lstubs[2 * q + 1] as u64 << 1);
+                spans.push(f.lstubs[2 * q] as u64 << 34 | f.lstubs[2 * q + 1] as u64 << 2);
+            }
+            for q in 0..nnr / 2 {
+                spans.push(nr_spans[2 * q] as u64 << 34 | nr_spans[2 * q + 1] as u64 << 2 | 2u64);
             }
             spans.sort();
             for si in 0..spans.len() {
                 let sp = spans[si];
-                let s0 = (sp >> 33) as u32;
-                let s1 = (sp >> 1 & 0xFFFFFFFFu64) as u32;
-                let is_en = (sp & 1) != 0;
-                let st = if is_en && s0 + pl < s1 {
+                let s0 = (sp >> 34) as u32;
+                let s1 = (sp >> 2 & 0xFFFFFFFFu64) as u32;
+                let kind = sp & 3;
+                let st = if kind == 1 && s0 + pl < s1 {
                     s0 + pl
+                } else if kind == 2 && s0 + nr_pro_len < s1 {
+                    s0 + nr_pro_len
                 } else {
                     s0
                 };
                 if st >= cur_pc && s1 > st {
                     cfa_advance(&mut o.cfi, st - cur_pc);
                     o.cfi.push(0x0A);
-                    if !omit {
-                        o.cfi.push(0x0E);
-                        o.cfi.push(16);
-                        o.cfi.push(0x80 | 6);
-                        o.cfi.push(2);
-                        o.cfi.push(0x0D);
-                        o.cfi.push(6);
-                    } else if local != 0 || npush != 0 {
-                        o.cfi.push(0x0E);
-                        ob::uleb(&mut o.cfi, 8 + 8 * npush + local);
-                    }
-                    for k in 0..f.regs.len() {
-                        o.cfi.push(0x80 | dr[f.regs[k] as usize]);
-                        o.cfi.push((ast::pick(omit, 2u32, 3u32) + k as u32) as u8);
+                    if kind == 2 {
+                        if !omit {
+                            o.cfi.push(0x0E);
+                            o.cfi.push(16);
+                            o.cfi.push(0x80 | 6);
+                            o.cfi.push(2);
+                            o.cfi.push(0x0D);
+                            o.cfi.push(6);
+                        } else {
+                            o.cfi.push(0x0E);
+                            o.cfi.push(16);
+                        }
+                    } else {
+                        if !omit {
+                            o.cfi.push(0x0E);
+                            o.cfi.push(16);
+                            o.cfi.push(0x80 | 6);
+                            o.cfi.push(2);
+                            o.cfi.push(0x0D);
+                            o.cfi.push(6);
+                        } else if local != 0 || npush != 0 {
+                            o.cfi.push(0x0E);
+                            ob::uleb(&mut o.cfi, 8 + 8 * npush + local);
+                        }
+                        for k in 0..f.regs.len() {
+                            o.cfi.push(0x80 | dr[f.regs[k] as usize]);
+                            o.cfi.push((ast::pick(omit, 2u32, 3u32) + k as u32) as u8);
+                        }
                     }
                     cfa_advance(&mut o.cfi, s1 - st);
                     o.cfi.push(0x0B);

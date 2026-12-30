@@ -2926,6 +2926,32 @@ pub(module) const fn try_upgrade_flag_producer(w: u32, rd: u32, sf: bool, cc_mas
     return (false, 0);
 }
 
+/// Upgrade a non-flag-setting ALU op `pw` (`sub`/`add`/`and`/`bic`) to its flag-setting
+/// counterpart (`subs`/`adds`/`ands`/`bics`) when its inputs exactly match compare word `cw`.
+/// Because `cmp` is `subs wzr/xzr, ...`, `cmn` is `adds wzr/xzr, ...`, and `tst` is `ands wzr/xzr, ...`,
+/// all four N/Z/C/V flags match identically across signed and unsigned conditions.
+pub(module) const fn try_upgrade_matching_cmp(pw: u32, cw: u32) (bool, u32) {
+    if (pw & 31) >= 31 || (cw & 31) != 31 {
+        return (false, 0);
+    }
+    if (cw & 0x3F80001F) == 0x3100001F && (pw & 0x3F800000) == 0x11000000 && (pw | 0x2000001F) == cw {
+        return (true, pw | 0x20000000);
+    }
+    if (cw & 0x3F20001F) == 0x2B00001F && (pw & 0x3F200000) == 0x0B000000 && (pw | 0x2000001F) == cw {
+        return (true, pw | 0x20000000);
+    }
+    if (cw & 0x3F20001F) == 0x2B20001F && (pw & 0x3F200000) == 0x0B200000 && (pw | 0x2000001F) == cw {
+        return (true, pw | 0x20000000);
+    }
+    if (cw & 0x7F80001F) == 0x7200001F && (pw & 0x7F800000) == 0x12000000 && (pw | 0x6000001F) == cw {
+        return (true, pw | 0x60000000);
+    }
+    if (cw & 0x7F00001F) == 0x6A00001F && (pw & 0x7F000000) == 0x0A000000 && (pw | 0x6000001F) == cw {
+        return (true, pw | 0x60000000);
+    }
+    return (false, 0);
+}
+
 pub(module) const fn fwd_store_word(m1: u32, r1: u32, r2: u32) u32 {
     if m1 == a::M_X && r2 < 31 {
         return ast::pick(r1 == r2, 0u32, a::mov_reg(true, r2, r1));

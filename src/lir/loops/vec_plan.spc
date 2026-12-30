@@ -68,6 +68,7 @@ extend LoopOpt {
     // memory dependence, runtime alias checks, and profitability.
     fn vplan_with(self: &mut Self, b: &Body, ptr: u32, fmath: u8, h: u32, p: u32, u: u32, cl: Classes, one: bool) bool {
         self.vone = one;
+        self.vord_cost_fail = false;
         self.vbytes = self.vmax;
         self.vgroups = false;
         self.vind.truncate(0);
@@ -596,9 +597,11 @@ extend LoopOpt {
         if self.vsz == 0 {
             return self.no("it computes no lane value", 0);
         }
+        self.lcb.truncate(0);
         for x in 0..self.lcs.len() {
             let s = self.lcs[x];
             if s < ub.start || s >= ub.start + ub.len {
+                self.lcb.push(NONE);
                 continue;
             }
             let t = b.insts[s as usize];
@@ -611,6 +614,15 @@ extend LoopOpt {
             ) != VK_MASK) || self.kind(b, u, t.a) != VK_ADDR || self.stride(b, t.a) != type_bytes(b.type_of(t.b), ptr) {
                 return self.no("a store of a branch's side has no lane condition", O_STORE);
             }
+            let eb = type_bytes(b.type_of(t.b), ptr);
+            let mut blend = NONE;
+            if !self.lcl_masked(eb) {
+                blend = self.cond_store_blend_load(b, ub, s, ptr, cl);
+                if blend == NONE {
+                    return self.no("a conditional store has no native masked-store instruction", O_STORE);
+                }
+            }
+            self.lcb.push(blend);
         }
         for x in 0..self.lcl.len() {
             let s = self.lcl[x];
@@ -761,14 +773,14 @@ extend LoopOpt {
                 }
             }
         }
-        if !one && !self.cheaper(b, ub, ptr) {
-            return self.no("its vector iterations cost more than its scalar ones", 0);
-        }
         self.vlanes = if one {
             1
         } else {
             self.plan_lanes()
         };
+        if !one && h as usize < self.rem_cap.len() && self.rem_cap[h as usize] != 0 && self.rem_cap[h as usize] < self.vlanes {
+            return self.no("its remaining trip count is smaller than one vector", 0);
+        }
         if self.vpsp.len() != 0 {
             if self.vlanes < 2 || !self.vlanes.is_power_of_two() {
                 return self.no("a prefix scan needs a power-of-two vector width", 0);
@@ -825,17 +837,99 @@ extend LoopOpt {
                 }
             }
         }
-        return self.vchecks(b, ptr, cl);
+        if !self.vchecks(b, ptr, cl) {
+            return false;
+        }
+        if !one && !self.cheaper(b, ub, ptr) {
+            self.vord_cost_fail = self.vord.contains(&true);
+            return self.no("its vector iterations cost more than its scalar ones", 0);
+        }
+        return true;
+    }
+
+    fn cond_store_blend_load(self: &mut Self, b: &Body, ub: Block, s: u32, ptr: u32, cl: Classes) u32 {
+        let st = b.insts[s as usize];
+        if (st.aux & MEM_VOLATILE) != 0 || (st.a & (VPARAM | VFLAG)) != 0 || st.a == VNONE {
+            return NONE;
+        }
+        let store_ty = b.type_of(st.b);
+        let addr = b.insts[st.a as usize];
+        if addr.op != O_PTRADD || addr.a == VNONE {
+            return NONE;
+        }
+        let mut ld_idx = NONE;
+        for i in ub.start..s {
+            let t = b.insts[i as usize];
+            if writes_memory(t) {
+                return NONE;
+            }
+            if t.op == O_LOAD && (t.aux & MEM_VOLATILE) == 0 && t.a == st.a && t.c == st.c && t.ty == store_ty && self.side_load(
+                i,
+            ) == NONE {
+                ld_idx = i;
+            }
+        }
+        if ld_idx == NONE {
+            return NONE;
+        }
+        for x in 0..self.lcs.len() {
+            let o = self.lcs[x];
+            if o != s && o >= ub.start && o < ub.start + ub.len {
+                let ot = b.insts[o as usize];
+                if ot.a == st.a && ot.c == st.c {
+                    return NONE;
+                }
+            }
+        }
+        let ld = b.insts[ld_idx as usize];
+        // Prove exclusive writable ownership (no read-only memory trap, no concurrent data race).
+        let base = addr.a;
+        if (base & (VPARAM | VFLAG)) != 0 {
+            let pk = entry_param_idx(b, base);
+            if pk != NONE && pk as usize < b.refs.len() {
+                let rf = b.refs[pk as usize];
+                if (rf & (REF_INNER | REF_NOALIAS | REF_READONLY)) == REF_NOALIAS {
+                    return ld_idx;
+                }
+            }
+            return NONE;
+        }
+        let bt = b.insts[base as usize];
+        if bt.op == O_LOAD && (bt.aux & MEM_VOLATILE) == 0 {
+            let pk = entry_param_idx(b, bt.a);
+            if pk != NONE && pk as usize < b.refs.len() {
+                let rf = b.refs[pk as usize];
+                if (rf & (REF_INNER | REF_NOALIAS | REF_READONLY)) == (REF_INNER | REF_NOALIAS) && self.counted_slice(
+                    b,
+                    ld,
+                    ptr,
+                ) {
+                    return ld_idx;
+                }
+            }
+        } else if bt.op == O_SLOTADDR {
+            if s as usize < cl.obj.len() && (cl.obj[s as usize] & OBJ_PRIVATE) != 0 && self.counted_slice(b, ld, ptr) {
+                return ld_idx;
+            }
+        }
+        return NONE;
     }
 
     pub(module) const fn const_cap(self: &Self, b: &Body, h: u32, p: u32, n: u32) u32 {
         if self.vrev || self.vlanes == 0 {
             return n;
         }
+        let mut res = n;
+        if h as usize < self.rem_cap.len() && self.rem_cap[h as usize] != 0 {
+            let max_c = (self.rem_cap[h as usize] / self.vlanes).max(1);
+            if max_c < res {
+                res = max_c;
+            }
+        }
         let hb = b.blocks[h as usize];
         let pt = term(b, p);
         if pt.op != O_JMP {
-            return n;
+            return res;
         }
         let init = b.edge_arg(pt.a, (self.viv & ~VPARAM) - hb.param_start);
         let qt = b.type_of(self.viv);
@@ -850,23 +944,23 @@ extend LoopOpt {
             let span = lim - i0;
             let trips = span / qk + ast::pick(span % qk != 0, 1u64, 0u64);
             let max_c = (trips / self.vlanes as u64).max(1);
-            return if max_c < n as u64 {
+            return if max_c < res as u64 {
                 max_c as u32
             } else {
-                n
+                res
             };
         }
         let (_, max_t) = assumed_trip_bounds(b, p, init, self.vn, self.vsigned, type_bits(qt, 8));
         if max_t < u64::MAX {
             let trips = max_t / qk + ast::pick(max_t % qk != 0, 1u64, 0u64);
             let max_c = (trips / self.vlanes as u64).max(1);
-            return if max_c < n as u64 {
+            return if max_c < res as u64 {
                 max_c as u32
             } else {
-                n
+                res
             };
         }
-        return n;
+        return res;
     }
 
     pub(module) const fn vcopies(self: &Self, b: &Body, n: u32) u32 {
@@ -979,7 +1073,18 @@ extend LoopOpt {
                 let n = self.stride(b, t.a) / type_bytes(ty, ptr);
                 v += ast::pick(n == 3, 1 + self.vperm3, 2 * n - 1);
             } else if t.op == O_STORE && self.cond_store(i) != NONE {
-                v += 1 + lanes;
+                let cs = self.cond_store(i) as usize;
+                v += if cs < self.lcb.len() && self.lcb[cs] != NONE {
+                    3
+                } else {
+                    2
+                };
+            } else if t.op == O_FDIV || t.op == O_VOP && (t.aux & VOP_CODE) as u32 == core::OP_SIMD + core::SIMD_SQRT as u32 {
+                s += 4;
+                v += 5;
+            } else if k == VK_RED && self.vord[self.red_of(i) as usize] {
+                // Ordered FP reduction cost is charged below with extraction + serial dependency latency.
+                continue;
             } else if self.by_lane(b, t, ptr) {
                 v += 10 * lanes;
             } else if t.op == O_CLZ && (self.vbits & type_bytes(ty, ptr)) == 0 {
@@ -1040,7 +1145,11 @@ extend LoopOpt {
         }
         for r in 0..self.vord.len() {
             if self.vord[r] {
-                v += 2 * lanes;
+                let eb = type_bytes(b.params[(self.vred[r] & ~VPARAM) as usize], ptr);
+                // Account for serial per-lane extract + dependent FP add + lost FMA,
+                // plus cross-lane 128-bit extract penalty on >16B vectors.
+                let per_lane = ast::pick(lanes * eb > 16, 8u32, 6u32);
+                v += per_lane * lanes;
             }
         }
         return v < s * lanes;
@@ -1402,7 +1511,7 @@ extend LoopOpt {
         }
         if op == O_ICMP || op == O_FCMP {
             let ot = b.type_of(t.a);
-            if !(is_int(ot) && ot != T_I128 || is_float(ot)) || op == O_FCMP && !vcmp_ok(t.aux, ot) || !self.lane_size(
+            if !(is_int(ot) && ot != T_I128 || is_float(ot)) || op == O_FCMP && !vcmp_ok(t.aux, ot) && !(t.aux == C_UNO && t.a == t.b) || !self.lane_size(
                 ot,
                 ptr,
             ) {
@@ -3381,7 +3490,7 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_ZEXT, ty: T_I64, aux: 0, a: m, b: VNONE, c: VNONE }, l);
     }
 
-    fn nibbles(self: &mut Self, b: &mut Body, x: Value, l: u32) Value {
+    pub(module) fn nibbles(self: &mut Self, b: &mut Body, x: Value, l: u32) Value {
         let ht = vec_type(T_I16, 8);
         let h = self.vi(b, Inst { op: O_BITCAST, ty: ht, aux: 0, a: x, b: VNONE, c: VNONE }, l);
         let k4 = self.vsplat_const(b, ht, 4, l);

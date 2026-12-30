@@ -102,6 +102,7 @@ extend<T: SimdElement, const N: usize> Simd<T, N> {
     pub const LANES: usize = N;
 
     /// Broadcasts `value` into every lane.
+    @always_inline
     pub const fn splat(value: T) Self
         ensures |r| forall i in 0..N { simd_lane(r, i) == value }
         panics if false

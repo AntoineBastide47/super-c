@@ -134,6 +134,9 @@ pub(package) struct Promoter {
     pmap: Vector<u32>,
     done: Vector<bool>,
     edges: Vector<u32>,
+    ro_ptr: Vector<Value>,
+    ro_off: Vector<i64>,
+    ro_cp: Vector<u32>,
 }
 
 extend Promoter {
@@ -189,17 +192,42 @@ extend Promoter {
                 left = left || self.cand[s];
             }
         }
+        let ro_fwd = self.forward_ro_copies(b, idom, blk);
+        if ro_fwd {
+            left = false;
+            for s in 0..ns {
+                left = left || self.cand[s];
+            }
+        }
         if !left {
-            if !merged {
+            if !merged && !ro_fwd {
+                self.plain(b);
+                if self.pack_ret_stores(b, ops_at, ops) {
+                    self.emit(b, out);
+                    return true;
+                }
                 return false;
             }
             self.plain(b);
+            if ro_fwd {
+                self.apply_ro_loads(b);
+            }
+            let _ = self.pack_ret_stores(b, ops_at, ops);
             self.emit(b, out);
             return true;
         }
         self.frontiers(b, pred_at, preds, idom, order);
         for _ in 0..ns + 1 {
             if !self.fields(b) {
+                if merged || ro_fwd {
+                    self.plain(b);
+                    if ro_fwd {
+                        self.apply_ro_loads(b);
+                    }
+                    let _ = self.pack_ret_stores(b, ops_at, ops);
+                    self.emit(b, out);
+                    return true;
+                }
                 return false;
             }
             let nf = self.flds.len() as u64;
@@ -259,15 +287,483 @@ extend Promoter {
                 self.cand[bad as usize] = false;
                 continue;
             }
+            if ro_fwd {
+                self.apply_ro_loads(b);
+            }
+            let _ = self.pack_ret_stores(b, ops_at, ops);
             self.emit(b, out);
             return true;
         }
-        if merged {
+        if merged || ro_fwd {
             self.plain(b);
+            if ro_fwd {
+                self.apply_ro_loads(b);
+            }
+            let _ = self.pack_ret_stores(b, ops_at, ops);
             self.emit(b, out);
             return true;
         }
         return false;
+    }
+
+    // Forward read-only external-`O_MEMCPY` slots (and transitive slot-to-slot copies of them)
+    // directly to the source pointer at each load site instead of eagerly loading every field at
+    // the `O_MEMCPY` site in `b0`.
+    fn forward_ro_copies(self: &mut Self, b: &Body, idom: []u32, blk: []u32) bool {
+        let ns = b.slots.len();
+        fill(&mut self.ro_ptr, ns, VNONE);
+        fill(&mut self.ro_off, ns, 0i64);
+        fill(&mut self.ro_cp, ns, NONE);
+        if self.copies.len() == 0 {
+            return false;
+        }
+        let mut eligible = Vector::<bool>::with_capacity(ns);
+        fill(&mut eligible, ns, false);
+        let mut any_el = false;
+        for s in 0..ns {
+            if self.cand[s] && !self.partial[s] && !self.busy[s] && self.cargs_cnt[s] == 0 && self.rret_cnt[s] == 0 {
+                eligible[s] = true;
+                any_el = true;
+            }
+        }
+        if !any_el {
+            return false;
+        }
+        for q in 0..self.poisons.len() {
+            let s = self.poisons[q].slot as usize;
+            if s < ns {
+                eligible[s] = false;
+            }
+        }
+        for q in 0..self.accs.len() {
+            let ac = self.accs[q];
+            let s = ac.slot as usize;
+            if s >= ns || !eligible[s] {
+                continue;
+            }
+            if ac.kind != W_LOAD {
+                eligible[s] = false;
+            }
+        }
+        let mut cp_idx = Vector::<u32>::with_capacity(ns);
+        fill(&mut cp_idx, ns, NONE);
+        for c in 0..self.copies.len() {
+            let cp = self.copies[c];
+            if cp.dslot == NONE {
+                continue;
+            }
+            let ds = cp.dslot as usize;
+            if ds >= ns || !eligible[ds] {
+                continue;
+            }
+            let t = b.insts[cp.inst as usize];
+            if t.op != O_MEMCPY || cp.doff < 0 || cp.size <= 0 || cp_idx[ds] != NONE {
+                eligible[ds] = false;
+                continue;
+            }
+            cp_idx[ds] = c as u32;
+        }
+        for s in 0..ns {
+            if eligible[s] && cp_idx[s] == NONE {
+                eligible[s] = false;
+            }
+        }
+        // Verify every load reading `s` is non-volatile, within `[cp.doff .. cp.doff + cp.size)`,
+        // and dominated by `cp.inst`.
+        for i in 0..b.insts.len() as u32 {
+            let ab = blk[i as usize];
+            if ab == NONE || !self.reached[ab as usize] {
+                continue;
+            }
+            let t = b.insts[i as usize];
+            if t.op != O_LOAD && t.op != O_STORE {
+                continue;
+            }
+            let sl = self.slot_of(t.a);
+            if sl == NONE || !eligible[sl as usize] {
+                continue;
+            }
+            if t.op != O_LOAD || (t.aux & MEM_VOLATILE) != 0 {
+                eligible[sl as usize] = false;
+                continue;
+            }
+            let cp = self.copies[cp_idx[sl as usize] as usize];
+            let off = self.doff[t.a as usize] + (t.c as i32) as i64;
+            let sz = size_of(t.ty, self.ptr);
+            let cb = blk[cp.inst as usize];
+            if off < cp.doff || off + sz > cp.doff + cp.size || cb == NONE || !(cb == ab && cp.inst < i || cb != ab && dom_of(
+                idom,
+                cb,
+                ab,
+            )) {
+                eligible[sl as usize] = false;
+            }
+        }
+        for c in 0..self.copies.len() {
+            let cp2 = self.copies[c];
+            if cp2.sslot == NONE {
+                continue;
+            }
+            let ss = cp2.sslot as usize;
+            if ss >= ns || !eligible[ss] {
+                continue;
+            }
+            let cp = self.copies[cp_idx[ss] as usize];
+            let cb = blk[cp.inst as usize];
+            let ab = blk[cp2.inst as usize];
+            if cp2.dslot == NONE || cp2.soff < cp.doff || cp2.soff + cp2.size > cp.doff + cp.size || cb == NONE || ab == NONE || !(cb == ab && cp.inst < cp2.inst || cb != ab && dom_of(
+                idom,
+                cb,
+                ab,
+            )) {
+                eligible[ss] = false;
+            }
+        }
+        // Check whether the function performs any non-candidate external memory write/call.
+        let mut has_ext_write = false;
+        for i in 0..b.insts.len() {
+            let bi = blk[i];
+            if bi == NONE || !self.reached[bi as usize] {
+                continue;
+            }
+            let t = b.insts[i];
+            let op = t.op;
+            if op == O_CALL || op == O_CALLIND || op == O_ASM || op == O_FENCE || op == O_ASTORE || op == O_ARMW || op == O_ACAS || op == O_SYS {
+                has_ext_write = true;
+                break;
+            }
+            if op == O_STORE || op == O_MEMCPY || op == O_MEMSET {
+                let ds = self.slot_of(t.a);
+                if ds == NONE || !self.cand[ds as usize] {
+                    has_ext_write = true;
+                    break;
+                }
+            }
+        }
+        // Seed base slots from external `O_MEMCPY` whose source is `REF_READONLY` or unmodified.
+        let mut any_ro = false;
+        for s in 0..ns {
+            if !eligible[s] {
+                continue;
+            }
+            let cp = self.copies[cp_idx[s] as usize];
+            if cp.sslot != NONE {
+                continue;
+            }
+            let src0 = b.insts[cp.inst as usize].b;
+            let (root, add_off) = ptr_root_off(b, src0);
+            if is_ro_param(b, root) || !has_ext_write {
+                self.ro_ptr[s] = root;
+                self.ro_off[s] = add_off - cp.doff;
+                self.ro_cp[s] = cp.inst;
+                any_ro = true;
+            }
+        }
+        if !any_ro {
+            return false;
+        }
+        // Propagate transitively across slot-to-slot `O_MEMCPY` chains (e.g. nested enum switches).
+        let max_it = ns.min(16);
+        for _ in 0..max_it {
+            let mut changed = false;
+            for s in 0..ns {
+                if !eligible[s] || self.ro_ptr[s] != VNONE {
+                    continue;
+                }
+                let cp = self.copies[cp_idx[s] as usize];
+                if cp.sslot == NONE {
+                    continue;
+                }
+                let ss = cp.sslot as usize;
+                if self.ro_ptr[ss] != VNONE {
+                    self.ro_ptr[s] = self.ro_ptr[ss];
+                    self.ro_off[s] = self.ro_off[ss] + cp.soff - cp.doff;
+                    self.ro_cp[s] = cp.inst;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Reject any slot whose loads exceed i32 offset range or whose copy consumers did not forward.
+        for i in 0..b.insts.len() {
+            let bi = blk[i];
+            if bi == NONE || !self.reached[bi as usize] {
+                continue;
+            }
+            let t = b.insts[i];
+            if t.op != O_LOAD {
+                continue;
+            }
+            let sl = self.slot_of(t.a);
+            if sl == NONE || self.ro_ptr[sl as usize] == VNONE {
+                continue;
+            }
+            let noff = self.doff[t.a as usize] + (t.c as i32) as i64 + self.ro_off[sl as usize];
+            if noff < -2147483648i64 || noff > 2147483647i64 {
+                self.ro_ptr[sl as usize] = VNONE;
+            }
+        }
+        for _ in 0..max_it {
+            let mut changed = false;
+            for c in 0..self.copies.len() {
+                let cp2 = self.copies[c];
+                if cp2.sslot == NONE {
+                    continue;
+                }
+                let ss = cp2.sslot as usize;
+                if ss >= ns || self.ro_ptr[ss] == VNONE {
+                    continue;
+                }
+                let ds = cp2.dslot as usize;
+                if cp2.dslot == NONE || ds >= ns || self.ro_ptr[ds] == VNONE {
+                    self.ro_ptr[ss] = VNONE;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut did = false;
+        for s in 0..ns {
+            if self.ro_ptr[s] != VNONE {
+                self.cand[s] = false;
+                self.cdrop[self.ro_cp[s] as usize] = true;
+                did = true;
+            }
+        }
+        return did;
+    }
+
+    fn apply_ro_loads(self: &mut Self, b: &Body) {
+        for k in 0..b.blocks.len() {
+            if !self.reached[k] {
+                continue;
+            }
+            let bk = b.blocks[k];
+            for i in bk.start..bk.start + bk.len {
+                if self.drop[i as usize] {
+                    continue;
+                }
+                let t = b.insts[i as usize];
+                if t.op != O_LOAD {
+                    continue;
+                }
+                let sl = self.slot_of(t.a);
+                if sl == NONE || sl as usize >= self.ro_ptr.len() || self.ro_ptr[sl as usize] == VNONE {
+                    continue;
+                }
+                let noff = self.doff[t.a as usize] + (t.c as i32) as i64 + self.ro_off[sl as usize];
+                let x = self.push(
+                    b,
+                    i,
+                    Inst {
+                        op: O_LOAD,
+                        ty: t.ty,
+                        aux: t.aux & ~0xFu16,
+                        a: self.ro_ptr[sl as usize],
+                        b: t.b,
+                        c: noff as u32,
+                    },
+                );
+                self.drop[i as usize] = true;
+                self.repl[i as usize] = x;
+            }
+        }
+    }
+
+    // Pack >= 2 non-overlapping integer sub-word stores within the same 8-byte word of a write-only
+    // return aggregate (`<= 32` B) into a single `store.i64` right before `O_RET` (or jump-to-ret),
+    // enabling direct register returns (`Core::ret_stores`) without a stack staging slot.
+    fn pack_ret_stores(self: &mut Self, b: &Body, ops_at: []u32, ops: []Value) bool {
+        if b.sig == NONE || self.argreg == 0 {
+            return false;
+        }
+        let rt = b.pool[b.sig as usize + 2];
+        if (rt & AGG) == 0 {
+            return false;
+        }
+        let rsz = b.pool[(rt & ~AGG) as usize];
+        if rsz < 8 || rsz > 32 {
+            return false;
+        }
+        let pv = VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize];
+        // Verify `pv` is write-only across all reachable blocks, and record which 8-byte words
+        // receive any store in a non-`ret_like` block (those words cannot be overwritten wholesale).
+        let mut ext_word_mask: u32 = 0;
+        for k in 0..b.blocks.len() {
+            if !self.reached[k] {
+                continue;
+            }
+            let bk = b.blocks[k];
+            let ret_like_k = bk.len != 0 && {
+                let tm = b.insts[(bk.start + bk.len - 1) as usize];
+                tm.op == O_RET || tm.op == O_JMP && {
+                    let tk = b.edge_target(tm.a) as usize;
+                    tk < b.blocks.len() && b.blocks[tk].len == 1 && b.insts[b.blocks[tk].start as usize].op == O_RET
+                }
+            };
+            for i in bk.start..bk.start + bk.len {
+                if self.drop[i as usize] {
+                    continue;
+                }
+                let t = b.insts[i as usize];
+                if t.op == O_STORE && t.a == pv && t.b != pv && (t.aux & MEM_VOLATILE) == 0 {
+                    if !ret_like_k {
+                        let sb = size_of(b.type_of(t.b), self.ptr) as u32;
+                        let mut bw = t.c / 8;
+                        let ew = if sb == 0 {
+                            bw
+                        } else {
+                            (t.c + sb - 1) / 8
+                        };
+                        while bw <= ew && bw < 4 {
+                            ext_word_mask |= 1u32 << bw;
+                            bw += 1;
+                        }
+                    }
+                    continue;
+                }
+                for u in ops_at[i as usize]..ops_at[i as usize + 1] {
+                    if ops[u as usize] == pv {
+                        return false;
+                    }
+                }
+            }
+        }
+        let mut any = false;
+        for k in 0..b.blocks.len() {
+            if !self.reached[k] {
+                continue;
+            }
+            let bk = b.blocks[k];
+            if bk.len < 3 {
+                continue;
+            }
+            let term_i = bk.start + bk.len - 1;
+            let term = b.insts[term_i as usize];
+            let ret_like = term.op == O_RET || term.op == O_JMP && {
+                let tk = b.edge_target(term.a) as usize;
+                tk < b.blocks.len() && b.blocks[tk].len == 1 && b.insts[b.blocks[tk].start as usize].op == O_RET
+            };
+            if !ret_like {
+                continue;
+            }
+            let mut run = term_i;
+            while run > bk.start {
+                let j = run - 1;
+                if self.drop[j as usize] {
+                    run = j;
+                    continue;
+                }
+                let u = b.insts[j as usize];
+                if u.op == O_STORE && u.a == pv && (u.aux & MEM_VOLATILE) == 0 {
+                    run = j;
+                } else {
+                    break;
+                }
+            }
+            if run + 2 > term_i {
+                continue;
+            }
+            // Any 8-byte word already written earlier in block `k` (before `run`) cannot be
+            // overwritten wholesale by packing only the trailing stores in `run..term_i`.
+            let mut pre_word_mask = ext_word_mask;
+            for j in bk.start..run {
+                if self.drop[j as usize] {
+                    continue;
+                }
+                let u = b.insts[j as usize];
+                if u.op == O_STORE && u.a == pv {
+                    let sb = size_of(b.type_of(u.b), self.ptr) as u32;
+                    let mut bw = u.c / 8;
+                    let ew = if sb == 0 {
+                        bw
+                    } else {
+                        (u.c + sb - 1) / 8
+                    };
+                    while bw <= ew && bw < 4 {
+                        pre_word_mask |= 1u32 << bw;
+                        bw += 1;
+                    }
+                }
+            }
+            let mut w: u32 = 0;
+            while 8 * w + 8 <= rsz {
+                if w < 4 && (pre_word_mask & 1u32 << w) != 0 {
+                    w += 1;
+                    continue;
+                }
+                let wlo = 8 * w;
+                let whi = wlo + 8;
+                let mut cnt: u32 = 0;
+                let mut bmask: u8 = 0;
+                let mut ok_w = true;
+                let mut anchor: u32 = 0;
+                for j in run..term_i {
+                    if self.drop[j as usize] {
+                        continue;
+                    }
+                    let u = b.insts[j as usize];
+                    let ty = b.type_of(u.b);
+                    let sb = size_of(ty, self.ptr) as u32;
+                    let off = u.c;
+                    if off + sb <= wlo || off >= whi {
+                        continue;
+                    }
+                    if !is_int(ty) || ty == T_I128 || sb >= 8 || off < wlo || off + sb > whi {
+                        ok_w = false;
+                        break;
+                    }
+                    let rel = off - wlo;
+                    let m = ((1u32 << sb) - 1 << rel) as u8;
+                    if (bmask & m) != 0 {
+                        ok_w = false;
+                        break;
+                    }
+                    bmask |= m;
+                    cnt += 1;
+                    anchor = j;
+                }
+                if ok_w && cnt >= 2 {
+                    let mut acc = NONE;
+                    for j in run..term_i {
+                        if self.drop[j as usize] {
+                            continue;
+                        }
+                        let u = b.insts[j as usize];
+                        let ty = b.type_of(u.b);
+                        let sb = size_of(ty, self.ptr) as u32;
+                        let off = u.c;
+                        if off < wlo || off + sb > whi {
+                            continue;
+                        }
+                        self.drop[j as usize] = true;
+                        let rel = off - wlo;
+                        let mut v = self.push(
+                            b,
+                            anchor,
+                            Inst { op: O_ZEXT, ty: T_I64, aux: 0, a: u.b, b: VNONE, c: VNONE },
+                        );
+                        if rel != 0 {
+                            let sc = self.push(b, anchor, iconst(T_I64, 8 * rel));
+                            v = self.push(b, anchor, Inst { op: O_SHL, ty: T_I64, aux: 0, a: v, b: sc, c: VNONE });
+                        }
+                        acc = if acc == NONE {
+                            v
+                        } else {
+                            self.push(b, anchor, Inst { op: O_OR, ty: T_I64, aux: 0, a: acc, b: v, c: VNONE })
+                        };
+                    }
+                    let _ = self.push(b, anchor, Inst { op: O_STORE, ty: T_NONE, aux: 0, a: pv, b: acc, c: wlo });
+                    any = true;
+                }
+                w += 1;
+            }
+        }
+        return any;
     }
 
     fn plain(self: &mut Self, b: &Body) {
@@ -3385,6 +3881,52 @@ const fn nonneg_val(b: &Body, v: Value, depth: u32) (bool, i64) {
         }
     }
     return (false, 0);
+}
+
+const fn dom_of(idom: []u32, a: u32, b: u32) bool {
+    let mut cur = b;
+    for _ in 0..idom.len() {
+        if cur == a {
+            return true;
+        }
+        let p = idom[cur as usize];
+        if p == NONE || p == cur {
+            return false;
+        }
+        cur = p;
+    }
+    return false;
+}
+
+const fn ptr_root_off(b: &Body, v0: Value) (Value, i64) {
+    let mut v = v0;
+    let mut off: i64 = 0;
+    for _ in 0..8 {
+        if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+            break;
+        }
+        let t = b.insts[v as usize];
+        if t.op == O_PTRADD && t.b == VNONE {
+            off += t.c as i32;
+            v = t.a;
+        } else {
+            break;
+        }
+    }
+    return (v, off);
+}
+
+const fn is_ro_param(b: &Body, v: Value) bool {
+    if (v & VPARAM) == 0 {
+        return false;
+    }
+    let p = v & ~VPARAM;
+    let e = b.blocks[0];
+    if p < e.param_start || p >= e.param_start + e.param_len as u32 {
+        return false;
+    }
+    let k = (p - e.param_start) as usize;
+    return k < b.refs.len() && (b.refs[k] & REF_READONLY) != 0;
 }
 
 const fn nonneg_bound(b: &Body, idom: []u32, pred_at: []u32, preds: []u32, blk: u32, v: Value) (bool, i64) {

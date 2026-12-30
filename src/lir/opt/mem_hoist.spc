@@ -202,63 +202,223 @@ extend Opt {
         return self.soff[v as usize];
     }
 
-    pub(module) const fn private_load(self: &Self, pk: &Package, b: &Body, k: u32, i: u32, t: Inst) Value {
+    pub(module) fn private_load(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst) Value {
         let s = self.base(b, t.a) as usize;
         if s == NONE as usize || self.sesc[s] || self.wat[s + 1] - self.wat[s] > SLOT_WRITES_MAX {
             return PRIV_NONE;
         }
         let off = self.base_off(t.a) + (t.c as i32) as i64;
-        let end = off + type_bytes(t.ty, pk.ptr_bytes) as i64;
+        let sz = type_bytes(t.ty, pk.ptr_bytes) as i64;
+        let end = off + sz;
         let mut v = VNONE;
         let mut first = false;
         let mut has_fill = false;
+        let mut exact = true;
         for q in self.wat[s]..self.wat[s + 1] {
             let w = self.wl[q as usize];
-            if w.off < end && off < w.end {
-                if w.fill != NONE && w.inst == NONE {
-                    has_fill = true;
+            if w.copy != NONE {
+                if w.off < end && off < w.end {
+                    exact = false;
+                    break;
+                }
+                continue;
+            }
+            if w.fill != NONE && w.inst == NONE {
+                if self.repl[w.fill as usize] == DROPPED {
                     continue;
                 }
-                if w.inst == NONE || w.off != off || w.end != end {
+                let f = b.insts[w.fill as usize];
+                if f.op == O_MEMSET {
+                    if w.off < end && off < w.end {
+                        has_fill = true;
+                    }
+                    continue;
+                }
+                if f.op == O_STORE {
+                    let fa = self.val_known(f.a);
+                    let roff = if fa != VNONE {
+                        self.base_off(fa) + (f.c as i32) as i64
+                    } else {
+                        w.off
+                    };
+                    let rend = roff + type_bytes(b.type_of(f.b), pk.ptr_bytes) as i64;
+                    if roff < end && off < rend {
+                        exact = false;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if w.inst == NONE || self.repl[w.inst as usize] == DROPPED {
+                continue;
+            }
+            let st = b.insts[w.inst as usize];
+            if st.op != O_STORE {
+                if w.off < end && off < w.end {
                     return PRIV_NONE;
                 }
-                let st = b.insts[w.inst as usize];
+                continue;
+            }
+            let sa = self.val_known(st.a);
+            let roff = if sa != VNONE && self.base(b, sa) == s as u32 {
+                self.base_off(sa) + (st.c as i32) as i64
+            } else {
+                w.off
+            };
+            let rend = roff + type_bytes(b.type_of(st.b), pk.ptr_bytes) as i64;
+            if roff < end && off < rend {
+                if roff != off || rend != end {
+                    exact = false;
+                    break;
+                }
                 let x = self.val(st.b);
                 if b.type_of(st.b) != t.ty || v != VNONE && x != v {
-                    return PRIV_NONE;
+                    exact = false;
+                    break;
                 }
                 v = x;
                 first = first || w.blk == k && w.inst < i || w.blk != k && self.dominates(w.blk, k);
             }
         }
-        if v == VNONE {
-            return ast::pick(has_fill, PRIV_NONE, PRIV_KEPT);
-        }
-        if !first {
-            return PRIV_NONE;
-        }
-        if has_fill {
-            for q in self.wat[s]..self.wat[s + 1] {
-                let wf = self.wl[q as usize];
-                if wf.off < end && off < wf.end && wf.fill != NONE && wf.inst == NONE {
-                    if wf.blk == k && wf.fill > i {
-                        continue;
-                    }
-                    let mut covered = false;
-                    for q2 in self.wat[s]..self.wat[s + 1] {
-                        let w2 = self.wl[q2 as usize];
-                        if w2.inst != NONE && w2.blk == wf.blk && w2.off == off && w2.end == end && w2.inst > wf.fill && (wf.blk != k || w2.inst < i) {
-                            covered = true;
-                            break;
+        if exact {
+            if v == VNONE {
+                return ast::pick(has_fill, PRIV_NONE, PRIV_KEPT);
+            }
+            if !first {
+                return PRIV_NONE;
+            }
+            if has_fill {
+                for q in self.wat[s]..self.wat[s + 1] {
+                    let wf = self.wl[q as usize];
+                    if wf.off < end && off < wf.end && wf.fill != NONE && wf.inst == NONE && self.repl[wf.fill as usize] != DROPPED && b.insts[wf.fill as usize].op == O_MEMSET {
+                        if wf.blk == k && wf.fill > i {
+                            continue;
+                        }
+                        let mut covered = false;
+                        for q2 in self.wat[s]..self.wat[s + 1] {
+                            let w2 = self.wl[q2 as usize];
+                            if w2.inst != NONE && self.repl[w2.inst as usize] != DROPPED && w2.blk == wf.blk && w2.inst > wf.fill && (wf.blk != k || w2.inst < i) {
+                                let st2 = b.insts[w2.inst as usize];
+                                if st2.op == O_STORE {
+                                    let sa2 = self.val_known(st2.a);
+                                    let r2off = if sa2 != VNONE && self.base(b, sa2) == s as u32 {
+                                        self.base_off(sa2) + (st2.c as i32) as i64
+                                    } else {
+                                        w2.off
+                                    };
+                                    let r2end = r2off + type_bytes(b.type_of(st2.b), pk.ptr_bytes) as i64;
+                                    if r2off == off && r2end == end {
+                                        covered = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if !covered {
+                            return PRIV_NONE;
                         }
                     }
-                    if !covered {
-                        return PRIV_NONE;
+                }
+            }
+            return v;
+        }
+        if sz <= 0 || sz > 8 || is_vec(t.ty) || !(is_int(t.ty) && t.ty != T_I128 || t.ty == T_PTR) {
+            return PRIV_NONE;
+        }
+        let mut bytes: [u8; 8] = [0; 8];
+        let mut got: u8 = 0;
+        let want: u8 = ((1u32 << sz as u32) - 1) as u8;
+        let k_acyclic = self.inner[k as usize] == NONE;
+        for q in self.wat[s]..self.wat[s + 1] {
+            let w = self.wl[q as usize];
+            if w.copy != NONE {
+                if w.off < end && off < w.end {
+                    return PRIV_NONE;
+                }
+                continue;
+            }
+            let widx = ast::pick(w.fill != NONE, w.fill, w.inst);
+            if widx == NONE {
+                return PRIV_NONE;
+            }
+            if self.repl[widx as usize] == DROPPED {
+                continue;
+            }
+            let inst = b.insts[widx as usize];
+            let is_fill = w.fill != NONE && inst.op == O_MEMSET;
+            let (roff, rend) = if is_fill {
+                (w.off, w.end)
+            } else if inst.op == O_STORE {
+                let sa = self.val_known(inst.a);
+                let ro = if sa != VNONE && self.base(b, sa) == s as u32 {
+                    self.base_off(sa) + (inst.c as i32) as i64
+                } else {
+                    w.off
+                };
+                (ro, ro + type_bytes(b.type_of(inst.b), pk.ptr_bytes) as i64)
+            } else {
+                if w.off < end && off < w.end {
+                    return PRIV_NONE;
+                }
+                continue;
+            };
+            if roff >= end || off >= rend {
+                continue;
+            }
+            let is_after = w.blk == k && widx > i && k_acyclic || w.blk != k && k_acyclic && self.inner[w.blk as usize] == NONE && self.dominates(
+                k,
+                w.blk,
+            );
+            if is_after {
+                continue;
+            }
+            let is_before = w.blk == k && widx < i || w.blk != k && self.dominates(w.blk, k);
+            if !is_before {
+                return PRIV_NONE;
+            }
+            if is_fill {
+                if (inst.aux & MEM_VOLATILE) != 0 {
+                    return PRIV_NONE;
+                }
+                let fb = int_bits(b, self.val(inst.b));
+                if fb.is_none() {
+                    return PRIV_NONE;
+                }
+                let bv = (fb.unwrap() & 0xFF) as u8;
+                for bi in 0..sz {
+                    let p = off + bi;
+                    if p >= roff && p < rend {
+                        bytes[bi as usize] = bv;
+                        got |= 1u8 << bi as u8;
+                    }
+                }
+            } else {
+                let wsz = rend - roff;
+                if wsz <= 0 || wsz > 8 {
+                    return PRIV_NONE;
+                }
+                let cv = int_bits(b, self.val(inst.b));
+                if cv.is_none() {
+                    return PRIV_NONE;
+                }
+                let kv = cv.unwrap();
+                for bi in 0..sz {
+                    let p = off + bi;
+                    if p >= roff && p < rend {
+                        bytes[bi as usize] = (kv >> ((p - roff) * 8) as u64 & 0xFF) as u8;
+                        got |= 1u8 << bi as u8;
                     }
                 }
             }
         }
-        return v;
+        if got != want {
+            return PRIV_NONE;
+        }
+        let mut out: u64 = 0;
+        for bi in 0..sz as usize {
+            out |= bytes[bi] as u64 << (bi * 8) as u64;
+        }
+        return self.constant(b, t.ty, out);
     }
 
     pub(module) fn private_fill(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst) Value {
@@ -464,8 +624,9 @@ extend Opt {
         return (c.b, rel as u32, w.copy);
     }
 
-    pub(module) const fn private_splat(self: &Self, pk: &Package, b: &Body, k: u32, i: u32, t: Inst) Value {
-        if !is_vec(t.ty) || lanes(t.ty) > 64 {
+    pub(module) fn private_splat(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst) Value {
+        let n = lanes(t.ty);
+        if !is_vec(t.ty) || n == 0 || n > 64 {
             return VNONE;
         }
         let s = self.base(b, t.a) as usize;
@@ -474,43 +635,218 @@ extend Opt {
         }
         let lt = lane_type(t.ty);
         let eb = type_bytes(lt, pk.ptr_bytes) as i64;
+        if eb <= 0 {
+            return VNONE;
+        }
         let off = self.base_off(t.a) + (t.c as i32) as i64;
         let end = off + type_bytes(t.ty, pk.ptr_bytes) as i64;
         let mut v = VNONE;
+        let mut cvalid = false;
+        let mut cval: u64 = 0;
         let mut seen: u64 = 0;
+        let all_lanes = ~0u64 >> (64 - n) as u64;
         for q in self.wat[s]..self.wat[s + 1] {
             let w = self.wl[q as usize];
-            if w.off >= end || off >= w.end {
-                continue;
-            }
-            if w.fill != NONE {
-                let f = b.insts[w.fill as usize];
-                if eb != 1 || seen != 0 || w.off > off || w.end < end || b.type_of(f.b) != lt || w.blk == k && w.fill >= i || w.blk != k && !self.dominates(
-                    w.blk,
-                    k,
-                ) {
+            if w.copy != NONE {
+                if w.off < end && off < w.end {
                     return VNONE;
                 }
-                seen = ~0u64 >> (64 - lanes(t.ty)) as u64;
-                v = self.val(f.b);
                 continue;
             }
-            if w.inst == NONE || w.off < off || w.end - w.off != eb || (w.off - off) % eb != 0 {
+            let widx = ast::pick(w.fill != NONE, w.fill, w.inst);
+            if widx == NONE {
                 return VNONE;
             }
-            let lane = 1u64 << ((w.off - off) / eb) as u64;
-            let st = b.insts[w.inst as usize];
+            if self.repl[widx as usize] == DROPPED {
+                continue;
+            }
+            let wi = b.insts[widx as usize];
+            if w.fill != NONE && wi.op == O_MEMSET {
+                if w.off >= end || off >= w.end {
+                    continue;
+                }
+                let f = wi;
+                if (f.aux & MEM_VOLATILE) != 0 || w.blk == k && w.fill >= i || w.blk != k && !self.dominates(w.blk, k) {
+                    return VNONE;
+                }
+                let lo = w.off.max(off);
+                let hi = w.end.min(end);
+                if (lo - off) % eb != 0 || (hi - off) % eb != 0 {
+                    return VNONE;
+                }
+                let l0 = ((lo - off) / eb) as u32;
+                let l1 = ((hi - off) / eb) as u32;
+                let lmask = ~0u64 >> (64 - (l1 - l0)) as u64 << l0 as u64;
+                let fv = self.val(f.b);
+                if eb == 1 && !cvalid && seen == 0 {
+                    v = fv;
+                } else {
+                    let fb = int_bits(b, fv);
+                    if fb.is_none() {
+                        return VNONE;
+                    }
+                    let b0 = fb.unwrap() & 0xFF;
+                    if b0 != 0 && !is_int(lt) {
+                        return VNONE;
+                    }
+                    let lv = if b0 == 0 {
+                        0u64
+                    } else {
+                        b0 * 0x0101010101010101u64 & width_mask(lt, pk.ptr_bytes)
+                    };
+                    if cvalid && cval != lv {
+                        return VNONE;
+                    }
+                    if v != VNONE && int_bits(b, v) != Some(lv) && float_const(b, v) != Some(lv) {
+                        return VNONE;
+                    }
+                    cvalid = true;
+                    cval = lv;
+                }
+                if (seen & lmask) != 0 {
+                    return VNONE;
+                }
+                seen |= lmask;
+                continue;
+            }
+            if wi.op != O_STORE {
+                if w.off < end && off < w.end {
+                    return VNONE;
+                }
+                continue;
+            }
+            let st = wi;
+            let sa = self.val_known(st.a);
+            let roff = if sa != VNONE && self.base(b, sa) == s as u32 {
+                self.base_off(sa) + (st.c as i32) as i64
+            } else {
+                w.off
+            };
+            let rend = roff + type_bytes(b.type_of(st.b), pk.ptr_bytes) as i64;
+            if roff >= end || off >= rend {
+                continue;
+            }
+            if roff < off || rend > end || (roff - off) % eb != 0 || (rend - off) % eb != 0 {
+                return VNONE;
+            }
+            if w.blk == k && widx >= i || w.blk != k && !self.dominates(w.blk, k) {
+                return VNONE;
+            }
+            let l0 = ((roff - off) / eb) as u32;
+            let l1 = ((rend - off) / eb) as u32;
+            let lmask = ~0u64 >> (64 - (l1 - l0)) as u64 << l0 as u64;
+            if (seen & lmask) != 0 {
+                return VNONE;
+            }
             let x = self.val(st.b);
-            if (seen & lane) != 0 || b.type_of(st.b) != lt || v != VNONE && x != v || w.blk == k && w.inst >= i || w.blk != k && !self.dominates(
-                w.blk,
-                k,
-            ) {
+            let xty = b.type_of(st.b);
+            if rend - roff == eb && xty == lt {
+                if let Some(kc) = int_bits(b, x) {
+                    let km = kc & width_mask(lt, pk.ptr_bytes);
+                    if cvalid && cval != km || v != VNONE && int_bits(b, v) != Some(km) {
+                        return VNONE;
+                    }
+                    cvalid = true;
+                    cval = km;
+                    if v == VNONE {
+                        v = x;
+                    }
+                } else if let Some(fc) = float_const(b, x) {
+                    if cvalid && cval != fc || v != VNONE && float_const(b, v) != Some(fc) {
+                        return VNONE;
+                    }
+                    cvalid = true;
+                    cval = fc;
+                    if v == VNONE {
+                        v = x;
+                    }
+                } else {
+                    if cvalid || v != VNONE && x != v {
+                        return VNONE;
+                    }
+                    v = x;
+                }
+                seen |= lmask;
+                continue;
+            }
+            if !is_vec(xty) || (x & (VPARAM | VFLAG)) != 0 || x == VNONE {
                 return VNONE;
             }
-            seen |= lane;
-            v = x;
+            let xi = b.insts[x as usize];
+            if xi.op == O_SPLAT && b.type_of(xi.a) == lt {
+                let sv = self.val(xi.a);
+                if let Some(kc) = int_bits(b, sv) {
+                    let km = kc & width_mask(lt, pk.ptr_bytes);
+                    if cvalid && cval != km || v != VNONE && int_bits(b, v) != Some(km) {
+                        return VNONE;
+                    }
+                    cvalid = true;
+                    cval = km;
+                } else if let Some(fc) = float_const(b, sv) {
+                    if cvalid && cval != fc || v != VNONE && float_const(b, v) != Some(fc) {
+                        return VNONE;
+                    }
+                    cvalid = true;
+                    cval = fc;
+                } else {
+                    if cvalid || v != VNONE && sv != v {
+                        return VNONE;
+                    }
+                    v = sv;
+                }
+                seen |= lmask;
+                continue;
+            }
+            if lane_type(xty) == lt {
+                let kv = if is_int(lt) {
+                    splat_of(b, x)
+                } else if lt == T_F32 || lt == T_F64 {
+                    float_splat(b, x)
+                } else {
+                    Option::<u64>::None
+                };
+                if let Some(sv) = kv {
+                    let km = if is_int(lt) {
+                        sv & width_mask(lt, pk.ptr_bytes)
+                    } else {
+                        sv
+                    };
+                    if cvalid && cval != km || v != VNONE && int_bits(b, v) != Some(km) && float_const(b, v) != Some(km) {
+                        return VNONE;
+                    }
+                    cvalid = true;
+                    cval = km;
+                    seen |= lmask;
+                    continue;
+                }
+            }
+            if zero_vec(b, x) && (is_int(lt) || lt == T_F32 || lt == T_F64) {
+                if cvalid && cval != 0 || v != VNONE && int_bits(b, v) != Some(0) && float_const(b, v) != Some(0) {
+                    return VNONE;
+                }
+                cvalid = true;
+                cval = 0;
+                seen |= lmask;
+                continue;
+            }
+            return VNONE;
         }
-        return ast::pick(seen.count_ones() as u32 == lanes(t.ty), v, VNONE);
+        if seen != all_lanes {
+            return VNONE;
+        }
+        if v != VNONE {
+            return v;
+        }
+        if !cvalid {
+            return VNONE;
+        }
+        if lt == T_F32 || lt == T_F64 {
+            return self.fconst_of(b, lt, cval);
+        }
+        if is_int(lt) {
+            return self.constant(b, lt, cval);
+        }
+        return VNONE;
     }
 
     pub(module) fn privates(self: &mut Self, pk: &Package, b: &Body) {
@@ -2543,9 +2879,123 @@ extend Opt {
         return true;
     }
 
+    const fn rodata_bounds(self: &Self, pk: &Package, b: &Body, v0: Value, off0: i64, need: i64, depth: u32) bool {
+        let mut v = v0;
+        let mut off = off0;
+        for _ in 0..4usize {
+            if v == VNONE || (v & VFLAG) != 0 {
+                return false;
+            }
+            if (v & VPARAM) != 0 {
+                if depth == 0 {
+                    return false;
+                }
+                let p = v & ~VPARAM;
+                let e = b.blocks[0];
+                if p >= e.param_start && p < e.param_start + e.param_len as u32 {
+                    return false;
+                }
+                let mut bk_i = NONE;
+                for bi in 1..b.blocks.len() {
+                    let bk = b.blocks[bi];
+                    if p >= bk.param_start && p < bk.param_start + bk.param_len as u32 {
+                        bk_i = bi as u32;
+                        break;
+                    }
+                }
+                if bk_i == NONE {
+                    return false;
+                }
+                let qi = p - b.blocks[bk_i as usize].param_start;
+                let p0 = self.pred_at[bk_i as usize];
+                let p1 = self.pred_at[bk_i as usize + 1];
+                if p0 == p1 {
+                    return false;
+                }
+                for pe in p0..p1 {
+                    let u = self.preds[pe as usize];
+                    let ub = b.blocks[u as usize];
+                    if ub.len == 0 {
+                        return false;
+                    }
+                    let tm = b.insts[(ub.start + ub.len - 1) as usize];
+                    if tm.op == O_JMP {
+                        if b.edge_target(tm.a) != bk_i || !self.rodata_bounds(
+                            pk,
+                            b,
+                            b.edge_arg(tm.a, qi),
+                            off,
+                            need,
+                            depth - 1,
+                        ) {
+                            return false;
+                        }
+                    } else if tm.op == O_BR {
+                        let mut matched = false;
+                        if b.edge_target(tm.b) == bk_i {
+                            matched = true;
+                            if !self.rodata_bounds(pk, b, b.edge_arg(tm.b, qi), off, need, depth - 1) {
+                                return false;
+                            }
+                        }
+                        if b.edge_target(tm.c) == bk_i {
+                            matched = true;
+                            if !self.rodata_bounds(pk, b, b.edge_arg(tm.c, qi), off, need, depth - 1) {
+                                return false;
+                            }
+                        }
+                        if !matched {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            let a = b.insts[v as usize];
+            if a.op == O_SYMADDR {
+                let s = pk.syms[b.syms[a.a as usize] as usize];
+                if s.kind != SK_DATA || s.def == NONE || !pk.data[s.def as usize].readonly {
+                    return false;
+                }
+                let o = off + a.b as i32;
+                return o >= 0 && o + need <= pk.data[s.def as usize].size;
+            }
+            if a.op == O_PTRADD && a.b == VNONE {
+                off += a.c as i32;
+                v = a.a;
+                continue;
+            }
+            if a.op == O_SELECT && depth != 0 {
+                return self.rodata_bounds(pk, b, a.b, off, need, depth - 1) && self.rodata_bounds(
+                    pk,
+                    b,
+                    a.c,
+                    off,
+                    need,
+                    depth - 1,
+                );
+            }
+            return false;
+        }
+        return false;
+    }
+
+    const fn rodata_load(self: &Self, pk: &Package, b: &Body, t: Inst) bool {
+        if t.op != O_LOAD || (t.a & VFLAG) != 0 {
+            return false;
+        }
+        let (base, off0) = address(b, t);
+        return self.rodata_bounds(pk, b, base, off0, type_bytes(t.ty, pk.ptr_bytes), 2);
+    }
+
     pub(module) const fn safe_load(self: &Self, pk: &Package, b: &Body, t: Inst) bool {
         if (t.a & VFLAG) != 0 {
             return false;
+        }
+        if self.rodata_load(pk, b, t) {
+            return true;
         }
         let mut size: i64 = -1;
         let (base, off0) = address(b, t);
@@ -2625,6 +3075,7 @@ extend Opt {
         let mut target = k;
         let private = load && self.private(t);
         let delta_load = load && tbaa(t) == TBAA_COUNT_DELTA as usize;
+        let rodata = load && self.rodata_load(pk, b, t);
         loop {
             let h = self.inner[target as usize];
             if h == NONE || self.preh[h as usize] == NONE || !self.invariant(b, t, h) || load && !self.dom_latches(
@@ -2634,7 +3085,7 @@ extend Opt {
             ) || (tls || delta_load) && self.moves_task(pk, b, h) {
                 break;
             }
-            if load && !kept && !delta_load {
+            if load && !kept && !delta_load && !rodata {
                 if private {
                     if self.pwrite[h as usize] {
                         break;

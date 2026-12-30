@@ -1477,6 +1477,100 @@ struct EmitCtx<'a> {
     in_warm: bool,
 }
 
+pub(package) const fn movi_imm(k: u64) u32 {
+    return (k as u32 >> 5 & 7) << 16 | (k as u32 & 31) << 5;
+}
+
+/// Encode a 1-instruction AdvSIMD `MOVI`/`MVNI`/`FMOV` splat (without `rd`) for an
+/// 8-byte or 16-byte constant `(w0, w1)`, or `0xFFFFFFFF` if `.rodata` / GPR pair is needed.
+pub(package) const fn movi_vec_word(sz: u8, w0: u64, w1: u64) u32 {
+    if sz != 8 && sz != 16 {
+        return 0xFFFFFFFF;
+    }
+    if sz == 16 && w0 != w1 {
+        return 0xFFFFFFFF;
+    }
+    let q = sz == 16;
+    let qb: u32 = ast::pick(q, 1u32 << 30, 0u32);
+    let w = w0;
+    let lo = w & 0xFF;
+    if w == lo * 0x0101010101010101u64 {
+        return 0x0F00E400u32 | qb | movi_imm(lo);
+    }
+    let mut m: u64 = 0;
+    let mut mask = true;
+    for k in 0..8u64 {
+        let x = w >> 8 * k & 0xFF;
+        mask = mask && (x == 0 || x == 0xFF);
+        m |= (x & 1) << k;
+    }
+    if mask {
+        return 0x2F00E400u32 | qb | movi_imm(m);
+    }
+    let w32 = w & 0xFFFFFFFFu64;
+    if w == (w32 << 32 | w32) {
+        for p in 0..4u64 {
+            if (w32 & ~(0xFFu64 << 8 * p)) == 0 {
+                return 0x0F000400u32 | qb | p as u32 * 2 << 12 | movi_imm(w32 >> 8 * p);
+            }
+        }
+        let nw32 = ~w32 & 0xFFFFFFFFu64;
+        for p in 0..4u64 {
+            if (nw32 & ~(0xFFu64 << 8 * p)) == 0 {
+                return 0x2F000400u32 | qb | p as u32 * 2 << 12 | movi_imm(nw32 >> 8 * p);
+            }
+        }
+        if (w32 & 0xFFFF00FFu64) == 0xFFu64 {
+            return 0x0F00C400u32 | qb | movi_imm(w32 >> 8 & 0xFF);
+        }
+        if (w32 & 0xFF00FFFFu64) == 0xFFFFu64 {
+            return 0x0F00D400u32 | qb | movi_imm(w32 >> 16 & 0xFF);
+        }
+        if (nw32 & 0xFFFF00FFu64) == 0xFFu64 {
+            return 0x2F00C400u32 | qb | movi_imm(nw32 >> 8 & 0xFF);
+        }
+        if (nw32 & 0xFF00FFFFu64) == 0xFFFFu64 {
+            return 0x2F00D400u32 | qb | movi_imm(nw32 >> 16 & 0xFF);
+        }
+        let fi32 = a::fp_imm8(false, w32);
+        if fi32 != 0xFFFFFFFF {
+            return 0x0F00F400u32 | qb | movi_imm(fi32);
+        }
+    }
+    let w16 = w & 0xFFFFu64;
+    if w == w16 * 0x0001000100010001u64 {
+        for p in 0..2u64 {
+            if (w16 & ~(0xFFu64 << 8 * p)) == 0 {
+                return 0x0F008400u32 | qb | p as u32 * 2 << 12 | movi_imm(w16 >> 8 * p);
+            }
+        }
+        let nw16 = ~w16 & 0xFFFFu64;
+        for p in 0..2u64 {
+            if (nw16 & ~(0xFFu64 << 8 * p)) == 0 {
+                return 0x2F008400u32 | qb | p as u32 * 2 << 12 | movi_imm(nw16 >> 8 * p);
+            }
+        }
+    }
+    if q {
+        let fi64 = a::fp_imm8(true, w);
+        if fi64 != 0xFFFFFFFF {
+            return 0x6F00F400u32 | movi_imm(fi64);
+        }
+    }
+    return 0xFFFFFFFF;
+}
+
+/// Returns `true` when `emit_fconst(sz, w0, w1)` emits an `ADRP+LDR` `.rodata` load.
+pub(package) const fn fconst_is_rodata(sz: u8, w0: u64, w1: u64) bool {
+    if sz == 16 {
+        return movi_vec_word(16, w0, w1) == 0xFFFFFFFF;
+    }
+    if sz == 8 {
+        return a::fp_imm8(true, w0) == 0xFFFFFFFF && movi_vec_word(8, w0, w0) == 0xFFFFFFFF && mov_imm64_expensive(w0);
+    }
+    return false;
+}
+
 const fn mov_imm64_expensive(v: u64) bool {
     let mut zeros: u32 = 0;
     let mut ones: u32 = 0;
@@ -1644,24 +1738,13 @@ extend EmitCtx<'_> {
     fn emit_fconst(self: &mut Self, vreg: u32, sz: u8, w0: u64, w1: u64) {
         let vr = vreg & 31;
         if sz == 16 {
-            if w0 == 0 && w1 == 0 {
-                self.put(0x4F00E400u32 | vr);
+            let mw = movi_vec_word(16, w0, w1);
+            if mw != 0xFFFFFFFF {
+                self.put(mw | vr);
                 return;
             }
-            if w0 == w1 {
-                // Check 8-bit repeating byte / movi pattern or fall back to rodata/gpr pair.
-                if w0 == ~0u64 {
-                    self.put(0x6F07E7E0u32 | vr); // movi v.2d, #0xffffffffffffffff
-                    return;
-                }
-            }
-            // Emit 16-byte rodata literal and load via ADRP+LDR q.
-            let mut bs: [u8; 16] = [0; 16];
-            for k in 0..8usize {
-                bs[k] = (w0 >> (k * 8) as u64 & 0xFF) as u8;
-                bs[8 + k] = (w1 >> (k * 8) as u64 & 0xFF) as u8;
-            }
-            let sym = self.cr.rodata_sym("__sc_vc.", bs[0..16], 4);
+            // Emit deduplicated 16-byte rodata literal and load via ADRP+LDR q.
+            let sym = self.cr.const_sym("__sc_vc.", [w0, w1]);
             self.reloc(a::R_PAGE21, sym, 0);
             self.put(a::adr(true, a::IP0, 0));
             self.reloc(a::R_PAGEOFF12, sym, 0);
@@ -1674,16 +1757,18 @@ extend EmitCtx<'_> {
             self.put(a::fmov_imm(d, vr, i8));
             return;
         }
-        if w0 == 0 {
+        if d {
+            let mw = movi_vec_word(8, w0, w0);
+            if mw != 0xFFFFFFFF {
+                self.put(mw | vr);
+                return;
+            }
+        } else if w0 == 0 {
             self.put(0x6F00E400u32 | vr);
             return;
         }
         if d && mov_imm64_expensive(w0) {
-            let mut bs: [u8; 8] = [0; 8];
-            for k in 0..8usize {
-                bs[k] = (w0 >> (k * 8) as u64 & 0xFF) as u8;
-            }
-            let sym = self.cr.rodata_sym("__sc_fc.", bs[0..8], 3);
+            let sym = self.cr.const_sym("__sc_fc.", [w0]);
             self.reloc(a::R_PAGE21, sym, 0);
             self.put(a::adr(true, a::IP0, 0));
             self.reloc(a::R_PAGEOFF12, sym, 0);

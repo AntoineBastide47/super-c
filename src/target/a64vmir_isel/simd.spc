@@ -2447,12 +2447,37 @@ extend Isel {
         let dst = self.ensure_vreg(mf, i, t.ty);
 
         if c == core::SIMD_REDUCE_AND || c == core::SIMD_REDUCE_OR || c == core::SIMD_REDUCE_XOR {
-            if c == core::SIMD_REDUCE_AND && n > 2 && eb <= 4 && (v & (VPARAM | VFLAG)) == 0 && cr.b().insts[v as usize].op == O_VCMP {
-                let red_v = mf.new_vreg(true, 8);
-                self.emit_raw1(mf, 0x2E31A800u32 | a::on(q, 1u32 << 30) | vsize(eb) << 22, red_v, rx, m::AIF_FP);
-                self.emit_raw1(mf, 0x0E003C00u32 | eb << 16, dst, red_v, 0);
-                self.clean[i as usize] = true;
-                return;
+            if (c == core::SIMD_REDUCE_OR || c == core::SIMD_REDUCE_AND) && lane_mask(cr.b(), v, lv::MASK_DEPTH) {
+                if eb <= 4 && n > 2 {
+                    let red_v = mf.new_vreg(true, 8);
+                    let base: u32 = ast::pick(c == core::SIMD_REDUCE_OR, 0x2E30A800u32, 0x2E31A800u32);
+                    self.emit_raw1(mf, base | a::on(q, 1u32 << 30) | vsize(eb) << 22, red_v, rx, m::AIF_FP);
+                    self.emit_raw1(mf, a::fmov_gv(false, false, 0, 0), dst, red_v, 0);
+                    self.clean[i as usize] = true;
+                    return;
+                }
+                if n == 2 && eb == 4 {
+                    let red_v = mf.new_vreg(true, 8);
+                    let base: u32 = ast::pick(c == core::SIMD_REDUCE_OR, 0x2EA0A400u32, 0x2EA0AC00u32);
+                    self.emit_raw2(mf, base, red_v, rx, rx, m::AIF_FP);
+                    self.emit_raw1(mf, a::fmov_gv(false, false, 0, 0), dst, red_v, 0);
+                    self.clean[i as usize] = true;
+                    return;
+                }
+                if c == core::SIMD_REDUCE_OR && n == 2 && eb == 8 {
+                    let red_v = mf.new_vreg(true, 16);
+                    self.emit_raw2(mf, 0x6EA0A400u32, red_v, rx, rx, m::AIF_FP);
+                    self.emit_raw1(mf, a::fmov_gv(true, false, 0, 0), dst, red_v, m::AIF_64);
+                    return;
+                }
+                if c == core::SIMD_REDUCE_AND && n == 2 && eb == 8 {
+                    let red_v = mf.new_vreg(true, 8);
+                    let w32 = mf.new_vreg(false, 8);
+                    self.emit_raw1(mf, 0x6EB1A800u32, red_v, rx, m::AIF_FP);
+                    self.emit_raw1(mf, a::fmov_gv(false, false, 0, 0), w32, red_v, 0);
+                    self.emit_raw1(mf, a::sxt(true, 0, 0, 32), dst, w32, m::AIF_64);
+                    return;
+                }
             }
             let mut lo = rx;
             if q {

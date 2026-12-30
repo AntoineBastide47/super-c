@@ -140,6 +140,7 @@ extend LoopOpt {
             }
         }
         // Phase 2: per-candidate versioning, idiom vectorization, general SIMD vectorization, unrolling, and unswitching.
+        self.mark_simd_tails(b, ptr, vec, lb_at, lbs, preh, dpre, dpost);
         let mut nodup_nt: u32 = 0;
         for c in 0..self.cand_buf.len() {
             if c != 0 {
@@ -172,7 +173,8 @@ extend LoopOpt {
                 0u64
             };
             let pgo_cold_loop = pgo_have && pgo_h == 0;
-            let pgo_low_trip = pgo_have && (pgo_h == 0 || pgo_p != 0 && pgo_trip <= 2);
+            let low_rem = h as usize < self.rem_cap.len() && self.rem_cap[h as usize] != 0 && self.rem_cap[h as usize] < 4;
+            let pgo_low_trip = pgo_have && (pgo_h == 0 || pgo_p != 0 && pgo_trip <= 2) || low_rem;
             let pgo_hot_loop = pgo_have && pgo_h >= 64 && pgo_trip >= 4;
             let peel_bu = if pgo_hot_loop && bu.peel != 0 {
                 bu.peel + bu.peel / 2
@@ -443,35 +445,40 @@ extend LoopOpt {
                 }
                 if n != 0 && warm_ok && (!has_cold_call || n - last <= 8) && (n - last) * res_cost + last <= peel_bu {
                     let vok = bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && (b.blocks[h as usize].flags & (BLOCK_EPI | BLOCK_NOVEC)) == 0;
-                    if vok && self.vplan(b, ptr, fmath, h, p, u, cl, false) && !self.vone && n - last >= 2 * self.vlanes {
-                        let jam_res = self.try_jam_vord(
-                            b,
-                            ptr,
-                            fmath,
-                            inner,
-                            lparent,
-                            preh,
-                            lb_at,
-                            lbs,
-                            h,
-                            p,
-                            u,
-                            cl,
-                            part_bu,
-                        );
-                        if jam_res != 0 {
-                            nt += (jam_res == 1) as u32;
+                    if vok {
+                        let planned = self.vplan(b, ptr, fmath, h, p, u, cl, false);
+                        if (planned || self.vord_cost_fail) && !self.vone && n - last >= 2 * self.vlanes {
+                            let jam_res = self.try_jam_vord(
+                                b,
+                                ptr,
+                                fmath,
+                                inner,
+                                lparent,
+                                preh,
+                                lb_at,
+                                lbs,
+                                h,
+                                p,
+                                u,
+                                cl,
+                                part_bu,
+                            );
+                            if jam_res != 0 {
+                                nt += (jam_res == 1) as u32;
+                                continue;
+                            }
+                        }
+                        if planned && !self.vone && n - last >= 2 * self.vlanes {
+                            self.vectorize(
+                                b,
+                                h,
+                                p,
+                                u,
+                                self.vcopies(b, self.const_cap(b, h, p, bu.vector.min((n - last) / self.vlanes))),
+                            );
+                            nt += 1;
                             continue;
                         }
-                        self.vectorize(
-                            b,
-                            h,
-                            p,
-                            u,
-                            self.vcopies(b, self.const_cap(b, h, p, bu.vector.min((n - last) / self.vlanes))),
-                        );
-                        nt += 1;
-                        continue;
                     }
                     if self.close(b, h, dpre, dpost) {
                         self.peel(b, h, p, n);
@@ -497,8 +504,17 @@ extend LoopOpt {
             }
             if (b.blocks[h as usize].flags & BLOCK_EPI) != 0 {
                 if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && self.vplan(b, ptr, fmath, h, p, u, cl, false) {
-                    self.vectorize(b, h, p, u, 1);
-                    nt += 1;
+                    let (main_step, rem_max) = self.epi_bounds(b, p);
+                    let mtail = self.masked_tail(b, u, 1);
+                    let ok_epi = (main_step == 0 || self.vlanes < main_step || mtail) && (rem_max == u64::MAX || self.vlanes as u64 <= rem_max || mtail);
+                    if ok_epi {
+                        self.epi_rem_max = rem_max;
+                        self.vectorize(b, h, p, u, 1);
+                        self.epi_rem_max = u64::MAX;
+                        nt += 1;
+                    } else {
+                        b.blocks.index_mut(h as usize).flags ^= BLOCK_EPI | BLOCK_NOVEC;
+                    }
                 } else {
                     b.blocks.index_mut(h as usize).flags ^= BLOCK_EPI | BLOCK_NOVEC;
                 }
@@ -560,19 +576,38 @@ extend LoopOpt {
                 nt += 1;
                 continue;
             }
-            if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && self.vplan(b, ptr, fmath, h, p, u, cl, false) {
-                let jam_res = self.try_jam_vord(b, ptr, fmath, inner, lparent, preh, lb_at, lbs, h, p, u, cl, part_bu);
-                if jam_res != 0 {
-                    nt += (jam_res == 1) as u32;
+            if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES {
+                let planned = self.vplan(b, ptr, fmath, h, p, u, cl, false);
+                if planned || self.vord_cost_fail {
+                    let jam_res = self.try_jam_vord(
+                        b,
+                        ptr,
+                        fmath,
+                        inner,
+                        lparent,
+                        preh,
+                        lb_at,
+                        lbs,
+                        h,
+                        p,
+                        u,
+                        cl,
+                        part_bu,
+                    );
+                    if jam_res != 0 {
+                        nt += (jam_res == 1) as u32;
+                        continue;
+                    }
+                }
+                if planned {
+                    let mut vcap = bu.vector;
+                    if self.vred.len() == 1 && self.vdr[0] != 0 && self.vaccs >= 8 && self.vacc.len() <= 2 && b.blocks[u as usize].len <= 12 {
+                        vcap = vcap.max(8);
+                    }
+                    self.vectorize(b, h, p, u, self.vcopies(b, self.const_cap(b, h, p, vcap)));
+                    nt += 1;
                     continue;
                 }
-                let mut vcap = bu.vector;
-                if self.vred.len() == 1 && self.vdr[0] != 0 && self.vaccs >= 8 && self.vacc.len() <= 2 && b.blocks[u as usize].len <= 12 {
-                    vcap = vcap.max(8);
-                }
-                self.vectorize(b, h, p, u, self.vcopies(b, self.const_cap(b, h, p, vcap)));
-                nt += 1;
-                continue;
             }
             if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && size <= bu.version && (b.blocks[h as usize].flags & BLOCK_NOVEC) == 0 && self.apart_plan(
                 b,
@@ -610,6 +645,7 @@ extend LoopOpt {
                             self.lsave = [0, 0, 0, 0, 0, 0];
                             self.vectorize(b, h, p, nb, self.vcopies(b, self.const_cap(b, h, p, bu.vector)));
                             self.lcs.truncate(0);
+                            self.lcb.truncate(0);
                             self.lcl.truncate(0);
                             self.lkeep = false;
                             self.lsplit = NONE;
@@ -2916,6 +2952,637 @@ extend LoopOpt {
         }
         return false;
     }
+
+    const fn epi_bounds(self: &Self, b: &Body, p: u32) (u32, u64) {
+        let _ = self;
+        let nb = b.blocks.len() as u32;
+        let mut main_step: u32 = 0;
+        let mut g_blk = NONE;
+        for k in 0..nb {
+            let t = term(b, k);
+            if t.op == O_BR {
+                let tb = b.edge_target(t.b) == p;
+                let tc = b.edge_target(t.c) == p;
+                if tb != tc {
+                    let st = epi_branch_step(b, t.a, tb);
+                    if st != 0 {
+                        main_step = main_step.max(st);
+                        g_blk = k;
+                    }
+                }
+            }
+        }
+        let mut all_bounded = main_step != 0;
+        for k in 0..nb {
+            let t = term(b, k);
+            if t.op == O_BR {
+                let tb = b.edge_target(t.b) == p;
+                let tc = b.edge_target(t.c) == p;
+                if !tb && !tc {
+                    continue;
+                }
+                if tb && tc {
+                    all_bounded = false;
+                    continue;
+                }
+                let st = epi_branch_step(b, t.a, tb);
+                if st != 0 {
+                    continue;
+                }
+                // Allow outer-chunk exit `br full, g, sp` whose other edge loops back to `g_blk`.
+                let other = ast::pick(tb, b.edge_target(t.c), b.edge_target(t.b));
+                if other == g_blk && g_blk != NONE {
+                    continue;
+                }
+                all_bounded = false;
+            } else if t.op == O_SWITCH {
+                for s in 0..t.aux as u32 + 1 {
+                    if b.edge_target(b.pool[(t.c + s) as usize]) == p {
+                        all_bounded = false;
+                    }
+                }
+            }
+        }
+        let rem_max = if all_bounded && main_step != 0 {
+            (main_step - 1) as u64
+        } else {
+            u64::MAX
+        };
+        return main_step, rem_max;
+    }
+
+    fn mark_simd_tails(
+        self: &mut Self,
+        b: &mut Body,
+        ptr: u32,
+        vec: u32,
+        lb_at: []u64,
+        lbs: []u32,
+        preh: []u32,
+        dpre: []u32,
+        dpost: []u32,
+    ) {
+        let nb = b.blocks.len();
+        fill(&mut self.rem_cap, nb, 0u32);
+        let mut in_h1 = Vector::<bool>::new();
+        in_h1.resize_default(nb);
+        for h1 in 0..nb {
+            let r1 = lb_at[h1];
+            let lo1 = (r1 >> 32) as u32;
+            let hi1 = r1 as u32;
+            if hi1 <= lo1 {
+                continue;
+            }
+            let mut has_vec = false;
+            for q in lo1..hi1 {
+                let bk = b.blocks[lbs[q as usize] as usize];
+                for i in bk.start..bk.start + bk.len {
+                    let t = b.insts[i as usize];
+                    if is_vec(t.ty) || t.op == O_STORE && is_vec(b.type_of(t.b)) {
+                        has_vec = true;
+                        break;
+                    }
+                }
+                if has_vec {
+                    break;
+                }
+            }
+            if !has_vec {
+                continue;
+            }
+            for q in lo1..hi1 {
+                in_h1[lbs[q as usize] as usize] = true;
+            }
+            let mut iv_exit = VNONE;
+            let mut bound = VNONE;
+            let mut max_rem: u32 = 0;
+            let mut out_blk = NONE;
+            for q in lo1..hi1 {
+                let k = lbs[q as usize];
+                let t = term(b, k);
+                if t.op != O_BR {
+                    continue;
+                }
+                let tb = b.edge_target(t.b);
+                let tc = b.edge_target(t.c);
+                let in_b = in_h1[tb as usize];
+                let in_c = in_h1[tc as usize];
+                if in_b == in_c {
+                    continue;
+                }
+                let cand_out = ast::pick(in_b, tc, tb);
+                let to_out = term(b, cand_out);
+                if to_out.op == O_PANIC || to_out.op == O_UNREACHABLE || (b.blocks[cand_out as usize].flags & BLOCK_COLD) != 0 {
+                    continue;
+                }
+                let (iv, bd, rem) = simd_exit_rem(b, t.a, in_b);
+                if rem != 0 && iv != VNONE {
+                    let out_edge = ast::pick(in_b, t.c, t.b);
+                    let mut mapped = iv;
+                    for a_i in 0..b.edge_nargs(out_edge) {
+                        if b.edge_arg(out_edge, a_i) == iv {
+                            let p_val = VPARAM | b.blocks[cand_out as usize].param_start + a_i;
+                            mapped = if same_simd_exit(b, p_val, cand_out, iv, bd, rem) {
+                                p_val
+                            } else {
+                                VNONE
+                            };
+                            break;
+                        }
+                    }
+                    if mapped != VNONE {
+                        iv_exit = mapped;
+                        bound = bd;
+                        max_rem = rem;
+                        out_blk = cand_out;
+                        break;
+                    }
+                }
+            }
+            if max_rem != 0 && out_blk != NONE {
+                // Follow up to 2 unconditional `jmp` hops (e.g. versioned fast/slow exit edges into a join block).
+                for _ in 0..2 {
+                    let to = term(b, out_blk);
+                    if to.op != O_JMP {
+                        break;
+                    }
+                    let nxt = b.edge_target(to.a);
+                    if nxt == out_blk || in_h1[nxt as usize] || lb_at[nxt as usize] != 0 {
+                        break;
+                    }
+                    let mut mapped = iv_exit;
+                    for a_i in 0..b.edge_nargs(to.a) {
+                        if b.edge_arg(to.a, a_i) == iv_exit {
+                            mapped = VPARAM | b.blocks[nxt as usize].param_start + a_i;
+                            break;
+                        }
+                    }
+                    // Only step into a join block if every incoming edge to `nxt` has a bounded exit arg.
+                    if mapped != iv_exit && !same_simd_exit(b, mapped, nxt, iv_exit, bound, max_rem) {
+                        break;
+                    }
+                    out_blk = nxt;
+                    iv_exit = mapped;
+                }
+            }
+            if max_rem != 0 && out_blk != NONE && out_blk as usize < dpre.len() {
+                let (opre, opost) = (dpre[out_blk as usize], dpost[out_blk as usize]);
+                for c in 0..self.cand_buf.len() {
+                    let h2 = self.cand_buf[c];
+                    if h2 as usize == h1 || in_h1[h2 as usize] || h2 as usize >= dpre.len() {
+                        continue;
+                    }
+                    if !(opre <= dpre[h2 as usize] && dpost[h2 as usize] <= opost) {
+                        continue;
+                    }
+                    let p2 = preh[h2 as usize];
+                    if p2 == NONE {
+                        continue;
+                    }
+                    if !tail_matches_simd(b, h2, p2, lb_at[h2 as usize], lbs, out_blk, iv_exit, bound, max_rem) {
+                        continue;
+                    }
+                    let prev = self.rem_cap[h2 as usize];
+                    if prev == 0 || max_rem < prev {
+                        self.rem_cap[h2 as usize] = max_rem;
+                    }
+                    let r2 = lb_at[h2 as usize];
+                    let lo2 = (r2 >> 32) as u32;
+                    let hi2 = r2 as u32;
+                    let mut max_eb: u32 = 0;
+                    for q2 in lo2..hi2 {
+                        let bk2 = b.blocks[lbs[q2 as usize] as usize];
+                        for i in bk2.start..bk2.start + bk2.len - 1 {
+                            let ti = b.insts[i as usize];
+                            if ti.op == O_LOAD {
+                                let eb = type_bytes(ti.ty, ptr);
+                                if eb <= 8 && eb > max_eb {
+                                    max_eb = eb;
+                                }
+                            } else if ti.op == O_STORE {
+                                let eb = type_bytes(b.type_of(ti.b), ptr);
+                                if eb <= 8 && eb > max_eb {
+                                    max_eb = eb;
+                                }
+                            }
+                        }
+                    }
+                    if max_eb == 0 {
+                        max_eb = 4;
+                    }
+                    if max_rem < (vec / max_eb).max(2) {
+                        b.blocks.index_mut(h2 as usize).flags |= BLOCK_NOVEC;
+                    }
+                }
+            }
+            for q in lo1..hi1 {
+                in_h1[lbs[q as usize] as usize] = false;
+            }
+        }
+    }
+}
+
+const fn epi_branch_step(b: &Body, cond: Value, p_on_true: bool) u32 {
+    if cond == VNONE || (cond & (VPARAM | VFLAG)) != 0 {
+        return 0;
+    }
+    let ci = b.insts[cond as usize];
+    if ci.op != O_ICMP {
+        return 0;
+    }
+    let bits = type_bits(b.type_of(ci.a), 8);
+    let m = mask_of(bits);
+    if ci.aux == C_NE && !p_on_true || ci.aux == C_EQ && p_on_true {
+        let mut x = VNONE;
+        if is_const(b, ci.b) && (raw_const(b, ci.b) & m) == 0 {
+            x = ci.a;
+        } else if is_const(b, ci.a) && (raw_const(b, ci.a) & m) == 0 {
+            x = ci.b;
+        }
+        if x != VNONE && (x & (VPARAM | VFLAG)) == 0 {
+            let ax = b.insts[x as usize];
+            if ax.op == O_AND {
+                let mut kv: u64 = 0;
+                if is_const(b, ax.b) {
+                    kv = raw_const(b, ax.b) & m;
+                } else if is_const(b, ax.a) {
+                    kv = raw_const(b, ax.a) & m;
+                }
+                if kv != 0 {
+                    let st = 0u64.wrapping_sub(kv) & m;
+                    if st >= 2 && st <= 256 && st.is_power_of_two() {
+                        return st as u32;
+                    }
+                }
+            }
+        }
+    }
+    if ci.aux == C_UGE && !p_on_true || ci.aux == C_ULT && p_on_true {
+        if is_const(b, ci.b) {
+            let st = raw_const(b, ci.b) & m;
+            if st >= 2 && st <= 256 {
+                return st as u32;
+            }
+        }
+    }
+    if ci.aux == C_ULE && !p_on_true || ci.aux == C_UGT && p_on_true {
+        if is_const(b, ci.a) {
+            let st = raw_const(b, ci.a) & m;
+            if st >= 2 && st <= 256 {
+                return st as u32;
+            }
+        }
+    }
+    return 0;
+}
+
+const fn inv_icmp(cc: u16) u16 {
+    if cc == C_EQ {
+        return C_NE;
+    }
+    if cc == C_NE {
+        return C_EQ;
+    }
+    if cc == C_SLT {
+        return C_SGE;
+    }
+    if cc == C_SLE {
+        return C_SGT;
+    }
+    if cc == C_SGT {
+        return C_SLE;
+    }
+    if cc == C_SGE {
+        return C_SLT;
+    }
+    if cc == C_ULT {
+        return C_UGE;
+    }
+    if cc == C_ULE {
+        return C_UGT;
+    }
+    if cc == C_UGT {
+        return C_ULE;
+    }
+    if cc == C_UGE {
+        return C_ULT;
+    }
+    return cc;
+}
+
+const fn unwrap_clamp_rem(b: &Body, v: Value, m: u64) (Value, u32) {
+    if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+        return VNONE, 0;
+    }
+    let mut x = v;
+    let t = b.insts[x as usize];
+    if t.op == O_SELECT {
+        if is_const(b, t.c) && (raw_const(b, t.c) & m) == 0 {
+            x = t.b;
+        } else if is_const(b, t.b) && (raw_const(b, t.b) & m) == 0 {
+            x = t.c;
+        } else {
+            return VNONE, 0;
+        }
+        if x == VNONE || (x & (VPARAM | VFLAG)) != 0 {
+            return VNONE, 0;
+        }
+    }
+    let ri = b.insts[x as usize];
+    if ri.op == O_AND {
+        let mut nv = VNONE;
+        let mut kv: u64 = 0;
+        if is_const(b, ri.b) {
+            nv = ri.a;
+            kv = raw_const(b, ri.b) & m;
+        } else if is_const(b, ri.a) {
+            nv = ri.b;
+            kv = raw_const(b, ri.a) & m;
+        }
+        if nv != VNONE && kv != 0 {
+            let w = 0u64.wrapping_sub(kv) & m;
+            if w >= 2 && w <= 64 && w.is_power_of_two() {
+                return nv, (w - 1) as u32;
+            }
+        }
+    } else if ri.op == O_SUB && is_const(b, ri.b) {
+        let k = raw_const(b, ri.b) & m;
+        if k >= 1 && k <= 63 {
+            return ri.a, k as u32;
+        }
+    }
+    return VNONE, 0;
+}
+
+const fn simd_exit_rem(b: &Body, cond: Value, stay_on_true: bool) (Value, Value, u32) {
+    if cond == VNONE || (cond & (VPARAM | VFLAG)) != 0 {
+        return VNONE, VNONE, 0;
+    }
+    let ci = b.insts[cond as usize];
+    if ci.op != O_ICMP {
+        return VNONE, VNONE, 0;
+    }
+    let stay = ast::pick(stay_on_true, ci.aux, inv_icmp(ci.aux));
+    let bits = type_bits(b.type_of(ci.a), 8);
+    let m = mask_of(bits);
+    if stay == C_NE {
+        let mut x = VNONE;
+        if is_const(b, ci.b) && (raw_const(b, ci.b) & m) == 0 {
+            x = ci.a;
+        } else if is_const(b, ci.a) && (raw_const(b, ci.a) & m) == 0 {
+            x = ci.b;
+        }
+        if x != VNONE {
+            let (nv, rem) = unwrap_clamp_rem(b, x, m);
+            if rem != 0 {
+                return VNONE, nv, rem;
+            }
+        }
+        return VNONE, VNONE, 0;
+    }
+    let (lhs, rhs, le) = if stay == C_ULE || stay == C_SLE {
+        (ci.a, ci.b, true)
+    } else if stay == C_UGE || stay == C_SGE {
+        (ci.b, ci.a, true)
+    } else if stay == C_ULT || stay == C_SLT {
+        (ci.a, ci.b, false)
+    } else if stay == C_UGT || stay == C_SGT {
+        (ci.b, ci.a, false)
+    } else {
+        return VNONE, VNONE, 0;
+    };
+    if !le {
+        let (nv, rem) = unwrap_clamp_rem(b, rhs, m);
+        if rem != 0 {
+            return lhs, nv, rem;
+        }
+    }
+    if is_const(b, lhs) {
+        let w = raw_const(b, lhs) & m;
+        if le && w >= 2 && w <= 64 {
+            return VNONE, rhs, (w - 1) as u32;
+        }
+        if !le && w >= 1 && w <= 63 {
+            return VNONE, rhs, w as u32;
+        }
+    }
+    if lhs != VNONE && (lhs & (VPARAM | VFLAG)) == 0 {
+        let li = b.insts[lhs as usize];
+        if li.op == O_ADD || li.op == O_ADDO {
+            let mut iv = VNONE;
+            let mut w: u64 = 0;
+            if is_const(b, li.b) {
+                iv = li.a;
+                w = raw_const(b, li.b) & m;
+            } else if is_const(b, li.a) {
+                iv = li.b;
+                w = raw_const(b, li.a) & m;
+            }
+            if iv != VNONE && w >= 2 && w <= 64 {
+                return iv, rhs, ast::pick(le, (w - 1) as u32, w as u32);
+            }
+        }
+    }
+    // `sub(N, iv) >= W` (i.e. `W <= sub(N, iv)` after normalization above) -> `rem < W`.
+    if rhs != VNONE && (rhs & (VPARAM | VFLAG)) == 0 && is_const(b, lhs) {
+        let ri = b.insts[rhs as usize];
+        if ri.op == O_SUB {
+            let w = raw_const(b, lhs) & m;
+            if le && w >= 2 && w <= 64 {
+                return ri.b, ri.a, (w - 1) as u32;
+            }
+            if !le && w >= 1 && w <= 63 {
+                return ri.b, ri.a, w as u32;
+            }
+        }
+    }
+    return VNONE, VNONE, 0;
+}
+
+const fn preheader_arg(b: &Body, p: u32, h: u32, idx: u32) Value {
+    let tp = term(b, p);
+    if tp.op == O_JMP && b.edge_target(tp.a) == h && idx < b.edge_nargs(tp.a) {
+        return b.edge_arg(tp.a, idx);
+    }
+    if tp.op == O_BR {
+        if b.edge_target(tp.b) == h && idx < b.edge_nargs(tp.b) {
+            return b.edge_arg(tp.b, idx);
+        }
+        if b.edge_target(tp.c) == h && idx < b.edge_nargs(tp.c) {
+            return b.edge_arg(tp.c, idx);
+        }
+    }
+    return VNONE;
+}
+
+const fn exit_arg_bounded(b: &Body, k: u32, on_true: bool, a: Value, iv_exit: Value, bound: Value, max_rem: u32) bool {
+    if a == iv_exit {
+        return true;
+    }
+    let t = term(b, k);
+    if t.op == O_BR {
+        let (iv2, bd2, rem2) = simd_exit_rem(b, t.a, !on_true);
+        if rem2 != 0 && rem2 <= max_rem && bd2 == bound {
+            if iv2 == a {
+                return true;
+            }
+            if is_const(b, a) && raw_const(b, a) == 0 && (iv2 == VNONE || is_const(b, iv2) && raw_const(b, iv2) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+const fn jmp_pred_bounded(b: &Body, k: u32, a: Value, bound: Value, max_rem: u32) bool {
+    let mut saw = false;
+    let a_zero = is_const(b, a) && raw_const(b, a) == 0;
+    for p in 0..b.blocks.len() as u32 {
+        let tp = term(b, p);
+        if tp.op == O_BR {
+            if b.edge_target(tp.b) == k {
+                let (iv2, bd2, rem2) = simd_exit_rem(b, tp.a, false);
+                let ok_iv = iv2 == a || a_zero && (iv2 == VNONE || is_const(b, iv2) && raw_const(b, iv2) == 0);
+                if !(rem2 != 0 && rem2 <= max_rem && ok_iv && bd2 == bound) {
+                    return false;
+                }
+                saw = true;
+            }
+            if b.edge_target(tp.c) == k {
+                let (iv2, bd2, rem2) = simd_exit_rem(b, tp.a, true);
+                let ok_iv = iv2 == a || a_zero && (iv2 == VNONE || is_const(b, iv2) && raw_const(b, iv2) == 0);
+                if !(rem2 != 0 && rem2 <= max_rem && ok_iv && bd2 == bound) {
+                    return false;
+                }
+                saw = true;
+            }
+        } else if tp.op == O_JMP && b.edge_target(tp.a) == k {
+            return false;
+        }
+    }
+    return saw;
+}
+
+const fn same_simd_exit(b: &Body, v: Value, out_blk: u32, iv_exit: Value, bound: Value, max_rem: u32) bool {
+    if v == iv_exit {
+        return true;
+    }
+    let ob = b.blocks[out_blk as usize];
+    let idx = param_in_block(ob, v);
+    if idx == NONE {
+        return false;
+    }
+    let mut saw_exit = false;
+    for k in 0..b.blocks.len() as u32 {
+        let t = term(b, k);
+        if t.op == O_JMP && b.edge_target(t.a) == out_blk {
+            let a = b.edge_arg(t.a, idx);
+            if a == iv_exit {
+                saw_exit = true;
+            } else if jmp_pred_bounded(b, k, a, bound, max_rem) {
+                // Bounded by skip guard or sibling SIMD loop exit.
+            } else {
+                return false;
+            }
+        } else if t.op == O_BR {
+            if b.edge_target(t.b) == out_blk {
+                let a = b.edge_arg(t.b, idx);
+                if !exit_arg_bounded(b, k, true, a, iv_exit, bound, max_rem) {
+                    return false;
+                }
+                saw_exit = saw_exit || a == iv_exit;
+            }
+            if b.edge_target(t.c) == out_blk {
+                let a = b.edge_arg(t.c, idx);
+                if !exit_arg_bounded(b, k, false, a, iv_exit, bound, max_rem) {
+                    return false;
+                }
+                saw_exit = saw_exit || a == iv_exit;
+            }
+        }
+    }
+    return saw_exit;
+}
+
+const fn tail_matches_simd(
+    b: &Body,
+    h2: u32,
+    p2: u32,
+    r2: u64,
+    lbs: []u32,
+    out_blk: u32,
+    iv_exit: Value,
+    bound: Value,
+    max_rem: u32,
+) bool {
+    let hb = b.blocks[h2 as usize];
+    let lo = (r2 >> 32) as u32;
+    let hi = r2 as u32;
+    for q in lo..hi {
+        let k = lbs[q as usize];
+        let tk = term(b, k);
+        if tk.op != O_BR || tk.a == VNONE || (tk.a & (VPARAM | VFLAG)) != 0 {
+            continue;
+        }
+        let ci = b.insts[tk.a as usize];
+        if ci.op != O_ICMP {
+            continue;
+        }
+        let tb = b.edge_target(tk.b);
+        let tc = b.edge_target(tk.c);
+        let mut in_b = false;
+        let mut in_c = false;
+        for q2 in lo..hi {
+            let x = lbs[q2 as usize];
+            in_b = in_b || x == tb;
+            in_c = in_c || x == tc;
+        }
+        if in_b == in_c {
+            continue;
+        }
+        let stay = ast::pick(in_b, ci.aux, inv_icmp(ci.aux));
+        let (lhs, rhs) = if stay == C_ULT || stay == C_SLT || stay == C_NE {
+            (ci.a, ci.b)
+        } else if stay == C_UGT || stay == C_SGT {
+            (ci.b, ci.a)
+        } else {
+            continue;
+        };
+        let mut pv = lhs;
+        if param_in_block(hb, pv) == NONE && pv != VNONE && (pv & (VPARAM | VFLAG)) == 0 {
+            let li = b.insts[pv as usize];
+            if (li.op == O_ADD || li.op == O_ADDO) && param_in_block(hb, li.a) != NONE && is_const(b, li.b) && raw_const(
+                b,
+                li.b,
+            ) == 1 {
+                pv = li.a;
+            } else if li.op == O_PTRADD && param_in_block(hb, li.a) != NONE && li.b == VNONE && li.c != 0 {
+                pv = li.a;
+            }
+        }
+        let idx = param_in_block(hb, pv);
+        if idx == NONE {
+            continue;
+        }
+        let init2 = preheader_arg(b, p2, h2, idx);
+        if init2 == VNONE {
+            continue;
+        }
+        if rhs == bound && same_simd_exit(b, init2, out_blk, iv_exit, bound, max_rem) {
+            return true;
+        }
+        // Pointer-IV tail: `init2 = ptradd(base, iv_exit * s)` and `rhs = ptradd(base, bound * s)`.
+        if (init2 & (VPARAM | VFLAG)) == 0 && (rhs & (VPARAM | VFLAG)) == 0 && rhs != VNONE {
+            let ia = b.insts[init2 as usize];
+            let ra = b.insts[rhs as usize];
+            if ia.op == O_PTRADD && ra.op == O_PTRADD && ia.a == ra.a && ia.c == ra.c && scale_of(ia) == scale_of(ra) && scale_of(
+                ia,
+            ) != 0 && ra.b == bound && same_simd_exit(b, ia.b, out_blk, iv_exit, bound, max_rem) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 const fn ctr_derived(b: &Body, v: Value, ctr: Value) bool {

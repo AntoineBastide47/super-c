@@ -1133,12 +1133,25 @@ extend Live {
                 let bk = b.blocks[k];
                 for i in bk.start..bk.start + bk.len {
                     let t = b.insts[i as usize];
-                    if !is_vec(t.ty) || type_bytes(t.ty, 8) != 16 || !self.vop_mem(t, t.ty) || !is_inst(t.b) || t.a == t.b || t.b < bk.start || self.pfold[i as usize] || is_inst(
-                        t.a,
-                    ) && self.pfold[t.a as usize] {
+                    let vty = if t.op == O_VCMP && t.a != VNONE {
+                        b.type_of(t.a)
+                    } else {
+                        t.ty
+                    };
+                    let vnb = if is_vec(vty) {
+                        type_bytes(vty, 8)
+                    } else {
+                        0u32
+                    };
+                    let ok_op = if t.op == O_VCMP {
+                        vnb == 16 || vnb == 32 || vnb == 64
+                    } else {
+                        (vnb == 16 || vnb == 32 || vnb == 64) && self.vop_mem(t, vty)
+                    };
+                    if !ok_op || !is_inst(t.b) || t.a == t.b || self.pfold[i as usize] || is_inst(t.a) && self.pfold[t.a as usize] {
                         continue;
                     }
-                    if b.insts[t.b as usize].op == O_WCONST {
+                    if b.insts[t.b as usize].op == O_WCONST && b.insts[t.b as usize].ty == vty {
                         self.cnd[t.b as usize] += 1;
                     }
                 }
@@ -1146,7 +1159,12 @@ extend Live {
             self.scan_ops([O_WCONST]);
             for q in 0..self.scan.len() {
                 let i = self.scan[q] as usize;
-                if b.insts[i].op == O_WCONST && type_bytes(b.insts[i].ty, 8) == 16 && self.count[i] != 0 && self.cnd[i] == self.count[i] && !self.pfold[i] {
+                let wnb = if is_vec(b.insts[i].ty) {
+                    type_bytes(b.insts[i].ty, 8)
+                } else {
+                    0u32
+                };
+                if b.insts[i].op == O_WCONST && (wnb == 16 || wnb == 32 || wnb == 64) && self.count[i] != 0 && self.cnd[i] == self.count[i] && !self.pfold[i] {
                     self.pfold[i] = true;
                 }
             }

@@ -34834,17 +34834,17 @@ b6:
     assert(elf_text_count(&o_a64, 0xFFFFFFFF, 0xD61F0200) >= 1u32, "a64 emits br x16 dispatch");
     let (_, a64_ts) = elf_text(&o_a64);
     assert(a64_ts < 320, "a64 compact jump table avoids 117-word inline branch table");
-    // x86-64: `47 0F B6 14 13` (`movzx r10d, byte ptr [r11 + r10]`).
+    // x86-64: `45/47 0F B6 14 xx` (`movzx r10d, byte ptr [r11 + idx]`, direct index or r10).
     let (xo, xs) = elf_text(&o_x64);
     let xtx = o_x64[xo..xo + xs];
     let mut has_movzx_b = false;
     for k in 0..xtx.len() {
-        if k + 4 < xtx.len() && xtx[k] == 0x47u8 && xtx[k + 1] == 0x0Fu8 && xtx[k + 2] == 0xB6u8 && xtx[k + 3] == 0x14u8 && xtx[k + 4] == 0x13u8 {
+        if k + 4 < xtx.len() && (xtx[k] == 0x45u8 || xtx[k] == 0x47u8) && xtx[k + 1] == 0x0Fu8 && xtx[k + 2] == 0xB6u8 && xtx[k + 3] == 0x14u8 && (xtx[k + 4] & 0xC7u8) == 0x03u8 {
             has_movzx_b = true;
             break;
         }
     }
-    assert(has_movzx_b, "x64 emits 1-byte movzx r10d, byte ptr [r11 + r10]");
+    assert(has_movzx_b, "x64 emits 1-byte movzx r10d, byte ptr [r11 + idx]");
     // Wide-body switch (>255 bytes on x86-64): upgrades in place to 2-byte `47 0F B7 14 53` and
     // exercises ARM64 `wide_jt` retry fallback cleanly when >255 words.
     let mut wide = String::from(
@@ -34883,12 +34883,12 @@ b6:
     let wxtx = o_xx[wxo..wxo + wxs];
     let mut has_movzx_w = false;
     for k in 0..wxtx.len() {
-        if k + 4 < wxtx.len() && wxtx[k] == 0x47u8 && wxtx[k + 1] == 0x0Fu8 && wxtx[k + 2] == 0xB7u8 && wxtx[k + 3] == 0x14u8 && wxtx[k + 4] == 0x53u8 {
+        if k + 4 < wxtx.len() && (wxtx[k] == 0x45u8 || wxtx[k] == 0x47u8) && wxtx[k + 1] == 0x0Fu8 && wxtx[k + 2] == 0xB7u8 && wxtx[k + 3] == 0x14u8 && (wxtx[k + 4] & 0xC7u8) == 0x43u8 {
             has_movzx_w = true;
             break;
         }
     }
-    assert(has_movzx_w, "x64 upgrades wide switch to 2-byte movzx r10d, word ptr [r11 + 2*r10]");
+    assert(has_movzx_w, "x64 upgrades wide switch to 2-byte movzx r10d, word ptr [r11 + 2*idx]");
     if cli::has_cc() {
         let drv = "#include <stdint.h>\nint32_t classify(uint8_t, int32_t);\nint main(void) {\n  for (int x = 0; x < 256; x++) {\n    int32_t w;\n    if (x == 9 || x == 10 || x == 13 || x == 32) w = 100 + 1;\n    else if (x == 34) w = 100 * 11;\n    else if (x == 44 || x == 58 || x == 91 || x == 93 || x == 123 || x == 125) w = 100 ^ 3;\n    else if (x == 45 || x == 48 || x == 49 || x == 50) w = 100 - 4;\n    else if (x == 102 || x == 116) w = 100 + 5;\n    else if (x == 110) w = 100 ^ 6;\n    else w = 7 * 11;\n    if (classify((uint8_t)x, 100) != w) return x + 1;\n  }\n  return 0;\n}\n";
         assert_eq(run_native(lir, drv), 0);

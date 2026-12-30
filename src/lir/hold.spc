@@ -42,6 +42,7 @@ pub(package) struct HFunc {
     pub(package) calls: Vector<u32>, // direct callees (`Rec.names` indices)
     pub(package) pm_calls: Vector<u32>, // `preserve_most` rare callees in emitted object
     pub(package) emit_refs: Vector<u32>, // non-rare function refs in emitted object
+    pub(package) emit_data_refs: Vector<u32>, // `pkg_internal` data refs (e.g. vtables) in emitted object
     pub(package) body: Body, // full body if inlinable and not `HELD_OC_BODY`, else signature-only
     pub(package) refs: Vector<HRef>,
     pub(package) ka: u64, // high 64 bits of `.opt_cache` entry key
@@ -208,6 +209,7 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, dead: &V
     let mut sig_map = Vector::<u64>::new();
     let mut seen_emit = Set::<u32>::new();
     let mut seen_pm = Set::<u32>::new();
+    let mut seen_data = Set::<u32>::new();
     let mut addr = Vector::<bool>::new();
     // Collect per-function summaries, call graphs, ABI refs, and optional inlinable bodies.
     for q in 0..us.fs.at(u).len() {
@@ -255,6 +257,7 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, dead: &V
             calls: Vector::<u32>::new(),
             pm_calls: Vector::<u32>::new(),
             emit_refs: Vector::<u32>::new(),
+            emit_data_refs: Vector::<u32>::new(),
             body: Body::empty(),
             refs: Vector::<HRef>::new(),
             ka: (key >> 64) as u64,
@@ -279,6 +282,7 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, dead: &V
         if !(s as usize < dead.len() && dead[s as usize]) {
             seen_emit.clear();
             seen_pm.clear();
+            seen_data.clear();
             let pb = &pk.bodies[k as usize];
             let mut has_asm = false;
             for i in 0..pb.insts.len() {
@@ -291,6 +295,16 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, dead: &V
                     continue;
                 }
                 let cy = pk.syms[pb.syms[t.a as usize] as usize];
+                if cy.kind == SK_DATA {
+                    if cy.pkg_internal || cy.synth {
+                        let nm = sv.name(cy.name);
+                        if !seen_data.contains(&nm) {
+                            seen_data.insert(nm);
+                            f.emit_data_refs.push(nm);
+                        }
+                    }
+                    continue;
+                }
                 if cy.kind != SK_FUNC {
                     continue;
                 }
@@ -308,6 +322,16 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, dead: &V
             if has_asm {
                 for x in 0..pb.syms.len() {
                     let cy = pk.syms[pb.syms[x] as usize];
+                    if cy.kind == SK_DATA {
+                        if cy.pkg_internal || cy.synth {
+                            let nm = sv.name(cy.name);
+                            if !seen_data.contains(&nm) {
+                                seen_data.insert(nm);
+                                f.emit_data_refs.push(nm);
+                            }
+                        }
+                        continue;
+                    }
                     if cy.kind != SK_FUNC {
                         continue;
                     }
@@ -573,6 +597,15 @@ const fn valid(rec: &Rec, ptr_bytes: u32) bool {
         for c in 0..f.calls.len() {
             ok = ok && f.calls[c] < nn;
         }
+        for c in 0..f.pm_calls.len() {
+            ok = ok && f.pm_calls[c] < nn;
+        }
+        for c in 0..f.emit_refs.len() {
+            ok = ok && f.emit_refs[c] < nn;
+        }
+        for c in 0..f.emit_data_refs.len() {
+            ok = ok && f.emit_data_refs[c] < nn;
+        }
         for i in 0..f.refs.len() {
             let h = *f.refs.at(i);
             ok = ok && h.name < nn && (h.sig == NONE || h.sig as usize < rec.decls.len());
@@ -715,6 +748,9 @@ pub(package) fn add(pk: &mut Package, unit: u32, rec: &Rec) {
         }
         for c in 0..f.emit_refs.len() {
             pk.held.emit_refs.push(pk.symbol(rec.names.at(f.emit_refs[c] as usize).as_str(), SK_FUNC));
+        }
+        for c in 0..f.emit_data_refs.len() {
+            pk.held.emit_data_refs.push(pk.symbol(rec.names.at(f.emit_data_refs[c] as usize).as_str(), SK_DATA));
         }
         pk.held.at.push(pk.held.calls.len() as u32);
         pk.held.keys.push(f.ka as u128 << 64 | f.kb);

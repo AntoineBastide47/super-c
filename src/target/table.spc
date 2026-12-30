@@ -358,7 +358,7 @@ pub(package) const ISAS: [Isa; 3] = [
 
 pub(package) const CALLCONVS: [CallConv; 6] = [
     CallConv { name: "sysv", va_list_bytes: 24, vector_copies: 0, hfa_regs: false, arg_copy: 0, c_ret_regs: 16 },
-    CallConv { name: "win64", va_list_bytes: 8, vector_copies: 2, hfa_regs: false, arg_copy: 8, c_ret_regs: 8 },
+    CallConv { name: "win64", va_list_bytes: 8, vector_copies: 2, hfa_regs: false, arg_copy: 16, c_ret_regs: 8 },
     CallConv { name: "aapcs64", va_list_bytes: 32, vector_copies: 0, hfa_regs: true, arg_copy: 0, c_ret_regs: 16 },
     CallConv { name: "apple-aapcs64", va_list_bytes: 8, vector_copies: 0, hfa_regs: true, arg_copy: 0, c_ret_regs: 16 },
     CallConv { name: "win-aapcs64", va_list_bytes: 8, vector_copies: 0, hfa_regs: true, arg_copy: 0, c_ret_regs: 16 },

@@ -273,6 +273,9 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         dv.is_remat = vreg_remat_cur[v];
         dv.orig_vreg = v as u32;
         dv.def_inst = vreg_def_cur[v];
+        if dv.is_remat && dv.def_inst < ni as u32 && (f.insts[dv.def_inst as usize].fl & RAF_REMAT_HEAVY) != 0 {
+            dv.is_heavy_remat = true;
+        }
         dv.has_coalesced = vreg_coalesced[v];
         dv.range = vreg_range[v];
         if dv.range.len > 0 {
@@ -316,10 +319,19 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 let idx = occs.len() as u32;
                 occs.push(Occ { inst: i as u32, is_wr: false, op_idx: k as u8, next: vregs[c].occ_head });
                 vregs[c].occ_head = idx;
+                if depth > 0 {
+                    vregs[c].has_loop_use = true;
+                }
                 let foldable = cfg.allow_fold && inst.fold_idx == k as i8 && !((inst.fl & RAF_TIED) != 0 && k == 0);
                 let copy_to_phys = (inst.fl & RAF_COPY) != 0 && inst.nwr == 1 && inst.wr[0] < VREG_BASE;
                 let add_c = if vregs[c].is_remat {
-                    if cfg.allow_remat && copy_to_phys {
+                    if vregs[c].is_heavy_remat && depth > 0 {
+                        if cfg.allow_remat && copy_to_phys {
+                            (ref_cost / 2).max(1)
+                        } else {
+                            ref_cost
+                        }
+                    } else if cfg.allow_remat && copy_to_phys {
                         1u64
                     } else {
                         (ref_cost / 2).max(1)
@@ -358,7 +370,11 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             if vr != NO_REG {
                 let c = uf_find(&mut uf_parent, vr) as usize;
                 let pool = if vregs[c].is_fp {
-                    cfg.fp_alloc
+                    if has_no_upper && vregs[c].orig_vreg as usize < nv && f.vreg_no_upper[vregs[c].orig_vreg as usize] {
+                        cfg.fp_alloc & ~0xFFFF00000000u64
+                    } else {
+                        cfg.fp_alloc
+                    }
                 } else {
                     cfg.gp_alloc
                 };
@@ -388,7 +404,11 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         }
         let tlen = range_total_len(&seg_pool, vregs[v].range);
         let eff_cost = if cfg.allow_remat && vregs[v].is_remat {
-            (vregs[v].raw_cost >> 2).max(1)
+            if vregs[v].is_heavy_remat && vregs[v].has_loop_use {
+                (vregs[v].raw_cost >> 1).max(1)
+            } else {
+                (vregs[v].raw_cost >> 2).max(1)
+            }
         } else {
             vregs[v].raw_cost
         };
@@ -439,7 +459,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         let no_csr = has_no_csr && v.orig_vreg as usize < nv && f.vreg_no_csr[v.orig_vreg as usize];
         let no_upper = has_no_upper && v.is_fp && v.orig_vreg as usize < nv && f.vreg_no_upper[v.orig_vreg as usize];
         let (pool, caller, callee) = vreg_pools(cfg, v.is_fp, no_csr, no_upper);
-        let csr_allowed = if v.is_remat {
+        let csr_allowed = if v.is_remat && !(v.is_heavy_remat && v.has_loop_use) {
             v.raw_cost > remat_csr_thresh
         } else {
             v.raw_cost > cfg.csr_cost as u64
@@ -488,6 +508,10 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         }
 
         if chosen == PHYS_NONE {
+            // When volatile registers are scarce relative to CSRs (e.g. Win64 XMM0..5 or Win64 GP),
+            // pack disjoint short intervals into the lowest free volatile registers instead of
+            // round-robin spreading them across all volatile registers and forcing CSR spills.
+            let pack_caller = callee != 0 && caller.count_ones() <= 8;
             let rr = if v.is_fp {
                 rr_fp
             } else {
@@ -509,7 +533,9 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 if tier == 0 {
                     continue;
                 }
-                let hi_m = if rr < 63 {
+                let hi_m = if pack_caller {
+                    tier
+                } else if rr < 63 {
                     tier & ~((1u64 << rr as u64 + 1) - 1u64)
                 } else {
                     0u64
@@ -534,7 +560,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     break;
                 }
             }
-            if chosen != PHYS_NONE {
+            if chosen != PHYS_NONE && !pack_caller {
                 if v.is_fp {
                     rr_fp = chosen;
                 } else {
@@ -551,6 +577,61 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 if is_phys_free_for(&seg_pool, &reg_ranges, &phys_segs, v, p) {
                     chosen = p;
                     break;
+                }
+            }
+        }
+
+        // Before activating an unused CSR, try packing 1..=2 conflicting intervals off a volatile
+        // register `p` onto other free volatile register(s) so `v` fits without touching a CSR.
+        if chosen == PHYS_NONE && !v.is_split_local && (callee & ~used_csr) != 0 && caller != 0 {
+            let mut pm = caller;
+            while pm != 0 && chosen == PHYS_NONE {
+                let p = pm.trailing_zeros() as u8;
+                pm &= pm - 1;
+                if ranges_overlap(&seg_pool, v.range, reg_ranges[p as usize]) {
+                    continue;
+                }
+                phys_collect_conflicts(&seg_pool, &phys_segs[p as usize], v.range, v.min_pos, v.max_pos, &mut confs);
+                if confs.len() == 0 || confs.len() > 2 {
+                    continue;
+                }
+                let mut ok = true;
+                let mut dst_q: [u8; 2] = [PHYS_NONE; 2];
+                for ci in 0..confs.len() {
+                    let cid = confs[ci];
+                    let cv = vregs[cid as usize];
+                    if cv.is_split_local {
+                        ok = false;
+                        break;
+                    }
+                    let cv_no_upper = has_no_upper && cv.is_fp && cv.orig_vreg as usize < nv && f.vreg_no_upper[cv.orig_vreg as usize];
+                    let mut qm = if cv_no_upper {
+                        caller & 0xFFFFFFFFu64
+                    } else {
+                        caller
+                    } & ~(1u64 << p as u64);
+                    let mut found_q = PHYS_NONE;
+                    while qm != 0 {
+                        let q = qm.trailing_zeros() as u8;
+                        qm &= qm - 1;
+                        if is_phys_free_for(&seg_pool, &reg_ranges, &phys_segs, cv, q) {
+                            found_q = q;
+                            break;
+                        }
+                    }
+                    if found_q == PHYS_NONE {
+                        ok = false;
+                        break;
+                    }
+                    dst_q[ci] = found_q;
+                }
+                if ok {
+                    for ci in 0..confs.len() {
+                        let cid = confs[ci];
+                        phys_remove(&mut phys_segs, p, cid);
+                        phys_assign(&seg_pool, &mut phys_segs, &mut vregs, cid, dst_q[ci]);
+                    }
+                    chosen = p;
                 }
             }
         }

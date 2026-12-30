@@ -3372,7 +3372,30 @@ extend Gen {
         let warm_local = self.cr.spill_base + self.cr.spill_top + 15 & ~15u32;
         if self.cr.shrink {
             let csr_fp_m = amir::GP_CALLEE | amir::FP_CALLEE | amir::rbit(a::FP);
-            let bad = self.cr.fat == NONE || (mout.warm_csr & csr_fp_m) != 0 || self.warm_calls() || mout.used_fp_retaddr;
+            let mut warm_loop_spill = false;
+            if self.mir.ra_res.spills > 0 {
+                let mf = &self.mir.mf;
+                for ei in 0..self.mir.ra_res.edits.len() {
+                    let ed = self.mir.ra_res.edits[ei];
+                    if ed.kind != gra::EDIT_RELOAD && ed.kind != gra::EDIT_STORE && ed.kind != gra::EDIT_STORE_BEFORE {
+                        continue;
+                    }
+                    for mb in 0..mf.blocks.len() {
+                        let mbk = mf.blocks[mb];
+                        if (mbk.flags & amir::MBF_AFTER) != 0 {
+                            break;
+                        }
+                        if mbk.loop_depth > 0 && ed.inst >= mbk.lo && ed.inst < mbk.hi {
+                            warm_loop_spill = true;
+                            break;
+                        }
+                    }
+                    if warm_loop_spill {
+                        break;
+                    }
+                }
+            }
+            let bad = self.cr.fat == NONE || (mout.warm_csr & csr_fp_m) != 0 || self.warm_calls() || mout.used_fp_retaddr || warm_loop_spill;
             if bad {
                 return self.unshrunk(s, local);
             }

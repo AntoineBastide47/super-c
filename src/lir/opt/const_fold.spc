@@ -8,8 +8,10 @@ import lir::opt::simplify as *;
 import lir::opt::pkg_fx as *;
 import lir::opt::pkg_xform as *;
 import lir::ir as *;
+import ir::core as core;
 import lir::eval as le;
 import lir::verify as lv;
+import std::float as fl;
 import utils::par as par;
 import lir::switches as sws;
 import ast::ast as ast;
@@ -385,6 +387,45 @@ fn ecl_emit_const(o: &mut Opt, b: &mut Body, k: u32, ty: u8, words: []u64) Value
         return o.at_end(b, k, Inst { op: O_FCONST, ty: ty, aux: 0, a: w as u32, b: (w >> 32) as u32, c: VNONE });
     }
     return o.at_end(b, k, iconst(ty, w));
+}
+
+/// Constant-fold a `SIMD_IOTA` vector op into `O_WCONST` for integer or float lane types.
+pub(module) fn fold_iota_wconst(b: &mut Body, i: u32) bool {
+    let t = b.insts[i as usize];
+    if t.op != O_VOP || !is_vec(t.ty) || t.b != 0 || t.c != VNONE || (t.aux & VOP_CODE) as u32 != core::OP_SIMD + core::SIMD_IOTA as u32 {
+        return false;
+    }
+    let lt = lane_type(t.ty);
+    let fl = is_float(lt);
+    if !(fl && (lt == T_F32 || lt == T_F64) || is_int(lt) && lt != T_I128) {
+        return false;
+    }
+    let lb = type_bits(lt, 8);
+    let n = lanes(t.ty);
+    let nw = (type_bytes(t.ty, 8) + 7) / 8;
+    let w0 = b.words.len() as u32;
+    b.words.resize_default(w0 as usize + nw as usize);
+    let lm = if lb == 64 {
+        ~0u64
+    } else {
+        (1u64 << lb as u64) - 1
+    };
+    for q in 0..n {
+        let lv = if fl {
+            if lt == T_F32 {
+                fl::f32_bits(q as f32) as u64
+            } else {
+                fl::f64_bits(q as f64)
+            }
+        } else {
+            q as u64 & lm
+        };
+        let bit = (q * lb) as u64;
+        let at = (w0 as u64 + bit / 64) as usize;
+        b.words[at] = b.words[at] | lv << bit % 64;
+    }
+    b.insts[i as usize] = Inst { op: O_WCONST, ty: t.ty, aux: 0, a: w0, b: nw, c: VNONE };
+    return true;
 }
 
 struct EclDirtySpan {
@@ -1128,11 +1169,13 @@ pub(package) fn const_slots(pk: &mut Package, pre: &mut Vector<Option<Box<Body>>
     let mut cx = CsCtx { pk: pk, owner: owner.as_ptr(), cand: cand.as_mut_ptr(), held: held };
     par::chunks(nc, jobs, cs_chunk, (&mut cx) as *mut CsCtx);
     let mut cs = ConstSlot::new();
+    let mut opt_opt: Option<Opt> = None;
     for k in 0..held {
         if !cand[k] || !cs.scan(pk, &pk.bodies[k]) {
             continue;
         }
         cs.work.truncate(0);
+        let mut body_folded = false;
         for s in 0..pk.bodies[k].slots.len() {
             if !cs.fill_bytes(&pk.bodies[k], s as u32, pk.ptr_bytes) {
                 continue;
@@ -1195,6 +1238,7 @@ pub(package) fn const_slots(pk: &mut Package, pre: &mut Vector<Option<Box<Body>>
                 pre.set(k, Some(Box::new(pk.bodies[k].compact())));
             }
             if folded_any {
+                body_folded = true;
                 for i in 0..pk.bodies[k].insts.len() {
                     let t = pk.bodies[k].insts[i];
                     if t.op == O_LOAD && (t.aux & MEM_VOLATILE) == 0 && cs.gives(t.a) && cs.slot[t.a as usize] == s as u32 && cs.off[t.a as usize] != OFF_VAR {
@@ -1233,6 +1277,19 @@ pub(package) fn const_slots(pk: &mut Package, pre: &mut Vector<Option<Box<Body>>
         }
         if cs.work.len() != 0 {
             cs.drop_unused(pk.bodies.index_mut(k));
+        }
+        if body_folded && owner[k] != NONE {
+            if opt_opt.is_none() {
+                opt_opt = Some(Opt::new());
+            }
+            let o = opt_opt.as_mut().unwrap();
+            let mut b = replace(pk.bodies.index_mut(k), Body::empty());
+            o.forget();
+            o.unit = pk.syms[owner[k] as usize].unit;
+            let _ = o.run(pk, &mut b, true);
+            o.estimate(pk, &mut b);
+            o.forget();
+            pk.bodies[k] = b;
         }
     }
 }
@@ -1461,7 +1518,99 @@ const fn pb_f64_const(b: &Body, v: Value, out_bits: &mut u64) bool {
     return true;
 }
 
-fn pb_try_fold_push(pk: &Package, b: &Body, t: Inst, ps: &PrintSyms, out: &mut String) bool {
+fn pb_slot_bytes(b: &Body, ptr: u32, ps: &PrintSyms, k_start: u32, at_inst: u32, pa: Value, n: i64, out: &mut String) bool {
+    if n <= 0 || n > 64 || !is_op(b, pa, O_SLOTADDR) {
+        return false;
+    }
+    let s = b.insts[pa as usize].a;
+    if s as usize >= b.slots.len() || b.slots[s as usize].size > 64 || n > b.slots[s as usize].size as i64 {
+        return false;
+    }
+    let mut sbytes: [u8; 64] = [0; 64];
+    let mut sgot: [u8; 64] = [0; 64];
+    let mut rem: i64 = n;
+    let mut j2 = at_inst;
+    let mut stp: u32 = 0;
+    while j2 > k_start && stp < 64 && rem > 0 {
+        j2 -= 1;
+        stp += 1;
+        let u = b.insts[j2 as usize];
+        if u.op == O_STORE {
+            if (u.aux & MEM_VOLATILE) != 0 {
+                return false;
+            }
+            if is_op(b, u.a, O_SLOTADDR) {
+                if b.insts[u.a as usize].a != s {
+                    continue;
+                }
+                let so = (u.c as i32) as i64;
+                let ssz = type_bytes(b.type_of(u.b), ptr) as i64;
+                if so + ssz <= 0 || so >= n {
+                    continue;
+                }
+                let cv = int_bits(b, u.b);
+                if cv.is_none() || ssz <= 0 || ssz > 8 {
+                    return false;
+                }
+                let v = cv.unwrap();
+                for bi in 0..n {
+                    if bi >= so && bi < so + ssz && sgot[bi as usize] == 0 {
+                        sbytes[bi as usize] = (v >> ((bi - so) * 8) as u64 & 0xFF) as u8;
+                        sgot[bi as usize] = 1;
+                        rem -= 1;
+                    }
+                }
+                continue;
+            }
+            return false;
+        }
+        if u.op == O_MEMSET {
+            if (u.aux & MEM_VOLATILE) != 0 {
+                return false;
+            }
+            if is_op(b, u.a, O_SLOTADDR) {
+                if b.insts[u.a as usize].a != s {
+                    continue;
+                }
+                let cn = int_bits(b, u.c);
+                let cb = int_bits(b, u.b);
+                if cn.is_none() || cb.is_none() {
+                    return false;
+                }
+                let mn = cn.unwrap() as i64;
+                let bv = (cb.unwrap() & 0xFF) as u8;
+                for bi in 0..n {
+                    if bi < mn && sgot[bi as usize] == 0 {
+                        sbytes[bi as usize] = bv;
+                        sgot[bi as usize] = 1;
+                        rem -= 1;
+                    }
+                }
+                continue;
+            }
+            return false;
+        }
+        if u.op == O_CALL {
+            let sym = b.syms[u.a as usize];
+            if ps.is_known(sym) && u.aux >= 1 && is_op(b, b.pool[u.c as usize], O_SLOTADDR) && b.insts[b.pool[u.c as usize] as usize].a != s {
+                continue;
+            }
+            return false;
+        }
+        if (op_flags(u.op) & OF_MEM_WRITE) != 0 && !(u.op == O_SYS && sys_is_prefetch(u.aux)) {
+            return false;
+        }
+    }
+    if rem != 0 {
+        return false;
+    }
+    for q in 0..n as usize {
+        out.push_byte(sbytes[q]);
+    }
+    return true;
+}
+
+fn pb_try_fold_push(pk: &Package, b: &Body, k_start: u32, at_inst: u32, t: Inst, ps: &PrintSyms, out: &mut String) bool {
     out.clear();
     if t.op != O_CALL || t.aux < 2 {
         return false;
@@ -1482,7 +1631,7 @@ fn pb_try_fold_push(pk: &Package, b: &Body, t: Inst, ps: &PrintSyms, out: &mut S
         }
         let (di, off) = ro_span(pk, b, a1, 0, n);
         if di == NONE {
-            return false;
+            return pb_slot_bytes(b, pk.ptr_bytes, ps, k_start, at_inst, a1, n, out);
         }
         let d = pk.data[di as usize];
         for q in 0..n {
@@ -2014,7 +2163,7 @@ pub(package) fn fold_print_bufs(pk: &mut Package, pre: &mut Vector<Option<Box<Bo
                             }
                         }
                     }
-                    if pb_try_fold_push(pk, &b, t, &ps, &mut tmp_buf) {
+                    if pb_try_fold_push(pk, &b, bk.start, i, t, &ps, &mut tmp_buf) {
                         let w = b.pool[t.c as usize];
                         if dyn_call != NONE {
                             init_clean = false;
@@ -2205,7 +2354,8 @@ pub(package) fn fold_print_bufs(pk: &mut Package, pre: &mut Vector<Option<Box<Bo
                                 let mut ok_ro = n == 0;
                                 tmp_buf.clear();
                                 if n > 0 {
-                                    let (di, off) = ro_span(pk, &b, b.pool[t.c as usize], 0, n);
+                                    let pa = b.pool[t.c as usize];
+                                    let (di, off) = ro_span(pk, &b, pa, 0, n);
                                     if di != NONE {
                                         let d = pk.data[di as usize];
                                         for q in 0..n {
@@ -2217,6 +2367,8 @@ pub(package) fn fold_print_bufs(pk: &mut Package, pre: &mut Vector<Option<Box<Bo
                                             };
                                             tmp_buf.push_byte(bv);
                                         }
+                                        ok_ro = true;
+                                    } else if pb_slot_bytes(&b, ptr, &ps, bk.start, i, pa, n, &mut tmp_buf) {
                                         ok_ro = true;
                                     }
                                 }
@@ -2325,6 +2477,7 @@ pub(package) fn fold_print_bufs(pk: &mut Package, pre: &mut Vector<Option<Box<Bo
                 pre.set(j, snap);
             }
             o.rebuild(pk, &mut b);
+            let _ = o.run(pk, &mut b, true);
             o.estimate(pk, &mut b);
         }
         o.forget();
@@ -2356,6 +2509,7 @@ pub(module) struct StringSyms {
     pub(module) fmt_f64_prec_in: u32,
     pub(module) fmt_bool_in: u32,
     pub(module) fmt_char_in: u32,
+    pub(module) from_global: u32,
     pub(module) free_sized: u32,
 }
 
@@ -2383,6 +2537,7 @@ extend StringSyms {
             fmt_f64_prec_in: NONE,
             fmt_bool_in: NONE,
             fmt_char_in: NONE,
+            from_global: NONE,
             free_sized: NONE,
         };
     }
@@ -2437,6 +2592,8 @@ extend StringSyms {
                 ss.fmt_bool_in = s;
             } else if nm == "sugar_fmt_char_in" {
                 ss.fmt_char_in = s;
+            } else if nm == "String__from__Global" || nm == "String__from" {
+                ss.from_global = s;
             } else if nm == "sc_lk_free_sized" {
                 ss.free_sized = s;
             }
@@ -2445,7 +2602,11 @@ extend StringSyms {
     }
 
     const fn any_push(self: &Self) bool {
-        return self.push_bytes != NONE || self.push_str != NONE || self.push_byte != NONE || self.push_i64 != NONE || self.push_u64 != NONE || self.push_f64 != NONE || self.push_f64_prec != NONE || self.push_hex != NONE || self.push_hex_i64 != NONE || self.push_bin != NONE || self.fmt_byte_in != NONE || self.fmt_lit_in != NONE || self.fmt_str_in != NONE || self.fmt_i64_in != NONE || self.fmt_u64_in != NONE || self.fmt_isize_in != NONE || self.fmt_usize_in != NONE || self.fmt_f64_in != NONE || self.fmt_f64_prec_in != NONE || self.fmt_bool_in != NONE || self.fmt_char_in != NONE;
+        return self.push_bytes != NONE || self.push_str != NONE || self.push_byte != NONE || self.push_i64 != NONE || self.push_u64 != NONE || self.push_f64 != NONE || self.push_f64_prec != NONE || self.push_hex != NONE || self.push_hex_i64 != NONE || self.push_bin != NONE || self.fmt_byte_in != NONE || self.fmt_lit_in != NONE || self.fmt_str_in != NONE || self.fmt_i64_in != NONE || self.fmt_u64_in != NONE || self.fmt_isize_in != NONE || self.fmt_usize_in != NONE || self.fmt_f64_in != NONE || self.fmt_f64_prec_in != NONE || self.fmt_bool_in != NONE || self.fmt_char_in != NONE || self.from_global != NONE || self.free_sized != NONE;
+    }
+
+    const fn is_from(self: &Self, sym: u32) bool {
+        return sym != NONE && sym == self.from_global;
     }
 
     const fn is_push(self: &Self, sym: u32) bool {
@@ -2460,7 +2621,63 @@ const fn sb_is_slot(b: &Body, v: Value, s: u32) bool {
     return is_op(b, v, O_SLOTADDR) && b.insts[v as usize].a == s;
 }
 
-fn sb_ro_slice(pk: &Package, b: &Body, sp: Value, out: &mut String) bool {
+fn sb_ro_slice(pk: &Package, b: &Body, k_start: u32, at_inst: u32, sp: Value, out: &mut String) bool {
+    let ptr = pk.ptr_bytes;
+    if is_op(b, sp, O_SLOTADDR) {
+        let sl = b.insts[sp as usize].a;
+        let mut p_v = VNONE;
+        let mut l_v = VNONE;
+        let mut j = at_inst;
+        let mut stp: u32 = 0;
+        while j > k_start && stp < 32 && (p_v == VNONE || l_v == VNONE) {
+            j -= 1;
+            stp += 1;
+            let u = b.insts[j as usize];
+            if u.op == O_STORE && (u.aux & MEM_VOLATILE) == 0 && is_op(b, u.a, O_SLOTADDR) {
+                if b.insts[u.a as usize].a != sl {
+                    continue;
+                }
+                let so = (u.c as i32) as i64;
+                if so == 0 && p_v == VNONE {
+                    p_v = u.b;
+                } else if so == ptr as i64 && l_v == VNONE {
+                    l_v = u.b;
+                } else {
+                    return false;
+                }
+                continue;
+            }
+            if (op_flags(u.op) & OF_MEM_WRITE) != 0 && !(u.op == O_SYS && sys_is_prefetch(u.aux)) {
+                return false;
+            }
+        }
+        if p_v == VNONE || l_v == VNONE {
+            return false;
+        }
+        let nopt = int_bits(b, l_v);
+        if nopt.is_none() || nopt.unwrap() > MAX_STR_FOLD_BYTES as u64 {
+            return false;
+        }
+        let n = nopt.unwrap() as i64;
+        if n == 0 {
+            return true;
+        }
+        let (di, off) = ro_span(pk, b, p_v, 0, n);
+        if di == NONE {
+            return false;
+        }
+        let d = pk.data[di as usize];
+        for q in 0..n {
+            let at = off + q;
+            let bv: u8 = if at < d.nbytes as i64 {
+                pk.bytes[(d.bytes as i64 + at) as usize]
+            } else {
+                0
+            };
+            out.push_byte(bv);
+        }
+        return true;
+    }
     if !is_op(b, sp, O_SYMADDR) {
         return false;
     }
@@ -2470,7 +2687,6 @@ fn sb_ro_slice(pk: &Package, b: &Body, sp: Value, out: &mut String) bool {
         return false;
     }
     let d = pk.data[y.def as usize];
-    let ptr = pk.ptr_bytes;
     if !d.readonly || d.size < 2 * ptr {
         return false;
     }
@@ -2624,7 +2840,7 @@ fn sb_format_scalar(ss: &StringSyms, sym: u32, ptr_bytes: u32, a1: u64, has_a2: 
     return false;
 }
 
-fn sb_try_static_push(pk: &Package, b: &Body, t: Inst, ss: &StringSyms, out: &mut String) bool {
+fn sb_try_static_push(pk: &Package, b: &Body, k_start: u32, at_inst: u32, t: Inst, ss: &StringSyms, out: &mut String) bool {
     out.clear();
     if t.op != O_CALL || t.aux < 2 || t.aux > 3 {
         return false;
@@ -2633,7 +2849,7 @@ fn sb_try_static_push(pk: &Package, b: &Body, t: Inst, ss: &StringSyms, out: &mu
     let v1 = b.pool[(t.c + 1) as usize];
     if sym == ss.push_bytes || sym == ss.push_str || sym == ss.fmt_lit_in || sym == ss.fmt_str_in {
         if t.aux == 2 {
-            return sb_ro_slice(pk, b, v1, out);
+            return sb_ro_slice(pk, b, k_start, at_inst, v1, out);
         }
         let nopt = int_bits(b, b.pool[(t.c + 2) as usize]);
         if nopt.is_none() || nopt.unwrap() > MAX_STR_FOLD_BYTES as u64 {
@@ -2894,9 +3110,12 @@ pub(package) fn fold_string_builders(pk: &mut Package, pre: &mut Vector<Option<B
             if has_sz {
                 for i in 0..b.insts.len() {
                     let t = b.insts[i];
-                    if t.op == O_CALL && ss.is_push(b.syms[t.a as usize]) {
-                        cand = true;
-                        break;
+                    if t.op == O_CALL {
+                        let sym = b.syms[t.a as usize];
+                        if ss.is_push(sym) || ss.is_from(sym) || sym == ss.free_sized {
+                            cand = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -2981,6 +3200,14 @@ pub(package) fn fold_string_builders(pk: &mut Package, pre: &mut Vector<Option<B
                         let mut saw_w = false;
                         for i in bk.start..bk.start + bk.len {
                             let t = b.insts[i as usize];
+                            if t.op == O_CALL && t.aux == 2 && ss.is_from(b.syms[t.a as usize]) && sb_is_slot(
+                                b,
+                                b.pool[(t.c + 1) as usize],
+                                s,
+                            ) {
+                                saw_w = true;
+                                break;
+                            }
                             if (t.op == O_STORE || t.op == O_MEMSET || t.op == O_MEMCPY) && (t.aux & MEM_VOLATILE) == 0 && sb_is_slot(
                                 b,
                                 t.a,
@@ -3018,6 +3245,23 @@ pub(package) fn fold_string_builders(pk: &mut Package, pre: &mut Vector<Option<B
                         let t = b.insts[i as usize];
                         if i == end_i - 1 {
                             break;
+                        }
+                        if !has_init_val && init_first == NONE && t.op == O_CALL && t.aux == 2 && ss.is_from(
+                            b.syms[t.a as usize],
+                        ) && sb_is_slot(b, b.pool[(t.c + 1) as usize], s) {
+                            tmp_buf.clear();
+                            if !sb_ro_slice(pk, b, bk.start, i, b.pool[t.c as usize], &mut tmp_buf) || tmp_buf.len() > MAX_STR_FOLD_BYTES {
+                                scan_ok = false;
+                                break;
+                            }
+                            buf.push_str(&tmp_buf);
+                            has_init_val = true;
+                            init_first = i;
+                            init_last = i;
+                            last_build_i = i;
+                            dead_inst[i as usize] = true;
+                            n_pushes += 1;
+                            continue;
                         }
                         if !has_init_val && (t.op == O_STORE || t.op == O_MEMSET || t.op == O_MEMCPY) && (t.aux & MEM_VOLATILE) == 0 && sb_is_slot(
                             b,
@@ -3111,7 +3355,7 @@ pub(package) fn fold_string_builders(pk: &mut Package, pre: &mut Vector<Option<B
                                 has_init_val = true;
                             }
                             let sym = b.syms[t.a as usize];
-                            if ss.is_push(sym) && sb_try_static_push(pk, b, t, &ss, &mut tmp_buf) && buf.len() + tmp_buf.len() <= MAX_STR_FOLD_BYTES {
+                            if ss.is_push(sym) && sb_try_static_push(pk, b, bk.start, i, t, &ss, &mut tmp_buf) && buf.len() + tmp_buf.len() <= MAX_STR_FOLD_BYTES {
                                 buf.push_str(&tmp_buf);
                                 dead_inst[i as usize] = true;
                                 last_build_i = i;

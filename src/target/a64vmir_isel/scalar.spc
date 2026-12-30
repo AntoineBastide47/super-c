@@ -1568,11 +1568,16 @@ extend Isel {
                     }
                 } else {
                     if mval == max_u {
+                        let shv = if need_res {
+                            dst
+                        } else {
+                            mf.new_vreg(false, 8)
+                        };
                         self.emit_raw(
                             mf,
                             a::addsub_reg(sf, 1, true, 0, a::ZR, 0, 0, 0),
                             m::RAW_RD | m::RAW_RM_AS_RN,
-                            dst,
+                            shv,
                             ra,
                             m::NO_REG,
                             m::NO_REG,
@@ -1593,7 +1598,12 @@ extend Isel {
                         return;
                     }
                     if mval == 2 {
-                        self.emit_raw2(mf, a::addsub_reg(sf, 0, true, 0, 0, 0, 0, 0), dst, ra, ra, fl64 | m::AIF_WFLAGS);
+                        let shv = if need_res {
+                            dst
+                        } else {
+                            mf.new_vreg(false, 8)
+                        };
+                        self.emit_raw2(mf, a::addsub_reg(sf, 0, true, 0, 0, 0, 0, 0), shv, ra, ra, fl64 | m::AIF_WFLAGS);
                         if flag_v != m::NO_REG {
                             self.emit_raw(
                                 mf,
@@ -1640,6 +1650,163 @@ extend Isel {
                         }
                         return;
                     }
+                    let neg_m = (~mval).wrapping_add(1) & max_u;
+                    if (neg_m & neg_m - 1) == 0 && neg_m >= 2 && neg_m < 1u64 << (bits - 1) as u64 {
+                        let s = neg_m.trailing_zeros() as u32;
+                        let shv = if need_res {
+                            dst
+                        } else {
+                            mf.new_vreg(false, 8)
+                        };
+                        self.emit_raw(
+                            mf,
+                            a::addsub_reg(sf, 1, false, 0, a::ZR, 0, 0, s),
+                            m::RAW_RD | m::RAW_RM_AS_RN,
+                            shv,
+                            ra,
+                            m::NO_REG,
+                            m::NO_REG,
+                            fl64,
+                        );
+                        if flag_v != m::NO_REG {
+                            self.emit_raw(
+                                mf,
+                                a::addsub_reg(sf, 0, true, a::ZR, 0, 0, 2, s),
+                                m::RAW_RN | m::RAW_RM | m::RAW_NO_WR,
+                                m::NO_REG,
+                                ra,
+                                shv,
+                                m::NO_REG,
+                                fl64 | m::AIF_WFLAGS,
+                            );
+                            self.emit_raw(
+                                mf,
+                                a::cset(false, 0, a::NE),
+                                m::RAW_RD,
+                                flag_v,
+                                m::NO_REG,
+                                m::NO_REG,
+                                m::NO_REG,
+                                m::AIF_RFLAGS,
+                            );
+                        }
+                        return;
+                    }
+                    if mval == 1u64 << (bits - 1) as u64 {
+                        if need_res {
+                            self.emit_raw1(mf, a::lsl_imm(sf, 0, 0, bits - 1), dst, ra, fl64);
+                        }
+                        if flag_v != m::NO_REG {
+                            self.emit_raw(
+                                mf,
+                                a::cmp_imm(sf, 0, 1),
+                                m::RAW_RN | m::RAW_NO_WR,
+                                m::NO_REG,
+                                ra,
+                                m::NO_REG,
+                                m::NO_REG,
+                                fl64 | m::AIF_WFLAGS,
+                            );
+                            self.emit_raw(
+                                mf,
+                                a::cset(false, 0, a::HI),
+                                m::RAW_RD,
+                                flag_v,
+                                m::NO_REG,
+                                m::NO_REG,
+                                m::NO_REG,
+                                m::AIF_RFLAGS,
+                            );
+                        }
+                        return;
+                    }
+                    let cs = sign_extend(mval, bits);
+                    let smin = (~0u64 << (bits - 1) as u64) as i64;
+                    let smax = (1u64 << (bits - 1) as u64).wrapping_sub(1) as i64;
+                    let lo = if cs > 0 {
+                        smin / cs
+                    } else {
+                        smax / cs
+                    };
+                    let hi = if cs > 0 {
+                        smax / cs
+                    } else {
+                        smin / cs
+                    };
+                    let span = (hi as u64).wrapping_sub(lo as u64);
+                    let off_u = lo.wrapping_neg() as u64 & max_u;
+                    let (off_imm_ok, off_imm12, off_sh) = addsub_imm_enc(off_u);
+                    let (sp_imm_ok, sp_imm12, sp_sh) = addsub_imm_enc(span);
+                    let off_cost: u32 = if lo == 0 {
+                        0
+                    } else if off_imm_ok {
+                        1
+                    } else {
+                        imm_insts_count(off_u, sf) + 1
+                    };
+                    let cmp_cost: u32 = if sp_imm_ok {
+                        1
+                    } else {
+                        imm_insts_count(span, sf) + 1
+                    };
+                    if flag_v != m::NO_REG && (!need_res && off_cost + cmp_cost <= 4 || off_cost + cmp_cost <= 2) {
+                        if need_res {
+                            if !self.try_lower_mul_const(cr, cfg, mf, dst, va, mval, sf) {
+                                let mr = mf.new_vreg(false, 8);
+                                self.emit_movi(mf, mr, mval, sf, false);
+                                self.emit_raw2(mf, a::mul(sf, 0, 0, 0), dst, ra, mr, fl64);
+                            }
+                        }
+                        let shifted = if lo == 0 {
+                            ra
+                        } else {
+                            let tr = mf.new_vreg(false, 8);
+                            if off_imm_ok {
+                                self.emit_raw1(mf, a::addsub_imm(sf, 0, false, 0, 0, off_imm12, off_sh), tr, ra, fl64);
+                            } else {
+                                let or_r = mf.new_vreg(false, 8);
+                                self.emit_movi(mf, or_r, off_u, sf, false);
+                                self.emit_raw2(mf, a::addsub_reg(sf, 0, false, 0, 0, 0, 0, 0), tr, ra, or_r, fl64);
+                            }
+                            tr
+                        };
+                        if sp_imm_ok {
+                            self.emit_raw(
+                                mf,
+                                a::addsub_imm(sf, 1, true, a::ZR, 0, sp_imm12, sp_sh),
+                                m::RAW_RN | m::RAW_NO_WR,
+                                m::NO_REG,
+                                shifted,
+                                m::NO_REG,
+                                m::NO_REG,
+                                fl64 | m::AIF_WFLAGS,
+                            );
+                        } else {
+                            let lr = mf.new_vreg(false, 8);
+                            self.emit_movi(mf, lr, span, sf, false);
+                            self.emit_raw(
+                                mf,
+                                a::addsub_reg(sf, 1, true, a::ZR, 0, 0, 0, 0),
+                                m::RAW_RN | m::RAW_RM | m::RAW_NO_WR,
+                                m::NO_REG,
+                                shifted,
+                                lr,
+                                m::NO_REG,
+                                fl64 | m::AIF_WFLAGS,
+                            );
+                        }
+                        self.emit_raw(
+                            mf,
+                            a::cset(false, 0, a::HI),
+                            m::RAW_RD,
+                            flag_v,
+                            m::NO_REG,
+                            m::NO_REG,
+                            m::NO_REG,
+                            m::AIF_RFLAGS,
+                        );
+                        return;
+                    }
                 }
             }
         }
@@ -1648,12 +1815,15 @@ extend Isel {
         if bits == 64 {
             let rn = self.val_reg(cr, cfg, mf, t.a);
             let rm = self.val_reg(cr, cfg, mf, t.b);
-            if need_res || signed {
+            let mut hi = m::NO_REG;
+            if flag_v != m::NO_REG {
+                hi = mf.new_vreg(false, 8);
+                self.emit_raw2(mf, a::mulh(signed, 0, 0, 0), hi, rn, rm, m::AIF_64);
+            }
+            if need_res || signed && flag_v != m::NO_REG {
                 self.emit_raw2(mf, a::mul(true, 0, 0, 0), dst, rn, rm, m::AIF_64);
             }
             if flag_v != m::NO_REG {
-                let hi = mf.new_vreg(false, 8);
-                self.emit_raw2(mf, a::mulh(signed, 0, 0, 0), hi, rn, rm, m::AIF_64);
                 if signed {
                     self.emit_raw(
                         mf,
@@ -1693,7 +1863,6 @@ extend Isel {
             let rm = self.val_reg(cr, cfg, mf, t.b);
             let prod = mf.new_vreg(false, 8);
             self.emit_raw2(mf, a::mull(signed, 0, 0, 0), prod, rn, rm, m::AIF_64);
-            self.emit_copy(mf, dst, prod, false, 4);
             if flag_v != m::NO_REG {
                 if signed {
                     self.emit_raw(
@@ -1702,7 +1871,7 @@ extend Isel {
                         m::RAW_RN | m::RAW_RM | m::RAW_NO_WR,
                         m::NO_REG,
                         prod,
-                        dst,
+                        prod,
                         m::NO_REG,
                         m::AIF_64 | m::AIF_WFLAGS,
                     );
@@ -1728,6 +1897,9 @@ extend Isel {
                     m::NO_REG,
                     m::AIF_RFLAGS,
                 );
+            }
+            if need_res {
+                self.emit_copy(mf, dst, prod, false, 4);
             }
         } else {
             let rn = if signed {

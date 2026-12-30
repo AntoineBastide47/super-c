@@ -14013,12 +14013,16 @@ extend CEmit {
             return false;
         }
         let e0 = self.err;
-        if !self.dyn_pair(pm, dt, em, st, false, 0, TYPE_NONE, out) {
+        let own = self.p().module_ast_const(pm).type_at(dt).dyn_owns();
+        if !self.dyn_pair(pm, dt, em, st, own, 0, TYPE_NONE, out) {
             self.err = e0;
             return false;
         }
         tab.push_string(out);
         tab.push_str("__vtbl");
+        if own && out.as_str().ends_with("__box") {
+            out.truncate(out.len() - 5);
+        }
         out.push_str("__");
         let ca = self.p().module_ast_const(callee.module);
         self.mg.ident(callee.module, ca.at_const(ca.ext_name(callee.node)).as_data.name.text, out);
@@ -14163,6 +14167,10 @@ extend CEmit {
         let mut slots = String::new();
         let mut tys = Vector::<TypeId>::new();
         let mut rtys = Vector::<TypeId>::new();
+        let mut base_pair = String::new();
+        base_pair.push_string(src);
+        base_pair.push_str("__");
+        base_pair.push_string(stem);
         if ok && it.decl == NODE_NONE {
             if !is_clos {
                 ok = self.fail("dyn-fnval");
@@ -14175,7 +14183,7 @@ extend CEmit {
                     &rtys,
                     0,
                     "call",
-                    pair.as_str(),
+                    &base_pair,
                     &srcc,
                     srm,
                     srt,
@@ -14186,14 +14194,14 @@ extend CEmit {
                     &mut tabs,
                 );
                 slots.push_str(", ");
-                slots.push_string(pair);
+                slots.push_string(&base_pair);
                 slots.push_str("__call");
             }
         } else if ok {
             slots.push_str(", \"");
             slots.push_string(src);
             slots.push_str("\"");
-            ok = self.vt_slots(pm, &it, srm, srt, pair, &srcc, stem, &mut tys, &mut rtys, &mut tabs, &mut slots);
+            ok = self.vt_slots(pm, &it, srm, srt, &base_pair, &srcc, stem, &mut tys, &mut rtys, &mut tabs, &mut slots);
             let mut sup = Vector::<TypeId>::new();
             ok = ok && self.dyn_supers(pm, dt, &mut sup);
             for si in 1..sup.len() {
@@ -14208,7 +14216,7 @@ extend CEmit {
                     &sit,
                     srm,
                     srt,
-                    pair,
+                    &base_pair,
                     &srcc,
                     &ss,
                     &mut tys,
@@ -14626,15 +14634,20 @@ extend CEmit {
                 self.dyl.ok = self.dyl.ok && (k0 == TypeKind::TYPE_REFERENCE || k0 == TypeKind::TYPE_POINTER);
             }
             if ok && self.dyl.ok {
-                let mut ts = String::from_str(pair);
-                ts.push_str("__");
-                ts.push_str(name);
                 let tg = String::from_str(head.as_str().slice(t0, t1));
-                let mut l = replace(&mut self.lir, Option::<Box<lw::Lower>>::None).unwrap();
-                self.dyl.ok = l.deref_mut().dyn_thunk(self, dm, ps, rs, &ts, &tg, env, self.dyl.unit);
-                self.lir_put(l);
-                self.dyl.slots.push(ts);
-                self.dyl.data.push(false);
+                if sy.kind == TypeKind::TYPE_FUNCTION && env {
+                    self.dyl.slots.push(tg);
+                    self.dyl.data.push(false);
+                } else {
+                    let mut ts = String::from_str(pair);
+                    ts.push_str("__");
+                    ts.push_str(name);
+                    let mut l = replace(&mut self.lir, Option::<Box<lw::Lower>>::None).unwrap();
+                    self.dyl.ok = l.deref_mut().dyn_thunk(self, dm, ps, rs, &ts, &tg, env, self.dyl.unit);
+                    self.lir_put(l);
+                    self.dyl.slots.push(ts);
+                    self.dyl.data.push(false);
+                }
             }
             for i in 0..ps.len() {
                 if self.mg.is_zst(dm, ps[i]) {
@@ -14650,7 +14663,17 @@ extend CEmit {
             head.push_str("); }\n");
         }
         if ok {
+            tabs.push_str("#ifndef __SC_THUNK_");
+            tabs.push_str(pair);
+            tabs.push_str("__");
+            tabs.push_str(name);
+            tabs.push_str("\n#define __SC_THUNK_");
+            tabs.push_str(pair);
+            tabs.push_str("__");
+            tabs.push_str(name);
+            tabs.push_str("\n");
             tabs.push_string(&head);
+            tabs.push_str("#endif\n");
         }
         return ok;
     }
@@ -17736,10 +17759,21 @@ extend CEmit {
                     ok = self.dyn_pair(dm, dt, em, et, false, 0, TYPE_NONE, &mut pair);
                 }
                 if ok {
+                    let ey = *self.p().module_ast_const(em).type_at(et);
+                    let no_env = ey.kind == TypeKind::TYPE_FUNCTION && !ey.fn_sig() && (switch self.p().module_ast_const(
+                        ey.module,
+                    ).closure_fact_ref(ey.as_data.decl) {
+                        Some(cf) => cf.ncaps == 0,
+                        None => true,
+                    });
                     dst.push_str("((");
                     dst.push_string(&tc);
                     dst.push_str("){ .data = (void *)");
-                    ok = self.emit_operand(b, rv.a, dst);
+                    if no_env {
+                        dst.push_str("0");
+                    } else {
+                        ok = self.emit_operand(b, rv.a, dst);
+                    }
                     dst.push_str(", .vt = &");
                     dst.push_string(&pair);
                     dst.push_str("__vtbl })");

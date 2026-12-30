@@ -955,6 +955,9 @@ extend Slp {
                 continue;
             }
             let (root, off) = address(b, t);
+            if self.gp_in_regs(b, root) {
+                continue;
+            }
             let reg_store = self.in_regs(b, root);
             if reg_store && batch {
                 continue;
@@ -989,6 +992,11 @@ extend Slp {
                 got += 1;
             }
             let mut m = fit(got, n, size as u32);
+            if !reg_store && m != 0 && self.crosses_reg_part(b, root, off, m as i64 * size) {
+                while m != 0 && self.crosses_reg_part(b, root, off, m as i64 * size) {
+                    m = fit(m - 1, n, size as u32);
+                }
+            }
             let mut last = NONE;
             if reg_store {
                 let mut max_v: u32 = 0;
@@ -1674,7 +1682,7 @@ extend Slp {
             }
         }
         let (root, off) = address(b, t0);
-        if self.in_regs(b, root) {
+        if self.in_regs(b, root) || self.crosses_reg_part(b, root, off, 2 * n as i64 * size) {
             return 0;
         }
         for q in 1..n {
@@ -1782,10 +1790,10 @@ extend Slp {
                 return 0;
             }
             let (root, off) = address(b, t0);
-            if self.in_regs(b, root) {
+            let size = type_bytes(ty, self.ptr) as i64;
+            if self.in_regs(b, root) || self.crosses_reg_part(b, root, off, n as i64 * size) {
                 return 0;
             }
-            let size = type_bytes(ty, self.ptr) as i64;
             for q in 1..n {
                 let (r2, o2) = address(b, b.insts[self.tmp[(at + q) as usize] as usize]);
                 if r2 != root || o2 != off + q as i64 * size {
@@ -2157,25 +2165,61 @@ extend Slp {
         return c < CL_MANY && (self.scoped >> c as u64 & 1) == 0;
     }
 
-    const fn in_regs(self: &Self, b: &Body, v: Value) bool {
-        if !self.hfa || (v & VPARAM) == 0 || v == VNONE {
-            return false;
+    const fn agg_param_layout(self: &Self, b: &Body, v: Value) u32 {
+        if (v & VPARAM) == 0 || v == VNONE {
+            return NONE;
         }
         let e = b.blocks[0];
         if (v & ~VPARAM) < e.param_start {
-            return false;
+            return NONE;
         }
         let k = (v & ~VPARAM) - e.param_start;
         let np = b.pool[b.sig as usize];
         if k > np {
-            return false;
+            return NONE;
         }
         let pt = b.pool[(b.sig + if k == np {
             2
         } else {
             3 + k
         }) as usize];
-        return (pt & AGG) != 0 && is_float(homogeneous(b, pt & ~AGG, self.ptr));
+        if (pt & AGG) == 0 {
+            return NONE;
+        }
+        return pt & ~AGG;
+    }
+
+    const fn gp_in_regs(self: &Self, b: &Body, v: Value) bool {
+        let lay = self.agg_param_layout(b, v);
+        if lay == NONE || is_float(homogeneous(b, lay, self.ptr)) {
+            return false;
+        }
+        let sz = b.pool[lay as usize];
+        return sz > 0 && sz <= 32;
+    }
+
+    const fn in_regs(self: &Self, b: &Body, v: Value) bool {
+        let lay = self.agg_param_layout(b, v);
+        if lay == NONE {
+            return false;
+        }
+        if is_float(homogeneous(b, lay, self.ptr)) {
+            return self.hfa;
+        }
+        let sz = b.pool[lay as usize];
+        return sz > 0 && sz <= 32;
+    }
+
+    const fn crosses_reg_part(self: &Self, b: &Body, v: Value, off: i64, bytes: i64) bool {
+        if off < 0 || bytes <= 0 {
+            return false;
+        }
+        let lay = self.agg_param_layout(b, v);
+        if lay == NONE {
+            return false;
+        }
+        let sz = b.pool[lay as usize];
+        return sz > 0 && sz <= 32 && off % 8 != 0 && off / 8 != (off + bytes - 1) / 8;
     }
 
     const fn consts(self: &Self, b: &Body, pk: Pack) bool {

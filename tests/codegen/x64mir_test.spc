@@ -6974,6 +6974,7 @@ b0(v0: ptr, v1: ptr, v2: ptr):
     let cf = compile_fn_mir(&pk, sym, false);
     let mut k1_cmps: u32 = 0;
     let mut vsels: u32 = 0;
+    let mut masked_bins: u32 = 0;
     for i in 0..cf.mf.insts.len() {
         let ins = cf.mf.insts[i];
         if (ins.fl & m::MIF_DEAD) != 0 || ins.op != m::MI_SIMD || ins.imm_idx as usize >= cf.mf.simds.len() {
@@ -6984,10 +6985,13 @@ b0(v0: ptr, v1: ptr, v2: ptr):
             k1_cmps += 1;
         } else if ms.kind == m::MS_VSEL && (ms.aux & 2) != 0 {
             vsels += 1;
+        } else if ms.kind == m::MS_VEC_BIN && (ms.aux & 0x400) != 0 {
+            masked_bins += 1;
         }
     }
-    assert_eq(vsels, 2);
-    assert(k1_cmps >= 2, "intervening vcmp clobbers k1; second vsel must re-emit MS_K1_CMP");
+    assert_eq(vsels, 1);
+    assert_eq(masked_bins, 1);
+    assert_eq(k1_cmps, 1);
 }
 
 @test

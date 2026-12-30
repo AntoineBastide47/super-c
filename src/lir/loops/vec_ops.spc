@@ -510,41 +510,187 @@ extend LoopOpt {
         let mt = b.type_of(self.vmap[x as usize]);
         let lt = lane_type(mt);
         let lb = type_bits(lt, 8);
-        let past = self.vsplat_const(b, mt, ~0u64, l0);
-        let nw = (self.vlanes * lb + 63) / 64;
-        let mut acc = VNONE;
-        for c in 0..nv {
-            let w = b.words.len() as u32;
-            b.words.resize_default(b.words.len() + nw as usize);
-            for j in 0..self.vlanes {
-                let bit = (j * lb) as u64;
-                let at = (w as u64 + bit / 64) as usize;
-                b.words[at] = b.words[at] | (c * self.vlanes + j) as u64 << bit % 64;
-            }
-            let ix = self.vi(b, Inst { op: O_WCONST, ty: mt, aux: 0, a: w, b: nw, c: VNONE }, l0);
-            let m = self.vmap[(c * ub.len + x) as usize];
-            let (y, z) = if self.vxs {
-                (past, ix)
-            } else {
-                (ix, past)
-            };
-            let s = self.vi(b, Inst { op: O_VSEL, ty: mt, aux: 0, a: m, b: y, c: z }, l0);
-            acc = if acc == VNONE {
-                s
-            } else {
-                self.vbeat(b, C_ULT, s, acc, l0)
-            };
-        }
-        let one = [acc];
-        let at = b.pool_list(one[0..1]);
-        let code = (core::OP_SIMD + core::SIMD_REDUCE_MIN as u32) as u16;
-        let r = self.vi(b, Inst { op: O_VOP, ty: lt, aux: code, a: at, b: 1, c: VNONE }, l0);
+        let eb = type_bytes(lt, 8);
+        let nb = type_bytes(mt, 8);
         let qt = b.type_of(vi);
         let qb = type_bits(qt, 8);
-        let j = if lb == qb {
-            r
+        let j = if self.vmsk && nb >= VBYTES && nb <= self.vmax {
+            let total = nv * self.vlanes;
+            let mi = mask_int(self.vlanes);
+            let z = self.vsplat_const(b, mt, 0u64, l0);
+            let lt_s = (core::OP_SIMD + core::SIMD_CMP_LT as u32) as u16 | VOP_SIGNED;
+            if total <= 64 {
+                let bt = ast::pick(total <= 32, T_I32, T_I64);
+                let mut bits = VNONE;
+                for c in 0..nv {
+                    let m = self.vmap[(c * ub.len + x) as usize];
+                    let ops = [m, z];
+                    let at2 = b.pool_list(ops[0..2]);
+                    let raw = self.vi(b, Inst { op: O_VOP, ty: mi, aux: lt_s, a: at2, b: 2, c: VNONE }, l0);
+                    let w = if mi == bt {
+                        raw
+                    } else {
+                        self.vi(b, Inst { op: O_ZEXT, ty: bt, aux: 0, a: raw, b: VNONE, c: VNONE }, l0)
+                    };
+                    if c == 0 {
+                        bits = w;
+                    } else {
+                        let sh = self.vconst(b, bt, c * self.vlanes, l0);
+                        let sw = self.vi(b, Inst { op: O_SHL, ty: bt, aux: 0, a: w, b: sh, c: 0 }, l0);
+                        bits = self.vi(b, Inst { op: O_OR, ty: bt, aux: 0, a: bits, b: sw, c: 0 }, l0);
+                    }
+                }
+                if self.vxs {
+                    let full = self.vconst(b, bt, mask_of(total), l0);
+                    bits = self.vi(b, Inst { op: O_XOR, ty: bt, aux: 0, a: bits, b: full, c: 0 }, l0);
+                }
+                let tz = self.vi(b, Inst { op: O_CTZ, ty: bt, aux: CNT_NONZERO, a: bits, b: VNONE, c: VNONE }, l0);
+                let bb = type_bits(bt, 8);
+                if bb == qb {
+                    tz
+                } else {
+                    self.vi(
+                        b,
+                        Inst { op: ast::pick(bb < qb, O_ZEXT, O_TRUNC), ty: qt, aux: 0, a: tz, b: VNONE, c: VNONE },
+                        l0,
+                    )
+                }
+            } else {
+                let bt = ast::pick(self.vlanes <= 32, T_I32, T_I64);
+                let z0 = self.vconst(b, bt, 0u64, l0);
+                let full = self.vconst(b, bt, mask_of(self.vlanes), l0);
+                let mut best_w = VNONE;
+                let mut best_off = VNONE;
+                let mut c = nv;
+                while c > 0 {
+                    c -= 1;
+                    let m = self.vmap[(c * ub.len + x) as usize];
+                    let ops = [m, z];
+                    let at2 = b.pool_list(ops[0..2]);
+                    let raw = self.vi(b, Inst { op: O_VOP, ty: mi, aux: lt_s, a: at2, b: 2, c: VNONE }, l0);
+                    let mut w = if mi == bt {
+                        raw
+                    } else {
+                        self.vi(b, Inst { op: O_ZEXT, ty: bt, aux: 0, a: raw, b: VNONE, c: VNONE }, l0)
+                    };
+                    if self.vxs {
+                        w = self.vi(b, Inst { op: O_XOR, ty: bt, aux: 0, a: w, b: full, c: 0 }, l0);
+                    }
+                    let off = self.vconst(b, qt, c * self.vlanes, l0);
+                    if best_w == VNONE {
+                        best_w = w;
+                        best_off = off;
+                    } else {
+                        let nz = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_NE, a: w, b: z0, c: 0 }, l0);
+                        best_w = self.vi(b, Inst { op: O_SELECT, ty: bt, aux: 0, a: nz, b: w, c: best_w }, l0);
+                        best_off = self.vi(b, Inst { op: O_SELECT, ty: qt, aux: 0, a: nz, b: off, c: best_off }, l0);
+                    }
+                }
+                let tz = self.vi(b, Inst { op: O_CTZ, ty: bt, aux: CNT_NONZERO, a: best_w, b: VNONE, c: VNONE }, l0);
+                let bb = type_bits(bt, 8);
+                let lane = if bb == qb {
+                    tz
+                } else {
+                    self.vi(
+                        b,
+                        Inst { op: ast::pick(bb < qb, O_ZEXT, O_TRUNC), ty: qt, aux: 0, a: tz, b: VNONE, c: VNONE },
+                        l0,
+                    )
+                };
+                self.vi(b, Inst { op: O_ADD, ty: qt, aux: 0, a: best_off, b: lane, c: 0 }, l0)
+            }
+        } else if !self.vmsk && (nb == 16 || nb == 8) {
+            let z64 = self.vconst(b, T_I64, 0u64, l0);
+            let ht = vec_type(T_I16, 8);
+            let nt8 = vec_type(T_I8, 8);
+            let k4 = if nb == 16 && eb == 1 {
+                self.vsplat_const(b, ht, 4, l0)
+            } else {
+                VNONE
+            };
+            let mut best_w = VNONE;
+            let mut best_off = VNONE;
+            let mut c = nv;
+            while c > 0 {
+                c -= 1;
+                let mut m = self.vmap[(c * ub.len + x) as usize];
+                if self.vxs {
+                    m = self.vi(b, Inst { op: O_NOT, ty: mt, aux: 0, a: m, b: VNONE, c: VNONE }, l0);
+                }
+                let w = if nb == 8 {
+                    self.vi(b, Inst { op: O_BITCAST, ty: T_I64, aux: 0, a: m, b: VNONE, c: VNONE }, l0)
+                } else if eb >= 2 {
+                    let half_ty = vec_type(int_type(eb / 2), self.vlanes);
+                    let nr = self.vi(b, Inst { op: O_TRUNC, ty: half_ty, aux: 0, a: m, b: VNONE, c: VNONE }, l0);
+                    self.vi(b, Inst { op: O_BITCAST, ty: T_I64, aux: 0, a: nr, b: VNONE, c: VNONE }, l0)
+                } else {
+                    let h = self.vi(b, Inst { op: O_BITCAST, ty: ht, aux: 0, a: m, b: VNONE, c: VNONE }, l0);
+                    let sh = self.vi(b, Inst { op: O_LSHR, ty: ht, aux: 0, a: h, b: k4, c: 0 }, l0);
+                    let nr = self.vi(b, Inst { op: O_TRUNC, ty: nt8, aux: 0, a: sh, b: VNONE, c: VNONE }, l0);
+                    self.vi(b, Inst { op: O_BITCAST, ty: T_I64, aux: 0, a: nr, b: VNONE, c: VNONE }, l0)
+                };
+                let off = self.vconst(b, qt, c * self.vlanes, l0);
+                if best_w == VNONE {
+                    best_w = w;
+                    best_off = off;
+                } else {
+                    let nz = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_NE, a: w, b: z64, c: 0 }, l0);
+                    best_w = self.vi(b, Inst { op: O_SELECT, ty: T_I64, aux: 0, a: nz, b: w, c: best_w }, l0);
+                    best_off = self.vi(b, Inst { op: O_SELECT, ty: qt, aux: 0, a: nz, b: off, c: best_off }, l0);
+                }
+            }
+            let tz = self.vi(b, Inst { op: O_CTZ, ty: T_I64, aux: CNT_NONZERO, a: best_w, b: VNONE, c: VNONE }, l0);
+            let sh = self.vconst(b, T_I64, ast::pick(nb == 16, 2u32, 3u32) + eb.trailing_zeros() as u32, l0);
+            let lane64 = self.vi(b, Inst { op: O_LSHR, ty: T_I64, aux: 0, a: tz, b: sh, c: 0 }, l0);
+            let lane = if qt == T_I64 {
+                lane64
+            } else {
+                self.vi(b, Inst { op: O_TRUNC, ty: qt, aux: 0, a: lane64, b: VNONE, c: VNONE }, l0)
+            };
+            if nv == 1 {
+                lane
+            } else {
+                self.vi(b, Inst { op: O_ADD, ty: qt, aux: 0, a: best_off, b: lane, c: 0 }, l0)
+            }
         } else {
-            self.vi(b, Inst { op: ast::pick(lb < qb, O_ZEXT, O_TRUNC), ty: qt, aux: 0, a: r, b: VNONE, c: VNONE }, l0)
+            let past = self.vsplat_const(b, mt, ~0u64, l0);
+            let nw = (self.vlanes * lb + 63) / 64;
+            let mut acc = VNONE;
+            for c in 0..nv {
+                let w = b.words.len() as u32;
+                b.words.resize_default(b.words.len() + nw as usize);
+                for j2 in 0..self.vlanes {
+                    let bit = (j2 * lb) as u64;
+                    let at = (w as u64 + bit / 64) as usize;
+                    b.words[at] = b.words[at] | (c * self.vlanes + j2) as u64 << bit % 64;
+                }
+                let ix = self.vi(b, Inst { op: O_WCONST, ty: mt, aux: 0, a: w, b: nw, c: VNONE }, l0);
+                let m = self.vmap[(c * ub.len + x) as usize];
+                let (y, z) = if self.vxs {
+                    (past, ix)
+                } else {
+                    (ix, past)
+                };
+                let s = self.vi(b, Inst { op: O_VSEL, ty: mt, aux: 0, a: m, b: y, c: z }, l0);
+                acc = if acc == VNONE {
+                    s
+                } else {
+                    self.vbeat(b, C_ULT, s, acc, l0)
+                };
+            }
+            let one = [acc];
+            let at = b.pool_list(one[0..1]);
+            let code = (core::OP_SIMD + core::SIMD_REDUCE_MIN as u32) as u16;
+            let r = self.vi(b, Inst { op: O_VOP, ty: lt, aux: code, a: at, b: 1, c: VNONE }, l0);
+            if lb == qb {
+                r
+            } else {
+                self.vi(
+                    b,
+                    Inst { op: ast::pick(lb < qb, O_ZEXT, O_TRUNC), ty: qt, aux: 0, a: r, b: VNONE, c: VNONE },
+                    l0,
+                )
+            }
         };
         let k = self.vi(b, Inst { op: O_ADD, ty: qt, aux: 0, a: vi, b: j, c: 0 }, l0);
         let args = [k];
@@ -872,9 +1018,9 @@ extend LoopOpt {
         let tb = type_bytes(tl, 8);
         let n = lanes(t.ty);
         let mut v = t.a;
-        if (t.op == O_FPTOSI || t.op == O_FPTOUI) && tb < fb {
+        if (t.op == O_FPTOSI || t.op == O_FPTOUI) && tb < 4 {
             let sg = t.op == O_FPTOSI;
-            let it = vec_type(int_type(fb), n);
+            let it = vec_type(T_I32, n);
             let mut y = self.vi(b, Inst { op: t.op, ty: it, aux: t.aux, a: v, b: VNONE, c: VNONE }, l);
             let bits = 8 * tb;
             let hi = ast::pick(sg, (1u64 << (bits - 1) as u64) - 1, (1u64 << bits as u64) - 1);
@@ -1431,7 +1577,7 @@ extend LoopOpt {
         let c2 = b.insts[t.a as usize];
         let c1 = b.insts[r.a as usize];
         let k = b.insts[r.c as usize];
-        let nan = c2.op == O_FCMP && c2.aux == C_UNE && c2.a == c2.b && c1.op == O_FCMP && c1.aux == C_UNE && c1.a == c1.b;
+        let nan = c2.op == O_FCMP && (c2.aux == C_UNE || c2.aux == C_UNO) && c2.a == c2.b && c1.op == O_FCMP && (c1.aux == C_UNE || c1.aux == C_UNO) && c1.a == c1.b;
         if !nan || !(c1.a == x && c2.a == y || c1.a == y && c2.a == x) || x == y || !(x == pv || y == pv) || k.op != O_SELECT || !self.in_body(
             b,
             u,

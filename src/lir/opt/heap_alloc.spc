@@ -3062,6 +3062,7 @@ extend Opt {
                 }
             }
             self.repl[i as usize] = q;
+            self.refold = true;
             return true;
         }
         let prod = self.before(b, k, i, Inst { op: O_MUL, ty: t.ty, aux: 0, a: q, b: t.b, c: VNONE });
@@ -3079,6 +3080,7 @@ extend Opt {
             }
         }
         self.repl[i as usize] = rem;
+        self.refold = true;
         return true;
     }
 
@@ -3220,10 +3222,12 @@ extend Opt {
         };
         if quot {
             self.repl[i as usize] = q;
+            self.refold = true;
             return true;
         }
         let prod = self.before(b, k, i, Inst { op: O_MUL, ty: ty, aux: 0, a: q, b: t.b, c: VNONE });
         self.repl[i as usize] = self.before(b, k, i, Inst { op: O_SUB, ty: ty, aux: 0, a: n, b: prod, c: VNONE });
+        self.refold = true;
         return true;
     }
 
@@ -3262,8 +3266,10 @@ extend Opt {
         if q == NONE || !same_value(b, b.insts[q as usize], d) {
             return false;
         }
-        let prod = self.before(b, k, i, Inst { op: O_MUL, ty: t.ty, aux: 0, a: q, b: t.b, c: VNONE });
+        let qv = self.val(q);
+        let prod = self.before(b, k, i, Inst { op: O_MUL, ty: t.ty, aux: 0, a: qv, b: t.b, c: VNONE });
         self.repl[i as usize] = self.before(b, k, i, Inst { op: O_SUB, ty: t.ty, aux: 0, a: t.a, b: prod, c: VNONE });
+        self.refold = true;
         return true;
     }
 

@@ -156,9 +156,42 @@ extend SlotConst as Copy {}
 
 const fn sc_inval(sc: &mut [SlotConst; 16], nsc: &mut usize, slot: u32, lo: i64, hi: i64) {
     let mut w: usize = 0;
-    for r in 0..*nsc {
-        let e = sc[r];
-        if e.slot == slot && e.off < hi && lo < e.off + e.bytes as i64 {
+    let cur = *nsc;
+    for r in 0..cur {
+        let mut e = sc[r];
+        let ehi = e.off + e.bytes as i64;
+        if e.slot == slot && e.off < hi && lo < ehi {
+            if lo <= e.off && ehi <= hi {
+                continue;
+            }
+            if e.off < lo && ehi <= hi {
+                let nb = (lo - e.off) as u8;
+                e.bytes = nb;
+                e.val &= mask_of(nb as u32 * 8);
+                sc[w] = e;
+                w += 1;
+                continue;
+            }
+            if lo <= e.off && hi < ehi {
+                let cut = (hi - e.off) as u8;
+                e.off = hi;
+                e.bytes -= cut;
+                e.val >>= cut as u64 * 8;
+                sc[w] = e;
+                w += 1;
+                continue;
+            }
+            // Split interior overwrite into prefix [e.off, lo) and suffix [hi, ehi).
+            let pb = (lo - e.off) as u8;
+            let s_cut = (hi - e.off) as u8;
+            let pre = SlotConst { slot: slot, off: e.off, bytes: pb, val: e.val & mask_of(pb as u32 * 8) };
+            let suf = SlotConst { slot: slot, off: hi, bytes: e.bytes - s_cut, val: e.val >> s_cut as u64 * 8 };
+            sc[w] = pre;
+            w += 1;
+            if w < 16 {
+                sc[w] = suf;
+                w += 1;
+            }
             continue;
         }
         sc[w] = e;
@@ -168,11 +201,59 @@ const fn sc_inval(sc: &mut [SlotConst; 16], nsc: &mut usize, slot: u32, lo: i64,
 }
 
 const fn sc_put(sc: &mut [SlotConst; 16], nsc: &mut usize, slot: u32, off: i64, bytes: u8, val: u64) {
-    sc_inval(sc, nsc, slot, off, off + bytes as i64);
+    let lo = off;
+    let hi = off + bytes as i64;
+    let m = mask_of(bytes as u32 * 8);
+    for r in 0..*nsc {
+        let e = sc[r];
+        if e.slot == slot && e.off <= lo && hi <= e.off + e.bytes as i64 {
+            let sh = ((lo - e.off) * 8) as u64;
+            sc[r].val = e.val & ~(m << sh) | (val & m) << sh;
+            return;
+        }
+    }
+    sc_inval(sc, nsc, slot, lo, hi);
     if *nsc < 16 {
-        sc[*nsc] = SlotConst { slot: slot, off: off, bytes: bytes, val: val };
+        sc[*nsc] = SlotConst { slot: slot, off: off, bytes: bytes, val: val & m };
         *nsc += 1;
     }
+}
+
+const fn sc_put_memset(sc: &mut [SlotConst; 16], nsc: &mut usize, slot: u32, off: i64, sz: u64, byte: u64) {
+    let wv = (byte & 0xFF) * 0x0101010101010101u64;
+    let mut at = off;
+    let mut rem = sz;
+    while rem >= 8 {
+        sc_put(sc, nsc, slot, at, 8, wv);
+        at += 8;
+        rem -= 8;
+    }
+    if rem != 0 {
+        sc_put(sc, nsc, slot, at, rem as u8, wv);
+    }
+}
+
+const fn sc_addr_of(c: &Body, v: Value) (Value, i64) {
+    let mut base = v;
+    let mut off: i64 = 0;
+    for _ in 0..8 {
+        if base == VNONE || (base & (VPARAM | VFLAG)) != 0 {
+            break;
+        }
+        let x = c.insts[base as usize];
+        if x.op != O_PTRADD {
+            break;
+        }
+        if x.b == VNONE {
+            off += x.c as i32;
+        } else if let Some(iv) = int_bits(c, x.b) {
+            off += (x.c as i32) as i64 + (iv as i64).wrapping_mul(scale_of(x));
+        } else {
+            break;
+        }
+        base = x.a;
+    }
+    return (base, off);
 }
 
 const fn sc_read(sc: &[SlotConst; 16], nsc: usize, slot: u32, off: i64, ty: u8) Option<u64> {
@@ -185,6 +266,25 @@ const fn sc_read(sc: &[SlotConst; 16], nsc: usize, slot: u32, off: i64, ty: u8) 
         if e.slot == slot && e.off <= off && off + nb <= e.off + e.bytes as i64 {
             let sh = ((off - e.off) * 8) as u64;
             return Some(e.val >> sh & mask_of(type_bits(ty, 8)));
+        }
+    }
+    let mut out: u64 = 0;
+    let mut got: u8 = 0;
+    let want = ((1u32 << nb as u32) - 1) as u8;
+    for r in 0..nsc {
+        let e = sc[r];
+        if e.slot == slot && e.off < off + nb && off < e.off + e.bytes as i64 {
+            for bi in 0..nb {
+                let p = off + bi;
+                if p >= e.off && p < e.off + e.bytes as i64 && (got >> bi as u8 & 1) == 0 {
+                    let b = e.val >> ((p - e.off) * 8) as u64 & 0xFF;
+                    out |= b << (bi * 8) as u64;
+                    got |= 1u8 << bi as u8;
+                }
+            }
+            if got == want {
+                return Some(out & mask_of(type_bits(ty, 8)));
+            }
         }
     }
     return None;
@@ -272,7 +372,7 @@ fn folds_small(
                 pval_ok[q as usize] = true;
                 pval_u[q as usize] = kv;
             }
-            let (ab, aoff) = address_of(c, arg);
+            let (ab, aoff) = sc_addr_of(c, arg);
             if ab != VNONE && (ab & (VPARAM | VFLAG)) == 0 && c.insts[ab as usize].op == O_SLOTADDR {
                 let sl = c.insts[ab as usize].a;
                 pptr_sl[q as usize] = sl;
@@ -292,15 +392,16 @@ fn folds_small(
         }
         if nw != 0 {
             let cbk = c.blocks[ck as usize];
-            let lo_i = if call_i > cbk.start + 64 {
-                call_i - 64
+            let lo_i = if call_i > cbk.start + 128 {
+                call_i - 128
             } else {
                 cbk.start
             };
             for ci in lo_i..call_i {
                 let u = c.insts[ci as usize];
                 if u.op == O_STORE {
-                    let (ub, uoff) = address(c, u);
+                    let (ub, uoff0) = sc_addr_of(c, u.a);
+                    let uoff = uoff0 + (u.c as i32) as i64;
                     if ub != VNONE && (ub & (VPARAM | VFLAG)) == 0 && c.insts[ub as usize].op == O_SLOTADDR {
                         let sl = c.insts[ub as usize].a;
                         let mut watched = false;
@@ -330,7 +431,7 @@ fn folds_small(
                         nsc = 0;
                     }
                 } else if u.op == O_MEMCPY || u.op == O_MEMSET {
-                    let (ub, uoff) = address_of(c, u.a);
+                    let (ub, uoff) = sc_addr_of(c, u.a);
                     if ub != VNONE && (ub & (VPARAM | VFLAG)) == 0 && c.insts[ub as usize].op == O_SLOTADDR {
                         let sl = c.insts[ub as usize].a;
                         let mut watched = false;
@@ -344,14 +445,9 @@ fn folds_small(
                             if let Some(sz) = int_bits(c, u.c) {
                                 if sz <= 1u64 << 48 {
                                     sc_inval(&mut sc, &mut nsc, sl, uoff, uoff + sz as i64);
-                                    if u.op == O_MEMSET && (u.aux & MEM_VOLATILE) == 0 && sz <= 32 && (sz & 7) == 0 {
+                                    if u.op == O_MEMSET && (u.aux & MEM_VOLATILE) == 0 && sz <= 32 {
                                         if let Some(fb) = int_bits(c, u.b) {
-                                            let wv = (fb & 0xFF) * 0x0101010101010101u64;
-                                            let mut off = uoff;
-                                            for _ in 0..(sz / 8) as u32 {
-                                                sc_put(&mut sc, &mut nsc, sl, off, 8, wv);
-                                                off += 8;
-                                            }
+                                            sc_put_memset(&mut sc, &mut nsc, sl, uoff, sz, fb);
                                         }
                                     }
                                 } else {
@@ -402,7 +498,7 @@ fn folds_small(
                             ptr_off[i as usize] = off + (x.c as i32) as i64;
                         } else if let Some(iv) = fold_val_of(e, np, &pval_ok, &pval_u, &val_ok, &val_u, x.b) {
                             ptr_sl[i as usize] = sl;
-                            ptr_off[i as usize] = off + (iv as i64).wrapping_mul(x.c as i32);
+                            ptr_off[i as usize] = off + (x.c as i32) as i64 + (iv as i64).wrapping_mul(scale_of(x));
                             folded = true;
                         }
                     }
@@ -440,6 +536,11 @@ fn folds_small(
                         let (sl, off) = fold_ptr_of(e, np, &pptr_sl, &pptr_off, &ptr_sl, &ptr_off, x.a);
                         if sl != NONE && sz.is_some() && sz.unwrap() <= 1u64 << 48 {
                             sc_inval(&mut sc, &mut nsc, sl, off, off + sz.unwrap() as i64);
+                            if x.op == O_MEMSET && (x.aux & MEM_VOLATILE) == 0 && sz.unwrap() <= 32 {
+                                if let Some(fb) = fold_val_of(e, np, &pval_ok, &pval_u, &val_ok, &val_u, x.b) {
+                                    sc_put_memset(&mut sc, &mut nsc, sl, off, sz.unwrap(), fb);
+                                }
+                            }
                         } else {
                             nsc = 0;
                         }

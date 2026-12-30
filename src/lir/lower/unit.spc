@@ -156,7 +156,10 @@ extend Lower {
         let inherent = ct == NODE_NONE || a.at_const(ct).kind == NodeKind::NODE_EXTEND && a.ext(ct).extend_def.interface_type == NODE_NONE && a.ext(
             ct,
         ).extend_def.generics.len == 0;
-        if a.at_const(n).kind == NodeKind::NODE_FUNCTION && !vis_exported(a.ext(n).function.vis) && a.ext(n).function.generics.len == 0 && inherent && !y.used && y.sect == NONE && a.attr_of(
+        if a.at_const(n).kind == NodeKind::NODE_CLOSURE && !y.used && y.sect == NONE {
+            self.pkg.syms.index_mut(s as usize).internal = true;
+            self.pkg.syms.index_mut(s as usize).synth = true;
+        } else if a.at_const(n).kind == NodeKind::NODE_FUNCTION && !vis_exported(a.ext(n).function.vis) && a.ext(n).function.generics.len == 0 && inherent && !y.used && y.sect == NONE && a.attr_of(
             n,
             AttrKind::ATTR_TEST,
         ) == null && a.attr_of(n, AttrKind::ATTR_TEST_INIT) == null && a.attr_of(n, AttrKind::ATTR_TEST_FREE) == null && a.attr_of(
@@ -1733,10 +1736,191 @@ const fn pure_inst(t: Inst) bool {
     return op >= O_ICONST && op <= O_MUL || op >= O_AND && op <= O_INTTOPTR || op == O_PTRADD || op == O_SELECT || op == O_RETADDR || op == O_SECRET || op == O_PUBLIC || op == O_LOAD && (t.aux & MEM_VOLATILE) == 0;
 }
 
+const fn cha_guard_of(b: &Body, pk: &Package, bi: u32, pb: u32) (Value, u32, u32, u32) {
+    let bk = b.blocks[bi as usize];
+    if bk.len == 0 {
+        return (VNONE, NONE, NONE, NONE);
+    }
+    let tm = b.insts[(bk.start + bk.len - 1) as usize];
+    if tm.op != O_BR || b.edge_nargs(tm.b) != 0 || b.edge_nargs(tm.c) != 0 {
+        return (VNONE, NONE, NONE, NONE);
+    }
+    let mut yes = b.edge_target(tm.b);
+    let mut no = b.edge_target(tm.c);
+    if yes == no || tm.a == VNONE || (tm.a & (VPARAM | VFLAG)) != 0 {
+        return (VNONE, NONE, NONE, NONE);
+    }
+    let cmp = b.insts[tm.a as usize];
+    if cmp.op != O_ICMP || cmp.aux != C_EQ && cmp.aux != C_NE {
+        return (VNONE, NONE, NONE, NONE);
+    }
+    if cmp.aux == C_NE {
+        let tmp = yes;
+        yes = no;
+        no = tmp;
+    }
+    if cmp.a == VNONE || cmp.b == VNONE || (cmp.a & (VPARAM | VFLAG)) != 0 || (cmp.b & (VPARAM | VFLAG)) != 0 {
+        return (VNONE, NONE, NONE, NONE);
+    }
+    let ia = b.insts[cmp.a as usize];
+    let ib = b.insts[cmp.b as usize];
+    if ia.op == O_LOAD && ia.ty == T_PTR && (ia.aux & MEM_VOLATILE) == 0 && ia.c == pb && ib.op == O_SYMADDR && ib.b == 0 {
+        let sym = b.syms[ib.a as usize];
+        if pk.syms[sym as usize].kind == SK_DATA {
+            return (ia.a, sym, yes, no);
+        }
+    }
+    if ib.op == O_LOAD && ib.ty == T_PTR && (ib.aux & MEM_VOLATILE) == 0 && ib.c == pb && ia.op == O_SYMADDR && ia.b == 0 {
+        let sym = b.syms[ia.a as usize];
+        if pk.syms[sym as usize].kind == SK_DATA {
+            return (ib.a, sym, yes, no);
+        }
+    }
+    return (VNONE, NONE, NONE, NONE);
+}
+
+const fn cha_fa_immut(b: &Body, fa: Value, pt: u32, pf: u32, bj: u32) bool {
+    if fa == VNONE || (fa & VFLAG) != 0 {
+        return false;
+    }
+    if (fa & VPARAM) != 0 {
+        let e0 = b.blocks[0];
+        let p = fa & ~VPARAM;
+        return p >= e0.param_start && p < e0.param_start + b.refs.len() as u32 && (b.refs[(p - e0.param_start) as usize] & REF_READONLY) != 0;
+    }
+    let d = b.insts[fa as usize];
+    if d.op != O_SLOTADDR {
+        return false;
+    }
+    let sid = d.a;
+    // Verify slot `sid` never escapes (only direct `O_LOAD`/`O_STORE` on `O_SLOTADDR sid`) and is
+    // never stored to inside `pt`, `pf`, or `bj`.
+    for i in 0..b.insts.len() {
+        let t = b.insts[i];
+        let f = op_info(t.op).form;
+        if t.op == O_LOAD {
+            continue;
+        }
+        if t.op == O_STORE {
+            if t.b == fa || (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE && b.insts[t.b as usize].op == O_SLOTADDR && b.insts[t.b as usize].a == sid {
+                return false;
+            }
+            continue;
+        }
+        if lv::operand_a(f) && t.a != VNONE && (t.a & (VPARAM | VFLAG)) == 0 && (t.a == fa || b.insts[t.a as usize].op == O_SLOTADDR && b.insts[t.a as usize].a == sid) {
+            return false;
+        }
+        if lv::operand_b(f) && t.b != VNONE && (t.b & (VPARAM | VFLAG)) == 0 && (t.b == fa || b.insts[t.b as usize].op == O_SLOTADDR && b.insts[t.b as usize].a == sid) {
+            return false;
+        }
+        if lv::operand_c(f) && t.c != VNONE && (t.c & (VPARAM | VFLAG)) == 0 && (t.c == fa || b.insts[t.c as usize].op == O_SLOTADDR && b.insts[t.c as usize].a == sid) {
+            return false;
+        }
+        if f == F_CALL || f == F_CALLIND {
+            for k in 0..t.aux as u32 {
+                let v = b.pool[(t.c + k) as usize];
+                if v != VNONE && (v & (VPARAM | VFLAG)) == 0 && (v == fa || b.insts[v as usize].op == O_SLOTADDR && b.insts[v as usize].a == sid) {
+                    return false;
+                }
+            }
+        } else if f == F_VOP || f == F_ASM {
+            for k in 0..t.b {
+                let v = b.pool[(t.a + k) as usize];
+                if v != VNONE && (v & (VPARAM | VFLAG)) == 0 && (v == fa || b.insts[v as usize].op == O_SLOTADDR && b.insts[v as usize].a == sid) {
+                    return false;
+                }
+            }
+        }
+        for k in 0..edge_count(t) {
+            let e = edge_of(b, t, k);
+            for x in 0..b.edge_nargs(e) {
+                let v = b.edge_arg(e, x);
+                if v != VNONE && (v & (VPARAM | VFLAG)) == 0 && (v == fa || b.insts[v as usize].op == O_SLOTADDR && b.insts[v as usize].a == sid) {
+                    return false;
+                }
+            }
+        }
+    }
+    let blks: [u32; 3] = [pt, pf, bj];
+    for bi in 0..3usize {
+        let bk = b.blocks[blks[bi] as usize];
+        for i in bk.start..bk.start + bk.len {
+            let t = b.insts[i as usize];
+            if t.op == O_STORE && t.a != VNONE && (t.a & (VPARAM | VFLAG)) == 0 && (t.a == fa || b.insts[t.a as usize].op == O_SLOTADDR && b.insts[t.a as usize].a == sid) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+const fn cha_clone_safe(t: Inst) bool {
+    let op = t.op;
+    return op >= O_ICONST && op <= O_MUL || op >= O_AND && op <= O_INTTOPTR || op == O_PTRADD || op == O_SELECT || op == O_SYMADDR || (op == O_LOAD || op == O_STORE) && (t.aux & MEM_VOLATILE) == 0;
+}
+
+const fn cha_remap_val(v: Value, lo: u32, hi: u32, map: &Vector<Value>) Value {
+    if v == VNONE || (v & VPARAM) != 0 {
+        return v;
+    }
+    let d = v & ~VFLAG;
+    if d >= lo && d < hi {
+        let nv = map[(d - lo) as usize];
+        if nv != VNONE {
+            return v & VFLAG | nv;
+        }
+    }
+    return v;
+}
+
+const fn cha_remap_inst(t0: Inst, lo: u32, hi: u32, map: &Vector<Value>) Inst {
+    let mut t = t0;
+    let f = op_info(t.op).form;
+    if lv::operand_a(f) {
+        t.a = cha_remap_val(t.a, lo, hi, map);
+    }
+    if lv::operand_b(f) {
+        t.b = cha_remap_val(t.b, lo, hi, map);
+    }
+    if lv::operand_c(f) {
+        t.c = cha_remap_val(t.c, lo, hi, map);
+    }
+    return t;
+}
+
+const fn cha_rewrite_block(b: &mut Body, bi: u32, lo: u32, hi: u32, map: &Vector<Value>) {
+    let bk = b.blocks[bi as usize];
+    for i in bk.start..bk.start + bk.len {
+        let t0 = b.insts[i as usize];
+        let t = cha_remap_inst(t0, lo, hi, map);
+        b.insts[i as usize] = t;
+        let f = op_info(t.op).form;
+        if f == F_CALL || f == F_CALLIND {
+            for k in 0..t.aux as u32 {
+                let at = (t.c + k) as usize;
+                b.pool[at] = cha_remap_val(b.pool[at], lo, hi, map);
+            }
+        } else if f == F_VOP || f == F_ASM {
+            for k in 0..t.b {
+                let at = (t.a + k) as usize;
+                b.pool[at] = cha_remap_val(b.pool[at], lo, hi, map);
+            }
+        }
+        for k in 0..edge_count(t) {
+            let e = edge_of(b, t, k);
+            for x in 0..b.edge_nargs(e) {
+                let at = (e + 2 + x) as usize;
+                b.pool[at] = cha_remap_val(b.pool[at], lo, hi, map);
+            }
+        }
+    }
+}
+
 extend Lower {
     pub(module) fn tidy(self: &mut Self) {
         fill(&mut self.td.kill, self.b.insts.len(), false);
         self.tidy_pass(false);
+        let _ = self.collapse_cha_guards();
         let forwarded = self.forward_slots();
         if forwarded {
             self.tidy_pass(true);
@@ -1787,6 +1971,310 @@ extend Lower {
             }
         }
         return changed;
+    }
+
+    // Fuse consecutive CHA devirtualization diamonds guarding the same immutable `dyn` receiver's
+    // vtable pointer (`load.ptr fa+pb == @vtbl`), collapsing N consecutive calls into a single
+    // vtable guard branch at the top and letting `tidy_pass` merge the fast and slow paths.
+    fn collapse_cha_guards(self: &mut Self) bool {
+        if self.b.blocks.len() < 7 || self.b.blocks.len() > 256 || self.b.inl.len() != 0 {
+            return false;
+        }
+        let mut any = false;
+        let pb = self.pkg.ptr_bytes;
+        let empty_p: []u8 = [];
+        for _iter in 0..16usize {
+            let nb = self.b.blocks.len();
+            if nb < 7 || nb > 256 {
+                break;
+            }
+            let mut pcnt = Vector::<u32>::new();
+            let mut p0 = Vector::<u32>::new();
+            let mut p1 = Vector::<u32>::new();
+            fill(&mut pcnt, nb, 0u32);
+            fill(&mut p0, nb, NONE);
+            fill(&mut p1, nb, NONE);
+            for bi in 0..nb {
+                let bk = self.b.blocks[bi];
+                if bk.len == 0 {
+                    continue;
+                }
+                let tm = self.b.insts[(bk.start + bk.len - 1) as usize];
+                for ek in 0..edge_count(tm) {
+                    let dst = self.b.edge_target(edge_of(&self.b, tm, ek)) as usize;
+                    if pcnt[dst] == 0 {
+                        p0[dst] = bi as u32;
+                    } else if pcnt[dst] == 1 {
+                        p1[dst] = bi as u32;
+                    }
+                    pcnt[dst] += 1;
+                }
+            }
+            let mut g_fa = Vector::<Value>::new();
+            let mut g_tab = Vector::<u32>::new();
+            let mut g_val = Vector::<u8>::new();
+            fill(&mut g_fa, nb, VNONE);
+            fill(&mut g_tab, nb, NONE);
+            fill(&mut g_val, nb, 0u8);
+            for bi in 0..nb {
+                let (fa, tab, yes, no) = cha_guard_of(&self.b, &self.pkg, bi as u32, pb);
+                if fa == VNONE {
+                    continue;
+                }
+                if pcnt[yes as usize] == 1 && self.b.blocks[yes as usize].param_len == 0 {
+                    g_fa[yes as usize] = fa;
+                    g_tab[yes as usize] = tab;
+                    g_val[yes as usize] = 1;
+                }
+                if pcnt[no as usize] == 1 && self.b.blocks[no as usize].param_len == 0 {
+                    g_fa[no as usize] = fa;
+                    g_tab[no as usize] = tab;
+                    g_val[no as usize] = 2;
+                }
+            }
+            for _prop in 0..2usize {
+                for bi in 0..nb {
+                    if g_val[bi] == 0 {
+                        continue;
+                    }
+                    let bk = self.b.blocks[bi];
+                    if bk.len == 0 {
+                        continue;
+                    }
+                    let tm = self.b.insts[(bk.start + bk.len - 1) as usize];
+                    if tm.op != O_JMP {
+                        continue;
+                    }
+                    let dst = self.b.edge_target(tm.a) as usize;
+                    if pcnt[dst] == 1 && self.b.blocks[dst].param_len == 0 && g_val[dst] == 0 {
+                        g_fa[dst] = g_fa[bi];
+                        g_tab[dst] = g_tab[bi];
+                        g_val[dst] = g_val[bi];
+                    }
+                }
+            }
+            let mut fused = false;
+            for bj in 1..nb {
+                let bjk = self.b.blocks[bj];
+                if bjk.param_len != 0 || pcnt[bj] != 2 || (bjk.flags & BLOCK_RARE) != 0 || bjk.len == 0 || bjk.len > 32 {
+                    continue;
+                }
+                let a = p0[bj] as usize;
+                let b_pred = p1[bj] as usize;
+                let (fa, tab, bt2, bf2) = cha_guard_of(&self.b, &self.pkg, bj as u32, pb);
+                if fa == VNONE || bt2 == bj as u32 || bf2 == bj as u32 {
+                    continue;
+                }
+                let mut pt = NONE;
+                let mut pf = NONE;
+                if g_fa[a] == fa && g_tab[a] == tab && g_val[a] == 1 && g_fa[b_pred] == fa && g_tab[b_pred] == tab && g_val[b_pred] == 2 {
+                    pt = a as u32;
+                    pf = b_pred as u32;
+                } else if g_fa[b_pred] == fa && g_tab[b_pred] == tab && g_val[b_pred] == 1 && g_fa[a] == fa && g_tab[a] == tab && g_val[a] == 2 {
+                    pt = b_pred as u32;
+                    pf = a as u32;
+                } else {
+                    continue;
+                }
+                if pt == bj as u32 || pf == bj as u32 {
+                    continue;
+                }
+                let ptk = self.b.blocks[pt as usize];
+                let pfk = self.b.blocks[pf as usize];
+                if ptk.len == 0 || pfk.len == 0 {
+                    continue;
+                }
+                let tm_pt = self.b.insts[(ptk.start + ptk.len - 1) as usize];
+                let tm_pf = self.b.insts[(pfk.start + pfk.len - 1) as usize];
+                if tm_pt.op != O_JMP || tm_pf.op != O_JMP || self.b.edge_nargs(tm_pt.a) != 0 || self.b.edge_nargs(
+                    tm_pf.a,
+                ) != 0 {
+                    continue;
+                }
+                if pcnt[bt2 as usize] != 1 || pcnt[bf2 as usize] != 1 || self.b.blocks[bt2 as usize].param_len != 0 || self.b.blocks[bf2 as usize].param_len != 0 {
+                    continue;
+                }
+                let bt2k = self.b.blocks[bt2 as usize];
+                let bf2k = self.b.blocks[bf2 as usize];
+                if bt2k.len == 0 || bf2k.len == 0 {
+                    continue;
+                }
+                let tm_t2 = self.b.insts[(bt2k.start + bt2k.len - 1) as usize];
+                let tm_f2 = self.b.insts[(bf2k.start + bf2k.len - 1) as usize];
+                if tm_t2.op != O_JMP || tm_f2.op != O_JMP || self.b.edge_nargs(tm_t2.a) != 0 || self.b.edge_nargs(
+                    tm_f2.a,
+                ) != 0 {
+                    continue;
+                }
+                let bj2 = self.b.edge_target(tm_t2.a);
+                if bj2 != self.b.edge_target(tm_f2.a) || bj2 == bj as u32 || bj2 == bt2 || bj2 == bf2 || pcnt[bj2 as usize] != 2 || self.b.blocks[bj2 as usize].param_len != 0 {
+                    continue;
+                }
+                if !cha_fa_immut(&self.b, fa, pt, pf, bj as u32) {
+                    continue;
+                }
+                let lo = bjk.start;
+                let hi = bjk.start + bjk.len - 1;
+                let mut ok_prefix = true;
+                for i in lo..hi {
+                    if !cha_clone_safe(self.b.insts[i as usize]) {
+                        ok_prefix = false;
+                        break;
+                    }
+                }
+                if !ok_prefix {
+                    continue;
+                }
+                let plen = (hi - lo) as usize;
+                let mut is_esc = Vector::<bool>::new();
+                fill(&mut is_esc, plen, false);
+                let mut esc_bad = false;
+                for bi in 0..nb {
+                    if bi == bj || bi == bt2 as usize || bi == bf2 as usize {
+                        continue;
+                    }
+                    let bk = self.b.blocks[bi];
+                    for i in bk.start..bk.start + bk.len {
+                        lv::uses_edges(&self.b, self.b.insts[i as usize], &mut self.td.uses);
+                        for u in 0..self.td.uses.len() {
+                            let v = self.td.uses[u];
+                            if (v & VPARAM) != 0 {
+                                continue;
+                            }
+                            let d = v & ~VFLAG;
+                            if d >= lo && d < hi {
+                                if (v & VFLAG) != 0 {
+                                    esc_bad = true;
+                                    break;
+                                }
+                                is_esc[(d - lo) as usize] = true;
+                            }
+                        }
+                        if esc_bad {
+                            break;
+                        }
+                    }
+                    if esc_bad {
+                        break;
+                    }
+                }
+                if esc_bad {
+                    continue;
+                }
+                let mut esc = Vector::<u32>::new();
+                for q in 0..plen {
+                    if is_esc[q] {
+                        let ty = self.b.insts[(lo + q as u32) as usize].ty;
+                        let sz = type_bytes(ty, pb);
+                        if ty == T_NONE || sz == 0 || is_vec(ty) || ty == T_I128 {
+                            esc_bad = true;
+                            break;
+                        }
+                        esc.push(lo + q as u32);
+                    }
+                }
+                if esc_bad || esc.len() > 8 {
+                    continue;
+                }
+                let mut slots = Vector::<u32>::with_capacity(esc.len());
+                for q in 0..esc.len() {
+                    let ty = self.b.insts[esc[q] as usize].ty;
+                    let sz = type_bytes(ty, pb);
+                    slots.push(self.b.slot(sz, log2(sz) as u8));
+                }
+                let bt_tail = self.b.add_block(empty_p);
+                let bf_tail = self.b.add_block(empty_p);
+                if self.b.counts.len() != 0 {
+                    let ct = self.b.counts[pt as usize];
+                    let cf = self.b.counts[pf as usize];
+                    self.b.counts.push(ct);
+                    self.b.counts.push(cf);
+                }
+                self.b.pool[tm_pt.a as usize] = bt_tail;
+                self.b.pool[tm_pf.a as usize] = bf_tail;
+                let mut cmap = Vector::<Value>::new();
+                for arm in 0..2usize {
+                    fill(&mut cmap, plen, VNONE);
+                    let tail = ast::pick(arm == 0, bt_tail, bf_tail);
+                    let dst_arm = ast::pick(arm == 0, bt2, bf2);
+                    self.b.begin(tail);
+                    for i in lo..hi {
+                        let orig = self.b.insts[i as usize];
+                        let cloned = cha_remap_inst(orig, lo, hi, &cmap);
+                        let nv = self.b.emit(cloned, self.b.locs[i as usize]);
+                        cmap[(i - lo) as usize] = nv;
+                    }
+                    for q in 0..esc.len() {
+                        let orig_i = esc[q];
+                        let ty = self.b.insts[orig_i as usize].ty;
+                        let al = log2(type_bytes(ty, pb)) as u16;
+                        let sa = self.b.emit(
+                            Inst { op: O_SLOTADDR, ty: T_PTR, aux: 0, a: slots[q], b: VNONE, c: VNONE },
+                            self.b.locs[orig_i as usize],
+                        );
+                        let _ = self.b.emit(
+                            Inst { op: O_STORE, ty: T_NONE, aux: al, a: sa, b: cmap[(orig_i - lo) as usize], c: 0 },
+                            self.b.locs[orig_i as usize],
+                        );
+                    }
+                    let e_dst = self.b.pool.len() as u32;
+                    self.b.pool.push(dst_arm);
+                    self.b.pool.push(0);
+                    let _ = self.b.emit(
+                        Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_dst, b: VNONE, c: VNONE },
+                        self.b.locs[hi as usize],
+                    );
+                    cha_rewrite_block(&mut self.b, dst_arm, lo, hi, &cmap);
+                }
+                if esc.len() != 0 {
+                    let bj2_head = self.b.add_block(empty_p);
+                    if self.b.counts.len() != 0 {
+                        let cj = self.b.counts[bj2 as usize];
+                        self.b.counts.push(cj);
+                    }
+                    self.b.pool[tm_t2.a as usize] = bj2_head;
+                    self.b.pool[tm_f2.a as usize] = bj2_head;
+                    self.b.begin(bj2_head);
+                    fill(&mut cmap, plen, VNONE);
+                    for q in 0..esc.len() {
+                        let orig_i = esc[q];
+                        let ty = self.b.insts[orig_i as usize].ty;
+                        let al = log2(type_bytes(ty, pb)) as u16;
+                        let sa = self.b.emit(
+                            Inst { op: O_SLOTADDR, ty: T_PTR, aux: 0, a: slots[q], b: VNONE, c: VNONE },
+                            self.b.locs[orig_i as usize],
+                        );
+                        let ld = self.b.emit(
+                            Inst { op: O_LOAD, ty: ty, aux: al, a: sa, b: VNONE, c: 0 },
+                            self.b.locs[orig_i as usize],
+                        );
+                        cmap[(orig_i - lo) as usize] = ld;
+                    }
+                    let e_j2 = self.b.pool.len() as u32;
+                    self.b.pool.push(bj2);
+                    self.b.pool.push(0);
+                    let _ = self.b.emit(
+                        Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_j2, b: VNONE, c: VNONE },
+                        self.b.locs[hi as usize],
+                    );
+                    for bi in 0..nb {
+                        if bi == bj || bi == bt2 as usize || bi == bf2 as usize {
+                            continue;
+                        }
+                        cha_rewrite_block(&mut self.b, bi as u32, lo, hi, &cmap);
+                    }
+                }
+                fill(&mut self.td.kill, self.b.insts.len(), false);
+                self.tidy_pass(false);
+                fused = true;
+                any = true;
+                break;
+            }
+            if !fused {
+                break;
+            }
+        }
+        return any;
     }
 
     // Post-lowering cleanup pass: folds trivial conversions, marks live instructions from side-effecting
@@ -3031,6 +3519,7 @@ extend Lower {
             return false;
         }
         self.pkg.syms.index_mut(s as usize).unit = unit;
+        self.pkg.syms.index_mut(s as usize).synth = true;
         if named {
             self.pkg.dyn_tabs.push((s, stem));
         }

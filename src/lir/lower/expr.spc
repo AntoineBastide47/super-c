@@ -2738,12 +2738,19 @@ extend Lower {
             if (is_int(ei.mty) && ei.mty != T_I128 || is_float(ei.mty)) && n >= 2 && n <= 256 {
                 let total = ei.size * n as u32;
                 if total >= 16 && (total & 15) == 0 && total <= 256 {
-                    let vt = vec_type(ei.mty, 16 / ei.size);
+                    let chunk: u32 = if (total & 63) == 0 && 64 / ei.size <= 64 {
+                        64
+                    } else if (total & 31) == 0 && 32 / ei.size <= 64 {
+                        32
+                    } else {
+                        16
+                    };
+                    let vt = vec_type(ei.mty, chunk / ei.size);
                     let sv = self.inst(O_SPLAT, vt, 0, fv, VNONE, VNONE);
                     let mut off: u32 = 0;
                     while off < total {
                         self.store(sv, dst, off, true);
-                        off += 16;
+                        off += chunk;
                     }
                     return true;
                 }
@@ -2949,7 +2956,7 @@ extend Lower {
             }
             let d = self.load(T_PTR, fa, 0, false);
             let vt = self.load(T_PTR, fa, pb, false);
-            let sv = self.load(T_PTR, vt, slot * pb, false);
+            let sv = self.load_tagged(T_PTR, vt, slot * pb, false, self.tag_of(T_PTR, false));
             self.store(d, dst, 0, false);
             self.store(sv, dst, pb, false);
             return true;
@@ -2972,7 +2979,11 @@ extend Lower {
             if !c.dyn_pair(dm, dt, em, et, false, 0, TYPE_NONE, &mut pair) {
                 return self.fail("dyn-pair");
             }
-            let d = self.operand(c, b, rv.a);
+            let d = if ey.kind == TypeKind::TYPE_FUNCTION && !ey.fn_sig() && Lower::closure_caps(c, ey) == 0 {
+                self.iconst(T_PTR, 0)
+            } else {
+                self.operand(c, b, rv.a)
+            };
             pair.push_str("__vtbl");
             let vt = self.symaddr(&pair, SK_DATA);
             self.store(d, dst, 0, false);
@@ -3426,7 +3437,7 @@ extend Lower {
             let f = if k == 0 {
                 th
             } else {
-                self.load(T_PTR, vt, off, false)
+                self.load_tagged(T_PTR, vt, off, false, self.tag_of(T_PTR, false))
             };
             let r = self.emit_call(name, f, args, tys, nfixed, variadic, ti, c, m, t, out);
             if slot != VNONE {

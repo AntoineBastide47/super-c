@@ -74,7 +74,7 @@ pub(package) struct Run {
 }
 
 // `Run::use_cache` hashes every optimizer-relevant setting on `Package`; update it if size changes.
-static_assert(sizeof(usize) != 8 || sizeof(Package) == 1248, "use_cache hashes every setting of a package");
+static_assert(sizeof(usize) != 8 || sizeof(Package) == 1272, "use_cache hashes every setting of a package");
 
 // Decoded `.opt_cache` entry for one body: post-opt `main` body, optional pre-vectorization
 // `fin` body (when `main` was split for inlining), inlinability facts, `BodySum`, and output hash.

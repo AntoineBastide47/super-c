@@ -2011,7 +2011,118 @@ extend LoopOpt {
         return false;
     }
 
-    fn nofull_clean_path(b: &Body, start_blk: u32, start_inst: u32, p: u32) bool {
+    const fn store_base_off(b: &Body, t: Inst) (Value, i64) {
+        if t.op != O_STORE || (t.aux & MEM_VOLATILE) != 0 {
+            return (VNONE, 0);
+        }
+        let mut base = t.a;
+        let mut off = (t.c as i32) as i64;
+        if base != VNONE && (base & (VPARAM | VFLAG)) == 0 && b.insts[base as usize].op == O_PTRADD {
+            let pa = b.insts[base as usize];
+            if pa.b == VNONE {
+                base = pa.a;
+                off += pa.c as i32;
+            }
+        }
+        return (base, off);
+    }
+
+    const fn nofull_slot_no_escape(self: &Self, b: &Body, slot: u32, cold_blk: u32) bool {
+        let cb = b.blocks[cold_blk as usize];
+        let c_lo = cb.start;
+        let c_hi = cb.start + cb.len;
+        for i in 0..b.insts.len() as u32 {
+            if i >= c_lo && i < c_hi {
+                continue;
+            }
+            let t = b.insts[i as usize];
+            let op = t.op;
+            if op == O_SLOTADDR || op == O_LOAD || op == O_ICMP {
+                continue;
+            }
+            if op == O_PTRADD {
+                if t.b != VNONE && slot_of_addr(b, t.b) == slot {
+                    return false;
+                }
+                continue;
+            }
+            if op == O_STORE {
+                if slot_of_addr(b, t.b) == slot {
+                    return false;
+                }
+                continue;
+            }
+            if op == O_MEMSET {
+                if slot_of_addr(b, t.b) == slot || slot_of_addr(b, t.c) == slot {
+                    return false;
+                }
+                continue;
+            }
+            if op == O_MEMCPY {
+                if slot_of_addr(b, t.c) == slot {
+                    return false;
+                }
+                continue;
+            }
+            if op == O_CALL {
+                let mut uses_slot = false;
+                for q in 0..t.aux as u32 {
+                    if slot_of_addr(b, b.pool[(t.c + q) as usize]) == slot {
+                        uses_slot = true;
+                        break;
+                    }
+                }
+                if uses_slot && !(t.a as usize < self.vec_sym.len() && self.vec_sym[t.a as usize] != 0) {
+                    return false;
+                }
+                continue;
+            }
+            let f = op_form(op);
+            if f == F_CALLIND {
+                if slot_of_addr(b, t.a) == slot {
+                    return false;
+                }
+                for q in 0..t.aux as u32 {
+                    if slot_of_addr(b, b.pool[(t.c + q) as usize]) == slot {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            if f == F_VOP || f == F_ASM {
+                for q in 0..t.b {
+                    if slot_of_addr(b, b.pool[(t.a + q) as usize]) == slot {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            if op == O_JMP || op == O_BR || op == O_SWITCH {
+                let nec = edge_count(t);
+                for ei in 0..nec {
+                    let ed = edge_of(b, t, ei);
+                    for q in 0..b.edge_nargs(ed) {
+                        if slot_of_addr(b, b.edge_arg(ed, q)) == slot {
+                            return false;
+                        }
+                    }
+                }
+                continue;
+            }
+            if lv::operand_a(f) && slot_of_addr(b, t.a) == slot {
+                return false;
+            }
+            if lv::operand_b(f) && slot_of_addr(b, t.b) == slot {
+                return false;
+            }
+            if lv::operand_c(f) && slot_of_addr(b, t.c) == slot {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn nofull_clean_path(b: &Body, start_blk: u32, start_inst: u32, p: u32, base_slot: u32) bool {
         let nb = b.blocks.len();
         let mut seen = Vector::<bool>::with_capacity(nb);
         for _ in 0..nb {
@@ -2030,8 +2141,18 @@ extend LoopOpt {
             let bk = b.blocks[k as usize];
             let lo = ast::pick(k == start_blk, start_inst, bk.start);
             for i in lo..bk.start + bk.len {
-                let op = b.insts[i as usize].op;
-                if op == O_STORE || op == O_MEMCPY || op == O_MEMSET || op == O_CALL || op == O_CALLIND || op == O_ASM || op == O_SYS {
+                let t = b.insts[i as usize];
+                let op = t.op;
+                if op == O_STORE {
+                    if base_slot != NONE {
+                        let st_s = slot_of_addr(b, t.a);
+                        if st_s != NONE && st_s != base_slot {
+                            continue;
+                        }
+                    }
+                    return false;
+                }
+                if op == O_MEMCPY || op == O_MEMSET || op == O_CALL || op == O_CALLIND || op == O_ASM || op == O_SYS {
                     return false;
                 }
             }
@@ -2062,6 +2183,195 @@ extend LoopOpt {
         return true;
     }
 
+    fn prove_nofull_base(
+        self: &Self,
+        b: &Body,
+        ptr: u32,
+        base: Value,
+        base_slot: u32,
+        p: u32,
+        bound: Value,
+        iv0: Value,
+        has_tc: bool,
+        tc: u64,
+        dpre: []u32,
+        dpost: []u32,
+    ) bool {
+        if !(p as usize < dpre.len() && (p == 0 || dpre[p as usize] != 0 || dpost[p as usize] != 0)) {
+            return false;
+        }
+        let p_i64 = ptr as i64;
+        let ndom = dpre.len().min(b.blocks.len()) as u32;
+        for d in 0..ndom {
+            if d != 0 && dpre[d as usize] == 0 && dpost[d as usize] == 0 {
+                continue;
+            }
+            if !(dpre[d as usize] <= dpre[p as usize] && dpost[p as usize] <= dpost[d as usize]) {
+                continue;
+            }
+            let mut p1 = NONE;
+            let mut p2 = NONE;
+            let mut npr: u32 = 0;
+            for pk_i in 0..b.blocks.len() as u32 {
+                let tp2 = term(b, pk_i);
+                for ei in 0..edge_count(tp2) {
+                    if b.edge_target(edge_of(b, tp2, ei)) == d {
+                        if npr == 0 {
+                            p1 = pk_i;
+                        } else if npr == 1 {
+                            p2 = pk_i;
+                        }
+                        npr += 1;
+                    }
+                }
+            }
+            if npr == 2 && p1 != p2 {
+                for ord in 0..2u32 {
+                    let (r_cond, r_grow) = if ord == 0 {
+                        (p1, p2)
+                    } else {
+                        (p2, p1)
+                    };
+                    let tg = term(b, r_grow);
+                    let tc2 = term(b, r_cond);
+                    if tg.op != O_JMP || b.edge_target(tg.a) != d || tc2.op != O_BR || tc2.a == VNONE || (tc2.a & (VPARAM | VFLAG)) != 0 {
+                        continue;
+                    }
+                    let bt2 = b.edge_target(tc2.b);
+                    let bf2 = b.edge_target(tc2.c);
+                    if !(bt2 == r_grow && bf2 == d || bt2 == d && bf2 == r_grow) {
+                        continue;
+                    }
+                    let grow_on_true = bt2 == r_grow;
+                    let cr = b.insts[tc2.a as usize];
+                    if cr.op != O_ICMP {
+                        continue;
+                    }
+                    let grow_cc = ast::pick(grow_on_true, cr.aux, opposite(cr.aux));
+                    let (add_v, diff_v) = if grow_cc == C_UGT {
+                        (cr.a, cr.b)
+                    } else if grow_cc == C_ULT {
+                        (cr.b, cr.a)
+                    } else {
+                        (VNONE, VNONE)
+                    };
+                    if add_v == VNONE || diff_v == VNONE || (diff_v & (VPARAM | VFLAG)) != 0 {
+                        continue;
+                    }
+                    let subi = b.insts[diff_v as usize];
+                    if subi.op != O_SUB && subi.op != O_SUBO {
+                        continue;
+                    }
+                    let (bc2, oc2) = LoopOpt::load_base_off(b, subi.a);
+                    let (bl2, ol2) = LoopOpt::load_base_off(b, subi.b);
+                    if bc2 != base || oc2 != 2 * p_i64 || bl2 != base || ol2 != p_i64 {
+                        continue;
+                    }
+                    if !LoopOpt::nofull_val_ge_trips(b, add_v, bound, iv0, has_tc, tc) {
+                        continue;
+                    }
+                    let bg = b.blocks[r_grow as usize];
+                    let mut has_grow = false;
+                    for gi in bg.start..bg.start + bg.len - 1 {
+                        let gt = b.insts[gi as usize];
+                        if gt.op == O_CALL && gt.aux >= 2 && gt.a as usize < self.vec_sym.len() && (self.vec_sym[gt.a as usize] == VSYM_GROW_FOR || self.vec_sym[gt.a as usize] == VSYM_RESERVE) {
+                            if b.pool[gt.c as usize] == base && b.pool[(gt.c + 1) as usize] == add_v {
+                                has_grow = true;
+                                break;
+                            }
+                        }
+                    }
+                    if has_grow && LoopOpt::nofull_clean_path(b, d, b.blocks[d as usize].start, p, base_slot) {
+                        return true;
+                    }
+                }
+            }
+            let bd = b.blocks[d as usize];
+            let mut len_st = VNONE;
+            let mut cap_st = VNONE;
+            let mut last_st = bd.start;
+            for di in bd.start..bd.start + bd.len - 1 {
+                let dt = b.insts[di as usize];
+                if dt.op == O_STORE {
+                    let (sb, so) = LoopOpt::store_base_off(b, dt);
+                    if sb == base && so == p_i64 {
+                        len_st = dt.b;
+                        last_st = di;
+                    } else if sb == base && so == 2 * p_i64 {
+                        cap_st = dt.b;
+                        last_st = di;
+                    } else if sb == base && so == 0 {
+                        // Data pointer write does not clobber len or cap.
+                    } else if base_slot != NONE && slot_of_addr(b, dt.a) != NONE && slot_of_addr(b, dt.a) != base_slot {
+                        // Store to a distinct stack slot does not clobber base.
+                    } else {
+                        len_st = VNONE;
+                        cap_st = VNONE;
+                    }
+                    continue;
+                }
+                if dt.op == O_MEMCPY || dt.op == O_MEMSET || dt.op == O_CALLIND || dt.op == O_ASM || dt.op == O_SYS {
+                    len_st = VNONE;
+                    cap_st = VNONE;
+                    continue;
+                }
+                if dt.op != O_CALL {
+                    continue;
+                }
+                len_st = VNONE;
+                cap_st = VNONE;
+                if dt.a as usize >= self.vec_sym.len() {
+                    continue;
+                }
+                let vs = self.vec_sym[dt.a as usize];
+                if vs == VSYM_RESERVE && dt.aux >= 2 && b.pool[dt.c as usize] == base {
+                    let add_v = b.pool[(dt.c + 1) as usize];
+                    if LoopOpt::nofull_val_ge_trips(b, add_v, bound, iv0, has_tc, tc) && LoopOpt::nofull_clean_path(
+                        b,
+                        d,
+                        di + 1,
+                        p,
+                        base_slot,
+                    ) {
+                        return true;
+                    }
+                } else if vs == VSYM_WITH_CAP && dt.aux >= 2 {
+                    let sret = b.pool[(dt.c + dt.aux as u32 - 1) as usize];
+                    let cap_arg = b.pool[(dt.c + dt.aux as u32 - 2) as usize];
+                    if sret == base && LoopOpt::nofull_val_ge_trips(b, cap_arg, bound, iv0, has_tc, tc) && LoopOpt::nofull_clean_path(
+                        b,
+                        d,
+                        di + 1,
+                        p,
+                        base_slot,
+                    ) {
+                        return true;
+                    }
+                }
+            }
+            if len_st != VNONE && cap_st != VNONE && LoopOpt::nofull_clean_path(b, d, last_st + 1, p, base_slot) {
+                if is_const(b, len_st) && raw_const(b, len_st) == 0 && LoopOpt::nofull_val_ge_trips(
+                    b,
+                    cap_st,
+                    bound,
+                    iv0,
+                    has_tc,
+                    tc,
+                ) {
+                    return true;
+                }
+                if has_tc && is_const(b, len_st) && is_const(b, cap_st) {
+                    let l0c = raw_const(b, len_st);
+                    let c0c = raw_const(b, cap_st);
+                    if c0c >= l0c && c0c - l0c >= tc {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     // Eliminates redundant `len == cap` vector-grow checks inside counted loops when pre-loop
     // `reserve`/capacity facts prove `cap - len >= remaining_trips` for the entire loop execution.
     // Folds the grow branch to the fast non-growing side without cloning the loop.
@@ -2081,7 +2391,7 @@ extend LoopOpt {
         let hb = b.blocks[h as usize];
         let ps = hb.param_start;
         let np = hb.param_len as u32;
-        if np < 3 {
+        if np < 1 {
             return false;
         }
         let tp = term(b, p);
@@ -2194,6 +2504,7 @@ extend LoopOpt {
         if !found_iv {
             return false;
         }
+        let p_i64 = ptr as i64;
         for li_b in 0..self.lblocks.len() {
             let k = self.lblocks[li_b];
             let tk = term(b, k);
@@ -2204,40 +2515,168 @@ extend LoopOpt {
             if cm.op != O_ICMP || b.type_of(cm.a) != iv_ty {
                 continue;
             }
-            if (cm.a & (VPARAM | VFLAG)) != VPARAM || (cm.b & (VPARAM | VFLAG)) != VPARAM {
-                continue;
-            }
-            let qa = cm.a & ~VPARAM;
-            let qb = cm.b & ~VPARAM;
-            if qa < ps || qa >= ps + np || qb < ps || qb >= ps + np || qa == qb {
-                continue;
-            }
-            let ia = qa - ps;
-            let ib = qb - ps;
-            let a_inc = {
-                let nb_a = b.edge_arg(back_ed, ia);
-                LoopOpt::is_inc_one(b, nb_a, cm.a) || nb_a != VNONE && (nb_a & (VPARAM | VFLAG)) == 0 && b.insts[nb_a as usize].op == O_SELECT && (LoopOpt::is_inc_one(
+            let both_param = (cm.a & (VPARAM | VFLAG)) == VPARAM && (cm.b & (VPARAM | VFLAG)) == VPARAM;
+            if both_param {
+                let qa = cm.a & ~VPARAM;
+                let qb = cm.b & ~VPARAM;
+                if qa < ps || qa >= ps + np || qb < ps || qb >= ps + np || qa == qb {
+                    continue;
+                }
+                let ia = qa - ps;
+                let ib = qb - ps;
+                let a_inc = {
+                    let nb_a = b.edge_arg(back_ed, ia);
+                    LoopOpt::is_inc_one(b, nb_a, cm.a) || nb_a != VNONE && (nb_a & (VPARAM | VFLAG)) == 0 && b.insts[nb_a as usize].op == O_SELECT && (LoopOpt::is_inc_one(
+                        b,
+                        b.insts[nb_a as usize].b,
+                        cm.a,
+                    ) && b.insts[nb_a as usize].c == cm.a || LoopOpt::is_inc_one(b, b.insts[nb_a as usize].c, cm.a) && b.insts[nb_a as usize].b == cm.a)
+                };
+                let b_inc = {
+                    let nb_b = b.edge_arg(back_ed, ib);
+                    LoopOpt::is_inc_one(b, nb_b, cm.b) || nb_b != VNONE && (nb_b & (VPARAM | VFLAG)) == 0 && b.insts[nb_b as usize].op == O_SELECT && (LoopOpt::is_inc_one(
+                        b,
+                        b.insts[nb_b as usize].b,
+                        cm.b,
+                    ) && b.insts[nb_b as usize].c == cm.b || LoopOpt::is_inc_one(b, b.insts[nb_b as usize].c, cm.b) && b.insts[nb_b as usize].b == cm.b)
+                };
+                if a_inc == b_inc {
+                    continue;
+                }
+                let (len_i, cap_i, _len_p, cap_p, len_is_a) = if a_inc {
+                    (ia, ib, cm.a, cm.b, true)
+                } else {
+                    (ib, ia, cm.b, cm.a, false)
+                };
+                let (cold_ed, fast_ed) = if cm.aux == C_EQ {
+                    (tk.b, tk.c)
+                } else if cm.aux == C_NE {
+                    (tk.c, tk.b)
+                } else if len_is_a && cm.aux == C_UGE || !len_is_a && cm.aux == C_ULE {
+                    (tk.b, tk.c)
+                } else if len_is_a && cm.aux == C_ULT || !len_is_a && cm.aux == C_UGT {
+                    (tk.c, tk.b)
+                } else {
+                    (NONE, NONE)
+                };
+                if cold_ed == NONE || fast_ed == NONE {
+                    continue;
+                }
+                let cold_blk = b.edge_target(cold_ed);
+                let join_blk = b.edge_target(fast_ed);
+                if cold_blk == h || cold_blk == join_blk || !self.inl[cold_blk as usize] || !self.inl[join_blk as usize] {
+                    continue;
+                }
+                let tc_blk = term(b, cold_blk);
+                if tc_blk.op != O_JMP || b.edge_target(tc_blk.a) != join_blk {
+                    continue;
+                }
+                let cap_back = b.edge_arg(back_ed, cap_i);
+                let mut cap_inv = cap_back == cap_p;
+                if !cap_inv && (cap_back & (VPARAM | VFLAG)) == VPARAM {
+                    let jb = b.blocks[join_blk as usize];
+                    let qj = cap_back & ~VPARAM;
+                    if qj >= jb.param_start && qj < jb.param_start + jb.param_len as u32 {
+                        let slot = qj - jb.param_start;
+                        if b.edge_arg(fast_ed, slot) == cap_p {
+                            cap_inv = true;
+                            for pk_i in 0..b.blocks.len() as u32 {
+                                if pk_i == cold_blk {
+                                    continue;
+                                }
+                                let tp2 = term(b, pk_i);
+                                for ei in 0..edge_count(tp2) {
+                                    let ed = edge_of(b, tp2, ei);
+                                    if b.edge_target(ed) == join_blk && b.edge_arg(ed, slot) != cap_p {
+                                        cap_inv = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !cap_inv {
+                    continue;
+                }
+                let len0 = b.edge_arg(entry_ed, len_i);
+                let cap0 = b.edge_arg(entry_ed, cap_i);
+                if len0 == VNONE || cap0 == VNONE || self.defined_in(len0) || self.defined_in(cap0) {
+                    continue;
+                }
+                let mut proved = false;
+                if is_const(b, len0) && raw_const(b, len0) == 0 && LoopOpt::nofull_val_ge_trips(
                     b,
-                    b.insts[nb_a as usize].b,
-                    cm.a,
-                ) && b.insts[nb_a as usize].c == cm.a || LoopOpt::is_inc_one(b, b.insts[nb_a as usize].c, cm.a) && b.insts[nb_a as usize].b == cm.a)
-            };
-            let b_inc = {
-                let nb_b = b.edge_arg(back_ed, ib);
-                LoopOpt::is_inc_one(b, nb_b, cm.b) || nb_b != VNONE && (nb_b & (VPARAM | VFLAG)) == 0 && b.insts[nb_b as usize].op == O_SELECT && (LoopOpt::is_inc_one(
-                    b,
-                    b.insts[nb_b as usize].b,
-                    cm.b,
-                ) && b.insts[nb_b as usize].c == cm.b || LoopOpt::is_inc_one(b, b.insts[nb_b as usize].c, cm.b) && b.insts[nb_b as usize].b == cm.b)
-            };
-            if a_inc == b_inc {
+                    cap0,
+                    bound,
+                    iv0,
+                    has_tc,
+                    tc,
+                ) {
+                    proved = true;
+                }
+                if !proved && has_tc && is_const(b, len0) && is_const(b, cap0) {
+                    let l0c = raw_const(b, len0);
+                    let c0c = raw_const(b, cap0);
+                    if c0c >= l0c && c0c - l0c >= tc {
+                        proved = true;
+                    }
+                }
+                if !proved {
+                    let (b_len, o_len) = LoopOpt::load_base_off(b, len0);
+                    let (b_cap, o_cap) = LoopOpt::load_base_off(b, cap0);
+                    if b_len != VNONE && b_len == b_cap && o_len == p_i64 && o_cap == 2 * p_i64 && !self.defined_in(
+                        b_len,
+                    ) {
+                        let base_slot = slot_of_addr(b, b_len);
+                        proved = self.prove_nofull_base(
+                            b,
+                            ptr,
+                            b_len,
+                            base_slot,
+                            p,
+                            bound,
+                            iv0,
+                            has_tc,
+                            tc,
+                            dpre,
+                            dpost,
+                        );
+                    }
+                }
+                if !proved {
+                    continue;
+                }
+                let kb = b.blocks[k as usize];
+                b.insts[(kb.start + kb.len - 1) as usize] = Inst {
+                    op: O_JMP,
+                    ty: T_NONE,
+                    aux: 0,
+                    a: fast_ed,
+                    b: VNONE,
+                    c: VNONE,
+                };
+                return true;
+            }
+            // Memory-resident Vector fields: `len = load base+ptr`, `cap = load base+2*ptr`
+            // (before post-loop `promote_places` promotes slots across cold `grow_for` calls).
+            let (b_a, o_a) = LoopOpt::load_base_off(b, cm.a);
+            let (b_b, o_b) = LoopOpt::load_base_off(b, cm.b);
+            if b_a == VNONE || b_a != b_b || self.defined_in(b_a) {
                 continue;
             }
-            let (len_i, cap_i, len_p, cap_p, len_is_a) = if a_inc {
-                (ia, ib, cm.a, cm.b, true)
+            let len_is_a = if o_a == p_i64 && o_b == 2 * p_i64 {
+                true
+            } else if o_b == p_i64 && o_a == 2 * p_i64 {
+                false
             } else {
-                (ib, ia, cm.b, cm.a, false)
+                continue;
             };
+            let base = b_a;
+            let base_slot = slot_of_addr(b, base);
+            if base_slot == NONE || (base & (VPARAM | VFLAG)) != 0 || b.insts[base as usize].op != O_SLOTADDR {
+                continue;
+            }
+            let len_v = ast::pick(len_is_a, cm.a, cm.b);
             let (cold_ed, fast_ed) = if cm.aux == C_EQ {
                 (tk.b, tk.c)
             } else if cm.aux == C_NE {
@@ -2261,190 +2700,100 @@ extend LoopOpt {
             if tc_blk.op != O_JMP || b.edge_target(tc_blk.a) != join_blk {
                 continue;
             }
-            let cap_back = b.edge_arg(back_ed, cap_i);
-            let mut cap_inv = cap_back == cap_p;
-            if !cap_inv && (cap_back & (VPARAM | VFLAG)) == VPARAM {
-                let jb = b.blocks[join_blk as usize];
-                let qj = cap_back & ~VPARAM;
-                if qj >= jb.param_start && qj < jb.param_start + jb.param_len as u32 {
-                    let slot = qj - jb.param_start;
-                    if b.edge_arg(fast_ed, slot) == cap_p {
-                        cap_inv = true;
-                        for pk_i in 0..b.blocks.len() as u32 {
-                            if pk_i == cold_blk {
-                                continue;
-                            }
-                            let tp2 = term(b, pk_i);
-                            for ei in 0..edge_count(tp2) {
-                                let ed = edge_of(b, tp2, ei);
-                                if b.edge_target(ed) == join_blk && b.edge_arg(ed, slot) != cap_p {
-                                    cap_inv = false;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !cap_inv {
+            if !self.nofull_slot_no_escape(b, base_slot, cold_blk) {
                 continue;
             }
-            let len0 = b.edge_arg(entry_ed, len_i);
-            let cap0 = b.edge_arg(entry_ed, cap_i);
-            if len0 == VNONE || cap0 == VNONE || self.defined_in(len0) || self.defined_in(cap0) {
-                continue;
-            }
-            let mut proved = false;
-            if is_const(b, len0) && raw_const(b, len0) == 0 && LoopOpt::nofull_val_ge_trips(
-                b,
-                cap0,
-                bound,
-                iv0,
-                has_tc,
-                tc,
-            ) {
-                proved = true;
-            }
-            if !proved && has_tc && is_const(b, len0) && is_const(b, cap0) {
-                let l0c = raw_const(b, len0);
-                let c0c = raw_const(b, cap0);
-                if c0c >= l0c && c0c - l0c >= tc {
-                    proved = true;
+            // Verify loop body (excluding `cold_blk`) has no inner sub-loops, no calls/writes
+            // clobbering `base`'s `cap`, and at most one `+1` store to `base+ptr` (`len`).
+            let mut loop_ok = true;
+            let mut n_len_stores: u32 = 0;
+            for lj in 0..self.lblocks.len() {
+                let lb = self.lblocks[lj];
+                if lb == cold_blk {
+                    continue;
                 }
-            }
-            if !proved {
-                let (b_len, o_len) = LoopOpt::load_base_off(b, len0);
-                let (b_cap, o_cap) = LoopOpt::load_base_off(b, cap0);
-                let p_i64 = ptr as i64;
-                if b_len != VNONE && b_len == b_cap && o_len == p_i64 && o_cap == 2 * p_i64 && !self.defined_in(b_len) && p as usize < dpre.len() && (p == 0 || dpre[p as usize] != 0 || dpost[p as usize] != 0) {
-                    let base = b_len;
-                    let ndom = dpre.len().min(b.blocks.len()) as u32;
-                    for d in 0..ndom {
-                        if d != 0 && dpre[d as usize] == 0 && dpost[d as usize] == 0 {
-                            continue;
-                        }
-                        if !(dpre[d as usize] <= dpre[p as usize] && dpost[p as usize] <= dpost[d as usize]) {
-                            continue;
-                        }
-                        let mut p1 = NONE;
-                        let mut p2 = NONE;
-                        let mut npr: u32 = 0;
-                        for pk_i in 0..b.blocks.len() as u32 {
-                            let tp2 = term(b, pk_i);
-                            for ei in 0..edge_count(tp2) {
-                                if b.edge_target(edge_of(b, tp2, ei)) == d {
-                                    if npr == 0 {
-                                        p1 = pk_i;
-                                    } else if npr == 1 {
-                                        p2 = pk_i;
-                                    }
-                                    npr += 1;
-                                }
-                            }
-                        }
-                        if npr == 2 && p1 != p2 {
-                            for ord in 0..2u32 {
-                                let (r_cond, r_grow) = if ord == 0 {
-                                    (p1, p2)
-                                } else {
-                                    (p2, p1)
-                                };
-                                let tg = term(b, r_grow);
-                                let tc2 = term(b, r_cond);
-                                if tg.op != O_JMP || b.edge_target(tg.a) != d || tc2.op != O_BR || tc2.a == VNONE || (tc2.a & (VPARAM | VFLAG)) != 0 {
-                                    continue;
-                                }
-                                let bt2 = b.edge_target(tc2.b);
-                                let bf2 = b.edge_target(tc2.c);
-                                if !(bt2 == r_grow && bf2 == d || bt2 == d && bf2 == r_grow) {
-                                    continue;
-                                }
-                                let grow_on_true = bt2 == r_grow;
-                                let cr = b.insts[tc2.a as usize];
-                                if cr.op != O_ICMP {
-                                    continue;
-                                }
-                                let grow_cc = ast::pick(grow_on_true, cr.aux, opposite(cr.aux));
-                                let (add_v, diff_v) = if grow_cc == C_UGT {
-                                    (cr.a, cr.b)
-                                } else if grow_cc == C_ULT {
-                                    (cr.b, cr.a)
-                                } else {
-                                    (VNONE, VNONE)
-                                };
-                                if add_v == VNONE || diff_v == VNONE || (diff_v & (VPARAM | VFLAG)) != 0 {
-                                    continue;
-                                }
-                                let subi = b.insts[diff_v as usize];
-                                if subi.op != O_SUB && subi.op != O_SUBO {
-                                    continue;
-                                }
-                                let (bc2, oc2) = LoopOpt::load_base_off(b, subi.a);
-                                let (bl2, ol2) = LoopOpt::load_base_off(b, subi.b);
-                                if bc2 != base || oc2 != 2 * p_i64 || bl2 != base || ol2 != p_i64 {
-                                    continue;
-                                }
-                                if !LoopOpt::nofull_val_ge_trips(b, add_v, bound, iv0, has_tc, tc) {
-                                    continue;
-                                }
-                                let bg = b.blocks[r_grow as usize];
-                                let mut has_grow = false;
-                                for gi in bg.start..bg.start + bg.len - 1 {
-                                    let gt = b.insts[gi as usize];
-                                    if gt.op == O_CALL && gt.aux >= 2 && gt.a as usize < self.vec_sym.len() && (self.vec_sym[gt.a as usize] == VSYM_GROW_FOR || self.vec_sym[gt.a as usize] == VSYM_RESERVE) {
-                                        if b.pool[gt.c as usize] == base && b.pool[(gt.c + 1) as usize] == add_v {
-                                            has_grow = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if has_grow && LoopOpt::nofull_clean_path(b, d, b.blocks[d as usize].start, p) {
-                                    proved = true;
-                                    break;
-                                }
-                            }
-                            if proved {
-                                break;
-                            }
-                        }
-                        let bd = b.blocks[d as usize];
-                        for di in bd.start..bd.start + bd.len - 1 {
-                            let dt = b.insts[di as usize];
-                            if dt.op != O_CALL || dt.a as usize >= self.vec_sym.len() {
-                                continue;
-                            }
-                            let vs = self.vec_sym[dt.a as usize];
-                            if vs == VSYM_RESERVE && dt.aux >= 2 && b.pool[dt.c as usize] == base {
-                                let add_v = b.pool[(dt.c + 1) as usize];
-                                if LoopOpt::nofull_val_ge_trips(b, add_v, bound, iv0, has_tc, tc) && LoopOpt::nofull_clean_path(
-                                    b,
-                                    d,
-                                    di + 1,
-                                    p,
-                                ) {
-                                    proved = true;
-                                    break;
-                                }
-                            } else if vs == VSYM_WITH_CAP && dt.aux >= 2 {
-                                let sret = b.pool[(dt.c + dt.aux as u32 - 1) as usize];
-                                let cap_arg = b.pool[(dt.c + dt.aux as u32 - 2) as usize];
-                                if sret == base && LoopOpt::nofull_val_ge_trips(b, cap_arg, bound, iv0, has_tc, tc) && LoopOpt::nofull_clean_path(
-                                    b,
-                                    d,
-                                    di + 1,
-                                    p,
-                                ) {
-                                    proved = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if proved {
+                let tlb = term(b, lb);
+                if lb as usize < dpre.len() {
+                    for ei in 0..edge_count(tlb) {
+                        let dst = b.edge_target(edge_of(b, tlb, ei));
+                        if dst != h && self.inl[dst as usize] && dst as usize < dpre.len() && dpre[dst as usize] <= dpre[lb as usize] && dpost[lb as usize] <= dpost[dst as usize] {
+                            loop_ok = false;
                             break;
                         }
                     }
                 }
+                if !loop_ok {
+                    break;
+                }
+                let bb = b.blocks[lb as usize];
+                for ii in bb.start..bb.start + bb.len - 1 {
+                    let it = b.insts[ii as usize];
+                    let op = it.op;
+                    if op == O_CALL || op == O_CALLIND || op == O_MEMCPY || op == O_MEMSET || op == O_ASM || op == O_SYS || op >= O_ALOAD && op <= O_FENCE {
+                        loop_ok = false;
+                        break;
+                    }
+                    if op == O_STORE {
+                        let (sb, so) = LoopOpt::store_base_off(b, it);
+                        if sb == base && so == p_i64 {
+                            let val = it.b;
+                            let mut inc_ok = LoopOpt::is_inc_one(b, val, len_v);
+                            if !inc_ok && val != VNONE && (val & (VPARAM | VFLAG)) == 0 {
+                                let vt = b.insts[val as usize];
+                                if vt.op == O_ADD || vt.op == O_ADDO {
+                                    let (l1, lo1) = LoopOpt::load_base_off(b, vt.a);
+                                    let (l2, lo2) = LoopOpt::load_base_off(b, vt.b);
+                                    inc_ok = l1 == base && lo1 == p_i64 && is_const(b, vt.b) && raw_const(b, vt.b) == 1 || l2 == base && lo2 == p_i64 && is_const(
+                                        b,
+                                        vt.a,
+                                    ) && raw_const(b, vt.a) == 1;
+                                } else if vt.op == O_SELECT {
+                                    inc_ok = LoopOpt::is_inc_one(b, vt.b, len_v) && vt.c == len_v || LoopOpt::is_inc_one(
+                                        b,
+                                        vt.c,
+                                        len_v,
+                                    ) && vt.b == len_v;
+                                }
+                            }
+                            if !inc_ok || n_len_stores >= 1 {
+                                loop_ok = false;
+                                break;
+                            }
+                            n_len_stores += 1;
+                        } else if sb == base && so == 0 && (it.b == VNONE || type_bytes(b.type_of(it.b), ptr) <= ptr) {
+                            // Writing only the data pointer field leaves len/cap untouched.
+                        } else if sb == base {
+                            loop_ok = false;
+                            break;
+                        } else {
+                            // Any other store must be provably disjoint from stack slot `base_slot`.
+                            let mut root = it.a;
+                            let mut hops: u32 = 0;
+                            while hops < 8 && root != VNONE && (root & (VPARAM | VFLAG)) == 0 && b.insts[root as usize].op == O_PTRADD {
+                                root = b.insts[root as usize].a;
+                                hops += 1;
+                            }
+                            let disjoint = if root != VNONE && (root & (VPARAM | VFLAG)) == 0 {
+                                let rt = b.insts[root as usize];
+                                rt.op == O_LOAD || rt.op == O_SLOTADDR && rt.a != base_slot
+                            } else {
+                                (root & (VPARAM | VFLAG)) == VPARAM
+                            };
+                            if !disjoint {
+                                loop_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !loop_ok {
+                    break;
+                }
             }
-            if !proved {
+            if !loop_ok {
+                continue;
+            }
+            if !self.prove_nofull_base(b, ptr, base, base_slot, p, bound, iv0, has_tc, tc, dpre, dpost) {
                 continue;
             }
             let kb = b.blocks[k as usize];

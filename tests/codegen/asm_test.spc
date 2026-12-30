@@ -219,6 +219,24 @@ const fn a64_sample(r: at::Row, q: u32, k: u8, v: &mut at::Vals, i: usize) {
         at::K::VLX => {
             v[i] = 1;
         },
+        at::K::VIMM8 => {
+            v[i] = 0x5A;
+        },
+        at::K::VIMM8_H => {
+            v[i] = 0x34;
+            v[i + 1] = 8;
+        },
+        at::K::VIMM8_S => {
+            v[i] = 0x78;
+            v[i + 1] = 16;
+        },
+        at::K::VIMM8_MSL => {
+            v[i] = 0x12;
+            v[i + 1] = 8;
+        },
+        at::K::VFPIMM => {
+            v[i] = 0x70; // 1.0
+        },
         _ => {
             v[i] = 0;
         },
@@ -2968,11 +2986,18 @@ fn an_indirect_callee_loads_into_the_register_it_calls() {
     let r = a.as_str().slice(at as usize + 4, at as usize + 7).trim();
     assert(a.as_str().contains(format("ldr {}, [x1, #16]", r).as_str()), a.as_str());
     let x = code_of(CALLEE_IN_ARG, "total", "linux", "x86_64", false);
-    let xc = x.as_str().find("callq *%");
-    assert(xc >= 0, x.as_str());
-    let end = x.as_str().slice(xc as usize + 7, x.len()).find_byte(b'\n');
-    let xr = x.as_str().slice(xc as usize + 7, xc as usize + 7 + end as usize);
-    assert(x.as_str().contains(format("movq 16(%rsi), {}", xr).as_str()) && x.as_str().find("(%rsp)") < 0, x.as_str());
+    if x.as_str().contains("callq *16(%rsi)") {
+        assert(x.as_str().find("(%rsp)") < 0, x.as_str());
+    } else {
+        let xc = x.as_str().find("callq *%");
+        assert(xc >= 0, x.as_str());
+        let end = x.as_str().slice(xc as usize + 7, x.len()).find_byte(b'\n');
+        let xr = x.as_str().slice(xc as usize + 7, xc as usize + 7 + end as usize);
+        assert(
+            x.as_str().contains(format("movq 16(%rsi), {}", xr).as_str()) && x.as_str().find("(%rsp)") < 0,
+            x.as_str(),
+        );
+    }
 }
 
 // Compact proved encodings across x86-64 (`testb`, `andl`, `movl` for `& 0xFFFFFFFF`), AArch64 (24-bit
@@ -3123,7 +3148,10 @@ fn tail_call_lowers_across_arm64_x64_win64_and_wasm32() {
     let x_dir = code_of(TAIL_CALL_LIR_64, "even", "linux", "x86_64", false);
     assert(x_dir.as_str().find("jmp") >= 0 && x_dir.as_str().find("call") < 0, x_dir.as_str());
     let x_ind = code_of(TAIL_CALL_LIR_64, "dispatch", "linux", "x86_64", false);
-    assert(x_ind.as_str().find("jmpq *%") >= 0 && x_ind.as_str().find("call") < 0, x_ind.as_str());
+    assert(
+        (x_ind.as_str().find("jmpq *%") >= 0 || x_ind.as_str().find("jmpq *(") >= 0) && x_ind.as_str().find("call") < 0,
+        x_ind.as_str(),
+    );
 
     // Windows x64 indirect sibling tail call must use SEH-valid REX.W jmp r64 (`48/49 FF E0..E7`).
     let w_ind = code_of(TAIL_CALL_LIR_64, "dispatch", "windows", "x86_64", false);

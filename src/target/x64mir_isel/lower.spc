@@ -19,6 +19,27 @@ import target::x64mir_isel::simd as *;
 /// across scalar/128-bit/FP/SIMD/atomic/control-flow ops, RPO staging linearization,
 /// and the pre-RA MIR optimization pipeline (`pre_ra_licm`, `pre_ra_sink_remat`,
 /// `pre_ra_shrink_split`, `pre_ra_copy_prop`, `pre_ra_kill_narrow_alias`, schedule).
+fn fma_operand_dies(cx: &Isel, b: &Body, k: u32, bk: Block, i: u32, v: Value, uses: &mut Vector<Value>) bool {
+    if v == VNONE || (v & VFLAG) != 0 {
+        return false;
+    }
+    if (v & VPARAM) != 0 && (v & ~VPARAM) < b.blocks[0].param_len as u32 {
+        if k != 0 || b.blocks.len() != 1 {
+            return false;
+        }
+        for j in i + 1..bk.start + bk.len {
+            lv::each_use(b, b.insts[j as usize], uses);
+            for ui in 0..uses.len() {
+                if uses[ui] == v {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    return cx.dies_at(v, i);
+}
+
 pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) bool {
     // Phase 1: check eligibility, allocate frame/stack slots, and run `Isel::analyze`.
     let b = cr.b();
@@ -423,10 +444,150 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             cx.slot_off[s] = alloc_slot(cr, mf, sl.size.max(1), al);
         }
     }
+    cx.use_avx = cfg.avx;
     cx.analyze(cr, cfg);
+    let n_blks_z = b.blocks.len();
+    for kz in 1..n_blks_z {
+        if cr.lv.pos[kz] == NONE || cr.lv.pat[kz] == cr.lv.pat[kz + 1] {
+            continue;
+        }
+        let bkz = b.blocks[kz];
+        for qz in 0..bkz.param_len as usize {
+            let p_idx = bkz.param_start as usize + qz;
+            let pty = b.params[p_idx];
+            if is_int(pty) && pty != T_PTR && type_bytes(pty, 8) == 4 {
+                cx.param_zext32[p_idx] = true;
+            }
+        }
+    }
+    for _iter_z in 0..b.params.len() + 1 {
+        let mut chg_z = false;
+        for kz in 1..n_blks_z {
+            if cr.lv.pos[kz] == NONE || cr.lv.pat[kz] == cr.lv.pat[kz + 1] {
+                continue;
+            }
+            let bkz = b.blocks[kz];
+            for qz in 0..bkz.param_len as u32 {
+                let p_idx = (bkz.param_start + qz) as usize;
+                if !cx.param_zext32[p_idx] {
+                    continue;
+                }
+                let mut all_ok = true;
+                for pi in cr.lv.pat[kz]..cr.lv.pat[kz + 1] {
+                    let pred = cr.lv.preds[pi as usize];
+                    if cr.lv.pos[pred as usize] == NONE {
+                        continue;
+                    }
+                    let pt = term(b, pred);
+                    for ei in 0..edge_count(pt) {
+                        let ed = edge_of(b, pt, ei);
+                        if b.edge_target(ed) != kz as u32 || qz >= b.edge_nargs(ed) {
+                            continue;
+                        }
+                        if !is_val_zext32(b, &cx, b.edge_arg(ed, qz)) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if !all_ok {
+                        break;
+                    }
+                }
+                if !all_ok {
+                    cx.param_zext32[p_idx] = false;
+                    chg_z = true;
+                }
+            }
+        }
+        if !chg_z {
+            break;
+        }
+    }
+    let mut avx_st = BlkAvxState::new();
+    let ni = b.insts.len();
+    fill(&mut avx_st.vsel_malu, ni, NONE);
+    fill(&mut avx_st.andn_vcmp, ni, NONE);
+    let n_ord = cr.lv.order.len();
+    for q in 0..n_ord {
+        let k = cr.lv.order[q];
+        let bk = b.blocks[k as usize];
+        let b_lo = bk.start;
+        let b_hi = bk.start + bk.len;
+        for i in b_lo..b_hi {
+            if cx.skip_inst[i as usize] {
+                continue;
+            }
+            let t = b.insts[i as usize];
+            if cfg.cpu.vector == 64 && t.op == O_VSEL && is_vec(t.ty) {
+                let nb = type_bytes(t.ty, 8);
+                if (nb == 16 || nb == 32) && cx.vsel_kcmp[i as usize] == NONE {
+                    let mv = t.a;
+                    if mv != VNONE && (mv & (VPARAM | VFLAG)) == 0 && mv >= b_lo && mv < b_hi && cx.use_cnt[mv as usize] == 1 && !cx.skip_inst[mv as usize] && cx.fold_load[mv as usize] == NONE && b.insts[mv as usize].op == O_VCMP && b.type_of(
+                        b.insts[mv as usize].a,
+                    ) == t.ty {
+                        let mt = b.insts[mv as usize];
+                        let fa_ok = mt.a == VNONE || (mt.a & (VPARAM | VFLAG)) != 0 || cx.fold_load[mt.a as usize] != mv;
+                        let fb_ok = mt.b == VNONE || (mt.b & (VPARAM | VFLAG)) != 0 || cx.fold_load[mt.b as usize] != mv;
+                        if fa_ok && fb_ok {
+                            cx.vsel_kcmp[i as usize] = mv;
+                            cx.skip_inst[mv as usize] = true;
+                        }
+                    }
+                }
+                if (nb == 16 || nb == 32 || nb == 64) && cx.vsel_kcmp[i as usize] != NONE {
+                    let bv = t.b;
+                    if bv != VNONE && (bv & (VPARAM | VFLAG)) == 0 && bv >= b_lo && bv < b_hi && cx.use_cnt[bv as usize] == 1 && !cx.skip_inst[bv as usize] && cx.bcst_load[bv as usize] == NONE {
+                        let bt = b.insts[bv as usize];
+                        let alu_ok = bt.ty == t.ty && (bt.op == O_ADD || bt.op == O_SUB || bt.op == O_FADD || bt.op == O_FSUB || bt.op == O_FMUL || bt.op == O_FDIV);
+                        let comm = bt.op == O_ADD;
+                        if alu_ok && bt.a != bt.b && (bt.a == t.c || comm && bt.b == t.c) {
+                            let fa_ok = bt.a == VNONE || (bt.a & (VPARAM | VFLAG)) != 0 || cx.fold_load[bt.a as usize] != bv;
+                            let fb_ok = bt.b == VNONE || (bt.b & (VPARAM | VFLAG)) != 0 || cx.fold_load[bt.b as usize] != bv;
+                            if fa_ok && fb_ok {
+                                avx_st.vsel_malu[i as usize] = bv;
+                                cx.skip_inst[bv as usize] = true;
+                            }
+                        }
+                    }
+                }
+            } else if cfg.avx && t.op == O_AND && is_vec(t.ty) && !is_float(lane_type(t.ty)) && t.a != t.b {
+                let nb = type_bytes(t.ty, 8);
+                if nb == 16 || nb == 32 {
+                    for side in 0..2u32 {
+                        let cand = ast::pick(side == 0, t.b, t.a);
+                        let other = ast::pick(side == 0, t.a, t.b);
+                        let other_ok = other == VNONE || (other & (VPARAM | VFLAG)) != 0 || cx.fold_load[other as usize] != i;
+                        if other_ok && cand != VNONE && (cand & (VPARAM | VFLAG)) == 0 && cand >= b_lo && cand < b_hi && cx.use_cnt[cand as usize] == 1 && !cx.skip_inst[cand as usize] && cx.fold_load[cand as usize] == NONE {
+                            let ct = b.insts[cand as usize];
+                            if ct.op == O_VCMP && ct.aux == C_NE && ct.ty == t.ty && !is_float(
+                                lane_type(b.type_of(ct.a)),
+                            ) {
+                                avx_st.andn_vcmp[i as usize] = cand;
+                                cx.skip_inst[cand as usize] = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let nblks = b.blocks.len();
+    let mut blk_ord = Vector::<u32>::new();
+    fill(&mut blk_ord, nblks, NONE);
+    for q in 0..n_ord {
+        blk_ord[cr.lv.order[q] as usize] = q as u32;
+    }
+    let mut hoist_ones16_at = Vector::<u32>::new();
+    let mut hoist_ones32_at = Vector::<u32>::new();
+    let mut blk_ones16 = Vector::<u32>::new();
+    let mut blk_ones32 = Vector::<u32>::new();
+    fill(&mut hoist_ones16_at, nblks, m::NO_REG);
+    fill(&mut hoist_ones32_at, nblks, m::NO_REG);
+    fill(&mut blk_ones16, nblks, m::NO_REG);
+    fill(&mut blk_ones32, nblks, m::NO_REG);
     // Phase 2: create staging blocks in RPO order and pre-allocate vregs for
     // every block parameter and non-skipped LIR instruction result.
-    let n_ord = cr.lv.order.len();
     for q in 0..n_ord {
         let k = cr.lv.order[q];
         let bk = b.blocks[k as usize];
@@ -483,6 +644,61 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             }
         }
     }
+    if cfg.avx {
+        for q in 0..n_ord {
+            let h = cr.lv.order[q];
+            let hd = loop_depth_of(&cr.lv, h, nblks);
+            if hd == 0 {
+                continue;
+            }
+            let hbk = b.blocks[h as usize];
+            let mut need16 = false;
+            let mut need32 = false;
+            for i in hbk.start..hbk.start + hbk.len {
+                if cx.skip_inst[i as usize] {
+                    continue;
+                }
+                let t = b.insts[i as usize];
+                if t.op == O_VCMP && t.aux == C_NE && !is_float(lane_type(b.type_of(t.a))) {
+                    let nb = type_bytes(b.type_of(t.a), 8);
+                    if nb == 16 {
+                        need16 = true;
+                    } else if nb == 32 {
+                        need32 = true;
+                    }
+                }
+            }
+            if !need16 && !need32 || h as usize >= cr.lv.npred.len() {
+                continue;
+            }
+            let np = cr.lv.npred[h as usize];
+            let p0 = cr.lv.pat[h as usize] as usize;
+            let mut ph: u32 = NONE;
+            let mut out_cnt: u32 = 0;
+            for pi in 0..np as usize {
+                let p = cr.lv.preds[p0 + pi];
+                if loop_depth_of(&cr.lv, p, nblks) < hd {
+                    ph = p;
+                    out_cnt += 1;
+                }
+            }
+            if out_cnt == 1 && ph != NONE && blk_ord[ph as usize] < blk_ord[h as usize] {
+                let pbk = b.blocks[ph as usize];
+                if pbk.len > 0 && b.insts[(pbk.start + pbk.len - 1) as usize].op == O_JMP {
+                    if need16 && hoist_ones16_at[ph as usize] == m::NO_REG {
+                        let v = mf.new_vec_vreg(16);
+                        hoist_ones16_at[ph as usize] = v;
+                        blk_ones16[h as usize] = v;
+                    }
+                    if need32 && hoist_ones32_at[ph as usize] == m::NO_REG {
+                        let v = mf.new_vec_vreg(32);
+                        hoist_ones32_at[ph as usize] = v;
+                        blk_ones32[h as usize] = v;
+                    }
+                }
+            }
+        }
+    }
     // Phase 3: lower each LIR block in RPO order into staged MIR instructions.
     for q in 0..n_ord {
         let k = cr.lv.order[q];
@@ -497,6 +713,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
         cx.ret_part_vregs = [m::NO_REG; 4];
         cx.ret_part_hi = [m::NO_REG; 4];
         cx.ret_part_zero = 0;
+        avx_st.reset_blk(bk.start + bk.len, blk_ones16[k as usize], blk_ones32[k as usize]);
         cx.begin_sb(sb);
         if q == 0 {
             cx.cur_line = 0;
@@ -643,15 +860,15 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 continue;
             }
             if op == O_VCMP {
-                cx.lower_vec_vcmp(cr, cfg, mf, i, t);
+                cx.lower_vec_vcmp(cr, cfg, mf, i, t, &mut avx_st);
                 continue;
             }
             if op == O_VSEL {
-                cx.lower_vec_vsel(cr, cfg, mf, i, t);
+                cx.lower_vec_vsel(cr, cfg, mf, i, t, &avx_st);
                 continue;
             }
             if op == O_VINSERT || op == O_VEXTRACT {
-                cx.lower_vec_lane(cr, cfg, mf, i, t);
+                cx.lower_vec_lane(cr, cfg, mf, i, t, &mut avx_st);
                 continue;
             }
             if op == O_VZIPLO || op == O_VZIPHI || op == O_VUNZIP {
@@ -663,11 +880,11 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 continue;
             }
             if op == O_VOP {
-                cx.lower_vec_vop(cr, cfg, mf, i, t);
+                cx.lower_vec_vop(cr, cfg, mf, i, t, &mut avx_st);
                 continue;
             }
             if is_vec(t.ty) && (op >= O_ADD && op <= O_NOT || op >= O_FADD && op <= O_FNEG || op == O_FSQRT || op == O_FMA || op == O_MULHS || op == O_MULHU) {
-                cx.lower_vec_arith(cr, cfg, mf, i, t);
+                cx.lower_vec_arith(cr, cfg, mf, i, t, &mut avx_st);
                 continue;
             }
             if is_vec(t.ty) && op >= O_SEXT && op <= O_UITOFP {
@@ -1178,48 +1395,63 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 }
                 if cx.add_lea_shl[i as usize] != NONE {
                     let sv = cx.add_lea_shl[i as usize];
+                    let ex = cx.add_lea_extra[i as usize];
                     let st = b.insts[sv as usize];
                     let ov = if sv == t.b {
                         t.a
                     } else {
                         t.b
                     };
-                    if st.op == O_SHL {
-                        let mut sh_k: u64 = 0;
-                        let _ = lv::const_of(b, st.b, &mut sh_k);
-                        let mem = MemOp { base: cx.use_vreg(ov), idx: cx.use_vreg(st.a), scale: sh_k as u8, disp: 0 };
-                        cx.emit_lea_sz(mf, dst, mem, sz, false);
-                    } else if st.op == O_MUL {
-                        let mut mk: u64 = 0;
-                        let mb = lv::const_of(b, st.b, &mut mk);
-                        let mv = ast::pick(mb, st.a, st.b);
-                        if !mb {
-                            let _ = lv::const_of(b, st.a, &mut mk);
-                        }
-                        let sc: u8 = if mk == 8 {
-                            3
-                        } else if mk == 4 {
-                            2
+                    let mem = if ex != NONE {
+                        let et = b.insts[ex as usize];
+                        if st.op == O_SHL || st.op == O_MUL {
+                            let (idx_v, sc) = lea_scaled_parts(b, st);
+                            let (base_v, disp) = lea_disp_parts(b, et, bits);
+                            MemOp { base: cx.use_vreg(base_v), idx: cx.use_vreg(idx_v), scale: sc, disp: disp }
                         } else {
-                            1
+                            let (idx_v, sc) = lea_scaled_parts(b, et);
+                            let (rv, disp) = lea_disp_parts(b, st, bits);
+                            let base_v = if st.a == ex || st.b == ex {
+                                ov
+                            } else {
+                                rv
+                            };
+                            MemOp { base: cx.use_vreg(base_v), idx: cx.use_vreg(idx_v), scale: sc, disp: disp }
+                        }
+                    } else if (st.op == O_ADD || st.op == O_SUB) && cx.add_lea_shl[sv as usize] != NONE {
+                        let sh_v = cx.add_lea_shl[sv as usize];
+                        let base_v = if sh_v == st.b {
+                            st.a
+                        } else {
+                            st.b
                         };
-                        let mem = MemOp { base: cx.use_vreg(ov), idx: cx.use_vreg(mv), scale: sc, disp: 0 };
-                        cx.emit_lea_sz(mf, dst, mem, sz, false);
+                        let (idx_v, sc) = lea_scaled_parts(b, b.insts[sh_v as usize]);
+                        let mut imm: i32 = 0;
+                        let _ = imm32_of(b, ov, bits, &mut imm);
+                        let disp = if op == O_SUB {
+                            -imm
+                        } else {
+                            imm
+                        };
+                        MemOp { base: cx.use_vreg(base_v), idx: cx.use_vreg(idx_v), scale: sc, disp: disp }
+                    } else if st.op == O_SHL || st.op == O_MUL {
+                        let (idx_v, sc) = lea_scaled_parts(b, st);
+                        MemOp { base: cx.use_vreg(ov), idx: cx.use_vreg(idx_v), scale: sc, disp: 0 }
                     } else {
                         let mut imm: i32 = 0;
-                        if imm32_of(b, ov, bits, &mut imm) {
-                            let mem = MemOp { base: cx.use_vreg(st.a), idx: cx.use_vreg(st.b), scale: 0, disp: imm };
-                            cx.emit_lea_sz(mf, dst, mem, sz, false);
+                        if st.op == O_ADD && imm32_of(b, ov, bits, &mut imm) {
+                            let disp = if op == O_SUB {
+                                -imm
+                            } else {
+                                imm
+                            };
+                            MemOp { base: cx.use_vreg(st.a), idx: cx.use_vreg(st.b), scale: 0, disp: disp }
                         } else {
-                            let ib = imm32_of(b, st.b, bits, &mut imm);
-                            if !ib {
-                                let _ = imm32_of(b, st.a, bits, &mut imm);
-                            }
-                            let rv = ast::pick(ib, st.a, st.b);
-                            let mem = MemOp { base: cx.use_vreg(ov), idx: cx.use_vreg(rv), scale: 0, disp: imm };
-                            cx.emit_lea_sz(mf, dst, mem, sz, false);
+                            let (rv, disp) = lea_disp_parts(b, st, bits);
+                            MemOp { base: cx.use_vreg(ov), idx: cx.use_vreg(rv), scale: 0, disp: disp }
                         }
-                    }
+                    };
+                    cx.emit_lea_sz(mf, dst, mem, sz, false);
                     continue;
                 }
                 let lb = (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE && cx.fold_load[t.b as usize] == i;
@@ -1242,6 +1474,14 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     ins.disp = mem.disp;
                     ins.fl |= m::MIF_TIED | m::MIF_WFLAGS;
                     cx.emit(ins);
+                    if bits >= 32 && (op == O_SUB || op == O_ADD) {
+                        cx.last_sub_res = i;
+                        cx.last_sub_ty = t.ty;
+                        if op == O_SUB {
+                            cx.last_sub_a = t.a;
+                            cx.last_sub_b = t.b;
+                        }
+                    }
                     continue;
                 }
                 if bits == 64 && (op == O_ADD || op == O_SUB || op == O_XOR) {
@@ -1307,6 +1547,14 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     ins.disp = imm;
                     ins.fl |= m::MIF_TIED | m::MIF_WFLAGS;
                     cx.emit(ins);
+                    if bits >= 32 && (op == O_SUB || op == O_ADD) {
+                        cx.last_sub_res = i;
+                        cx.last_sub_ty = t.ty;
+                        if op == O_SUB {
+                            cx.last_sub_a = t.a;
+                            cx.last_sub_b = t.b;
+                        }
+                    }
                     continue;
                 }
                 let (s0, s1) = if is_comm_gp(op) && cx.dies_at(t.b, i) && !cx.dies_at(t.a, i) {
@@ -1326,10 +1574,13 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 ins.src1 = s1;
                 ins.fl |= m::MIF_TIED | m::MIF_WFLAGS;
                 cx.emit(ins);
-                if op == O_SUB && bits >= 32 {
-                    cx.last_sub_a = t.a;
-                    cx.last_sub_b = t.b;
+                if bits >= 32 && (op == O_SUB || op == O_ADD) {
+                    cx.last_sub_res = i;
                     cx.last_sub_ty = t.ty;
+                    if op == O_SUB {
+                        cx.last_sub_a = t.a;
+                        cx.last_sub_b = t.b;
+                    }
                 }
                 continue;
             }
@@ -2274,14 +2525,10 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 } else if op == O_SEXT {
                     cx.emit_movsx(dst, cx.use_vreg(t.a), from_sz, to_sz);
                 } else {
-                    let already_zext = (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && {
+                    let already_zext = from_sz == 4 && is_val_zext32(b, &cx, t.a) || (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && {
                         let st = b.insts[t.a as usize];
                         let sop = st.op;
-                        let zext32 = from_sz == 4 && (sop == O_ICONST || sop >= O_ADD && sop <= O_XOR || sop >= O_NEG && sop <= O_SUBO || (sop == O_SHL || sop == O_LSHR || sop == O_ASHR) && {
-                            let mut sh_k: u64 = 0;
-                            !lv::const_of(b, st.b, &mut sh_k) || (sh_k & 31) != 0
-                        } || sop == O_CLZ || sop == O_CTZ || sop == O_POPCNT || sop == O_BSWAP || sop == O_SELECT || sop == O_ZEXT || sop == O_SEXT);
-                        let base_ok = zext32 || sop == O_ICMP || sop == O_FCMP || (sop == O_LOAD || sop == O_ALOAD) && from_sz <= 4 && !cx.res_relayed_load[t.a as usize] && cx.res_sroa_load_slot[t.a as usize] == NONE;
+                        let base_ok = sop == O_ICMP || sop == O_FCMP || (sop == O_LOAD || sop == O_ALOAD) && from_sz <= 4 && !cx.res_relayed_load[t.a as usize] && cx.res_sroa_load_slot[t.a as usize] == NONE;
                         base_ok || from_sz == 1 && (sop == O_AND || sop == O_OR || sop == O_XOR) && {
                             let mut im: i32 = 0;
                             let ib = imm32_of(b, st.b, 8, &mut im) && im >= 0 && im <= 127;
@@ -2512,9 +2759,25 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             if op == O_FMA {
                 let mut ins = m::minit(m::MI_FMA, type_bytes(t.ty, 8) as u8);
                 ins.dst = cx.inst_vreg[i as usize];
-                ins.src0 = cx.use_vreg(t.c);
-                ins.src1 = cx.use_vreg(t.a);
-                ins.base = cx.use_vreg(t.b);
+                let c_dies = fma_operand_dies(&cx, b, k, bk, i, t.c, &mut cr.uses);
+                let a_dies = !c_dies && fma_operand_dies(&cx, b, k, bk, i, t.a, &mut cr.uses);
+                let b_dies = !c_dies && !a_dies && fma_operand_dies(&cx, b, k, bk, i, t.b, &mut cr.uses);
+                if c_dies || !a_dies && !b_dies {
+                    ins.sub = 0;
+                    ins.src0 = cx.use_vreg(t.c);
+                    ins.src1 = cx.use_vreg(t.a);
+                    ins.base = cx.use_vreg(t.b);
+                } else if a_dies {
+                    ins.sub = 1;
+                    ins.src0 = cx.use_vreg(t.a);
+                    ins.src1 = cx.use_vreg(t.b);
+                    ins.base = cx.use_vreg(t.c);
+                } else {
+                    ins.sub = 1;
+                    ins.src0 = cx.use_vreg(t.b);
+                    ins.src1 = cx.use_vreg(t.a);
+                    ins.base = cx.use_vreg(t.c);
+                }
                 ins.fl |= m::MIF_FP | m::MIF_TIED;
                 cx.emit(ins);
                 continue;
@@ -2804,7 +3067,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     ins.idx = mem.idx;
                     ins.scale = mem.scale;
                     ins.disp = mem.disp;
-                    ins.fl |= m::MIF_FP | m::MIF_TIED;
+                    ins.fl |= m::MIF_FP | ast::pick(!cfg.avx, m::MIF_TIED, 0u16);
                     cx.emit(ins);
                 } else {
                     let fb_c = (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE && b.insts[t.b as usize].op == O_FCONST;
@@ -2823,7 +3086,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                         ins.src0 = cx.use_vreg(reg_v);
                         ins.base = m::MEM_CONST;
                         ins.imm_idx = mf.push_imm(fbits as i64);
-                        ins.fl |= m::MIF_FP | m::MIF_TIED;
+                        ins.fl |= m::MIF_FP | ast::pick(!cfg.avx, m::MIF_TIED, 0u16);
                         cx.emit(ins);
                         continue;
                     }
@@ -2837,7 +3100,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     ins.dst = dst;
                     ins.src0 = s0;
                     ins.src1 = s1;
-                    ins.fl |= m::MIF_FP | m::MIF_TIED;
+                    ins.fl |= m::MIF_FP | ast::pick(!cfg.avx, m::MIF_TIED, 0u16);
                     cx.emit(ins);
                 }
                 continue;
@@ -2848,7 +3111,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 ins.sub = ast::pick(op == O_FNEG, m::FP_NEG, m::FP_SQRT);
                 ins.dst = cx.inst_vreg[i as usize];
                 ins.src0 = cx.use_vreg(t.a);
-                ins.fl |= m::MIF_FP | ast::pick(op == O_FNEG, m::MIF_TIED, 0u16);
+                ins.fl |= m::MIF_FP | ast::pick(op == O_FNEG && !cfg.avx, m::MIF_TIED, 0u16);
                 cx.emit(ins);
                 continue;
             }
@@ -3918,6 +4181,50 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     cx.end_sb(join_sb, m::NONE_BLK);
                     cx.begin_sb(join_sb);
                 } else if is_xmm_ty(t.ty) {
+                    if (t.ty == T_F32 || t.ty == T_F64) && t.a != VNONE && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_FCMP {
+                        let fc = b.insts[t.a as usize];
+                        let fa_ok = fc.a == VNONE || (fc.a & (VPARAM | VFLAG)) != 0 || cx.fold_load[fc.a as usize] != t.a;
+                        let fb_ok = fc.b == VNONE || (fc.b & (VPARAM | VFLAG)) != 0 || cx.fold_load[fc.b as usize] != t.a;
+                        if fa_ok && fb_ok && b.type_of(fc.a) == t.ty {
+                            let (mm_aux, s0_v, s1_v) = if fc.aux == C_OGT && fc.a == t.b && fc.b == t.c {
+                                (0x102u32, t.b, t.c)
+                            } else if fc.aux == C_OLT && fc.b == t.b && fc.a == t.c {
+                                (0x102u32, t.b, t.c)
+                            } else if fc.aux == C_OLT && fc.a == t.b && fc.b == t.c {
+                                (0x101u32, t.b, t.c)
+                            } else if fc.aux == C_OGT && fc.b == t.b && fc.a == t.c {
+                                (0x101u32, t.b, t.c)
+                            } else {
+                                (0u32, VNONE, VNONE)
+                            };
+                            if mm_aux != 0 {
+                                let ms = m::MirSimd {
+                                    kind: m::MS_VEC_BIN,
+                                    ty: t.ty,
+                                    src_ty: t.ty,
+                                    src_ty2: T_NONE,
+                                    aux: mm_aux,
+                                    clob: 0,
+                                    imm0: 0,
+                                    imm1: 0,
+                                    w_lo: 0,
+                                    w_len: 0,
+                                };
+                                cx.emit_simd(
+                                    mf,
+                                    ms,
+                                    type_bytes(t.ty, 8) as u8,
+                                    dst,
+                                    cx.use_vreg(s0_v),
+                                    cx.use_vreg(s1_v),
+                                    m::NO_REG,
+                                    m::NO_REG,
+                                    m::MIF_FP | ast::pick(!cfg.avx, m::MIF_TIED, 0u16),
+                                );
+                                continue;
+                            }
+                        }
+                    }
                     let is_pair = vec_is_pair(cfg.cpu, t.ty);
                     let sz: u8 = if is_pair {
                         16
@@ -4192,6 +4499,29 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             }
             // Block terminators: jumps, conditional branches, switches, returns, traps.
             if op == O_JMP {
+                if hoist_ones16_at[k as usize] != m::NO_REG {
+                    let mut oi = m::minit(m::MI_FP_MOVI, 16);
+                    oi.dst = hoist_ones16_at[k as usize];
+                    let base_idx = mf.imm_pool.len() as u32;
+                    let _ = mf.push_imm(-1);
+                    let _ = mf.push_imm(-1);
+                    oi.imm_idx = base_idx;
+                    oi.fl |= m::MIF_FP | m::MIF_REMAT;
+                    mf.vreg_remat[(oi.dst - m::VREG_BASE) as usize] = true;
+                    cx.emit(oi);
+                }
+                if hoist_ones32_at[k as usize] != m::NO_REG {
+                    let mut oi = m::minit(m::MI_FP_MOVI, 32);
+                    oi.dst = hoist_ones32_at[k as usize];
+                    let base_idx = mf.imm_pool.len() as u32;
+                    for _ in 0..4usize {
+                        let _ = mf.push_imm(-1);
+                    }
+                    oi.imm_idx = base_idx;
+                    oi.fl |= m::MIF_FP | m::MIF_REMAT;
+                    mf.vreg_remat[(oi.dst - m::VREG_BASE) as usize] = true;
+                    cx.emit(oi);
+                }
                 cx.emit_edge_copies(cr, cfg, b, mf, t.a);
                 let tgt = cx.lir_to_sb[b.edge_target(t.a) as usize];
                 cx.emit_jmp(tgt);
@@ -4443,4 +4773,39 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
     mf.spill_base = cr.spill_base + cr.spill_top;
     cx.finalize(cr, mf);
     return true;
+}
+
+const fn lea_scaled_parts(b: &Body, st: Inst) (Value, u8) {
+    if st.op == O_SHL {
+        let mut sh_k: u64 = 0;
+        let _ = lv::const_of(b, st.b, &mut sh_k);
+        return (st.a, sh_k as u8);
+    }
+    let mut mk: u64 = 0;
+    let mb = lv::const_of(b, st.b, &mut mk);
+    let mv = ast::pick(mb, st.a, st.b);
+    if !mb {
+        let _ = lv::const_of(b, st.a, &mut mk);
+    }
+    let sc: u8 = if mk == 8 {
+        3
+    } else if mk == 4 {
+        2
+    } else {
+        1
+    };
+    return (mv, sc);
+}
+
+const fn lea_disp_parts(b: &Body, st: Inst, bits: u32) (Value, i32) {
+    let mut imm: i32 = 0;
+    if st.op == O_SUB {
+        let _ = imm32_of(b, st.b, bits, &mut imm);
+        return (st.a, -imm);
+    }
+    let ib = imm32_of(b, st.b, bits, &mut imm);
+    if !ib {
+        let _ = imm32_of(b, st.a, bits, &mut imm);
+    }
+    return (ast::pick(ib, st.a, st.b), imm);
 }
