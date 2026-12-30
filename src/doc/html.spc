@@ -258,6 +258,47 @@ fn push_inline_md(out: &mut String, text: str, site: &model::DocSite, cur_mod: s
     }
 }
 
+const fn fence_attr_name(kind: u8) str<'static> {
+    if kind == ext::FENCE_NO_RUN {
+        return "no_run";
+    }
+    if kind == ext::FENCE_COMPILE_FAIL {
+        return "compile_fail";
+    }
+    if kind == ext::FENCE_IGNORE {
+        return "ignore";
+    }
+    return "";
+}
+
+fn emit_code_block_html(out: &mut String, lang: str, kind: u8, tools: str, full_code: str, display_code: str) {
+    out.push_str("<pre class=\"code-block\"");
+    if lang.len() != 0 {
+        out.push_str(" data-lang=\"");
+        push_html_esc(out, lang);
+        out.push_byte(b'"');
+    }
+    let fattr = fence_attr_name(kind);
+    if fattr.len() != 0 {
+        out.push_str(" data-fence=\"");
+        out.push_str(fattr);
+        out.push_byte(b'"');
+    }
+    if tools.len() != 0 {
+        out.push_str(" data-tools=\"");
+        push_html_esc(out, tools);
+        out.push_byte(b'"');
+    }
+    if kind != ext::FENCE_OTHER && full_code.len() != 0 && full_code != display_code {
+        out.push_str(" data-code-b64=\"");
+        play::push_base64_bytes(out, ast::str_bytes(full_code));
+        out.push_byte(b'"');
+    }
+    out.push_str("><code>");
+    push_html_esc(out, display_code);
+    out.push_str("</code></pre>\n");
+}
+
 // Render doc-comment Markdown `doc.raw` into HTML paragraphs, lists, callouts, syntax-highlighted
 // code fences, and resolved intra-doc links relative to `cur_mod`.
 fn render_doc_markdown_html(out: &mut String, doc: &ext::DocComment, site: &model::DocSite, cur_mod: str) {
@@ -315,15 +356,8 @@ fn render_doc_markdown_html(out: &mut String, doc: &ext::DocComment, site: &mode
             fence_ticks = open_ticks;
             if fence_idx < doc.fences.len() {
                 let fc = doc.fences.at(fence_idx);
-                out.push_str("<pre class=\"code-block\"");
-                if fc.lang.len() != 0 {
-                    out.push_str(" data-lang=\"");
-                    push_html_esc(out, &fc.lang);
-                    out.push_byte(b'"');
-                }
-                out.push_str("><code>");
-                push_html_esc(out, &fc.display_code);
-                out.push_str("</code></pre>\n");
+                let ftools = fence_tools(&fc.lang);
+                emit_code_block_html(out, fence_lang(&fc.lang), fc.kind, &ftools, &fc.code, &fc.display_code);
                 fence_idx += 1;
             }
             i = ni;
@@ -741,10 +775,22 @@ fn render_masthead(out: &mut String, site: &model::DocSite, root_rel: str, activ
     out.push_str("index.html\">");
     push_html_esc(out, &site.name);
     out.push_str("</a>\n<nav class=\"mast-nav\" aria-label=\"Primary\">\n");
-    if site.guides.len() != 0 {
+    if first_book_guide(site) >= 0 {
+        let bi = first_book_guide(site) as usize;
         out.push_str("<a href=\"");
         out.push_str(root_rel);
-        push_html_esc(out, &site.guides.at(0).page);
+        push_html_esc(out, &site.guides.at(bi).page);
+        out.push_str("\"");
+        if active_nav == "book" {
+            out.push_str(" class=\"active\"");
+        }
+        out.push_str(">Book</a>\n");
+    }
+    if first_non_book_guide(site) >= 0 {
+        let gi = first_non_book_guide(site) as usize;
+        out.push_str("<a href=\"");
+        out.push_str(root_rel);
+        push_html_esc(out, &site.guides.at(gi).page);
         out.push_str("\"");
         if active_nav == "guides" {
             out.push_str(" class=\"active\"");
@@ -1166,6 +1212,208 @@ fn render_code_tree_nodes(
     }
 }
 
+const fn is_book_guide(rel: str) bool {
+    return rel.starts_with("book/");
+}
+
+const fn first_book_guide(site: &model::DocSite) i64 {
+    for i in 0..site.guides.len() {
+        if is_book_guide(&site.guides.at(i).rel_path) {
+            return i as i64;
+        }
+    }
+    return -1;
+}
+
+const fn first_non_book_guide(site: &model::DocSite) i64 {
+    for i in 0..site.guides.len() {
+        if !is_book_guide(&site.guides.at(i).rel_path) {
+            return i as i64;
+        }
+    }
+    return -1;
+}
+
+const fn book_chapter_key(rel: str) str {
+    if !rel.starts_with("book/") {
+        return "";
+    }
+    let rest = rel.slice(5, rel.len());
+    for i in 0..rest.len() {
+        if rest[i] == b'/' {
+            return rest.slice(0, i);
+        }
+    }
+    return "";
+}
+
+const fn is_ascii_digits(s: str) bool {
+    if s.len() == 0 {
+        return false;
+    }
+    for i in 0..s.len() {
+        if s[i] < b'0' || s[i] > b'9' {
+            return false;
+        }
+    }
+    return true;
+}
+
+const fn is_chapter_acronym(w: str) bool {
+    return w == "cli" || w == "simd" || w == "ffi" || w == "api" || w == "io" || w == "ir" || w == "lir" || w == "asm" || w == "c" || w == "c11";
+}
+
+const fn is_chapter_minor(w: str) bool {
+    return w == "and" || w == "or" || w == "of" || w == "in" || w == "to" || w == "for" || w == "the";
+}
+
+fn format_chapter_label(key: str) String {
+    let mut out = String::with_capacity(key.len() + 4);
+    let mut i: usize = 0;
+    let mut word_idx: usize = 0;
+    let mut after_num = false;
+    while i < key.len() {
+        while i < key.len() && (key[i] == b'-' || key[i] == b'_') {
+            i += 1;
+        }
+        let start = i;
+        while i < key.len() && key[i] != b'-' && key[i] != b'_' {
+            i += 1;
+        }
+        if start == i {
+            break;
+        }
+        let tok = key.slice(start, i);
+        if word_idx == 0 && is_ascii_digits(tok) {
+            out.push_str(tok);
+            out.push_str(". ");
+            after_num = true;
+            word_idx += 1;
+            continue;
+        }
+        if out.len() != 0 && !after_num {
+            out.push_byte(b' ');
+        }
+        after_num = false;
+        let first_word = word_idx == 0 || word_idx == 1 && out.as_str().ends_with(". ");
+        if is_chapter_acronym(tok) {
+            for k in 0..tok.len() {
+                let c = tok[k];
+                if c >= b'a' && c <= b'z' {
+                    out.push_byte(c - 32);
+                } else {
+                    out.push_byte(c);
+                }
+            }
+        } else if !first_word && is_chapter_minor(tok) {
+            out.push_str(tok);
+        } else {
+            let c0 = tok[0];
+            if c0 >= b'a' && c0 <= b'z' {
+                out.push_byte(c0 - 32);
+            } else {
+                out.push_byte(c0);
+            }
+            if tok.len() > 1 {
+                out.push_str(tok.slice(1, tok.len()));
+            }
+        }
+        word_idx += 1;
+    }
+    return out;
+}
+
+fn render_sidebar_book_tree(out: &mut String, site: &model::DocSite, active_guide: str, root_rel: str) {
+    let mut has_chapters = false;
+    for i in 0..site.guides.len() {
+        if book_chapter_key(&site.guides.at(i).rel_path).len() != 0 {
+            has_chapters = true;
+            break;
+        }
+    }
+    out.push_str("<nav class=\"book-tree\"><div class=\"sidebar-head\"><h4>Book</h4>");
+    if has_chapters {
+        out.push_str(
+            "<div class=\"tree-actions\"><button type=\"button\" class=\"tree-act-btn\" data-tree-toggle=\"open\" data-tree-target=\".book-tree\" title=\"Expand all\" aria-label=\"Expand all chapters\">+</button><button type=\"button\" class=\"tree-act-btn\" data-tree-toggle=\"close\" data-tree-target=\".book-tree\" title=\"Collapse all\" aria-label=\"Collapse all chapters\">&minus;</button></div>",
+        );
+    }
+    out.push_str("</div><ul class=\"tree-list\">\n");
+
+    let mut i: usize = 0;
+    while i < site.guides.len() {
+        let g = site.guides.at(i);
+        if !is_book_guide(&g.rel_path) {
+            i += 1;
+            continue;
+        }
+        let chap = book_chapter_key(&g.rel_path);
+        if chap.len() == 0 {
+            let active = active_guide.len() != 0 && g.slug.as_str() == active_guide;
+            out.push_str("<li class=\"tree-leaf");
+            if active {
+                out.push_str(" active");
+            }
+            out.push_str("\"><a href=\"");
+            out.push_str(root_rel);
+            push_html_esc(out, &g.page);
+            out.push_str("\">");
+            push_html_esc(out, &g.title);
+            out.push_str("</a></li>\n");
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut contains_active = false;
+        while i < site.guides.len() && book_chapter_key(&site.guides.at(i).rel_path) == chap {
+            if active_guide.len() != 0 && site.guides.at(i).slug.as_str() == active_guide {
+                contains_active = true;
+            }
+            i += 1;
+        }
+        let count = i - start;
+        let label = format_chapter_label(chap);
+        out.push_str("<li class=\"tree-branch\"><details class=\"tree-dir\" data-default-open=\"");
+        out.push_str(
+            if contains_active {
+                "1"
+            } else {
+                "0"
+            },
+        );
+        out.push_str("\"");
+        if contains_active {
+            out.push_str(" open");
+        }
+        out.push_str(
+            "><summary class=\"tree-summary\"><span class=\"tree-chev\" aria-hidden=\"true\"></span><span class=\"tree-folder\" title=\"",
+        );
+        push_html_esc(out, &label);
+        out.push_str("\">");
+        push_html_esc(out, &label);
+        out.push_str("</span><span class=\"tree-count\">");
+        out.push_u64(count as u64);
+        out.push_str("</span></summary>\n<ul class=\"tree-children\">\n");
+        for j in start..i {
+            let sg = site.guides.at(j);
+            let active = active_guide.len() != 0 && sg.slug.as_str() == active_guide;
+            out.push_str("<li class=\"tree-leaf");
+            if active {
+                out.push_str(" active");
+            }
+            out.push_str("\"><a href=\"");
+            out.push_str(root_rel);
+            push_html_esc(out, &sg.page);
+            out.push_str("\" title=\"");
+            push_html_esc(out, &sg.title);
+            out.push_str("\">");
+            push_html_esc(out, &sg.title);
+            out.push_str("</a></li>\n");
+        }
+        out.push_str("</ul>\n</details></li>\n");
+    }
+    out.push_str("</ul></nav>\n");
+}
+
 fn render_sidebar(
     out: &mut String,
     site: &model::DocSite,
@@ -1199,10 +1447,18 @@ fn render_sidebar(
         }
     }
 
-    if site.guides.len() != 0 {
+    if first_book_guide(site) >= 0 {
+        render_sidebar_book_tree(out, site, active_guide, root_rel);
+    }
+
+    if first_non_book_guide(site) >= 0 {
         out.push_str("<nav class=\"guide-tree\"><h4>Guides</h4><ul>\n");
+        let mut ord: usize = 0;
         for gi in 0..site.guides.len() {
             let g = site.guides.at(gi);
+            if is_book_guide(&g.rel_path) {
+                continue;
+            }
             let active = active_guide.len() != 0 && g.slug.as_str() == active_guide;
             out.push_str("<li");
             if active {
@@ -1212,10 +1468,11 @@ fn render_sidebar(
             out.push_str(root_rel);
             push_html_esc(out, &g.page);
             out.push_str("\"><span class=\"chap-num\">");
-            push_chapter_num(out, gi);
+            push_chapter_num(out, ord);
             out.push_str("</span>");
             push_html_esc(out, &g.title);
             out.push_str("</a></li>\n");
+            ord += 1;
         }
         out.push_str("</ul></nav>\n");
     }
@@ -1233,13 +1490,29 @@ fn render_sidebar(
 
 fn render_index_html(site: &model::DocSite, tree: &Vector<ModTreeNode>) String {
     let mut out = String::with_capacity(6144);
+    let book_start = first_book_guide(site);
+    let guide_start = first_non_book_guide(site);
+    let mut book_pages: usize = 0;
+    let mut non_book_guides: usize = 0;
+    for gi in 0..site.guides.len() {
+        if is_book_guide(&site.guides.at(gi).rel_path) {
+            book_pages += 1;
+        } else {
+            non_book_guides += 1;
+        }
+    }
+
     render_html_head(&mut out, &site.name, "");
     render_masthead(&mut out, site, "", "home");
     out.push_str("<div class=\"layout\">\n");
     render_sidebar(&mut out, site, tree, "", "", "", -1);
     out.push_str("<main class=\"content landing\" id=\"top\">\n<section class=\"hero\">\n<div class=\"hero-eyebrow\">");
-    if site.guides.len() != 0 {
-        out.push_u64(site.guides.len() as u64);
+    if book_pages != 0 {
+        out.push_u64(book_pages as u64);
+        out.push_str(" book sections &middot; ");
+    }
+    if non_book_guides != 0 {
+        out.push_u64(non_book_guides as u64);
         out.push_str(" guides &middot; ");
     }
     out.push_u64(site.modules.len() as u64);
@@ -1248,26 +1521,93 @@ fn render_index_html(site: &model::DocSite, tree: &Vector<ModTreeNode>) String {
     out.push_str(" documented symbols</div>\n<h1>");
     push_html_esc(&mut out, &site.name);
     out.push_str(
-        "</h1>\n<p class=\"hero-lead\">Guides, API reference, and a zero-server WebAssembly playground generated directly from source.</p>\n<div class=\"hero-actions\">\n",
+        "</h1>\n<p class=\"hero-lead\">The language book, guides, API reference, and a zero-server WebAssembly playground generated directly from source.</p>\n<div class=\"hero-actions\">\n",
     );
-    if site.guides.len() != 0 {
+    if book_start >= 0 {
         out.push_str("<a class=\"btn btn-primary\" href=\"");
-        push_html_esc(&mut out, &site.guides.at(0).page);
+        push_html_esc(&mut out, &site.guides.at(book_start as usize).page);
+        out.push_str("\">Read the Book &rarr;</a>\n");
+    } else if guide_start >= 0 {
+        out.push_str("<a class=\"btn btn-primary\" href=\"");
+        push_html_esc(&mut out, &site.guides.at(guide_start as usize).page);
         out.push_str("\">Read the Guides &rarr;</a>\n");
     }
     out.push_str("<a class=\"btn\" href=\"code.html\">Browse Code</a>\n");
     out.push_str("<a class=\"btn\" href=\"play.html\">Try in Browser</a>\n");
     out.push_str("</div>\n</section>\n");
 
-    if site.guides.len() != 0 {
+    if book_start >= 0 {
+        out.push_str(
+            "<section class=\"book-list\">\n<div class=\"section-head\"><h2>The Book</h2><a class=\"section-more\" href=\"",
+        );
+        push_html_esc(&mut out, &site.guides.at(book_start as usize).page);
+        out.push_str("\">Table of contents &rarr;</a></div>\n<div class=\"chapter-grid\">\n");
+        let mut bi: usize = 0;
+        let mut card_idx: usize = 0;
+        while bi < site.guides.len() {
+            let g = site.guides.at(bi);
+            if !is_book_guide(&g.rel_path) {
+                bi += 1;
+                continue;
+            }
+            let chap = book_chapter_key(&g.rel_path);
+            if chap.len() == 0 {
+                bi += 1;
+                continue;
+            }
+            let start = bi;
+            while bi < site.guides.len() && book_chapter_key(&site.guides.at(bi).rel_path) == chap {
+                bi += 1;
+            }
+            let count = bi - start;
+            let first = site.guides.at(start);
+            let label = format_chapter_label(chap);
+            out.push_str("<a class=\"chapter-card\" href=\"");
+            push_html_esc(&mut out, &first.page);
+            out.push_str("\"><div class=\"chapter-card-num\">");
+            out.push_u64(count as u64);
+            out.push_str(
+                if count == 1 {
+                    " section"
+                } else {
+                    " sections"
+                },
+            );
+            out.push_str("</div><div class=\"chapter-card-title\">");
+            push_html_esc(&mut out, &label);
+            out.push_str("</div>");
+            if first.summary.len() != 0 {
+                out.push_str("<div class=\"chapter-card-sum\">");
+                push_html_esc(&mut out, &first.summary);
+                out.push_str("</div>");
+            }
+            out.push_str("</a>\n");
+            card_idx += 1;
+        }
+        if card_idx == 0 {
+            let first = site.guides.at(book_start as usize);
+            out.push_str("<a class=\"chapter-card\" href=\"");
+            push_html_esc(&mut out, &first.page);
+            out.push_str("\"><div class=\"chapter-card-num\">01</div><div class=\"chapter-card-title\">");
+            push_html_esc(&mut out, &first.title);
+            out.push_str("</div></a>\n");
+        }
+        out.push_str("</div>\n</section>\n");
+    }
+
+    if guide_start >= 0 {
         out.push_str("<section class=\"guide-list\">\n<div class=\"section-head\"><h2>Guides</h2></div>\n");
         out.push_str("<div class=\"chapter-grid\">\n");
+        let mut ord: usize = 0;
         for gi in 0..site.guides.len() {
             let g = site.guides.at(gi);
+            if is_book_guide(&g.rel_path) {
+                continue;
+            }
             out.push_str("<a class=\"chapter-card\" href=\"");
             push_html_esc(&mut out, &g.page);
             out.push_str("\"><div class=\"chapter-card-num\">");
-            push_chapter_num(&mut out, gi);
+            push_chapter_num(&mut out, ord);
             out.push_str("</div><div class=\"chapter-card-title\">");
             push_html_esc(&mut out, &g.title);
             out.push_str("</div>");
@@ -1277,6 +1617,7 @@ fn render_index_html(site: &model::DocSite, tree: &Vector<ModTreeNode>) String {
                 out.push_str("</div>");
             }
             out.push_str("</a>\n");
+            ord += 1;
         }
         out.push_str("</div>\n</section>\n");
     }
@@ -1411,13 +1752,13 @@ fn render_search_page_html(site: &model::DocSite) String {
     return out;
 }
 
-fn render_play_page_html(site: &model::DocSite, has_wasm: bool) String {
+fn render_play_page_html(site: &model::DocSite, has_wasm: bool, worker_url: str) String {
     let mut out = String::with_capacity(6144);
     let mut title = String::from_str("Playground - ");
     title.push_string(&site.name);
     render_html_head(&mut out, &title, "");
     render_masthead(&mut out, site, "", "play");
-    let body = play::play_main_html(has_wasm);
+    let body = play::play_main_html(has_wasm, worker_url);
     out.push_string(&body);
     push_search_script(&mut out, "");
     out.push_str("<script src=\"");
@@ -1820,6 +2161,29 @@ fn fence_lang(info: str) str {
     return s.slice(0, end);
 }
 
+fn fence_tools(info: str) String {
+    let t = info.trim();
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < t.len() {
+        let s = i;
+        while i < t.len() && t[i] != b',' && t[i] != b' ' && t[i] != b'\t' {
+            i += 1;
+        }
+        let part = t.slice(s, i).trim();
+        if part == "hotspot" || part == "inspect" || part == "test" || part == "bench" {
+            if out.len() != 0 {
+                out.push_byte(b',');
+            }
+            out.push_str(part);
+        }
+        while i < t.len() && (t[i] == b',' || t[i] == b' ' || t[i] == b'\t') {
+            i += 1;
+        }
+    }
+    return out;
+}
+
 // Render a full standalone Markdown guide `g.raw` into an HTML `<article>`, handling headings,
 // nested lists, blockquotes, tables, fenced code blocks, and cross-links to API items and sibling guides.
 fn render_guide_markdown_html(out: &mut String, g: &model::DocGuide, site: &model::DocSite) {
@@ -1833,6 +2197,11 @@ fn render_guide_markdown_html(out: &mut String, g: &model::DocGuide, site: &mode
     let mut in_bq = false;
     let mut in_fence = false;
     let mut fence_ticks: usize = 0;
+    let mut cur_fence_lang = String::new();
+    let mut cur_fence_kind: u8 = ext::FENCE_OTHER;
+    let mut cur_fence_tools = String::new();
+    let mut cur_fence_code = String::new();
+    let mut cur_fence_disp = String::new();
     let mut skipped_first_h1 = false;
 
     while i < raw.len() {
@@ -1846,12 +2215,37 @@ fn render_guide_markdown_html(out: &mut String, g: &model::DocGuide, site: &mode
 
         if in_fence {
             if ext::is_fence_close(trimmed, fence_ticks) {
-                out.push_str("</code></pre>\n");
+                emit_code_block_html(
+                    out,
+                    &cur_fence_lang,
+                    cur_fence_kind,
+                    &cur_fence_tools,
+                    &cur_fence_code,
+                    &cur_fence_disp,
+                );
+                cur_fence_lang = String::new();
+                cur_fence_kind = ext::FENCE_OTHER;
+                cur_fence_tools = String::new();
+                cur_fence_code = String::new();
+                cur_fence_disp = String::new();
                 in_fence = false;
                 fence_ticks = 0;
             } else {
-                push_html_esc(out, line);
-                out.push_byte(b'\n');
+                let is_hidden = cur_fence_kind != ext::FENCE_OTHER && (line == "#" || line.starts_with("# "));
+                if is_hidden {
+                    let hidden_body = if line.len() > 2 {
+                        line.slice(2, line.len())
+                    } else {
+                        ""
+                    };
+                    cur_fence_code.push_str(hidden_body);
+                    cur_fence_code.push_byte(b'\n');
+                } else {
+                    cur_fence_code.push_str(line);
+                    cur_fence_code.push_byte(b'\n');
+                    cur_fence_disp.push_str(line);
+                    cur_fence_disp.push_byte(b'\n');
+                }
             }
             i = ni;
             continue;
@@ -1860,14 +2254,12 @@ fn render_guide_markdown_html(out: &mut String, g: &model::DocGuide, site: &mode
         let open_ticks = ext::fence_open_ticks(trimmed);
         if open_ticks >= 3 {
             flush_guide_blocks(out, &mut in_p, &mut in_ul, &mut in_ol, &mut in_bq);
-            let lang = fence_lang(trimmed.slice(open_ticks, trimmed.len()));
-            out.push_str("<pre class=\"code-block\"");
-            if lang.len() != 0 {
-                out.push_str(" data-lang=\"");
-                push_html_esc(out, lang);
-                out.push_byte(b'"');
-            }
-            out.push_str("><code>");
+            let info = trimmed.slice(open_ticks, trimmed.len());
+            cur_fence_lang = String::from_str(fence_lang(info));
+            cur_fence_kind = ext::classify_fence_lang(info);
+            cur_fence_tools = fence_tools(info);
+            cur_fence_code = String::new();
+            cur_fence_disp = String::new();
             in_fence = true;
             fence_ticks = open_ticks;
             i = ni;
@@ -1940,7 +2332,7 @@ fn render_guide_markdown_html(out: &mut String, g: &model::DocGuide, site: &mode
             if is_table_sep_line(next_trimmed) {
                 flush_guide_blocks(out, &mut in_p, &mut in_ul, &mut in_ol, &mut in_bq);
                 let headers = parse_table_cells(trimmed);
-                out.push_str("<table class=\"dir-table\"><thead><tr>");
+                out.push_str("<div class=\"table-wrap\"><table class=\"dir-table\"><thead><tr>");
                 for ci in 0..headers.len() {
                     out.push_str("<th>");
                     push_guide_inline_md(out, headers.at(ci).as_str(), site, cur_rel);
@@ -1968,7 +2360,7 @@ fn render_guide_markdown_html(out: &mut String, g: &model::DocGuide, site: &mode
                     out.push_str("</tr>\n");
                     i = next_line(raw, re);
                 }
-                out.push_str("</tbody></table>\n");
+                out.push_str("</tbody></table></div>\n");
                 continue;
             }
         }
@@ -2045,7 +2437,7 @@ fn render_guide_markdown_html(out: &mut String, g: &model::DocGuide, site: &mode
     }
 
     if in_fence {
-        out.push_str("</code></pre>\n");
+        emit_code_block_html(out, &cur_fence_lang, cur_fence_kind, &cur_fence_tools, &cur_fence_code, &cur_fence_disp);
     }
     flush_guide_blocks(out, &mut in_p, &mut in_ul, &mut in_ol, &mut in_bq);
     out.push_str("</article>\n");
@@ -2053,19 +2445,48 @@ fn render_guide_markdown_html(out: &mut String, g: &model::DocGuide, site: &mode
 
 fn render_guide_html(site: &model::DocSite, tree: &Vector<ModTreeNode>, gi: usize, emit_markdown: bool) String {
     let g = site.guides.at(gi);
+    let in_book = is_book_guide(&g.rel_path);
     let mut title = g.title.clone();
     title.push_str(" - ");
     title.push_string(&site.name);
 
     let mut out = String::with_capacity(8192);
     render_html_head(&mut out, &title, "../");
-    render_masthead(&mut out, site, "../", "guides");
+    render_masthead(
+        &mut out,
+        site,
+        "../",
+        if in_book {
+            "book"
+        } else {
+            "guides"
+        },
+    );
     out.push_str("<div class=\"layout\">\n");
     render_sidebar(&mut out, site, tree, "", &g.slug, "../", -1);
     out.push_str("<main class=\"content guide-page\" id=\"top\">\n<header class=\"page-header\">\n");
     out.push_str("<div class=\"page-meta-row\"><div class=\"breadcrumb\"><a href=\"../index.html\">");
     push_html_esc(&mut out, &site.name);
-    out.push_str("</a> / <span>Guides</span> / <span>");
+    if in_book {
+        let bs = first_book_guide(site);
+        if bs >= 0 {
+            out.push_str("</a> / <a href=\"../");
+            push_html_esc(&mut out, &site.guides.at(bs as usize).page);
+            out.push_str("\">Book</a>");
+        } else {
+            out.push_str("</a> / <span>Book</span>");
+        }
+        let chap = book_chapter_key(&g.rel_path);
+        if chap.len() != 0 {
+            let clabel = format_chapter_label(chap);
+            out.push_str(" / <span>");
+            push_html_esc(&mut out, &clabel);
+            out.push_str("</span>");
+        }
+        out.push_str(" / <span>");
+    } else {
+        out.push_str("</a> / <span>Guides</span> / <span>");
+    }
     push_html_esc(&mut out, &g.title);
     out.push_str("</span></div>");
     if emit_markdown {
@@ -2081,23 +2502,36 @@ fn render_guide_html(site: &model::DocSite, tree: &Vector<ModTreeNode>, gi: usiz
 
     render_guide_markdown_html(&mut out, g, site);
 
-    if site.guides.len() > 1 {
+    let mut prev_idx: i64 = -1;
+    let mut next_idx: i64 = -1;
+    for k in 0..gi {
+        if is_book_guide(&site.guides.at(k).rel_path) == in_book {
+            prev_idx = k as i64;
+        }
+    }
+    for k in gi + 1..site.guides.len() {
+        if is_book_guide(&site.guides.at(k).rel_path) == in_book {
+            next_idx = k as i64;
+            break;
+        }
+    }
+    if prev_idx >= 0 || next_idx >= 0 {
         out.push_str("<nav class=\"chapter-pager\" aria-label=\"Chapter navigation\">\n");
-        if gi > 0 {
-            let prev = site.guides.at(gi - 1);
+        if prev_idx >= 0 {
+            let prev = site.guides.at(prev_idx as usize);
             out.push_str("<a class=\"pager-link pager-prev\" href=\"../");
             push_html_esc(&mut out, &prev.page);
-            out.push_str("\"><span class=\"pager-dir\">&larr; Previous</span><span class=\"pager-title\">");
+            out.push_str("\" rel=\"prev\"><span class=\"pager-dir\">&larr; Previous</span><span class=\"pager-title\">");
             push_html_esc(&mut out, &prev.title);
             out.push_str("</span></a>\n");
         } else {
             out.push_str("<span></span>\n");
         }
-        if gi + 1 < site.guides.len() {
-            let next = site.guides.at(gi + 1);
+        if next_idx >= 0 {
+            let next = site.guides.at(next_idx as usize);
             out.push_str("<a class=\"pager-link pager-next\" href=\"../");
             push_html_esc(&mut out, &next.page);
-            out.push_str("\"><span class=\"pager-dir\">Next &rarr;</span><span class=\"pager-title\">");
+            out.push_str("\" rel=\"next\"><span class=\"pager-dir\">Next &rarr;</span><span class=\"pager-title\">");
             push_html_esc(&mut out, &next.title);
             out.push_str("</span></a>\n");
         } else {
@@ -2365,11 +2799,13 @@ details[open] > summary .tree-chev::before { transform: rotate(45deg) translate(
 .sidebar ul.tree-list > li.tree-leaf > a { padding: 0.24rem 0.45rem 0.24rem 1.45rem; font-family: var(--font-mono); font-size: 0.81rem; line-height: 1.35; }
 .sidebar ul.tree-children > li.tree-leaf > a { padding: 0.22rem 0.45rem; font-family: var(--font-mono); font-size: 0.81rem; line-height: 1.35; }
 .sidebar ul li.tree-leaf.active > a { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.book-tree .tree-folder, .book-tree ul li.tree-leaf > a { font-family: var(--font-sans); font-size: 0.84rem; }
+.book-list { margin-bottom: 2.25rem; }
 .chap-num { font-family: var(--font-mono); font-size: 0.74rem; color: var(--fg-muted); flex-shrink: 0; }
 .toc-kind { font-size: 0.72rem; color: var(--fg-muted); font-family: var(--font-mono); flex-shrink: 0; }
 .content { padding: 2.25rem 2.75rem 4rem; max-width: 920px; width: 100%; }
 .content.narrow { max-width: 920px; margin: 0 auto; }
-.content.guide-page { max-width: 78ch; }
+.content.guide-page { max-width: 1040px; }
 .hero { padding: 1.5rem 0 2.25rem; border-bottom: 1px solid var(--border); margin-bottom: 2.25rem; }
 .hero-eyebrow { display: inline-block; font-size: 0.8rem; font-family: var(--font-mono); color: var(--fg-muted); background: var(--bg-alt); border: 1px solid var(--border); border-radius: 999px; padding: 0.2rem 0.7rem; margin-bottom: 0.9rem; }
 .hero h1 { margin: 0 0 0.6rem; font-size: 2.4rem; letter-spacing: -0.03em; line-height: 1.15; }
@@ -2395,6 +2831,13 @@ details[open] > summary .tree-chev::before { transform: rotate(45deg) translate(
 .raw-md-link { font-family: var(--font-mono); font-size: 0.78rem; color: var(--fg-muted); border: 1px solid var(--border); padding: 0.15rem 0.5rem; border-radius: 4px; background: var(--bg-card); }
 .raw-md-link:hover { color: var(--accent); border-color: var(--accent); text-decoration: none; }
 .breadcrumb, .subtitle, .src-loc, .muted { color: var(--fg-muted); font-size: 0.85rem; }
+.table-wrap { margin: 1.15rem 0; width: 100%; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-card); -webkit-overflow-scrolling: touch; }
+.table-wrap .dir-table { width: 100%; border: none; border-radius: 0; margin: 0; overflow: visible; font-size: 0.9rem; line-height: 1.5; }
+.table-wrap .dir-table th { white-space: nowrap; padding: 0.65rem 1rem; }
+.table-wrap .dir-table td { padding: 0.65rem 1rem; line-height: 1.5; }
+.table-wrap .dir-table td:nth-child(n+3) { min-width: 240px; }
+.table-wrap .dir-table tbody tr:hover { background: var(--bg-alt); }
+.table-wrap .dir-table td code { white-space: nowrap; font-size: 0.83rem; }
 .dir-table { width: 100%; border-collapse: collapse; background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
 .dir-table th, .dir-table td { text-align: left; padding: 0.65rem 0.85rem; border-bottom: 1px solid var(--border); vertical-align: top; }
 .dir-table tr:last-child td { border-bottom: none; }
@@ -2462,12 +2905,41 @@ details[open] > summary .tree-chev::before { transform: rotate(45deg) translate(
 .guide-body blockquote { border-left: 3px solid var(--border); margin: 0.9rem 0; padding: 0.25rem 0.95rem; color: var(--fg-muted); }
 .guide-body hr { border: 0; border-top: 1px solid var(--border); margin: 1.6rem 0; }
 .guide-body table { margin: 1rem 0; }
+.guide-body .table-wrap table { margin: 0; }
 .code-wrap { position: relative; margin: 1rem 0; }
 .code-wrap > pre { margin: 0; }
-.code-tools { position: absolute; top: 0.45rem; right: 0.45rem; display: flex; gap: 0.3rem; z-index: 2; }
-.code-tool-btn { font-family: var(--font-sans); font-size: 0.74rem; padding: 0.2rem 0.5rem; border: 1px solid var(--border); border-radius: 5px; background: var(--bg-card); color: var(--fg-muted); cursor: pointer; }
-.code-tool-btn:hover { color: var(--fg); border-color: var(--accent); }
-.code-tool-play { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.code-wrap.code-wrap-sc { border: 1px solid var(--border); border-radius: var(--radius); background: var(--ed-bg); overflow: clip; }
+.code-wrap.code-wrap-sc .code-pane-head { position: sticky; top: var(--mast-h); z-index: 12; padding: 0.34rem 0.7rem; background: var(--bg-alt); border-top-left-radius: calc(var(--radius) - 1px); border-top-right-radius: calc(var(--radius) - 1px); }
+.code-wrap.code-wrap-sc .play-editor-wrap.play-editor-readonly { min-height: 0; flex: none; border-bottom-left-radius: calc(var(--radius) - 1px); border-bottom-right-radius: calc(var(--radius) - 1px); }
+.code-wrap.code-wrap-sc.has-output .play-editor-wrap.play-editor-readonly { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.code-wrap.code-wrap-sc .play-editor-readonly .play-editor-stage { min-height: 0; cursor: text; }
+.code-wrap.code-wrap-sc .play-editor-readonly .play-gutter { padding: 10px 10px 10px 6px; min-width: 42px; }
+.code-wrap.code-wrap-sc .play-editor-readonly .play-highlight { padding: 10px 14px; pointer-events: auto; user-select: text; }
+.code-wrap.code-wrap-sc .code-output { border: 0; border-top: 1px solid var(--border); border-radius: 0 0 calc(var(--radius) - 1px) calc(var(--radius) - 1px); }
+.code-wrap.has-output > pre { border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: 0; }
+.code-tools { position: absolute; top: 0.45rem; right: 0.45rem; display: flex; align-items: center; gap: 0.3rem; z-index: 2; }
+.code-tools-inline { display: flex; align-items: center; gap: 0.3rem; }
+.code-tool-btn { display: inline-flex; align-items: center; justify-content: center; gap: 0.28rem; font-family: var(--font-sans); font-size: 0.74rem; line-height: 1.1; padding: 0.22rem 0.52rem; border: 1px solid var(--border); border-radius: 5px; background: var(--bg-card); color: var(--fg-muted); cursor: pointer; }
+.code-tool-btn:hover:not(:disabled) { color: var(--fg); border-color: var(--accent); }
+.code-tool-btn:disabled { opacity: 0.6; cursor: wait; }
+.code-tool-run, .code-tool-play { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); font-weight: 500; }
+.code-tool-run:hover:not(:disabled), .code-tool-play:hover:not(:disabled) { background: var(--accent); color: #fff; }
+.code-tool-copy { padding: 0.22rem 0.36rem; min-width: 26px; min-height: 24px; }
+.code-tool-copy svg { display: block; width: 14px; height: 14px; }
+.code-tool-copy.copied { color: var(--req); border-color: var(--req); }
+.code-output { border: 1px solid var(--border); border-bottom-left-radius: var(--radius); border-bottom-right-radius: var(--radius); background: var(--bg-code); overflow: hidden; }
+.code-output[hidden] { display: none; }
+.code-output-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; padding: 0.3rem 0.75rem; background: var(--bg-card); border-bottom: 1px solid var(--border); font-family: var(--font-sans); font-size: 0.74rem; color: var(--fg-muted); }
+.code-output-status { font-weight: 500; }
+.code-output-status.ok { color: var(--req); }
+.code-output-status.err { color: var(--danger); }
+.code-output-status.warn { color: var(--warn); }
+.code-output-status.busy { color: var(--accent); }
+.code-output-close { border: 0; background: transparent; color: var(--fg-muted); cursor: pointer; font-size: 0.92rem; line-height: 1; padding: 0.05rem 0.32rem; border-radius: 4px; }
+.code-output-close:hover { color: var(--fg); background: var(--bg-alt); }
+.code-output-body { margin: 0; padding: 0.65rem 0.9rem; font-family: var(--font-mono); font-size: 0.83rem; line-height: 1.5; white-space: pre-wrap; overflow-x: auto; max-height: 320px; overflow-y: auto; border: 0; border-radius: 0; background: transparent; color: var(--fg); }
+.code-output-stderr { color: var(--danger); }
+.code-output-empty { color: var(--fg-muted); font-style: italic; }
 .chapter-pager { margin-top: 3rem; padding-top: 1.25rem; border-top: 1px solid var(--border); display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
 .pager-link { display: flex; flex-direction: column; gap: 0.2rem; padding: 0.85rem 1rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-card); color: var(--fg); }
 .pager-link:hover { border-color: var(--accent); text-decoration: none; }
@@ -2636,6 +3108,11 @@ details[open] > summary .tree-chev::before { transform: rotate(45deg) translate(
 .play-output { flex: 1; margin: 0; border: none; border-radius: 0; background: var(--bg-card); padding: 0.9rem 1rem; font-size: 0.86rem; line-height: 1.55; white-space: pre-wrap; word-break: break-word; overflow: auto; }
 .play-hotspot { white-space: pre; word-break: normal; font-size: 0.8rem; line-height: 1.5; }
 .play-inspect { flex: 1; overflow: auto; background: var(--ed-bg); color: var(--fg); font-family: var(--font-mono); font-size: 12.5px; line-height: 1.55; padding: 8px 0; white-space: pre; }
+.code-inspect-panel { display: flex; flex-direction: column; }
+.code-inspect-panel[hidden] { display: none; }
+.code-inspect-body { max-height: 440px; }
+.code-output-body[hidden] { display: none; }
+.code-wrap .play-highlight > .ed-line { border-left: 3px solid transparent; padding-left: 4px; margin-left: -7px; transition: background-color 60ms linear; }
 .play-inspect[hidden] { display: none; }
 .play-inspect-empty { padding: 12px 14px; color: var(--fg-muted); font-family: var(--font-sans); font-size: 0.86rem; white-space: normal; }
 .ins-line { display: flex; align-items: baseline; padding: 0 12px 0 8px; min-height: 19px; border-left: 3px solid transparent; transition: background-color 60ms linear; }
@@ -2991,8 +3468,9 @@ const fn search_js() str<'static> {
   });
 
   document.addEventListener('keydown', function (ev) {
-    var tag = document.activeElement ? document.activeElement.tagName : '';
-    var typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    var active = document.activeElement;
+    var tag = active ? active.tagName : '';
+    var typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!(active && active.isContentEditable);
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
       ev.preventDefault();
       if (cmdBackdrop.hidden) openCmd(); else closeCmd();
@@ -3005,66 +3483,1699 @@ const fn search_js() str<'static> {
     }
     if (ev.key === 'Escape' && !cmdBackdrop.hidden) {
       closeCmd();
+      return;
+    }
+    if (!typing && cmdBackdrop.hidden && !ev.defaultPrevented && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
+      if (ev.key === 'ArrowLeft') {
+        var prevLink = document.querySelector('a.pager-prev[href]');
+        if (prevLink) {
+          ev.preventDefault();
+          window.location.href = prevLink.href;
+        }
+      } else if (ev.key === 'ArrowRight') {
+        var nextLink = document.querySelector('a.pager-next[href]');
+        if (nextLink) {
+          ev.preventDefault();
+          window.location.href = nextLink.href;
+        }
+      }
     }
   });
 
-  // Enhance code blocks with Copy and "Try in Playground" buttons.
+  // Shared WebAssembly runner for inline snippet execution, LSP semantic coloring, and pre-warming.
+  var isPlayPage = !!document.querySelector('.play-shell');
+  var snippetManifestPromise = null;
+  var snippetPort = null;
+  var snippetReady = false;
+  var snippetReadyPromise = null;
+  var snippetReadyResolve = null;
+  var snippetReadyReject = null;
+  var snippetNextId = 1;
+  var snippetPending = {};
+  var snippetLspPending = {};
+  var snippetLspVer = 1;
+  var snippetLspQueue = [];
+  var snippetLspBusy = false;
+  var snippetExecActive = 0;
+  var snippetStatusCbs = [];
+
+  var SEM_CLASSES = [
+    'tok-ns', 'tok-type', 'tok-enum', 'tok-enum-mem', 'tok-iface', 'tok-tparam',
+    'tok-param', 'tok-var', 'tok-prop', 'tok-fn', 'tok-method', 'tok-kw'
+  ];
+  var KW_SET = {
+    'fn': 1, 'pub': 1, 'let': 1, 'mut': 1, 'const': 1, 'static': 1, 'return': 1,
+    'if': 1, 'else': 1, 'while': 1, 'for': 1, 'in': 1, 'do': 1, 'loop': 1, 'break': 1,
+    'continue': 1, 'switch': 1, 'case': 1, 'struct': 1, 'enum': 1, 'union': 1, 'interface': 1,
+    'extend': 1, 'type': 1, 'import': 1, 'as': 1, 'extern': 1, 'unsafe': 1, 'move': 1,
+    'dyn': 1, 'where': 1, 'defer': 1, 'requires': 1, 'ensures': 1, 'decreases': 1,
+    'invariant': 1, 'panics': 1, 'spec': 1, 'lemma': 1, 'forall': 1, 'exists': 1,
+    'old': 1, 'ghost': 1, 'assert': 1, 'self': 1, 'Self': 1, 'launch': 1, 'select': 1,
+    'sizeof': 1, 'alignof': 1, 'static_assert': 1, 'inline': 1, 'parallel': 1, 'asm': 1,
+    'by': 1, 'is': 1, 'sealed': 1
+  };
+  var CONST_SET = { 'true': 1, 'false': 1, 'null': 1 };
+  var TYPE_SET = {
+    'bool': 1, 'char': 1, 'i8': 1, 'i16': 1, 'i32': 1, 'i64': 1, 'isize': 1,
+    'u8': 1, 'u16': 1, 'u32': 1, 'u64': 1, 'usize': 1, 'f32': 1, 'f64': 1,
+    'c32': 1, 'c64': 1, 'va_list': 1, 'void': 1, 'never': 1, 'str': 1,
+    'int': 1, 'nat': 1, 'f32x4': 1, 'f64x2': 1, 'i32x4': 1, 'u8x16': 1
+  };
+  var TOP_DECL_SET = {
+    'pub': 1, 'struct': 1, 'enum': 1, 'union': 1, 'interface': 1, 'extend': 1,
+    'type': 1, 'static': 1, 'extern': 1, 'spec': 1, 'lemma': 1, 'sealed': 1
+  };
+
+  var COPY_ICON_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2"/></svg>';
+  var CHECK_ICON_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>';
+
+  function fallbackCopyText(text) {
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.left = '-9999px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      var ok = false;
+      try { ok = !!document.execCommand('copy'); } catch (_) { ok = false; }
+      document.body.removeChild(ta);
+      return ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function copyText(text) {
+    var val = String(text == null ? '' : text);
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      return navigator.clipboard.writeText(val).then(function () {
+        return true;
+      }).catch(function () {
+        return fallbackCopyText(val);
+      });
+    }
+    return Promise.resolve(fallbackCopyText(val));
+  }
+
+  function escHtml(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function decodeSemTokens(data) {
+    var byLine = {};
+    if (!data || data.length < 5) return byLine;
+    var line = 0;
+    var start = 0;
+    for (var i = 0; i + 4 < data.length; i += 5) {
+      var dl = data[i];
+      var ds = data[i + 1];
+      var len = data[i + 2];
+      var ttype = data[i + 3];
+      line += dl;
+      start = dl === 0 ? start + ds : ds;
+      var cls = SEM_CLASSES[ttype] || '';
+      if (cls && len > 0) {
+        if (!byLine[line]) byLine[line] = [];
+        byLine[line].push({ start: start, end: start + len, cls: cls });
+      }
+    }
+    return byLine;
+  }
+
+  function isMtOpen(c) { return c === 40 || c === 91 || c === 123; }
+  function isMtClose(c) { return c === 41 || c === 93 || c === 125; }
+  function mtCloser(c) { return c === 40 ? 41 : c === 91 ? 93 : c === 123 ? 125 : 0; }
+
+  function tryStartMatchertext(line, i) {
+    var n = line.length;
+    if (line.charCodeAt(i) !== 77) return null;
+    if (i > 0 && /[A-Za-z0-9_]/.test(line.charAt(i - 1))) return null;
+    var j = i + 1;
+    var dn = 0;
+    while (j < n && isMtOpen(line.charCodeAt(j))) { j += 1; dn += 1; }
+    for (var k = dn - 1; k >= 0; k--) {
+      if (j >= n || line.charCodeAt(j) !== mtCloser(line.charCodeAt(i + 1 + k))) return null;
+      j += 1;
+    }
+    if (j + 1 >= n || line.charCodeAt(j) !== 34) return null;
+    var outer = line.charCodeAt(j + 1);
+    if (!isMtOpen(outer)) return null;
+    return {
+      openSeq: line.slice(i + 1, i + 1 + dn),
+      closeSeq: line.slice(i + 1 + dn, i + 1 + 2 * dn),
+      outer: outer,
+      afterOpen: j + 2
+    };
+  }
+
+  function pushMtDelims(spans, start, count, isOpen, brk) {
+    for (var k = 0; k < count; k++) {
+      if (isOpen) {
+        spans.push({ start: start + k, end: start + k + 1, cls: 'tok-brk-' + (brk.depth % 3) });
+        brk.depth += 1;
+      } else {
+        if (brk.depth > 0) brk.depth -= 1;
+        spans.push({ start: start + k, end: start + k + 1, cls: 'tok-brk-' + (brk.depth % 3) });
+      }
+    }
+  }
+
+  function scanMtTemplate(line, i, segStart, mt, spans, brk) {
+    var n = line.length;
+    var top = mt[mt.length - 1];
+    while (i < n) {
+      var c = line.charCodeAt(i);
+      if (isMtOpen(c)) {
+        if (top.openSeq.length > 0 && line.slice(i, i + top.openSeq.length) === top.openSeq) {
+          if (i > segStart) spans.push({ start: segStart, end: i, cls: 'tok-str' });
+          pushMtDelims(spans, i, top.openSeq.length, true, brk);
+          i += top.openSeq.length;
+          top.inHole = true;
+          top.holeDepth = 0;
+          return i;
+        }
+        top.stack.push(c);
+        i += 1;
+      } else if (isMtClose(c)) {
+        if (top.stack.length === 1) {
+          if (c === mtCloser(top.stack[0])) {
+            i += 1;
+            if (i < n && line.charCodeAt(i) === 34) i += 1;
+            spans.push({ start: segStart, end: i, cls: 'tok-str' });
+            mt.pop();
+            return i;
+          }
+          i += 1;
+        } else {
+          top.stack.pop();
+          i += 1;
+        }
+      } else {
+        i += 1;
+      }
+    }
+    if (n > segStart) spans.push({ start: segStart, end: n, cls: 'tok-str' });
+    return n;
+  }
+
+  function lexLineSpans(line, brkState) {
+    var spans = [];
+    var n = line.length;
+    var i = 0;
+    var prevWord = '';
+    var brk = brkState || { depth: 0 };
+    if (!brk.mt) brk.mt = [];
+    var isImportLine = /^\s*(?:pub(?:\s*\x28[a-z]+\x29)?\s+)?import\s+/.test(line);
+    while (i < n) {
+      if (brk.mt.length > 0 && !brk.mt[brk.mt.length - 1].inHole) {
+        i = scanMtTemplate(line, i, i, brk.mt, spans, brk);
+        prevWord = '';
+        continue;
+      }
+      var ch = line.charCodeAt(i);
+      if (ch === 47 && i + 1 < n && line.charCodeAt(i + 1) === 47) {
+        spans.push({ start: i, end: n, cls: 'tok-cmt' });
+        break;
+      }
+      // Matchertext raw string and delimiter-chain interpolation: M"(...)", M{}"(...)", M[]"(...)"
+      if (ch === 77) {
+        var mtStart = tryStartMatchertext(line, i);
+        if (mtStart) {
+          brk.mt.push({
+            openSeq: mtStart.openSeq,
+            closeSeq: mtStart.closeSeq,
+            stack: [mtStart.outer],
+            inHole: false,
+            holeDepth: 0
+          });
+          var segStart = i;
+          if (mtStart.openSeq.length > 0) {
+            var dn = mtStart.openSeq.length;
+            spans.push({ start: i, end: i + 1, cls: 'tok-fn' });
+            pushMtDelims(spans, i + 1, dn, true, brk);
+            pushMtDelims(spans, i + 1 + dn, dn, false, brk);
+            segStart = i + 1 + 2 * dn;
+          }
+          i = scanMtTemplate(line, mtStart.afterOpen, segStart, brk.mt, spans, brk);
+          prevWord = '';
+          continue;
+        }
+      }
+      // Byte/raw string prefixes: b"...", b'...', r"..."
+      if ((ch === 98 || ch === 114) && (i === 0 || !/[A-Za-z0-9_]/.test(line.charAt(i - 1))) && i + 1 < n) {
+        var nextP = line.charCodeAt(i + 1);
+        if (nextP === 34) {
+          var js = i + 2;
+          while (js < n) {
+            var cs = line.charCodeAt(js);
+            if (ch === 98 && cs === 92 && js + 1 < n) { js += 2; continue; }
+            js += 1;
+            if (cs === 34) break;
+          }
+          spans.push({ start: i, end: js, cls: 'tok-str' });
+          i = js;
+          prevWord = '';
+          continue;
+        }
+        if (ch === 98 && nextP === 39) {
+          var jb = i + 2;
+          var okByte = false;
+          if (jb < n && line.charCodeAt(jb) === 92) {
+            jb += 2;
+            while (jb < n && jb < i + 7 && line.charCodeAt(jb) !== 39) jb += 1;
+            if (jb < n && line.charCodeAt(jb) === 39) { jb += 1; okByte = true; }
+          } else if (jb + 1 < n && line.charCodeAt(jb) !== 39 && line.charCodeAt(jb + 1) === 39) {
+            jb += 2;
+            okByte = true;
+          }
+          if (okByte) {
+            spans.push({ start: i, end: jb, cls: 'tok-str' });
+            i = jb;
+            prevWord = '';
+            continue;
+          }
+        }
+      }
+      if (ch === 34) {
+        var j = i + 1;
+        while (j < n) {
+          var c = line.charCodeAt(j);
+          if (c === 92 && j + 1 < n) { j += 2; continue; }
+          j += 1;
+          if (c === 34) break;
+        }
+        spans.push({ start: i, end: j, cls: 'tok-str' });
+        i = j;
+        prevWord = '';
+        continue;
+      }
+      if (ch === 39) {
+        var jc = i + 1;
+        var isChar = false;
+        if (jc < n && line.charCodeAt(jc) === 92) {
+          jc += 2;
+          while (jc < n && jc < i + 6 && line.charCodeAt(jc) !== 39) jc += 1;
+          if (jc < n && line.charCodeAt(jc) === 39) { jc += 1; isChar = true; }
+        } else if (jc + 1 < n && line.charCodeAt(jc) !== 39 && line.charCodeAt(jc + 1) === 39) {
+          jc += 2;
+          isChar = true;
+        }
+        if (isChar) {
+          spans.push({ start: i, end: jc, cls: 'tok-str' });
+          i = jc;
+          prevWord = '';
+          continue;
+        }
+        // Lifetime token ('a, 'static): keep 'static as tok-kw and leave other lifetimes plain.
+        var jl = i + 1;
+        if (jl < n && /[A-Za-z_]/.test(line.charAt(jl))) {
+          while (jl < n && /[A-Za-z0-9_]/.test(line.charAt(jl))) jl += 1;
+          if (line.slice(i + 1, jl) === 'static') {
+            spans.push({ start: i + 1, end: jl, cls: 'tok-kw' });
+          }
+          i = jl;
+          prevWord = '';
+          continue;
+        }
+        i += 1;
+        prevWord = '';
+        continue;
+      }
+      if (ch === 64) {
+        var ja = i + 1;
+        while (ja < n && /[A-Za-z0-9_.]/.test(line.charAt(ja))) ja += 1;
+        if (ja > i + 1) {
+          spans.push({ start: i, end: ja, cls: 'tok-attr' });
+          i = ja;
+          prevWord = '';
+          continue;
+        }
+      }
+      if (ch >= 48 && ch <= 57 && (i === 0 || !/[A-Za-z0-9_]/.test(line.charAt(i - 1)))) {
+        var jn = i + 1;
+        if (ch === 48 && jn < n && (line.charCodeAt(jn) === 120 || line.charCodeAt(jn) === 88)) {
+          jn += 1;
+          while (jn < n && /[0-9a-fA-F_]/.test(line.charAt(jn))) jn += 1;
+        } else if (ch === 48 && jn < n && (line.charCodeAt(jn) === 98 || line.charCodeAt(jn) === 66)) {
+          jn += 1;
+          while (jn < n && /[01_]/.test(line.charAt(jn))) jn += 1;
+        } else {
+          while (jn < n && /[0-9_]/.test(line.charAt(jn))) jn += 1;
+          if (jn + 1 < n && line.charCodeAt(jn) === 46 && line.charCodeAt(jn + 1) >= 48 && line.charCodeAt(jn + 1) <= 57) {
+            jn += 1;
+            while (jn < n && /[0-9_]/.test(line.charAt(jn))) jn += 1;
+          }
+          if (jn < n && (line.charCodeAt(jn) === 101 || line.charCodeAt(jn) === 69)) {
+            var je = jn + 1;
+            if (je < n && (line.charCodeAt(je) === 43 || line.charCodeAt(je) === 45)) je += 1;
+            if (je < n && line.charCodeAt(je) >= 48 && line.charCodeAt(je) <= 57) {
+              jn = je;
+              while (jn < n && /[0-9_]/.test(line.charAt(jn))) jn += 1;
+            }
+          }
+        }
+        while (jn < n && /[a-zA-Z0-9]/.test(line.charAt(jn))) jn += 1;
+        spans.push({ start: i, end: jn, cls: 'tok-num' });
+        i = jn;
+        prevWord = '';
+        continue;
+      }
+      if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95) {
+        var jw = i + 1;
+        while (jw < n && /[A-Za-z0-9_]/.test(line.charAt(jw))) jw += 1;
+        var word = line.slice(i, jw);
+        var nextNonSpace = jw;
+        while (nextNonSpace < n && line.charCodeAt(nextNonSpace) === 32) nextNonSpace += 1;
+        var nextCode = nextNonSpace < n ? line.charCodeAt(nextNonSpace) : 0;
+        var next2Code = nextNonSpace + 1 < n ? line.charCodeAt(nextNonSpace + 1) : 0;
+        var cls = '';
+        if (CONST_SET[word]) {
+          cls = 'tok-num';
+        } else if (KW_SET[word]) {
+          cls = 'tok-kw';
+        } else if (TYPE_SET[word]) {
+          cls = 'tok-builtin-type';
+        } else if (prevWord === 'fn' || prevWord === 'lemma' || nextCode === 40) {
+          cls = 'tok-fn';
+        } else if (prevWord === 'struct' || prevWord === 'enum' || prevWord === 'union' || prevWord === 'interface' || prevWord === 'type' || (word.charCodeAt(0) >= 65 && word.charCodeAt(0) <= 90)) {
+          cls = 'tok-type';
+        } else if ((nextCode === 58 && next2Code === 58) || isImportLine) {
+          cls = 'tok-ns';
+        } else if (word !== '_') {
+          cls = 'tok-var';
+        }
+        if (cls) spans.push({ start: i, end: jw, cls: cls });
+        prevWord = word;
+        i = jw;
+        continue;
+      }
+      if (ch === 40 || ch === 91 || ch === 123) {
+        if (brk.mt.length > 0 && brk.mt[brk.mt.length - 1].inHole) {
+          brk.mt[brk.mt.length - 1].holeDepth += 1;
+        }
+        spans.push({ start: i, end: i + 1, cls: 'tok-brk-' + (brk.depth % 3) });
+        brk.depth += 1;
+        prevWord = '';
+        i += 1;
+        continue;
+      }
+      if (ch === 41 || ch === 93 || ch === 125) {
+        if (brk.mt.length > 0 && brk.mt[brk.mt.length - 1].inHole) {
+          var mtTop = brk.mt[brk.mt.length - 1];
+          if (mtTop.holeDepth > 0) {
+            mtTop.holeDepth -= 1;
+          } else if (mtTop.closeSeq.length > 0 && line.slice(i, i + mtTop.closeSeq.length) === mtTop.closeSeq) {
+            pushMtDelims(spans, i, mtTop.closeSeq.length, false, brk);
+            mtTop.inHole = false;
+            var nextI = i + mtTop.closeSeq.length;
+            i = scanMtTemplate(line, nextI, nextI, brk.mt, spans, brk);
+            prevWord = '';
+            continue;
+          }
+        }
+        if (brk.depth > 0) brk.depth -= 1;
+        spans.push({ start: i, end: i + 1, cls: 'tok-brk-' + (brk.depth % 3) });
+        prevWord = '';
+        i += 1;
+        continue;
+      }
+      if (ch !== 32 && ch !== 9) prevWord = '';
+      i += 1;
+    }
+    return spans;
+  }
+
+  function renderCodeLines(text, opts) {
+    var o = opts || {};
+    var semByLine = o.semByLine || null;
+    var diagByLine = o.diagByLine || null;
+    var lineSev = o.lineSev || null;
+    var hintsByLine = o.hintsByLine || null;
+    var lines = String(text || '').split('\n');
+    var gHtml = [];
+    var out = [];
+    var brk = { depth: 0 };
+    for (var li = 0; li < lines.length; li++) {
+      var gs = lineSev ? lineSev[li] : 0;
+      var gcls = gs === 1 ? ' gut-err' : gs === 2 ? ' gut-warn' : '';
+      gHtml.push('<div class="gut-line' + gcls + '">' + (li + 1) + '</div>');
+      var line = lines[li];
+      var len = line.length;
+      var hlList = hintsByLine ? hintsByLine[li] : null;
+      if (hlList && hlList.length > 1) {
+        hlList.sort(function (a, b) { return a.col - b.col; });
+      }
+      var hintIdx = 0;
+      if (len === 0) {
+        var emptyBuf = [];
+        if (hlList) {
+          for (; hintIdx < hlList.length; hintIdx++) {
+            emptyBuf.push('<span class="inlay-slot" data-line="' + li + '" data-col="0"><span class="inlay-hint">' + escHtml(hlList[hintIdx].label) + '</span></span>');
+          }
+        }
+        out.push('<div class="ed-line">' + (emptyBuf.length ? emptyBuf.join('') : '&#8203;') + '</div>');
+        continue;
+      }
+      var tokCls = new Array(len);
+      var diagSev = diagByLine ? new Array(len) : null;
+      var lex = lexLineSpans(line, brk);
+      for (var lx = 0; lx < lex.length; lx++) {
+        for (var p = lex[lx].start; p < Math.min(lex[lx].end, len); p++) tokCls[p] = lex[lx].cls;
+      }
+      var sems = semByLine ? semByLine[li] : null;
+      if (sems) {
+        for (var sx = 0; sx < sems.length; sx++) {
+          var ss = Math.max(0, sems[sx].start);
+          var se = Math.min(sems[sx].end, len);
+          for (var p2 = ss; p2 < se; p2++) {
+            if (tokCls[p2] !== 'tok-cmt' && tokCls[p2] !== 'tok-str' && tokCls[p2] !== 'tok-builtin-type') {
+              tokCls[p2] = sems[sx].cls;
+            }
+          }
+        }
+      }
+      var dlist = diagByLine ? diagByLine[li] : null;
+      if (dlist && diagSev) {
+        for (var dx = 0; dx < dlist.length; dx++) {
+          var ds = Math.max(0, Math.min(dlist[dx].start, len - 1));
+          var de = Math.max(ds + 1, Math.min(dlist[dx].end, len));
+          for (var p3 = ds; p3 < de; p3++) {
+            if (!diagSev[p3] || dlist[dx].sev < diagSev[p3]) diagSev[p3] = dlist[dx].sev;
+          }
+        }
+      }
+      var lineBuf = [];
+      var cur = 0;
+      while (cur < len) {
+        while (hlList && hintIdx < hlList.length && hlList[hintIdx].col <= cur) {
+          var hCol = Math.max(0, Math.min(hlList[hintIdx].col, len));
+          lineBuf.push('<span class="inlay-slot" data-line="' + li + '" data-col="' + hCol + '"><span class="inlay-hint">' + escHtml(hlList[hintIdx].label) + '</span></span>');
+          hintIdx += 1;
+        }
+        var nextHintCol = (hlList && hintIdx < hlList.length) ? Math.min(hlList[hintIdx].col, len) : len;
+        var tc = tokCls[cur] || '';
+        var dv = diagSev ? (diagSev[cur] || 0) : 0;
+        var end = cur + 1;
+        while (end < nextHintCol && (tokCls[end] || '') === tc && (diagSev ? (diagSev[end] || 0) : 0) === dv) end += 1;
+        var seg = escHtml(line.slice(cur, end));
+        var clsParts = [];
+        if (tc) clsParts.push(tc);
+        if (dv === 1) clsParts.push('diag-err');
+        else if (dv === 2) clsParts.push('diag-warn');
+        else if (dv > 2) clsParts.push('diag-info');
+        if (clsParts.length) {
+          lineBuf.push('<span class="' + clsParts.join(' ') + '">' + seg + '</span>');
+        } else {
+          lineBuf.push(seg);
+        }
+        cur = end;
+      }
+      while (hlList && hintIdx < hlList.length) {
+        var hColEnd = Math.max(0, Math.min(hlList[hintIdx].col, len));
+        lineBuf.push('<span class="inlay-slot" data-line="' + li + '" data-col="' + hColEnd + '"><span class="inlay-hint">' + escHtml(hlList[hintIdx].label) + '</span></span>');
+        hintIdx += 1;
+      }
+      out.push('<div class="ed-line">' + lineBuf.join('') + '</div>');
+    }
+    return { gutterHtml: gHtml.join(''), highlightHtml: out.join(''), lineCount: lines.length };
+  }
+
+  function highlightSuperC(code) {
+    var lines = String(code || '').replace(/\n$/, '').split('\n');
+    var out = [];
+    var brk = { depth: 0 };
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      var spans = lexLineSpans(line, brk);
+      if (!spans.length) {
+        out.push(escHtml(line));
+        continue;
+      }
+      var buf = [];
+      var cur = 0;
+      for (var j = 0; j < spans.length; j++) {
+        var sp = spans[j];
+        if (sp.start > cur) buf.push(escHtml(line.slice(cur, sp.start)));
+        buf.push('<span class="' + sp.cls + '">' + escHtml(line.slice(sp.start, sp.end)) + '</span>');
+        cur = sp.end;
+      }
+      if (cur < line.length) buf.push(escHtml(line.slice(cur)));
+      out.push(buf.join(''));
+    }
+    return out.join('\n');
+  }
+
+  window.__SC_CODE__ = {
+    SEM_CLASSES: SEM_CLASSES,
+    KW_SET: KW_SET,
+    CONST_SET: CONST_SET,
+    TYPE_SET: TYPE_SET,
+    COPY_ICON_SVG: COPY_ICON_SVG,
+    CHECK_ICON_SVG: CHECK_ICON_SVG,
+    escHtml: escHtml,
+    decodeSemTokens: decodeSemTokens,
+    lexLineSpans: lexLineSpans,
+    renderCodeLines: renderCodeLines,
+    highlightSuperC: highlightSuperC,
+    copyText: copyText
+  };
+
+  function snippetHasTopDecl(src) {
+    var lines = src.split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      var t = lines[i].trim();
+      if (!t || t.indexOf('//') === 0 || /^import\s+/.test(t)) continue;
+      if (t.charCodeAt(0) === 64) return true;
+      var m = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(t);
+      if (!m) return false;
+      var kw = m[1];
+      if (TOP_DECL_SET[kw]) return true;
+      if (kw === 'fn') return /^fn\s+[A-Za-z_]/.test(t);
+      if (kw === 'const' || kw === 'ghost') return /^(?:const|ghost)\s+fn\b/.test(t);
+      if (kw === 'unsafe') return /^unsafe\s+(?:fn|extern|interface|extend)\b/.test(t);
+      return false;
+    }
+    return false;
+  }
+
+  function buildLspJob(pre, rawVisible) {
+    var b64 = pre.getAttribute('data-code-b64');
+    var fullSrc = b64 ? decodeBase64Utf8(b64) : null;
+    if (fullSrc === null) fullSrc = rawVisible;
+    var visLines = rawVisible.split('\n');
+    var fullLines = fullSrc.split('\n');
+    var fullToVis = {};
+    var vi = 0;
+    for (var fi = 0; fi < fullLines.length && vi < visLines.length; fi++) {
+      if (fullLines[fi] === visLines[vi]) {
+        fullToVis[fi] = vi;
+        vi += 1;
+      }
+    }
+    if (fullSrc.indexOf('fn main' + String.fromCharCode(40)) >= 0 || snippetHasTopDecl(fullSrc)) {
+      var directMap = {};
+      for (var fk in fullToVis) {
+        if (Object.prototype.hasOwnProperty.call(fullToVis, fk)) {
+          directMap[fk] = { vis: fullToVis[fk], colShift: 0 };
+        }
+      }
+      return { code: fullSrc, lineMap: directMap };
+    }
+    var imps = [];
+    var impVis = [];
+    var body = [];
+    var bodyVis = [];
+    for (var li = 0; li < fullLines.length; li++) {
+      var ln = fullLines[li];
+      var mappedV = Object.prototype.hasOwnProperty.call(fullToVis, li) ? fullToVis[li] : -1;
+      if (body.length === 0 && /^\s*import\s+/.test(ln)) {
+        imps.push(ln);
+        impVis.push(mappedV);
+      } else {
+        body.push(ln);
+        bodyVis.push(mappedV);
+      }
+    }
+    var outLines = [];
+    var wrapMap = {};
+    for (var ii = 0; ii < imps.length; ii++) {
+      if (impVis[ii] >= 0) wrapMap[outLines.length] = { vis: impVis[ii], colShift: 0 };
+      outLines.push(imps[ii]);
+    }
+    if (imps.length) outLines.push('');
+    outLines.push('pub fn main() i32 ' + String.fromCharCode(123));
+    for (var bi = 0; bi < body.length; bi++) {
+      if (bodyVis[bi] >= 0) wrapMap[outLines.length] = { vis: bodyVis[bi], colShift: 4 };
+      outLines.push('    ' + body[bi]);
+    }
+    outLines.push('    return 0;');
+    outLines.push(String.fromCharCode(125));
+    return { code: outLines.join('\n') + '\n', lineMap: wrapMap };
+  }
+
+  function pumpLspQueue() {
+    if (snippetLspBusy || snippetExecActive > 0 || !snippetPort || !snippetReady || snippetLspQueue.length === 0) return;
+    var item = snippetLspQueue.shift();
+    if (!item || item.done) {
+      pumpLspQueue();
+      return;
+    }
+    snippetLspBusy = true;
+    var id = snippetNextId++;
+    var ver = snippetLspVer++;
+    snippetLspPending[id] = function (msg) {
+      snippetLspBusy = false;
+      item.done = true;
+      if (msg && Array.isArray(msg.semanticTokens) && msg.semanticTokens.length >= 5) {
+        var rawSem = decodeSemTokens(msg.semanticTokens);
+        var mapped = {};
+        for (var lkey in rawSem) {
+          if (!Object.prototype.hasOwnProperty.call(rawSem, lkey)) continue;
+          var info = item.job.lineMap[lkey];
+          if (!info) continue;
+          var arr = rawSem[lkey];
+          var dst = mapped[info.vis] || (mapped[info.vis] = []);
+          for (var si = 0; si < arr.length; si++) {
+            var s0 = arr[si].start - info.colShift;
+            var e0 = arr[si].end - info.colShift;
+            if (e0 > 0) dst.push({ start: Math.max(0, s0), end: e0, cls: arr[si].cls });
+          }
+        }
+        item.highlightEl.innerHTML = renderCodeLines(item.displayText, { semByLine: mapped }).highlightHtml;
+      }
+      setTimeout(pumpLspQueue, 0);
+    };
+    snippetPort.postMessage({
+      type: 'lsp-sync',
+      id: id,
+      version: ver,
+      code: item.job.code,
+      wantTokens: true,
+      wantHints: false
+    });
+  }
+
+  function fetchPlayManifest() {
+    if (!snippetManifestPromise) {
+      snippetManifestPromise = fetch(root + 'play/manifest.json', { cache: 'no-cache' }).then(function (r) {
+        return r.ok ? r.json() : null;
+      }).catch(function () { return null; });
+    }
+    return snippetManifestPromise;
+  }
+
+  function failAllSnippetPending(err) {
+    var keys = Object.keys(snippetPending);
+    for (var k = 0; k < keys.length; k++) {
+      var cb = snippetPending[keys[k]];
+      delete snippetPending[keys[k]];
+      if (cb && cb.onError) cb.onError(err);
+    }
+    snippetLspPending = {};
+    snippetLspBusy = false;
+  }
+
+  function connectSnippetPort(wurl) {
+    if (snippetPort) return snippetPort;
+    var port = null;
+    try {
+      if (typeof SharedWorker === 'function') {
+        var sw = new SharedWorker(wurl);
+        sw.port.start();
+        port = sw.port;
+      }
+    } catch (_) {}
+    if (!port) {
+      port = new Worker(wurl);
+    }
+    port.onmessage = function (ev) {
+      var msg = ev.data || {};
+      if (msg.type === 'ready' || msg.type === 'prewarmed') {
+        snippetReady = true;
+        var resFn = snippetReadyResolve;
+        snippetReadyResolve = null;
+        snippetReadyReject = null;
+        if (resFn) resFn(port);
+        pumpLspQueue();
+      } else if (msg.type === 'not-bundled') {
+        var errNb = new Error('not-bundled');
+        var rejNb = snippetReadyReject;
+        snippetReadyPromise = null;
+        snippetReadyResolve = null;
+        snippetReadyReject = null;
+        if (rejNb) rejNb(errNb);
+        failAllSnippetPending(errNb);
+      } else if (msg.type === 'status') {
+        var txt = msg.text || 'Loading WebAssembly compiler...';
+        for (var si = 0; si < snippetStatusCbs.length; si++) {
+          try { snippetStatusCbs[si](txt); } catch (_) {}
+        }
+      } else if (msg.type === 'lsp-sync') {
+        var lcb = snippetLspPending[msg.id];
+        if (lcb) {
+          delete snippetLspPending[msg.id];
+          lcb(msg);
+        }
+      } else if (msg.type === 'result') {
+        var cb = snippetPending[msg.id];
+        if (cb) {
+          delete snippetPending[msg.id];
+          cb.onResult(msg);
+        }
+      } else if (msg.type === 'error') {
+        var err = new Error(msg.error || 'Compiler error');
+        if (msg.id && snippetPending[msg.id]) {
+          var ecb = snippetPending[msg.id];
+          delete snippetPending[msg.id];
+          ecb.onError(err);
+        } else if (msg.id && snippetLspPending[msg.id]) {
+          var lecb = snippetLspPending[msg.id];
+          delete snippetLspPending[msg.id];
+          lecb(null);
+        } else {
+          var rej = snippetReadyReject;
+          snippetReadyPromise = null;
+          snippetReadyResolve = null;
+          snippetReadyReject = null;
+          if (rej) rej(err);
+          failAllSnippetPending(err);
+        }
+      }
+    };
+    snippetPort = port;
+    return port;
+  }
+
+  function ensureSnippetRunner(onStatus) {
+    if (window.location.protocol === 'file:') {
+      return Promise.reject(new Error('file-protocol'));
+    }
+    if (snippetReady && snippetPort) {
+      return Promise.resolve(snippetPort);
+    }
+    if (onStatus) snippetStatusCbs.push(onStatus);
+    if (!snippetReadyPromise) {
+      snippetReadyPromise = fetchPlayManifest().then(function (man) {
+        if (!man || !man.bundled || !man.worker) {
+          throw new Error('not-bundled');
+        }
+        var port = connectSnippetPort(root + man.worker);
+        return new Promise(function (resolve, reject) {
+          snippetReadyResolve = resolve;
+          snippetReadyReject = reject;
+          port.postMessage({ type: 'init', baseUrl: '', bundled: true });
+        });
+      }).catch(function (err) {
+        snippetReadyPromise = null;
+        throw err;
+      });
+    }
+    function dropStatus() {
+      if (!onStatus) return;
+      var idx = snippetStatusCbs.indexOf(onStatus);
+      if (idx >= 0) snippetStatusCbs.splice(idx, 1);
+    }
+    return snippetReadyPromise.then(function (port) {
+      dropStatus();
+      return port;
+    }, function (err) {
+      dropStatus();
+      throw err;
+    });
+  }
+
+  function decodeBase64Utf8(b64) {
+    try {
+      var bin = atob(b64);
+      var bytes = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new TextDecoder('utf-8').decode(bytes);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function detectHostTarget() {
+    var ua = (navigator && navigator.userAgent) ? String(navigator.userAgent) : '';
+    var plat = (navigator && navigator.userAgentData && navigator.userAgentData.platform)
+      ? String(navigator.userAgentData.platform)
+      : ((navigator && navigator.platform) ? String(navigator.platform) : '');
+    var lowPlat = plat.toLowerCase();
+    var lowUa = ua.toLowerCase();
+    var os = 'linux';
+    if (lowPlat.indexOf('mac') >= 0 || /macintosh|mac os x|iphone|ipad|ipod/.test(lowUa)) {
+      os = 'macos';
+    } else if (lowPlat.indexOf('win') >= 0 || /windows/.test(lowUa)) {
+      os = 'windows';
+    } else if (lowPlat.indexOf('linux') >= 0 || lowPlat.indexOf('android') >= 0 || /linux|android|cros/.test(lowUa)) {
+      os = 'linux';
+    }
+    var arch = 'x86_64';
+    if (os === 'macos') {
+      arch = 'aarch64';
+    } else if (os === 'windows') {
+      arch = 'x86_64';
+    } else if (/aarch64|arm64|armv8|armv9/.test(lowUa) || /aarch64|arm64|arm/.test(lowPlat)) {
+      arch = 'aarch64';
+    }
+    return { target: os, arch: arch };
+  }
+
+  function parseCompilerFlags(raw) {
+    var s = String(raw || '').trim();
+    if (!s) return [];
+    var out = [];
+    var cur = '';
+    var q = '';
+    for (var i = 0; i < s.length; i++) {
+      var ch = s.charAt(i);
+      if (q) {
+        if (ch === q) q = '';
+        else cur += ch;
+      } else if (ch === '"' || ch === "'") {
+        q = ch;
+      } else if (/\s/.test(ch)) {
+        if (cur) { out.push(cur); cur = ''; }
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur) out.push(cur);
+    return out;
+  }
+
+  function highlightInspectLine(line, kind) {
+    if (!line) return '&nbsp;';
+    if (/^\s*;/.test(line)) {
+      return '<span class="ins-cmt">' + escHtml(line) + '</span>';
+    }
+    if (kind === 'asm') {
+      if (line.charAt(0) !== ' ' && line.charAt(0) !== '\t' && line.endsWith(':')) {
+        return '<span class="ins-fn-hdr">' + escHtml(line) + '</span>';
+      }
+      var semi = line.indexOf('  ;');
+      var body = semi >= 0 ? line.slice(0, semi) : line;
+      var cmt = semi >= 0 ? line.slice(semi) : '';
+      var m = /^(\s*[0-9a-fA-F]+:\s+)([A-Za-z0-9_.]+)(.*)$/.exec(body);
+      var out;
+      if (m) {
+        var rest = escHtml(m[3]).replace(/\b(0x[0-9a-fA-F]+|-?\d+)\b/g, '<span class="ins-num">$1</span>');
+        out = '<span class="ins-off">' + escHtml(m[1]) + '</span><span class="ins-op">' + escHtml(m[2]) + '</span>' + rest;
+      } else {
+        var m2 = /^(\s*)(\.(?:asciz|ascii|quad|long|short|byte|zero))(\s+)(.*)$/.exec(body);
+        if (m2) {
+          var argHtml = m2[2] === '.asciz' || m2[2] === '.ascii'
+            ? '<span class="ins-str">' + escHtml(m2[4]) + '</span>'
+            : escHtml(m2[4]).replace(/\b(0x[0-9a-fA-F]+|-?\d+)\b/g, '<span class="ins-num">$1</span>');
+          out = escHtml(m2[1]) + '<span class="ins-op">' + escHtml(m2[2]) + '</span>' + escHtml(m2[3]) + argHtml;
+        } else {
+          var m3 = /^(\s*)([A-Za-z0-9_.]+)(.*)$/.exec(body);
+          if (m3) {
+            var rest3 = escHtml(m3[3]).replace(/\b(0x[0-9a-fA-F]+|-?\d+)\b/g, '<span class="ins-num">$1</span>');
+            out = escHtml(m3[1]) + '<span class="ins-op">' + escHtml(m3[2]) + '</span>' + rest3;
+          } else {
+            out = escHtml(body);
+          }
+        }
+      }
+      if (cmt) out += '<span class="ins-cmt">' + escHtml(cmt) + '</span>';
+      return out;
+    }
+    if (/^(?:fn|data)\s/.test(line)) {
+      return '<span class="ins-fn-hdr">' + escHtml(line) + '</span>';
+    }
+    var locIdx = line.indexOf(' !');
+    var lbody = locIdx >= 0 ? line.slice(0, locIdx) : line;
+    var lcmt = locIdx >= 0 ? line.slice(locIdx) : '';
+    var semiIdx = -1;
+    var inStr = false;
+    for (var si = 0; si < lbody.length; si++) {
+      var ch = lbody.charCodeAt(si);
+      if (ch === 34 && (si === 0 || lbody.charCodeAt(si - 1) !== 92)) inStr = !inStr;
+      else if (!inStr && ch === 59) { semiIdx = si; break; }
+    }
+    if (semiIdx >= 0) {
+      lcmt = lbody.slice(semiIdx) + lcmt;
+      lbody = lbody.slice(0, semiIdx);
+    }
+    var lirRe = /"(?:\\.|[^"\\])*"|@[A-Za-z0-9_.$]+|\b0x[0-9a-fA-F]+\b|(?<![A-Za-z0-9_])-?\d+\b|\b(?:bb?\d+)\b|\b(?:v\d+|p\d+)\b|%\w+|\b(?:i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|f32|f64|ptr|void|bool|v\d+(?:i8|i16|i32|i64|f32|f64))\b|\b(?:lir|sym|summary|sig|file|range|rel|retseed|ref|total|noalias|readonly|nonnull|cold|align|global|local|ext|fn|data|iconst|fconst|vconst|call|icall|tailcall|ret|br|cbr|jmp|switch|load|store|memcpy|memset|alloca|slot|addr|ptradd|gep|add|addo|sub|subo|mul|mulo|div|sdiv|udiv|rem|srem|urem|and|or|xor|shl|shr|ashr|lshr|neg|not|fadd|fsub|fmul|fdiv|fneg|fma|icmp|fcmp|phi|cast|zext|sext|trunc|bitcast|itof|ftoi|fext|ftrunc|mov|select|splat|vop|extract|insert|shuffle|panic|assume|trap|fence|atomic|asm|unreachable)\b/g;
+    var outLir = '';
+    var lastIdx = 0;
+    var tok;
+    while ((tok = lirRe.exec(lbody)) !== null) {
+      if (tok.index > lastIdx) outLir += escHtml(lbody.slice(lastIdx, tok.index));
+      var t = tok[0];
+      var cls = 'ins-op';
+      if (t.charCodeAt(0) === 34) cls = 'ins-str';
+      else if (t.charCodeAt(0) === 64) cls = 'ins-fn-hdr';
+      else if (t.charCodeAt(0) === 37 || /^(?:v|p)\d+$/.test(t)) cls = 'ins-reg';
+      else if (/^(?:0x|-?\d)/.test(t)) cls = 'ins-num';
+      else if (/^(?:bb?\d+|i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|f32|f64|ptr|void|bool|v\d+(?:i8|i16|i32|i64|f32|f64))$/.test(t)) cls = 'ins-sym';
+      outLir += '<span class="' + cls + '">' + escHtml(t) + '</span>';
+      lastIdx = lirRe.lastIndex;
+    }
+    if (lastIdx < lbody.length) outLir += escHtml(lbody.slice(lastIdx));
+    if (lcmt) outLir += '<span class="ins-cmt">' + escHtml(lcmt) + '</span>';
+    return outLir;
+  }
+  window.__SC_CODE__.highlightInspectLine = highlightInspectLine;
+
+  function buildInspectColorMap(stage) {
+    var map = {};
+    var nextBand = 0;
+    var seen = [];
+    if (stage && Array.isArray(stage.lines)) {
+      for (var i = 0; i < stage.lines.length; i++) {
+        var ln = stage.lines[i] | 0;
+        if (ln > 0 && map[ln] === undefined) {
+          map[ln] = -1;
+          seen.push(ln);
+        }
+      }
+    }
+    seen.sort(function (a, b) { return a - b; });
+    for (var j = 0; j < seen.length; j++) {
+      map[seen[j]] = nextBand % 8;
+      nextBand += 1;
+    }
+    return map;
+  }
+
+  function renderInspectStageHtml(stage, kind, colorMap) {
+    var text = stage && typeof stage.text === 'string' ? stage.text : '';
+    var linesMap = stage && Array.isArray(stage.lines) ? stage.lines : [];
+    if (!text) {
+      return '<div class="play-inspect-empty">No user functions in output (add --std in Custom flags to include std).</div>';
+    }
+    var rows = text.split('\n');
+    if (rows.length > 0 && rows[rows.length - 1] === '') rows.pop();
+    var html = [];
+    for (var i = 0; i < rows.length; i++) {
+      var srcLn = i < linesMap.length ? (linesMap[i] | 0) : 0;
+      var cls = 'ins-line';
+      var attr = '';
+      if (srcLn > 0) {
+        var band = colorMap[srcLn];
+        if (band !== undefined) cls += ' gb-c' + band;
+        attr = ' data-src-line="' + srcLn + '" title="Line ' + srcLn + '"';
+      }
+      html.push('<div class="' + cls + '"' + attr + '><span class="ins-ln">' + (i + 1) + '</span><span class="ins-code">' + highlightInspectLine(rows[i], kind) + '</span></div>');
+    }
+    return html.join('');
+  }
+
+  function prepareSnippetSource(pre, rawText, forMode) {
+    var b64 = pre.getAttribute('data-code-b64');
+    var src = b64 ? decodeBase64Utf8(b64) : null;
+    if (src === null) src = rawText || '';
+    if (forMode === 'test' || forMode === 'bench') {
+      return src;
+    }
+    if (forMode === 'edit' && (/(?:^|\n)\s*@test\b/.test(rawText || '') || /(?:^|\n)\s*@bench\b/.test(rawText || ''))) {
+      return rawText || src;
+    }
+    if (src.indexOf('fn main' + String.fromCharCode(40)) < 0) {
+      if (snippetHasTopDecl(src)) {
+        var trimmed = src.replace(/\s+$/, '');
+        src = trimmed + '\n\npub fn main() i32 {\n    return 0;\n}\n';
+      } else {
+        var lines = src.trim().split('\n');
+        var imps = [];
+        var body = [];
+        for (var li = 0; li < lines.length; li++) {
+          if (body.length === 0 && /^\s*import\s+/.test(lines[li])) imps.push(lines[li]);
+          else body.push(lines[li]);
+        }
+        var bodyTxt = body.join('\n    ');
+        var lastTrim = body.length ? body[body.length - 1].trim() : '';
+        var hasRet = lastTrim === 'return 0;' || lastTrim.indexOf('return ') === 0;
+        var tail = hasRet ? '\n' : '\n    return 0;\n';
+        src = (imps.length ? imps.join('\n') + '\n\n' : '') + 'pub fn main() i32 {\n    ' + bodyTxt + tail + '}\n';
+      }
+    }
+    return src;
+  }
+
+  // Enhance code blocks using the shared playground editor surface for Super-C snippets,
+  // instant VSCode/LSP coloring, inline Run, Edit (Playground), and standardized Copy icon.
   var blocks = document.querySelectorAll('pre.code-block');
+  var snippetCount = 0;
+  var lspObserver = null;
+  if (!isPlayPage && window.location.protocol !== 'file:' && typeof IntersectionObserver === 'function') {
+    lspObserver = new IntersectionObserver(function (entries) {
+      for (var ei = 0; ei < entries.length; ei++) {
+        var en = entries[ei];
+        if (!en.isIntersecting) continue;
+        var it = en.target && en.target.__scLspItem;
+        if (it && !it.queued && !it.done) {
+          it.queued = true;
+          snippetLspQueue.unshift(it);
+          lspObserver.unobserve(en.target);
+          pumpLspQueue();
+        }
+      }
+    }, { rootMargin: '250px 0px' });
+  }
+  function makeCopyBtn(textToCopy) {
+    var copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'code-tool-btn code-tool-copy';
+    copyBtn.setAttribute('aria-label', 'Copy code');
+    copyBtn.setAttribute('title', 'Copy');
+    copyBtn.innerHTML = COPY_ICON_SVG;
+    var timer = null;
+    copyBtn.addEventListener('click', function () {
+      copyText(textToCopy).then(function (ok) {
+        if (!ok) return;
+        copyBtn.innerHTML = CHECK_ICON_SVG;
+        copyBtn.classList.add('copied');
+        copyBtn.setAttribute('title', 'Copied');
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(function () {
+          copyBtn.innerHTML = COPY_ICON_SVG;
+          copyBtn.classList.remove('copied');
+          copyBtn.setAttribute('title', 'Copy');
+        }, 1400);
+      });
+    });
+    return copyBtn;
+  }
   for (var b = 0; b < blocks.length; b++) {
     (function (pre) {
       if (pre.closest('.play-local-loader')) return;
       var code = pre.querySelector('code');
       if (!code) return;
-      var wrap = document.createElement('div');
-      wrap.className = 'code-wrap';
-      pre.parentNode.insertBefore(wrap, pre);
-      wrap.appendChild(pre);
-      var tools = document.createElement('div');
-      tools.className = 'code-tools';
+      var rawText = code.textContent || '';
+      var displayText = rawText.replace(/\n$/, '');
       var lang = (pre.getAttribute('data-lang') || '').toLowerCase();
-      if (lang === 'superc' || lang === 'spc') {
-        var playBtn = document.createElement('button');
-        playBtn.type = 'button';
-        playBtn.className = 'code-tool-btn code-tool-play';
-        playBtn.textContent = 'Play';
-        playBtn.addEventListener('click', function () {
-          var src = code.textContent || '';
-          if (src.indexOf('fn main' + String.fromCharCode(40)) < 0) {
-            src = 'pub fn main() i32 {\n    ' + src.trim().split('\n').join('\n    ') + '\n    return 0;\n}\n';
+      var fence = (pre.getAttribute('data-fence') || '').toLowerCase();
+      var isSuperC = lang === 'superc' || lang === 'spc';
+      var isInspectLang = lang === 'lir' || lang === 'asm';
+      var wrap = document.createElement('div');
+      wrap.className = (isSuperC || isInspectLang) ? 'code-wrap code-wrap-sc' : 'code-wrap';
+      pre.parentNode.insertBefore(wrap, pre);
+
+      if (isInspectLang) {
+        var iHead = document.createElement('div');
+        iHead.className = 'play-pane-head code-pane-head';
+        var iLabel = document.createElement('span');
+        iLabel.className = 'play-pane-label';
+        iLabel.textContent = lang;
+        var iTools = document.createElement('div');
+        iTools.className = 'code-tools-inline';
+        iTools.appendChild(makeCopyBtn(displayText));
+        iHead.appendChild(iLabel);
+        iHead.appendChild(iTools);
+        wrap.appendChild(iHead);
+
+        var iEd = document.createElement('div');
+        iEd.className = 'play-editor-wrap play-editor-readonly';
+        var iGutter = document.createElement('div');
+        iGutter.className = 'play-gutter';
+        iGutter.setAttribute('aria-hidden', 'true');
+        var iStage = document.createElement('div');
+        iStage.className = 'play-editor-stage';
+        var iSurf = document.createElement('div');
+        iSurf.className = 'play-surface';
+        var iHl = document.createElement('div');
+        iHl.className = 'play-highlight';
+        var iLines = displayText.split('\n');
+        var iGHtml = [];
+        var iOut = [];
+        for (var ili = 0; ili < iLines.length; ili++) {
+          iGHtml.push('<div class="ed-ln">' + (ili + 1) + '</div>');
+          iOut.push('<div class="ed-line">' + highlightInspectLine(iLines[ili], lang) + '</div>');
+        }
+        iGutter.innerHTML = iGHtml.join('');
+        iHl.innerHTML = iOut.join('');
+        iSurf.appendChild(iHl);
+        iStage.appendChild(iSurf);
+        iEd.appendChild(iGutter);
+        iEd.appendChild(iStage);
+        wrap.appendChild(iEd);
+        pre.parentNode.removeChild(pre);
+        return;
+      }
+
+      if (!isSuperC) {
+        wrap.appendChild(pre);
+        var plainTools = document.createElement('div');
+        plainTools.className = 'code-tools';
+        plainTools.appendChild(makeCopyBtn(displayText));
+        wrap.appendChild(plainTools);
+        return;
+      }
+
+      // Build the exact same readonly editor DOM structure as the Playground.
+      var head = document.createElement('div');
+      head.className = 'play-pane-head code-pane-head';
+      var label = document.createElement('span');
+      label.className = 'play-pane-label';
+      label.textContent = fence === 'compile_fail' ? 'super-c (compile_fail)' : 'super-c';
+      var tools = document.createElement('div');
+      tools.className = 'code-tools-inline';
+      head.appendChild(label);
+      head.appendChild(tools);
+      wrap.appendChild(head);
+
+      var edWrap = document.createElement('div');
+      edWrap.className = 'play-editor-wrap play-editor-readonly';
+      var gutter = document.createElement('div');
+      gutter.className = 'play-gutter';
+      gutter.setAttribute('aria-hidden', 'true');
+      var stage = document.createElement('div');
+      stage.className = 'play-editor-stage';
+      var surface = document.createElement('div');
+      surface.className = 'play-surface';
+      var hl = document.createElement('div');
+      hl.className = 'play-highlight';
+      var initial = renderCodeLines(displayText, null);
+      gutter.innerHTML = initial.gutterHtml;
+      hl.innerHTML = initial.highlightHtml;
+      surface.appendChild(hl);
+      stage.appendChild(surface);
+      edWrap.appendChild(gutter);
+      edWrap.appendChild(stage);
+      wrap.appendChild(edWrap);
+      pre.parentNode.removeChild(pre);
+
+      if (!isPlayPage && fence !== 'ignore' && window.location.protocol !== 'file:') {
+        snippetCount += 1;
+        var lspItem = { highlightEl: hl, displayText: displayText, job: buildLspJob(pre, displayText), queued: false, done: false };
+        if (lspObserver) {
+          edWrap.__scLspItem = lspItem;
+          lspObserver.observe(edWrap);
+        } else {
+          lspItem.queued = true;
+          snippetLspQueue.push(lspItem);
+        }
+      }
+
+      if (fence !== 'ignore') {
+        var dataTools = (pre.getAttribute('data-tools') || '').toLowerCase().split(',').filter(Boolean);
+        var hasTest = /(?:^|\n)\s*@test\b/.test(displayText) || dataTools.indexOf('test') >= 0;
+        var hasBench = /(?:^|\n)\s*@bench\b/.test(displayText) || dataTools.indexOf('bench') >= 0;
+        var hasHotspot = dataTools.indexOf('hotspot') >= 0;
+        var hasInspect = dataTools.indexOf('inspect') >= 0;
+
+        if (!isPlayPage) {
+          var outBox = document.createElement('div');
+          outBox.className = 'code-output';
+          outBox.hidden = true;
+          var outHead = document.createElement('div');
+          outHead.className = 'code-output-head';
+          var outStatus = document.createElement('span');
+          outStatus.className = 'code-output-status';
+          var outClose = document.createElement('button');
+          outClose.type = 'button';
+          outClose.className = 'code-output-close';
+          outClose.setAttribute('aria-label', 'Hide output');
+          outClose.textContent = '\u00d7';
+          outHead.appendChild(outStatus);
+          outHead.appendChild(outClose);
+          var outBody = document.createElement('pre');
+          outBody.className = 'code-output-body';
+          outBox.appendChild(outHead);
+          outBox.appendChild(outBody);
+
+          var inspectPanel = null;
+          var inspectBody = null;
+          var inspectStage = 'asm';
+          var inspectData = null;
+          var inspectColorMap = {};
+          var inspectTargetSel = null;
+          var inspectProfileSel = null;
+          var inspectFlagsInp = null;
+          var inspectStageBtns = [];
+          var inspectHoverLine = 0;
+
+          function clearSnippetGbBands() {
+            inspectHoverLine = 0;
+            var children = hl.children;
+            for (var ci = 0; ci < children.length; ci++) {
+              var cl = children[ci].classList;
+              cl.remove('gb-active', 'gb-c0', 'gb-c1', 'gb-c2', 'gb-c3', 'gb-c4', 'gb-c5', 'gb-c6', 'gb-c7');
+              children[ci].removeAttribute('data-gb-line');
+            }
           }
+
+          function applySnippetGbBands() {
+            clearSnippetGbBands();
+            var children = hl.children;
+            for (var ci = 0; ci < children.length; ci++) {
+              var ln = ci + 1;
+              var band = inspectColorMap[ln];
+              if (band !== undefined) {
+                children[ci].classList.add('gb-c' + band);
+                children[ci].setAttribute('data-gb-line', String(ln));
+              }
+            }
+          }
+
+          function setSnippetGbHover(srcLine) {
+            var next = srcLine | 0;
+            if (next === inspectHoverLine) return;
+            inspectHoverLine = next;
+            var children = hl.children;
+            for (var ci = 0; ci < children.length; ci++) {
+              children[ci].classList.toggle('gb-active', next > 0 && (ci + 1) === next);
+            }
+            if (inspectBody) {
+              var rows = inspectBody.querySelectorAll('.ins-line[data-src-line]');
+              for (var ri = 0; ri < rows.length; ri++) {
+                var rln = parseInt(rows[ri].getAttribute('data-src-line'), 10) || 0;
+                rows[ri].classList.toggle('gb-active', next > 0 && rln === next);
+              }
+            }
+          }
+
+          function renderSnippetInspectStage() {
+            if (!inspectBody || !inspectData) return;
+            var stage = inspectStage === 'lir'
+              ? inspectData.lir
+              : inspectStage === 'optlir'
+                ? inspectData.optLir
+                : inspectData.asm;
+            var kind = inspectStage === 'asm' ? 'asm' : 'lir';
+            inspectColorMap = buildInspectColorMap(stage);
+            inspectBody.innerHTML = renderInspectStageHtml(stage, kind, inspectColorMap);
+            applySnippetGbBands();
+          }
+
+          function getSnippetInspectOpts() {
+            var tv = inspectTargetSel ? String(inspectTargetSel.value || 'linux:x86_64') : 'linux:x86_64';
+            var parts = tv.split(':');
+            var profile = inspectProfileSel ? String(inspectProfileSel.value || 'release') : 'release';
+            var flags = profile === 'custom'
+              ? parseCompilerFlags(inspectFlagsInp ? inspectFlagsInp.value : '-O2')
+              : ['--profile=' + profile];
+            return { target: parts[0] || 'linux', arch: parts[1] || 'x86_64', profile: profile, flags: flags };
+          }
+
+          if (hasInspect) {
+            inspectPanel = document.createElement('div');
+            inspectPanel.className = 'code-inspect-panel';
+            inspectPanel.hidden = true;
+            var insBar = document.createElement('div');
+            insBar.className = 'play-inspect-bar';
+            var stGrp = document.createElement('div');
+            stGrp.className = 'play-stage-group';
+            stGrp.setAttribute('role', 'tablist');
+            var stDefs = [['asm', 'Assembly'], ['optlir', 'Opt LIR'], ['lir', 'LIR']];
+            for (var si = 0; si < stDefs.length; si++) {
+              (function (key, lbl, isFirst) {
+                var sb = document.createElement('button');
+                sb.type = 'button';
+                sb.className = 'play-stage-btn' + (isFirst ? ' active' : '');
+                sb.setAttribute('data-stage', key);
+                sb.setAttribute('role', 'tab');
+                sb.setAttribute('aria-selected', isFirst ? 'true' : 'false');
+                sb.textContent = lbl;
+                sb.addEventListener('click', function () {
+                  inspectStage = key;
+                  for (var k = 0; k < inspectStageBtns.length; k++) {
+                    var on = inspectStageBtns[k].getAttribute('data-stage') === key;
+                    inspectStageBtns[k].classList.toggle('active', on);
+                    inspectStageBtns[k].setAttribute('aria-selected', on ? 'true' : 'false');
+                  }
+                  if (inspectData) renderSnippetInspectStage();
+                });
+                inspectStageBtns.push(sb);
+                stGrp.appendChild(sb);
+              })(stDefs[si][0], stDefs[si][1], si === 0);
+            }
+            insBar.appendChild(stGrp);
+
+            inspectTargetSel = document.createElement('select');
+            inspectTargetSel.className = 'play-select play-select-sm';
+            inspectTargetSel.setAttribute('aria-label', 'Inspection target and architecture');
+            var tgtOpts = [
+              ['linux:x86_64', 'Linux (x86_64)'],
+              ['linux:aarch64', 'Linux (ARM64)'],
+              ['macos:aarch64', 'macOS (ARM64)'],
+              ['windows:x86_64', 'Windows (x86_64)'],
+              ['wasm:wasm32', 'WASI (Wasm32)']
+            ];
+            for (var ti = 0; ti < tgtOpts.length; ti++) {
+              var op = document.createElement('option');
+              op.value = tgtOpts[ti][0];
+              op.textContent = tgtOpts[ti][1];
+              inspectTargetSel.appendChild(op);
+            }
+            var det = detectHostTarget();
+            var detVal = det.target + ':' + det.arch;
+            for (var dj = 0; dj < inspectTargetSel.options.length; dj++) {
+              if (inspectTargetSel.options[dj].value === detVal) {
+                inspectTargetSel.value = detVal;
+                break;
+              }
+            }
+            insBar.appendChild(inspectTargetSel);
+
+            inspectProfileSel = document.createElement('select');
+            inspectProfileSel.className = 'play-select play-select-sm';
+            inspectProfileSel.setAttribute('aria-label', 'Build profile');
+            var profOpts = [
+              ['release', 'Release'],
+              ['debug', 'Debug'],
+              ['bench', 'Bench'],
+              ['test', 'Test'],
+              ['custom', 'Custom flags']
+            ];
+            for (var pi = 0; pi < profOpts.length; pi++) {
+              var pop = document.createElement('option');
+              pop.value = profOpts[pi][0];
+              pop.textContent = profOpts[pi][1];
+              if (pi === 0) pop.selected = true;
+              inspectProfileSel.appendChild(pop);
+            }
+            insBar.appendChild(inspectProfileSel);
+
+            inspectFlagsInp = document.createElement('input');
+            inspectFlagsInp.type = 'text';
+            inspectFlagsInp.className = 'play-flags-input';
+            inspectFlagsInp.value = '-O2';
+            inspectFlagsInp.spellcheck = false;
+            inspectFlagsInp.autocomplete = 'off';
+            inspectFlagsInp.placeholder = '-O2 -march=x86-64-v3 -fno-vectorize';
+            inspectFlagsInp.setAttribute('aria-label', 'Inspect compiler flags');
+            inspectFlagsInp.hidden = true;
+            insBar.appendChild(inspectFlagsInp);
+
+            inspectBody = document.createElement('div');
+            inspectBody.className = 'play-inspect code-inspect-body';
+            inspectBody.addEventListener('mousemove', function (ev) {
+              var row = ev.target && ev.target.closest ? ev.target.closest('.ins-line[data-src-line]') : null;
+              setSnippetGbHover(row ? (parseInt(row.getAttribute('data-src-line'), 10) || 0) : 0);
+            });
+            inspectBody.addEventListener('mouseleave', function () { setSnippetGbHover(0); });
+            hl.addEventListener('mousemove', function (ev) {
+              if (!inspectPanel || inspectPanel.hidden || !inspectData) return;
+              var elLine = ev.target && ev.target.closest ? ev.target.closest('.ed-line') : null;
+              var gln = elLine ? (parseInt(elLine.getAttribute('data-gb-line'), 10) || 0) : 0;
+              setSnippetGbHover(gln);
+            });
+            hl.addEventListener('mouseleave', function () {
+              if (inspectPanel && !inspectPanel.hidden) setSnippetGbHover(0);
+            });
+
+            inspectPanel.appendChild(insBar);
+            inspectPanel.appendChild(inspectBody);
+            outBox.appendChild(inspectPanel);
+          }
+
+          outClose.addEventListener('click', function () {
+            outBox.hidden = true;
+            wrap.classList.remove('has-output');
+            clearSnippetGbBands();
+          });
+          wrap.appendChild(outBox);
+
+          var actionBtns = [];
+          var runBtn = null;
+          var testBtn = null;
+          var benchBtn = null;
+          var hotspotBtn = null;
+          var inspectBtn = null;
+          var lintBtn = document.createElement('button');
+          lintBtn.type = 'button';
+          lintBtn.className = 'code-tool-btn code-tool-lint';
+          lintBtn.textContent = 'Lint';
+          lintBtn.__scDefaultLabel = 'Lint';
+
+          function setSnippetBusy(busy, activeBtn, busyLabel) {
+            for (var bi = 0; bi < actionBtns.length; bi++) {
+              var ab = actionBtns[bi];
+              ab.disabled = busy;
+              ab.textContent = (busy && activeBtn === ab) ? busyLabel : ab.__scDefaultLabel;
+            }
+          }
+
+          function execSnippet(mode, activeBtn, busyLabel) {
+            if (activeBtn && activeBtn.disabled) return;
+            var src = prepareSnippetSource(pre, displayText, mode);
+            setSnippetBusy(true, activeBtn, busyLabel);
+            snippetExecActive += 1;
+            outBox.hidden = false;
+            wrap.classList.add('has-output');
+            outStatus.className = 'code-output-status busy';
+            outStatus.textContent = snippetReady ? busyLabel : 'Loading WebAssembly compiler...';
+            if (mode === 'inspect' && inspectPanel) {
+              outBody.hidden = true;
+              inspectPanel.hidden = false;
+              inspectBody.innerHTML = '<div class="play-inspect-empty">' + escHtml(outStatus.textContent) + '</div>';
+            } else {
+              clearSnippetGbBands();
+              if (inspectPanel) inspectPanel.hidden = true;
+              outBody.hidden = false;
+              outBody.classList.toggle('play-hotspot', mode === 'hotspot');
+              outBody.textContent = '';
+            }
+
+            function showError(msg) {
+              setSnippetBusy(false, null, '');
+              snippetExecActive = Math.max(0, snippetExecActive - 1);
+              setTimeout(pumpLspQueue, 0);
+              clearSnippetGbBands();
+              if (inspectPanel) inspectPanel.hidden = true;
+              outBody.hidden = false;
+              outStatus.className = 'code-output-status err';
+              outStatus.textContent = 'Unavailable';
+              outBody.textContent = '';
+              var sp = document.createElement('span');
+              sp.className = 'code-output-stderr';
+              sp.textContent = msg;
+              outBody.appendChild(sp);
+            }
+
+            ensureSnippetRunner(function (st) {
+              outStatus.textContent = st;
+              if (mode === 'inspect' && inspectBody) {
+                inspectBody.innerHTML = '<div class="play-inspect-empty">' + escHtml(st) + '</div>';
+              }
+            }).then(function (port) {
+              outStatus.textContent = busyLabel;
+              var id = snippetNextId++;
+              snippetPending[id] = {
+                onResult: function (res) {
+                  setSnippetBusy(false, null, '');
+                  snippetExecActive = Math.max(0, snippetExecActive - 1);
+                  setTimeout(pumpLspQueue, 0);
+                  var totalMs = (res.compileMs || 0) + (res.runMs || 0);
+                  var exitCode = typeof res.exitCode === 'number' ? res.exitCode : 0;
+                  if (mode === 'inspect' && inspectPanel && exitCode === 0 && res.inspect) {
+                    inspectData = res.inspect;
+                    outBody.hidden = true;
+                    inspectPanel.hidden = false;
+                    renderSnippetInspectStage();
+                    outStatus.className = 'code-output-status ok';
+                    outStatus.textContent = res.cached ? 'Inspect ready \u00b7 cached (0 ms)' : ('Inspect ready \u00b7 ' + totalMs + ' ms');
+                    return;
+                  }
+                  if (mode === 'inspect' && inspectPanel) {
+                    clearSnippetGbBands();
+                    inspectPanel.hidden = true;
+                    outBody.hidden = false;
+                  }
+                  if (mode === 'lint') {
+                    if (exitCode === 0) {
+                      outStatus.className = 'code-output-status ok';
+                      outStatus.textContent = 'Lint clean \u00b7 ' + totalMs + ' ms';
+                    } else {
+                      outStatus.className = 'code-output-status warn';
+                      outStatus.textContent = 'Lint warnings (exit ' + exitCode + ' \u00b7 ' + totalMs + ' ms)';
+                    }
+                  } else if (mode === 'test') {
+                    if (exitCode === 0) {
+                      outStatus.className = 'code-output-status ok';
+                      outStatus.textContent = 'Tests passed \u00b7 ' + totalMs + ' ms';
+                    } else {
+                      outStatus.className = 'code-output-status err';
+                      outStatus.textContent = 'Tests failed (exit ' + exitCode + ' \u00b7 ' + totalMs + ' ms)';
+                    }
+                  } else if (mode === 'bench') {
+                    if (exitCode === 0) {
+                      outStatus.className = 'code-output-status ok';
+                      outStatus.textContent = 'Bench finished \u00b7 ' + totalMs + ' ms';
+                    } else {
+                      outStatus.className = 'code-output-status err';
+                      outStatus.textContent = 'Bench failed (exit ' + exitCode + ' \u00b7 ' + totalMs + ' ms)';
+                    }
+                  } else if (mode === 'hotspot') {
+                    if (exitCode === 0) {
+                      outStatus.className = 'code-output-status ok';
+                      outStatus.textContent = 'Hotspot ready \u00b7 ' + totalMs + ' ms';
+                    } else {
+                      outStatus.className = 'code-output-status err';
+                      outStatus.textContent = 'Hotspot failed (exit ' + exitCode + ' \u00b7 ' + totalMs + ' ms)';
+                    }
+                  } else if (mode === 'inspect') {
+                    outStatus.className = 'code-output-status err';
+                    outStatus.textContent = 'Inspect failed (exit ' + exitCode + ' \u00b7 ' + totalMs + ' ms)';
+                  } else if (fence === 'compile_fail') {
+                    var errText = res.stderr || '';
+                    var isCrash = errText.indexOf('panic:') >= 0 || errText.indexOf('assertion failed:') >= 0 || errText.indexOf('Runtime trap:') >= 0;
+                    if (isCrash) {
+                      outStatus.className = 'code-output-status err';
+                      outStatus.textContent = 'Compiler crash (exit ' + exitCode + ' \u00b7 ' + totalMs + ' ms)';
+                    } else if (exitCode !== 0) {
+                      outStatus.className = 'code-output-status ok';
+                      outStatus.textContent = 'Expected compile error (exit ' + exitCode + ' \u00b7 ' + totalMs + ' ms)';
+                    } else {
+                      outStatus.className = 'code-output-status warn';
+                      outStatus.textContent = 'Compiled without error (exit 0 \u00b7 ' + totalMs + ' ms)';
+                    }
+                  } else if (exitCode === 0) {
+                    outStatus.className = 'code-output-status ok';
+                    outStatus.textContent = 'Exit 0 \u00b7 ' + totalMs + ' ms';
+                  } else {
+                    outStatus.className = 'code-output-status err';
+                    outStatus.textContent = 'Exit ' + exitCode + ' \u00b7 ' + totalMs + ' ms';
+                  }
+                  outBody.textContent = '';
+                  var hasOut = !!(res.stdout && res.stdout.length);
+                  var hasErr = !!(res.stderr && res.stderr.length);
+                  if (hasOut) {
+                    outBody.appendChild(document.createTextNode(res.stdout));
+                  }
+                  if (hasErr) {
+                    if (hasOut && res.stdout.charAt(res.stdout.length - 1) !== '\n') {
+                      outBody.appendChild(document.createTextNode('\n'));
+                    }
+                    var errSpan = document.createElement('span');
+                    errSpan.className = 'code-output-stderr';
+                    errSpan.textContent = res.stderr;
+                    outBody.appendChild(errSpan);
+                  }
+                  if (!hasOut && !hasErr) {
+                    var emptySpan = document.createElement('span');
+                    emptySpan.className = 'code-output-empty';
+                    emptySpan.textContent = mode === 'lint' ? 'No lint warnings.' : '(no output)';
+                    outBody.appendChild(emptySpan);
+                  }
+                },
+                onError: function (err) {
+                  showError(err && err.message ? err.message : String(err));
+                }
+              };
+              var execOpts = mode === 'inspect' ? getSnippetInspectOpts() : {};
+              port.postMessage({ type: 'exec', id: id, mode: mode, code: src, opts: execOpts });
+            }).catch(function (err) {
+              var m = err && err.message ? err.message : String(err);
+              if (m === 'file-protocol') {
+                showError('Inline execution requires serving docs over HTTP (for example: python3 -m http.server -d build/doc). Click Edit to open the Playground.');
+              } else if (m === 'not-bundled') {
+                showError('WebAssembly compiler bundle is not staged in this docs build. Click Edit to open the Playground.');
+              } else {
+                showError(m);
+              }
+            });
+          }
+
+          if (fence !== 'no_run') {
+            runBtn = document.createElement('button');
+            runBtn.type = 'button';
+            runBtn.className = 'code-tool-btn code-tool-run';
+            runBtn.textContent = 'Run';
+            runBtn.__scDefaultLabel = 'Run';
+            runBtn.addEventListener('click', function () {
+              execSnippet('run', runBtn, 'Running...');
+            });
+            actionBtns.push(runBtn);
+            tools.appendChild(runBtn);
+          }
+
+          if (hasTest) {
+            testBtn = document.createElement('button');
+            testBtn.type = 'button';
+            testBtn.className = 'code-tool-btn ' + (runBtn ? 'code-tool-test' : 'code-tool-run');
+            testBtn.textContent = 'Test';
+            testBtn.__scDefaultLabel = 'Test';
+            testBtn.addEventListener('click', function () {
+              execSnippet('test', testBtn, 'Testing...');
+            });
+            actionBtns.push(testBtn);
+            tools.appendChild(testBtn);
+          }
+
+          if (hasBench) {
+            benchBtn = document.createElement('button');
+            benchBtn.type = 'button';
+            benchBtn.className = 'code-tool-btn ' + (runBtn || testBtn ? 'code-tool-bench' : 'code-tool-run');
+            benchBtn.textContent = 'Bench';
+            benchBtn.__scDefaultLabel = 'Bench';
+            benchBtn.addEventListener('click', function () {
+              execSnippet('bench', benchBtn, 'Benchmaxxing...');
+            });
+            actionBtns.push(benchBtn);
+            tools.appendChild(benchBtn);
+          }
+
+          if (hasHotspot) {
+            hotspotBtn = document.createElement('button');
+            hotspotBtn.type = 'button';
+            hotspotBtn.className = 'code-tool-btn code-tool-hotspot';
+            hotspotBtn.textContent = 'Hotspot';
+            hotspotBtn.__scDefaultLabel = 'Hotspot';
+            hotspotBtn.addEventListener('click', function () {
+              execSnippet('hotspot', hotspotBtn, 'Analyzing...');
+            });
+            actionBtns.push(hotspotBtn);
+            tools.appendChild(hotspotBtn);
+          }
+
+          if (hasInspect) {
+            inspectBtn = document.createElement('button');
+            inspectBtn.type = 'button';
+            inspectBtn.className = 'code-tool-btn code-tool-inspect';
+            inspectBtn.textContent = 'Inspect';
+            inspectBtn.__scDefaultLabel = 'Inspect';
+            inspectBtn.addEventListener('click', function () {
+              execSnippet('inspect', inspectBtn, 'Inspecting...');
+            });
+            actionBtns.push(inspectBtn);
+            tools.appendChild(inspectBtn);
+            inspectTargetSel.addEventListener('change', function () {
+              if (!inspectPanel.hidden) execSnippet('inspect', inspectBtn, 'Inspecting...');
+            });
+            inspectProfileSel.addEventListener('change', function () {
+              inspectFlagsInp.hidden = inspectProfileSel.value !== 'custom';
+              if (inspectProfileSel.value === 'custom') {
+                if (!inspectFlagsInp.value.trim()) inspectFlagsInp.value = '-O2';
+                inspectFlagsInp.focus();
+              }
+              if (!inspectPanel.hidden) execSnippet('inspect', inspectBtn, 'Inspecting...');
+            });
+            inspectFlagsInp.addEventListener('keydown', function (ev) {
+              if (ev.key === 'Enter') {
+                ev.preventDefault();
+                if (!inspectPanel.hidden) execSnippet('inspect', inspectBtn, 'Inspecting...');
+              }
+            });
+            inspectFlagsInp.addEventListener('change', function () {
+              if (!inspectPanel.hidden) execSnippet('inspect', inspectBtn, 'Inspecting...');
+            });
+          }
+
+          lintBtn.addEventListener('click', function () {
+            execSnippet('lint', lintBtn, 'Linting...');
+          });
+          actionBtns.push(lintBtn);
+          tools.appendChild(lintBtn);
+        }
+
+        var editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'code-tool-btn code-tool-edit';
+        editBtn.textContent = 'Edit';
+        editBtn.addEventListener('click', function () {
+          var src = prepareSnippetSource(pre, displayText, 'edit');
           try { sessionStorage.setItem('sc_play_snippet', src); } catch (_) {}
           window.location.href = root + 'play.html';
         });
-        tools.appendChild(playBtn);
+        tools.appendChild(editBtn);
       }
-      var copyBtn = document.createElement('button');
-      copyBtn.type = 'button';
-      copyBtn.className = 'code-tool-btn';
-      copyBtn.textContent = 'Copy';
-      copyBtn.addEventListener('click', function () {
-        var txt = code.textContent || '';
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(txt).then(function () {
-            copyBtn.textContent = 'Copied';
-            setTimeout(function () { copyBtn.textContent = 'Copy'; }, 1200);
-          });
-        }
-      });
-      tools.appendChild(copyBtn);
-      wrap.appendChild(tools);
+      tools.appendChild(makeCopyBtn(displayText));
     })(blocks[b]);
   }
 
-  // Silently pre-warm the WebAssembly playground (HTTP cache, IndexedDB .prelude + compiled wasm,
-  // and SharedWorker LSP RAM) when the user lands on any page of the site.
-  if (window.location.protocol !== 'file:' && !document.querySelector('.play-shell')) {
-    var scheduleWarm = window.requestIdleCallback
-      ? function (fn) { window.requestIdleCallback(fn, { timeout: 1200 }); }
-      : function (fn) { setTimeout(fn, 250); };
+  // Pre-warm the WebAssembly playground (HTTP cache, IndexedDB .prelude + compiled wasm,
+  // and SharedWorker LSP RAM). Run immediately when the page has Super-C snippets to color.
+  if (window.location.protocol !== 'file:' && !isPlayPage) {
+    var hasSnippetsToColor = snippetCount > 0;
+    var scheduleWarm = hasSnippetsToColor
+      ? function (fn) { setTimeout(fn, 0); }
+      : (window.requestIdleCallback
+          ? function (fn) { window.requestIdleCallback(fn, { timeout: 1200 }); }
+          : function (fn) { setTimeout(fn, 250); });
     scheduleWarm(function () {
-      fetch(root + 'play/manifest.json').then(function (r) {
-        return r.ok ? r.json() : null;
-      }).then(function (man) {
+      fetchPlayManifest().then(function (man) {
         if (!man || !man.bundled || !man.worker) return;
         var wurl = root + man.worker;
         var pUa = (navigator && navigator.userAgent) ? String(navigator.userAgent).toLowerCase() : '';
@@ -3076,21 +5187,10 @@ const fn search_js() str<'static> {
         var pArch = pTarget === 'macos' ? 'aarch64'
           : (pTarget === 'windows' ? 'x86_64'
             : ((/aarch64|arm64|armv8|armv9/.test(pUa) || /aarch64|arm64|arm/.test(pPlat)) ? 'aarch64' : 'x86_64'));
-        var msg = { type: 'prewarm', baseUrl: root, target: pTarget, arch: pArch };
+        var msg = { type: 'prewarm', baseUrl: '', target: pTarget, arch: pArch };
         try {
-          if (typeof SharedWorker === 'function') {
-            var sw = new SharedWorker(wurl);
-            sw.port.start();
-            sw.port.postMessage(msg);
-            return;
-          }
-        } catch (_) {}
-        try {
-          var wk = new Worker(wurl);
-          wk.onmessage = function (ev) {
-            if (ev.data && ev.data.type === 'prewarmed') wk.terminate();
-          };
-          wk.postMessage(msg);
+          var port = connectSnippetPort(wurl);
+          port.postMessage(msg);
         } catch (_) {}
       }).catch(function () {});
     });
@@ -3519,7 +5619,7 @@ pub(package) fn render_llms_txt(site: &model::DocSite, out_dir: str) i32 {
 /// Write the static HTML site (and optional Markdown / `llms.txt`) into `out_dir`.
 /// Errors: returns 1 on directory or file write error, 0 on success.
 pub(package) fn write_site(site: &model::DocSite, out_dir: str, emit_markdown: bool, emit_llms: bool) i32 {
-    return write_site_with_opts(site, out_dir, emit_markdown, emit_llms, "", "");
+    return write_site_with_opts(site, out_dir, emit_markdown, emit_llms, "", "", 1);
 }
 
 /// Write the static HTML site, code index, search page, Wasm playground, optional Markdown /
@@ -3532,6 +5632,7 @@ pub(package) fn write_site_with_opts(
     emit_llms: bool,
     wasm_path: str,
     std_dir: str,
+    jobs: u32,
 ) i32 {
     if pfs::mkdir_all(out_dir).is_err() {
         eprintln("doc: failed to create output directory '{}'", out_dir);
@@ -3554,7 +5655,15 @@ pub(package) fn write_site_with_opts(
     if !write_out(&search_path, &search_html) {
         return 1;
     }
-    let play_html = render_play_page_html(site, has_wasm);
+    let mut worker_url = String::new();
+    if has_wasm {
+        let (rc, wurl) = play::stage_wasm_bundle(out_dir, wasm_path, std_dir, jobs);
+        if rc != 0 {
+            return 1;
+        }
+        worker_url = wurl;
+    }
+    let play_html = render_play_page_html(site, has_wasm, &worker_url);
     let play_path = join_path(out_dir, "play.html");
     if !write_out(&play_path, &play_html) {
         return 1;
@@ -3613,9 +5722,6 @@ pub(package) fn write_site_with_opts(
         return 1;
     }
     if emit_llms && render_llms_txt(site, out_dir) != 0 {
-        return 1;
-    }
-    if has_wasm && play::stage_wasm_bundle(out_dir, wasm_path, std_dir) != 0 {
         return 1;
     }
     return 0;

@@ -283,6 +283,7 @@ pub(package) fn run_doc_files(files: &Vector<String>, root_dir: str, alt_dir: st
         opts.emit_llms,
         &opts.wasm_path,
         &opts.std_dir,
+        opts.jobs,
     );
     if wrc != 0 {
         return wrc;

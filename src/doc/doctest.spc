@@ -203,6 +203,54 @@ fn has_fn_main(code: str) bool {
     return false;
 }
 
+fn has_top_decl(code: str) bool {
+    let mut buf = String::from_str(code);
+    let mut lx = lex::Lexer::new(&mut buf, "<doctest>");
+    lx.scan_tokens();
+    let toks = lx.take_tokens();
+    let mut i: usize = 0;
+    while i < toks.len() {
+        let k = toks.at(i).kind();
+        if k == ltt::TokenType::Import {
+            while i < toks.len() && toks.at(i).kind() != ltt::TokenType::Semicolon {
+                i += 1;
+            }
+            if i < toks.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if k == ltt::TokenType::At || k == ltt::TokenType::Pub || k == ltt::TokenType::Struct || k == ltt::TokenType::Enum || k == ltt::TokenType::Union || k == ltt::TokenType::Interface || k == ltt::TokenType::Extend || k == ltt::TokenType::Type || k == ltt::TokenType::Extern || k == ltt::TokenType::Static {
+            return true;
+        }
+        if k == ltt::TokenType::Fn {
+            return i + 1 < toks.len() && toks.at(i + 1).kind() != ltt::TokenType::LeftParen;
+        }
+        if k == ltt::TokenType::Const {
+            return i + 1 < toks.len() && toks.at(i + 1).kind() == ltt::TokenType::Fn;
+        }
+        if k == ltt::TokenType::Unsafe {
+            if i + 1 < toks.len() {
+                let nk = toks.at(i + 1).kind();
+                return nk == ltt::TokenType::Fn || nk == ltt::TokenType::Extern || nk == ltt::TokenType::Interface || nk == ltt::TokenType::Extend;
+            }
+            return false;
+        }
+        if k == ltt::TokenType::Identifier {
+            let t0 = *toks.at(i);
+            let txt = code.slice(t0.start() as usize, t0.end() as usize);
+            if txt == "spec" || txt == "lemma" || txt == "sealed" {
+                return true;
+            }
+            if txt == "ghost" {
+                return i + 1 < toks.len() && toks.at(i + 1).kind() == ltt::TokenType::Fn;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
 fn append_auto_import(out: &mut String, code: str, auto_import_mod: str) {
     let m = auto_import_mod.trim();
     if m.len() == 0 {
@@ -260,6 +308,15 @@ pub(package) fn wrap_doctest_source(code: str, auto_import_mod: str) String {
         if code.len() > 0 && code[code.len() - 1] != b'\n' {
             out.push_byte(b'\n');
         }
+        return out;
+    }
+
+    if has_top_decl(code) {
+        out.push_str(code);
+        if code.len() > 0 && code[code.len() - 1] != b'\n' {
+            out.push_byte(b'\n');
+        }
+        out.push_str("\nfn main() i32 {\n    return 0;\n}\n");
         return out;
     }
 
@@ -340,7 +397,14 @@ fn run_child(program: str, argv: []str, cwd: str, std_dir: str, log_path: str) i
         Ok(mut ch) => {
             switch ch.wait() {
                 Ok(st) => {
-                    return dutil::exit_code(st);
+                    return switch st {
+                        Code(c) => c,
+                        Signal(sig) => if sig > 0 {
+                            128 + sig
+                        } else {
+                            -1
+                        },
+                    };
                 },
                 Err(_) => {
                     return -1;
@@ -450,7 +514,18 @@ pub(package) fn run_doctests(compiler_bin: str, files: &Vector<String>, std_dir:
         let compile_rc = run_child(&compiler_abs, build_argv, &tmp_dir, &std_abs, &build_log);
 
         if c.kind == dex::FENCE_COMPILE_FAIL {
-            if compile_rc != 0 {
+            let log = loader::read_file(&build_log).unwrap_or(String::new());
+            let crashed = compile_rc < 0 || compile_rc >= 128 || log.as_str().contains("panic:") || log.as_str().contains(
+                "assertion failed:",
+            );
+            if crashed {
+                summary.failed += 1;
+                eprintln("FAIL {}:{} (compiler crashed with exit {})", c.file.as_str(), c.line, compile_rc);
+                let t = log.as_str().trim();
+                if t.len() != 0 {
+                    eprintln("{}", t);
+                }
+            } else if compile_rc != 0 {
                 summary.passed += 1;
             } else {
                 summary.failed += 1;

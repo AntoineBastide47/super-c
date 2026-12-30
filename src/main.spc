@@ -3642,7 +3642,7 @@ COMMANDS:
     release [<dir/file>]   like build, with the release profile (opt-level 3, stripped)
     run                    build the project and run its binary
     test [<file>]          build and run the test suite (tests/ by convention), or a file's @test functions
-    bench                  build and run the benchmarks (bench/ by convention)
+    bench [<file>]         build and run benchmarks (bench/ by convention, or one .spc file)
     command <name>         run a [command.NAME] from build.toml
     clean [--full]         sweep the global cache and build/ (--full: delete build/ instead)
     fmt  [<path>...]       format source in place (or verify with --check)
@@ -4093,7 +4093,14 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 let arg = argv[i];
                 if !parse_test_flag(arg, &mut topts, &mut co.bad) {
                     let common = co.common_flag(arg);
-                    if common || bo.build_flag(&mut co, arg) {} else if !arg.starts_with("-") && file.len() == 0 {
+                    if common || bo.build_flag(&mut co, arg) {} else if arg == "-o" {
+                        if i + 1 < argc {
+                            i = i + 1;
+                            out_bin = argv[i];
+                        } else {
+                            co.bad = true;
+                        }
+                    } else if !arg.starts_with("-") && file.len() == 0 {
                         file = arg;
                     } else {
                         co.reject(arg);
@@ -4101,7 +4108,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 }
                 i = i + 1;
             }
-            if topts.no_run && topts.no_build || file.len() != 0 && topts.no_build {
+            if topts.no_run && topts.no_build || file.len() != 0 && topts.no_build || file.len() == 0 && out_bin.len() != 0 {
                 co.bad = true;
             }
         },
@@ -4114,13 +4121,25 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     bench_filter = arg[9..];
                 } else if arg.starts_with("--against=") && arg.len() > 10 {
                     bench_against = arg[10..];
+                } else if arg == "-o" {
+                    if i + 1 < argc {
+                        i = i + 1;
+                        out_bin = argv[i];
+                    } else {
+                        co.bad = true;
+                    }
                 } else {
                     let common = co.common_flag(arg);
-                    if !common && !bo.build_flag(&mut co, arg) {
+                    if common || bo.build_flag(&mut co, arg) {} else if !arg.starts_with("-") && file.len() == 0 {
+                        file = arg;
+                    } else {
                         co.reject(arg);
                     }
                 }
                 i = i + 1;
+            }
+            if file.len() == 0 && out_bin.len() != 0 {
+                co.bad = true;
             }
         },
         MODE_LSP => {
@@ -4579,7 +4598,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             return 1;
         }
     }
-    let manifest_mode = (mode == Mode::MODE_BUILD || mode == Mode::MODE_RELEASE) && file.len() == 0 || mode == Mode::MODE_COMMAND || mode == Mode::MODE_RUN || mode == Mode::MODE_CLEAN || mode == Mode::MODE_TEST && file.len() == 0 || mode == Mode::MODE_BENCH;
+    let manifest_mode = (mode == Mode::MODE_BUILD || mode == Mode::MODE_RELEASE) && file.len() == 0 || mode == Mode::MODE_COMMAND || mode == Mode::MODE_RUN || mode == Mode::MODE_CLEAN || mode == Mode::MODE_TEST && file.len() == 0 || mode == Mode::MODE_BENCH && file.len() == 0;
     if manifest_mode {
         chdir_to_manifest();
     }
@@ -5003,6 +5022,40 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     if bo.bin_sel.len() != 0 || bo.lib_sel || transpiler.len() != 0 {
         eprintln("error: --bin, --lib and --transpiler need build.toml; '{}' builds alone", file);
         return 1;
+    }
+    if mode == Mode::MODE_BENCH {
+        let cx = bsys::BuildCtx {
+            jobs: jobs,
+            std_dir: std_dir.as_str(),
+            ce_steps: co.ce_steps,
+            ce_mem: co.ce_mem,
+            target: co.target,
+            bootstrap_tags: co.bootstrap_tags,
+            lint: false,
+            transpiler: "",
+            target_features: co.target_features.as_str(),
+            simd_width: co.simd_width,
+            simd_dispatch: co.simd_dispatch.as_str(),
+            sysroot: bo.sysroot,
+            opt_report: opt_report,
+            layout_report: layout_report,
+            emit_dts: emit_dts,
+        };
+        return bsys::script_bench(
+            file,
+            out_bin,
+            bo.profile,
+            bench_norun,
+            bench_filter,
+            bench_against,
+            bo.out_dir,
+            co.arch,
+            co.opt,
+            co.cg_on,
+            co.cg_off,
+            &co.target_cpu,
+            &cx,
+        );
     }
     let so = script::ScriptOpts {
         path: file,

@@ -43,8 +43,8 @@ and reads `.emit_rewritten` for changed files. Used by the wasm self-host fixpoi
 
 ```sh
 super-c test --quiet [--no-run|--no-build] [--filter=S] [--test-filter-file=F] [--test-shard=K/N] [--test-durations=F] [--test-record-durations[=F]]
-super-c test --quiet [--test-jobs=N] [--test-timeout=S] [--test-no-fork] [app.spc]
-super-c bench [--no-run] [--filter=S] [--against=FILE] # SC_BENCH_OUT=<file> JSON v3; --against compares a saved baseline; SC_BENCH_JOBS/ROUNDS/NO_WARMUP/NO_FRESH (environment.md)
+super-c test --quiet [--test-jobs=N] [--test-timeout=S] [--test-no-fork] [-o <bin>] [app.spc] # -o requires single-file app.spc
+super-c bench [--no-run] [--filter=S] [--against=FILE] [-o <bin>] [app.spc] # standalone app.spc or bench/; SC_BENCH_LOG=<file> JSONL or SC_BENCH_OUT=<file> JSON v3; --against compares a saved baseline; SC_BENCH_JOBS/ROUNDS/NO_WARMUP/NO_FRESH (environment.md)
 super-c command gate                      # runs ci/gate.sh (settings in ci/contract.sh)
 ```
 
@@ -97,6 +97,9 @@ the browser playground.
   asserts + lints with nearest `build.toml` settings, then incremental `borrowck_round` (with
   `@tail_recurse`, `@tail_call`, and cross-module recursion checks), yielding to incoming
   edits/requests.
+- Standalone `.lir` files (`src/lsp/lir.spc`, VS Code `super-c-lir` language and TextMate grammar
+  in `editors/vscode/`): live parse and verify diagnostics (`lir-parse` / `lir-verify`, push and
+  pull), full/range/delta semantic tokens, and `**/*.lir` file watching.
 - Benchmark with `super-c bench --filter=lsp_` (`lsp_session`, `lsp_reuse`; `SC_LSP_STATS`).
 
 ## Auditing, API Diff, Hotspot Profiling, Tool Server, Scaffolding, Custom Commands, Bindgen, Vendor, and Update
@@ -120,6 +123,7 @@ super-c update [--check]                  # download latest host release and rep
 - `api dump` / `api diff` (`src/driver/api_diff.spc`) also track `@attribute` schemas: removing `@attribute`, narrowing `targets`, or changing `repeatable` from `true` to `false` is breaking (`MAJOR`); widening `targets` or changing `repeatable` from `false` to `true` is `MINOR`.
 - `hotspot` (`src/driver/hotspot.spc`, `src/driver/emit.spc` `analyze_package_hotspot`) defaults to `--profile=release` (`-O3`; override with `--profile=P` or `-O0..-O3`), runs Core IR CFG/dominator/natural-loop analysis, Tarjan SCC recursion (`O(K^n)`, `O(n!)`, `O(n^n)`, divide-and-conquer, scalar branching, tree/linear/tail/mutual) and purity classification, plus prover + BCE + in-memory `lir::opt` when `opt >= 1` to cross-check and drop rewrite suggestions already eliminated by the optimizer (inlined `O(1)` helpers, LICM-hoisted div/rem, prover/BCE-discharged bounds checks, unrolled loops). Live mode builds an isolated unstripped binary under `build/hotspot` and defaults to native in-process statistical CPU sampling (`-fsample-profile`, `std/rt/sampler.spc`, 999 Hz, `--sample[=HZ]`, zero external tools, Mach-O/ELF/PE symbolization + external/libc hotspot reporting); pass `--block-counts` for exact Core IR block counters (`-fblock-counts`, useful for short runs < 30 ms and exact loop trip counts). Ranks by self CPU samples/ops (live) or self complexity (static); live mode hides 0-sample/cold rewrite suggestions by default (`--cold` includes them), `--std` includes `std`/`ffi` functions, alerts, and rewrite suggestions, `--verbose` prints raw symbolic polynomials and full call edges, and `--suggest` prints suggestions only.
 - `lir` (`src/main.spc`, `src/api/lir.spc`) parses and verifies LIR text (`lir [v1] ptr ...`), optionally lowers supplied axioms to runtime `O_PANIC` traps (`--check-axioms`), optimizes, and emits LIR text (`--emit-lir`) or a native object (`-o`).
+- `doc` (`src/doc/driver.spc`, `src/doc/html.spc`, `src/doc/playground.spc`) builds HTML API docs, guides/book pages, and the browser Wasm playground (`--wasm=PATH`, caching pre-staged bundles in `<cache_base>/.play_doc/`). Code fences support `no_run`, `compile_fail`, `ignore`, and tool modifiers (`hotspot`, `inspect`, `test`, `bench` emitted in `data-tools`); `@test` and `@bench` snippets auto-enable inline **Test**/**Bench** buttons in Book pages and dynamic **Test**/**Bench** buttons in `play.html` (`play-worker.js` caches compiled Wasm under `/tmp/cache/.play_test/` and `/tmp/cache/.play_bench/`).
 - `inspect` (`src/driver/inspect.spc`, `src/driver/emit.spc` `inspect_package`, `src/target/native.spc` `build_native_obj`/`build_wasm_obj`) compiles once in memory without linking or sysroot, defaults to `--asm` (or `--lir --opt-lir --asm` under `--json`), filters to user functions by default (`--std` includes `std` and `ffi`; `--fn=NAME` selects one function), hides synthetic CRT `main`/`__sc_*` shims while displaying `__sc_user_main` as `main`, appends transitively referenced data sections (`.asciz`/`.ascii`/`.quad`/`.long`/`.short`/`.byte`/`.zero` in `--asm`, `data @...` in `--lir`/`--opt-lir`), reuses `<cache_base>/.inspect/<os>-<isa>` under an exclusive `.lock`, and powers the playground's single **Inspect** tab (which pre-stages `.inspect/<os>-<isa>/*` for every desktop release target in `target::table::TARGETS` inside `cache-bundle.json`).
 - `tool-server` (`src/api/server.spc`, `src/api/protocol.spc`) serves the framed JSON version-1 compiler API (workspaces, edits, commit, diagnostics, syntax, navigation, rename, IR views, cancel, plus `"lir"` capability methods `lir.verify`, `lir.check_axioms`, `lir.optimize`, and `lir.object`) over `--stdio` or an owner-only `0600` Unix socket (`--socket=PATH`), bounded by `--grant=CAPS`, `--root=DIR`, `--max-frame=N`, and `--max-workspaces=N` (1..1024).
 

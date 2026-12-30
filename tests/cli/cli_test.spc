@@ -6014,6 +6014,129 @@ fn main() i32 {
     assert(p.run_bin_env("SC_LEAK_CHECK=fatal ").ok());
 }
 
+// Programs using `launch` or `parallel for` tear down the runtime automatically when `main`
+// returns (both native and C backends), while manual `shutdown()` / `try_shutdown()` remain
+// idempotent and non-overridden.
+@test
+fn parallel_runtime_auto_shutdown_at_exit() {
+    // 1. Native and C builds omitting `runtime::shutdown()` both exit cleanly under SC_LEAK_CHECK.
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(import std::parallel::sync as sync;
+import std::parallel::disjoint;
+
+fn main() i32 {
+    let wg = sync::WaitGroup::new();
+    for _ in 0..4 {
+        wg.add(1);
+        let w = wg.clone();
+        launch || {
+            defer w.done();
+        };
+    }
+    wg.wait();
+
+    let mut out = Vector::<i64>::with_capacity(8);
+    for _ in 0..8 { out.push(0); }
+    parallel for i in 0..8 {
+        out[i] = (i as i64) * 3;
+    }
+    if out[7] != 21 {
+        return 1;
+    }
+    return 0;
+}
+)",
+    );
+    assert(p.native_build("", "main.spc").ok(), "native auto-shutdown build must succeed");
+    if !cli::on_wasm() {
+        assert(p.run_bin_env("SC_LEAK_CHECK=fatal ").ok(), "native auto-shutdown must leak nothing");
+    }
+    let cr = p.compile("main.spc");
+    assert(cr.ok(), "C emit auto-shutdown compile must succeed");
+    assert(
+        p.gen_has("main.c", "__sc_parallel_runtime_auto_shutdown();"),
+        "C main wrapper must call runtime auto-shutdown",
+    );
+    if !cli::on_wasm() && cli::has_cc() {
+        assert(p.cc_build("").ok(), "C auto-shutdown build must succeed");
+        assert(p.run_bin_env("SC_LEAK_CHECK=fatal ").ok(), "C auto-shutdown must leak nothing");
+    }
+
+    // 2. Explicit `runtime::shutdown()` followed by a second wave of tasks is still auto-cleaned at exit.
+    let p2 = cli::proj_new();
+    p2.mkfile(
+        "main.spc",
+        M"(import std::parallel::runtime as rt;
+import std::parallel::sync as sync;
+
+fn main() i32 {
+    let wg1 = sync::WaitGroup::new();
+    wg1.add(1);
+    let w1 = wg1.clone();
+    launch || {
+        defer w1.done();
+    };
+    wg1.wait();
+    rt::shutdown();
+
+    let wg2 = sync::WaitGroup::new();
+    wg2.add(1);
+    let w2 = wg2.clone();
+    launch || {
+        defer w2.done();
+    };
+    wg2.wait();
+    return 0;
+}
+)",
+    );
+    assert(p2.native_build("", "main.spc").ok(), "restart after shutdown build must succeed");
+    if !cli::on_wasm() {
+        assert(p2.run_bin_env("SC_LEAK_CHECK=fatal ").ok(), "restarted pool must auto-shutdown cleanly");
+    }
+
+    // 3. Explicit `try_shutdown` with `abort_on_unresponsive = false` is not overridden by the wrapper.
+    if !cli::on_wasm() {
+        let p3 = cli::proj_new();
+        p3.mkfile(
+            "main.spc",
+            M"(import std::parallel::arc as arc;
+import std::parallel::runtime as rt;
+import std::parallel::sync as sync;
+
+fn main() i32 {
+    let started = sync::WaitGroup::new();
+    started.add(1);
+    let gate = arc::Arc::<sync::Mutex<i32>>::new(sync::Mutex::<i32>::new(0));
+    let _guard = gate.get().lock();
+    let s = started.clone();
+    let g = gate.clone();
+    launch || {
+        rt::cancel_mask_enter();
+        s.done();
+        let _h = g.get().lock();
+        rt::cancel_mask_exit();
+    };
+    started.wait();
+    let mut opts = rt::ShutdownOptions::defaults();
+    opts.grace_ns = 1000000;
+    opts.report_unresponsive = false;
+    opts.abort_on_unresponsive = false;
+    let res = rt::try_shutdown(opts);
+    if res.unresponsive != 1 || !rt::shutdown_attempted() {
+        return 1;
+    }
+    return 0;
+}
+)",
+        );
+        assert(p3.native_build("", "main.spc").ok(), "try_shutdown opt-out build must succeed");
+        assert(p3.run_bin_env("SC_LEAK_CHECK=0 ").ok(), "main wrapper must not abort after explicit try_shutdown");
+    }
+}
+
 // A wasm C tree carries its C library (`std::rt::libc`, `std::rt::libm`), whose functions define the C
 // functions a C compiler may make of a loop or of another call: `__units_nobuiltin` lists its units, which
 // compile with `-fno-builtin`, and `__units` the others. A host's tree has no such list.
@@ -11391,6 +11514,38 @@ pub fn lane(b: &mut bench::Bencher) {
     let o = loader::read_file(format("{}/build/bench/debug/raw/bench/lane.o", root).as_str()).unwrap();
     assert(o.as_str().contains("lane__apply"), "the task calls apply");
     assert(!o.as_str().contains("cancel_probe"), "no fn-value call of the benchmark carries a cancellation probe");
+}
+
+// Standalone `super-c test -o <bin> --no-run <file>` and `super-c bench -o <bin> --no-run <file>`
+// compile single `.spc` files to explicit output paths without requiring `build.toml`.
+@test
+fn standalone_test_and_bench_support_output_path() {
+    let p = cli::proj_new();
+    p.mkfile("one_test.spc", "@test\nfn check_math() {\n    assert_eq(2 + 2, 4);\n}\n");
+    p.mkfile(
+        "one_bench.spc",
+        M"(import std::testing::bench as bench;
+@bench
+pub fn tiny_mix(b: &mut bench::Bencher) {
+    while b.running() {
+        bench::black_box(42u64);
+    }
+}
+)",
+    );
+    let root = p.dir();
+    let suf = if PLATFORM == Platform::Windows {
+        ".exe"
+    } else {
+        ""
+    };
+    let rt = cli::superc_in(root, "test --no-run -o custom_test one_test.spc");
+    assert(rt.ok(), "standalone test --no-run -o builds");
+    assert(loader::read_file(format("{}/custom_test{}", root, suf).as_str()).is_some(), "test -o output exists");
+
+    let rb = cli::superc_in(root, "bench --profile=debug --no-run -o custom_bench one_bench.spc");
+    assert(rb.ok(), "standalone bench --no-run -o builds");
+    assert(loader::read_file(format("{}/custom_bench{}", root, suf).as_str()).is_some(), "bench -o output exists");
 }
 
 // `super-c test --filter=S` builds only the test files with a test whose name contains S: a file without

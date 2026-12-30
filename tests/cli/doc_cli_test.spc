@@ -355,6 +355,9 @@ llms-txt = false
     assert(staged_wasm.as_str() == "WASM_STUB_BYTES", "stages wasm compiler bytes");
     let staged_man = read_rel(root, "out_play/play/manifest.json");
     assert(staged_man.as_str().contains("\"bundled\":true"), "writes playground manifest");
+    assert(staged_man.as_str().contains("\"wasm\":\"play/super-c.wasm?v="), "manifest versions wasm URL");
+    assert(staged_man.as_str().contains("\"std\":\"play/std-bundle.json?v="), "manifest versions std URL");
+    assert(staged_man.as_str().contains("\"worker\":\"play-worker.js?v="), "manifest versions worker URL");
     let staged_std = read_rel(root, "out_play/play/std-bundle.json");
     assert(staged_std.as_str().starts_with("{"), "writes std-bundle.json map");
     assert(staged_std.as_str().contains("std/"), "std-bundle.json includes std sources");

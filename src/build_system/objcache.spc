@@ -85,8 +85,14 @@ pub(package) const OBJ_DIR: str<'static> = ".obj";
 
 pub(package) const INSPECT_DIR: str<'static> = ".inspect";
 
+pub(package) const PLAY_DOC_DIR: str<'static> = ".play_doc";
+
 pub(package) fn prelude_dir() String {
     return cache_subdir(PRELUDE_DIR);
+}
+
+pub(package) fn play_doc_dir() String {
+    return cache_subdir(PLAY_DOC_DIR);
 }
 
 pub(package) fn prove_dir() String {

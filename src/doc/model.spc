@@ -1781,6 +1781,19 @@ fn extract_guide_meta(raw: str, rel_path: str) (String, String) {
 }
 
 fn guide_cmp(a: &DocGuide, b: &DocGuide) i32 {
+    let a_book = a.rel_path.as_str().starts_with("book/");
+    let b_book = b.rel_path.as_str().starts_with("book/");
+    if a_book && b_book {
+        let a_sum = a.rel_path.as_str() == "book/SUMMARY.md";
+        let b_sum = b.rel_path.as_str() == "book/SUMMARY.md";
+        if a_sum != b_sum {
+            return if a_sum {
+                -1
+            } else {
+                1
+            };
+        }
+    }
     return a.rel_path.cmp(&b.rel_path);
 }
 

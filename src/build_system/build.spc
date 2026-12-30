@@ -99,6 +99,16 @@ pub(package) fn sweep(m: *const mf::Manifest, now: i64, clean: bool) {
     if odir.len() != 0 && (clean || sweep_due(&odir, now)) {
         sweep_objs_inner(&odir, now, OBJ_CACHE_MAX_BYTES, clean);
     }
+    let pddir = play_doc_dir();
+    if pddir.len() != 0 && is_dir(&pddir) && (clean || sweep_due(&pddir, now)) {
+        let names = list_dir(&pddir, false).unwrap_or(Vector::<String>::new());
+        for i in 0..names.len() {
+            let p = loader::join2(&pddir, names.at(i).as_str());
+            if clean || now - file_mtime(&p) >= TREE_IDLE {
+                let _ = fs::remove_all(&p);
+            }
+        }
+    }
     if m != null && (clean || sweep_due(unsafe (*m).out_dir.as_str(), now)) {
         sweep_project(unsafe &*m, now);
     }
@@ -2407,6 +2417,9 @@ fn git_head(dir: str) String {
 }
 
 fn git_build_id(dir: str, tmp_dir: str) String {
+    if PLATFORM == Platform::Wasm {
+        return String::from_str("unknown");
+    }
     let tmp = loader::join2(tmp_dir, ".bench_git");
     let mut id = git_capture(dir, &tmp, "rev-parse", "--short=12", "HEAD");
     if id.len() == 0 {
@@ -3510,18 +3523,22 @@ pub(package) fn manifest_bench(m: &mf::Manifest, profile: str, no_run: bool, fil
     if rc != 0 || no_run {
         return rc;
     }
+    return bench_exec_and_compare(&bin, &m.out_dir, against, &base_text);
+}
+
+fn bench_exec_and_compare(bin: str, out_dir: str, against: str, base_text: str) i32 {
     let mut ra = Vector::<String>::new();
-    ra.push(bin.clone());
+    ra.push(String::from_str(bin));
     if against.len() == 0 {
         return exec_args(&ra, "");
     }
-    let is_v3 = base_text.as_str().contains("\"v\":3");
+    let is_v3 = base_text.contains("\"v\":3");
     let env_key = if is_v3 {
         "SC_BENCH_OUT"
     } else {
         "SC_BENCH_LOG"
     };
-    let tmp_log = loader::join2(&m.out_dir, "bench-against-cur.json");
+    let tmp_log = loader::join2(out_dir, "bench-against-cur.json");
     let _ = fs::unlink(&tmp_log);
     let prev_env = env::get(env_key).unwrap_or(None);
     let _ = unsafe env::set(env_key, &tmp_log);
@@ -3552,8 +3569,126 @@ pub(package) fn manifest_bench(m: &mf::Manifest, profile: str, no_run: bool, fil
             }
         }
     }
-    print_bench_against(against, &base_text, &cur_text);
+    print_bench_against(against, base_text, &cur_text);
     return 0;
+}
+
+pub(package) fn script_bench(
+    file: str,
+    out_bin: str,
+    profile: str,
+    no_run: bool,
+    filter: str,
+    against: str,
+    out_dir: str,
+    arch: i32,
+    opt: i32,
+    cg_on: u64,
+    cg_off: u64,
+    target_cpu: str,
+    cx: &BuildCtx,
+) i32 {
+    let mut base_text = String::new();
+    if against.len() != 0 && !read_bench_file(against, &mut base_text) {
+        eprintln("bench: cannot read baseline '{}'", against);
+        return 1;
+    }
+    let mut m = mf::builtins_only();
+    m.arch = arch;
+    m.target = cx.target;
+    m.override_profiles(opt, cg_on, cg_off);
+    if target_cpu.len() != 0 {
+        m.target_cpu = String::from_str(target_cpu);
+    }
+    if out_dir.len() != 0 {
+        m.out_dir = String::from_str(out_dir);
+    } else if m.out_dir.len() == 0 {
+        m.out_dir = String::from_str("build");
+    }
+    let dir = loader::dirname_of(file);
+    let alt = if is_dir("src") {
+        "src"
+    } else {
+        dir
+    };
+    let mut nolint = *cx;
+    nolint.lint = false;
+    let p = suite_scan(file, alt, cx, m.arch);
+    if !p.ok || p.modules.len() == 0 {
+        return 1;
+    }
+    let mod_path = p.modules[0].path.as_str();
+    let mut bpref = String::from_str(mod_path);
+    bpref.push_str("::");
+    let mut found = Vector::<String>::new();
+    if !bench_collect(&p, mod_path, &mut found) {
+        return 1;
+    }
+    if found.len() == 0 {
+        eprintln("bench: no '@bench' functions found in '{}'", file);
+        return 1;
+    }
+    if filter.len() != 0 {
+        let mut kept = Vector::<String>::new();
+        for i in 0..found.len() {
+            let e = found.at(i).as_str();
+            let quiet = if e[0] == b'-' {
+                1 as usize
+            } else {
+                0 as usize
+            };
+            let nm = if e.slice(quiet, e.len()).starts_with(&bpref) {
+                e.slice(quiet + bpref.len(), e.len())
+            } else {
+                e.slice(quiet, e.len())
+            };
+            if nm.contains(filter) {
+                kept.push(String::from_str(e));
+            }
+        }
+        if kept.len() == 0 {
+            eprintln("bench: no benchmark name contains '{}'", filter);
+            return 1;
+        }
+        found = kept;
+    }
+    mkdir_p(&m.out_dir);
+    let build_id = git_build_id(dir, &m.out_dir);
+    let prof_name = if profile.len() != 0 {
+        profile
+    } else {
+        "bench"
+    };
+    let mut flags = String::from_str(prof_name);
+    let pi = m.profile_index(prof_name);
+    if pi >= 0 {
+        let prof = m.profiles.at(pi as usize);
+        flags.format_into(" opt-level={} debug={}", prof.opt, prof.debug);
+    }
+    for i in 0..flags.len() {
+        if flags.as_str()[i] == b'"' || flags.as_str()[i] == b'\\' {
+            flags.set_byte(i, b' ');
+        }
+    }
+    let mut rootsrc = String::new();
+    bench_run_root(&found, &bpref, &build_id, &flags, &mut rootsrc);
+    let genp = loader::join2(&m.out_dir, "bench_root.spc");
+    if !write_file(&genp, &rootsrc) {
+        eprintln("bench: cannot write '{}'", genp.as_str());
+        return 1;
+    }
+    let sub = loader::join2("bench", prof_name);
+    let bin = if out_bin.len() != 0 {
+        exe_name(out_bin, cx.target)
+    } else {
+        let leaf = exe_name("bench-bin", cx.target);
+        loader::join2(&m.out_dir, &leaf)
+    };
+    let rc = engine_build(&m, prof_name, &genp, dir, alt, &sub, &bin, &nolint, 0, null);
+    if rc != 0 || no_run {
+        return rc;
+    }
+    return bench_exec_and_compare(&bin, &m.out_dir, against, &base_text);
 }
 
 pub(package) fn manifest_tools(m: &mf::Manifest, args: Slice<str>, cx: &BuildCtx) i32 {

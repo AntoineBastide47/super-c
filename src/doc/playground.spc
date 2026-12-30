@@ -3,6 +3,7 @@
 // with a complete in-memory WASI Preview 1 runtime, and optionally stages `super-c.wasm` plus a
 // deterministic `std-bundle.json` snapshot of `std/` and `ffi/` under `<out_dir>/play/`.
 import ast::ast as ast;
+import build_system::objcache as ocache;
 import driver::util as dutil;
 import lsp::json as ljson;
 import module::loader as loader;
@@ -111,7 +112,7 @@ fn collect_spc_tree(base_dir: str, vfs_prefix: str, out: &mut Vector<(String, St
     return true;
 }
 
-fn push_base64(out: &mut String, data: &Vector<u8>) {
+pub(package) fn push_base64_bytes(out: &mut String, data: []u8) {
     let tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let n = data.len();
     let mut i: usize = 0;
@@ -137,6 +138,10 @@ fn push_base64(out: &mut String, data: &Vector<u8>) {
         out.push_byte(tbl[(v >> 6 & 63) as usize]);
         out.push_byte(b'=');
     }
+}
+
+fn push_base64(out: &mut String, data: &Vector<u8>) {
+    push_base64_bytes(out, data.as_slice());
 }
 
 fn collect_cache_dir(base_dir: str, sub: str, out: &mut Vector<(String, String)>) {
@@ -170,55 +175,321 @@ fn collect_cache_dir(base_dir: str, sub: str, out: &mut Vector<(String, String)>
     }
 }
 
-// Pre-build the compact `.prove` and `.obj` Wasm std caches using the host compiler so the
-// browser playground skips proving and compiling std/WASI runtime units on its first visit.
-fn stage_wasm_cache(play_dir: str, std_dir: str) usize {
-    if PLATFORM == Platform::Wasm || std_dir.len() == 0 {
-        return 0;
+const WARM_CODE: str<'static> = "import std::simd;\npub fn main() i32 {\n    let mut v = Vector::<i64>::new();\n    v.push(1);\n    let mut s = String::from_str(\"ok\");\n    s.format_into(\" {}\", v[0]);\n    let a: f32x4 = [1.0, 2.0, 3.0, 4.0];\n    println(\"{} {}\", s.as_str(), simd::reduce_add_ordered(a));\n    return 0;\n}\n";
+const WARM_TEST_CODE: str<'static> = "@test\npub fn warm_ok() {\n    assert_eq(1 + 1, 2);\n}\n";
+const WARM_BENCH_CODE: str<'static> = "import std::testing::bench as bench;\n@bench\npub fn warm_bench(b: &mut bench::Bencher) {\n    while b.running() {\n        bench::black_box(1u64);\n    }\n}\n";
+
+fn push_hex64(out: &mut String, v: u64) {
+    let hex = "0123456789abcdef";
+    for i in 0..16usize {
+        let shift = (15 - i) * 4;
+        let nib = v >> shift as u64 & 0xF;
+        out.push_byte(hex[nib as usize]);
     }
+}
+
+fn play_bundle_key(wasm_bytes: []u8, std_bundle: str) String {
+    let mut h1: u64 = 0x9E3779B97F4A7C15u64;
+    let mut h2: u64 = 0xBF58476D1CE4E5B9u64;
+    let tag = "play-doc-v2";
+    ocache::ch_mix_bytes(&mut h1, &mut h2, tag.ptr(), tag.len());
+    let cid = dutil::tuc_id();
+    let cid_bytes: [u8; 8] = [
+        (cid & 0xFF) as u8,
+        (cid >> 8 & 0xFF) as u8,
+        (cid >> 16 & 0xFF) as u8,
+        (cid >> 24 & 0xFF) as u8,
+        (cid >> 32 & 0xFF) as u8,
+        (cid >> 40 & 0xFF) as u8,
+        (cid >> 48 & 0xFF) as u8,
+        (cid >> 56 & 0xFF) as u8,
+    ];
+    ocache::ch_mix_bytes(&mut h1, &mut h2, &cid_bytes[0], 8);
+    if wasm_bytes.len() != 0 {
+        ocache::ch_mix_bytes(&mut h1, &mut h2, wasm_bytes.as_ptr(), wasm_bytes.len());
+    }
+    if std_bundle.len() != 0 {
+        ocache::ch_mix_bytes(&mut h1, &mut h2, std_bundle.ptr(), std_bundle.len());
+    }
+    ocache::ch_mix_bytes(&mut h1, &mut h2, WARM_CODE.ptr(), WARM_CODE.len());
+    ocache::ch_mix_bytes(&mut h1, &mut h2, WARM_TEST_CODE.ptr(), WARM_TEST_CODE.len());
+    ocache::ch_mix_bytes(&mut h1, &mut h2, WARM_BENCH_CODE.ptr(), WARM_BENCH_CODE.len());
+    for ei in 0..5usize {
+        let ex = example_source_at(ei);
+        ocache::ch_mix_bytes(&mut h1, &mut h2, ex.ptr(), ex.len());
+    }
+    let mut out = String::with_capacity(32);
+    push_hex64(&mut out, h1);
+    push_hex64(&mut out, h2);
+    return out;
+}
+
+fn try_load_play_cache(cache_root: str, key: str, play_dir: str) (bool, usize, bool) {
+    if cache_root.len() == 0 {
+        return false, 0, false;
+    }
+    let cdir = join_path(cache_root, key);
+    let c_cache = join_path(&cdir, "cache-bundle.json");
+    let c_meta = join_path(&cdir, "cache-files.txt");
+    let c_lsp = join_path(&cdir, "examples-lsp.json");
+    let meta = switch loader::read_file(&c_meta) {
+        Some(s) => s,
+        None => {
+            return false, 0, false;
+        },
+    };
+    let nfiles = meta.as_str().trim().parse_u64().unwrap_or(0) as usize;
+    if nfiles == 0 {
+        return false, 0, false;
+    }
+    let (ok_c, cbytes) = read_file_bytes(&c_cache);
+    if !ok_c || cbytes.len() == 0 {
+        return false, 0, false;
+    }
+    let (ok_l, lbytes) = read_file_bytes(&c_lsp);
+    if !ok_l || lbytes.len() == 0 {
+        return false, 0, false;
+    }
+    let dst_cache = join_path(play_dir, "cache-bundle.json");
+    let dst_lsp = join_path(play_dir, "examples-lsp.json");
+    let cslice = unsafe Slice::<u8> { ptr: cbytes.as_ptr(), len: cbytes.len() };
+    let lslice = unsafe Slice::<u8> { ptr: lbytes.as_ptr(), len: lbytes.len() };
+    if pfs::publish(&dst_cache, cslice).is_err() || pfs::publish(&dst_lsp, lslice).is_err() {
+        return false, 0, false;
+    }
+    return true, nfiles, true;
+}
+
+fn save_play_cache(cache_root: str, key: str, cache_json: str, cache_files: usize, lsp_json: str) {
+    if cache_root.len() == 0 || cache_files == 0 || cache_json.len() == 0 || lsp_json.len() == 0 {
+        return;
+    }
+    let cdir = join_path(cache_root, key);
+    if pfs::mkdir_all(&cdir).is_err() {
+        return;
+    }
+    let c_cache = join_path(&cdir, "cache-bundle.json");
+    let c_lsp = join_path(&cdir, "examples-lsp.json");
+    let c_meta = join_path(&cdir, "cache-files.txt");
+    if pfs::publish(&c_cache, ast::str_bytes(cache_json)).is_err() {
+        return;
+    }
+    if pfs::publish(&c_lsp, ast::str_bytes(lsp_json)).is_err() {
+        return;
+    }
+    let mut meta = String::new();
+    meta.push_u64(cache_files as u64);
+    meta.push_byte(b'\n');
+    let _ = pfs::publish(&c_meta, ast::str_bytes(&meta));
+}
+
+fn build_lsp_requests(uri: str, root_uri: str) String {
+    let mut reqs = String::with_capacity(8192);
+    let mut init_b = String::new();
+    init_b.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":");
+    push_json_str(&mut init_b, root_uri);
+    init_b.push_str(",\"capabilities\":{}}}");
+    push_lsp_frame(&mut reqs, &init_b);
+    push_lsp_frame(&mut reqs, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+
+    for ei in 0..5usize {
+        let src = example_source_at(ei);
+        let ver = (ei + 1) as u64;
+        let mut ch = String::new();
+        if ei == 0 {
+            ch.push_str(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":",
+            );
+            push_json_str(&mut ch, uri);
+            ch.push_str(",\"languageId\":\"super-c\",\"version\":1,\"text\":");
+            push_json_str(&mut ch, src);
+            ch.push_str("}}}");
+        } else {
+            ch.push_str(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":",
+            );
+            push_json_str(&mut ch, uri);
+            ch.format_into(",\"version\":{}}},\"contentChanges\":[{{\"text\":", ver);
+            push_json_str(&mut ch, src);
+            ch.push_str("}]}}");
+        }
+        push_lsp_frame(&mut reqs, &ch);
+
+        let tid = 10 + ei as u64 * 2;
+        let hid = tid + 1;
+        let mut tr = String::new();
+        tr.format_into(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"textDocument/semanticTokens/full\",\"params\":{{\"textDocument\":{{\"uri\":",
+            tid,
+        );
+        push_json_str(&mut tr, uri);
+        tr.push_str("}}}");
+        push_lsp_frame(&mut reqs, &tr);
+
+        let mut hr = String::new();
+        hr.format_into(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"textDocument/inlayHint\",\"params\":{{\"textDocument\":{{\"uri\":",
+            hid,
+        );
+        push_json_str(&mut hr, uri);
+        hr.format_into(
+            "}},\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}}}}}}",
+            line_count_of(src),
+        );
+        push_lsp_frame(&mut reqs, &hr);
+    }
+    push_lsp_frame(&mut reqs, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\",\"params\":null}");
+    push_lsp_frame(&mut reqs, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+    return reqs;
+}
+
+fn parse_examples_lsp_output(raw: str) String {
+    let mut toks: [String; 5] = [
+        String::from_str("[]"),
+        String::from_str("[]"),
+        String::from_str("[]"),
+        String::from_str("[]"),
+        String::from_str("[]"),
+    ];
+    let mut hints: [String; 5] = [
+        String::from_str("[]"),
+        String::from_str("[]"),
+        String::from_str("[]"),
+        String::from_str("[]"),
+        String::from_str("[]"),
+    ];
+    let mut pos: usize = 0;
+    while pos < raw.len() {
+        let sep_rel = raw.slice(pos, raw.len()).find("\r\n\r\n");
+        if sep_rel < 0 {
+            break;
+        }
+        let sep = pos + sep_rel as usize;
+        let hdr = raw.slice(pos, sep);
+        let cl_rel = hdr.find("Content-Length:");
+        if cl_rel < 0 {
+            break;
+        }
+        let len_s = hdr.slice(cl_rel as usize + 15, hdr.len()).trim();
+        let blen = len_s.parse_u64().unwrap_or(0) as usize;
+        let start = sep + 4;
+        if blen == 0 || start + blen > raw.len() {
+            break;
+        }
+        let body = raw.slice(start, start + blen);
+        pos = start + blen;
+        if let Ok(obj) = ljson::parse(body) {
+            let id = obj.value_i64("id", -1);
+            if id >= 10 && id < 20 {
+                let ei = ((id - 10) / 2) as usize;
+                let is_hint = (id - 10) % 2 == 1;
+                if let Some(res) = obj.value("result") {
+                    if is_hint {
+                        if res.is_array() {
+                            hints[ei] = res.dump();
+                        }
+                    } else if let Some(data) = res.value("data") {
+                        if data.is_array() {
+                            toks[ei] = data.dump();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(4096);
+    out.push_byte(b'{');
+    for ei in 0..5usize {
+        if ei != 0 {
+            out.push_byte(b',');
+        }
+        push_json_str(&mut out, EXAMPLE_NAMES[ei]);
+        out.push_str(":{\"diagnostics\":[],\"semanticTokens\":");
+        out.push_string(&toks[ei]);
+        out.push_str(",\"inlayHints\":");
+        out.push_string(&hints[ei]);
+        out.push_byte(b'}');
+    }
+    out.push_str("}\n");
+    return out;
+}
+
+// Pre-build `cache-bundle.json` (`.prove`, `.obj`, `.play_build`, `.inspect`) and
+// `examples-lsp.json` using the host compiler, running all target warmups and the LSP server in
+// parallel when `jobs > 1` and reusing content-addressed snapshots under `<cache_base>/.play_doc`.
+fn stage_wasm_warm(play_dir: str, std_dir: str, jobs: u32, wasm_bytes: []u8, std_bundle: str) (usize, bool) {
+    if PLATFORM == Platform::Wasm || std_dir.len() == 0 {
+        return 0, false;
+    }
+    let cache_root = ocache::play_doc_dir();
+    let key = play_bundle_key(wasm_bytes, std_bundle);
+    let (hit, cached_files, cached_lsp) = try_load_play_cache(&cache_root, &key, play_dir);
+    if hit {
+        return cached_files, cached_lsp;
+    }
+
     let exe = dutil::exe_path();
     if exe.len() == 0 {
-        return 0;
+        return 0, false;
     }
     let tmp_base = pfs::temp_dir().unwrap_or(String::from_str("/tmp"));
     let pid = process::pid().unwrap_or(1);
     let tmp_dir = format("{}/sc_play_cache_{}", tmp_base.as_str(), pid);
+    let lsp_dir = format("{}/sc_play_lsp_{}", tmp_base.as_str(), pid);
     let _ = pfs::remove_all(&tmp_dir);
+    let _ = pfs::remove_all(&lsp_dir);
     let cache_dir = join_path(&tmp_dir, "cache");
-    let build_dir = join_path(&tmp_dir, "build");
-    if pfs::mkdir_all(&cache_dir).is_err() || pfs::mkdir_all(&build_dir).is_err() {
+    let build_dir = join_path(&cache_dir, ".play_build");
+    let test_build_dir = join_path(&cache_dir, ".play_build_test");
+    let bench_build_dir = join_path(&cache_dir, ".play_build_bench");
+    if pfs::mkdir_all(&cache_dir).is_err() || pfs::mkdir_all(&build_dir).is_err() || pfs::mkdir_all(&test_build_dir).is_err() || pfs::mkdir_all(
+        &bench_build_dir,
+    ).is_err() || pfs::mkdir_all(&lsp_dir).is_err() {
         let _ = pfs::remove_all(&tmp_dir);
-        return 0;
+        let _ = pfs::remove_all(&lsp_dir);
+        return 0, false;
     }
     let warm_src = join_path(&tmp_dir, "warmup.spc");
     let warm_out = join_path(&tmp_dir, "out.wasm");
-    let warm_code = "import std::simd;\npub fn main() i32 {\n    let mut v = Vector::<i64>::new();\n    v.push(1);\n    let mut s = String::from_str(\"ok\");\n    s.format_into(\" {}\", v[0]);\n    let a: f32x4 = [1.0, 2.0, 3.0, 4.0];\n    println(\"{} {}\", s.as_str(), simd::reduce_add_ordered(a));\n    return 0;\n}\n";
-    if pfs::publish(&warm_src, ast::str_bytes(warm_code)).is_err() {
+    let warm_test_src = join_path(&tmp_dir, "warm_test.spc");
+    let warm_test_out = join_path(&tmp_dir, "test.wasm");
+    let warm_bench_src = join_path(&tmp_dir, "warm_bench.spc");
+    let warm_bench_out = join_path(&tmp_dir, "bench.wasm");
+    if pfs::publish(&warm_src, ast::str_bytes(WARM_CODE)).is_err() || pfs::publish(
+        &warm_test_src,
+        ast::str_bytes(WARM_TEST_CODE),
+    ).is_err() || pfs::publish(&warm_bench_src, ast::str_bytes(WARM_BENCH_CODE)).is_err() {
         let _ = pfs::remove_all(&tmp_dir);
-        return 0;
+        let _ = pfs::remove_all(&lsp_dir);
+        return 0, false;
     }
 
-    let out_dir_flag = format("--out-dir={}", build_dir.as_str());
-    let argv: [str; 9] = [
-        exe.as_str(),
-        "build",
-        "--target=wasm",
-        "-O2",
-        "--jobs=1",
-        out_dir_flag.as_str(),
-        "-o",
-        warm_out.as_str(),
-        warm_src.as_str(),
-    ];
+    let btoml = join_path(&lsp_dir, "build.toml");
+    let main_spc = join_path(&lsp_dir, "main.spc");
+    let in_path = join_path(&lsp_dir, "in.lsp");
+    let out_path = join_path(&lsp_dir, "out.lsp");
+    let uri = format("file://{}", main_spc.as_str());
+    let root_uri = format("file://{}", lsp_dir.as_str());
+    let reqs = build_lsp_requests(&uri, &root_uri);
+    let lsp_ready = pfs::publish(&btoml, ast::str_bytes("bin = \"main\"\nroot = \"main.spc\"\n")).is_ok() && pfs::publish(
+        &main_spc,
+        ast::str_bytes(EXAMPLE_HELLO),
+    ).is_ok() && pfs::publish(&in_path, ast::str_bytes(&reqs)).is_ok();
+
     let mut env_buf = Vector::<String>::new();
     let mut env_views = Vector::<str>::new();
+    let mut lsp_env_buf = Vector::<String>::new();
+    let mut lsp_env_views = Vector::<str>::new();
     if let Ok(vars) = penv::vars() {
         let mut it = vars.iter();
         while let Some((k, v)) = it.next() {
-            if k == "SC_CACHE_DIR" || k == "SC_STD_DIR" || k == "WASI_SYSROOT" || k == "WASI_SDK_PATH" || k == "SC_NO_CACHE" || k == "SC_NO_EMIT_CACHE" {
-                continue;
+            if k != "SC_CACHE_DIR" && k != "SC_STD_DIR" && k != "WASI_SYSROOT" && k != "WASI_SDK_PATH" && k != "SC_NO_CACHE" && k != "SC_NO_EMIT_CACHE" {
+                env_buf.push(format("{}={}", k, v));
             }
-            env_buf.push(format("{}={}", k, v));
+            if k != "SC_STD_DIR" && k != "WASI_SYSROOT" {
+                lsp_env_buf.push(format("{}={}", k, v));
+            }
         }
     }
     env_buf.push(format("SC_CACHE_DIR={}", cache_dir.as_str()));
@@ -227,34 +498,121 @@ fn stage_wasm_cache(play_dir: str, std_dir: str) usize {
     for i in 0..env_buf.len() {
         env_views.push(env_buf.at(i).as_str());
     }
+    lsp_env_buf.push(format("SC_STD_DIR={}", std_dir));
+    lsp_env_buf.push(String::from_str("WASI_SYSROOT=/sysroot"));
+    for i in 0..lsp_env_buf.len() {
+        lsp_env_views.push(lsp_env_buf.at(i).as_str());
+    }
 
-    let mut cmd = process::Command::new(argv[0..9]);
-    cmd.program = Some(exe.as_str());
-    cmd.cwd = Some(tmp_dir.as_str());
-    cmd.env = Some(env_views[0..env_views.len()]);
-    cmd.stdin = process::Redirect::Null;
-    cmd.stdout = process::Redirect::Null;
-    cmd.stderr = process::Redirect::Null;
+    let parallel = jobs > 1;
+    let sub_jobs: u32 = if jobs <= 1 {
+        1u32
+    } else if jobs >= 6 {
+        (jobs + 2) / 3
+    } else {
+        2u32
+    };
+    let jobs_flag = format("--jobs={}", sub_jobs);
+    let out_dir_flag = format("--out-dir={}", build_dir.as_str());
+    let test_out_dir_flag = format("--out-dir={}", test_build_dir.as_str());
+    let bench_out_dir_flag = format("--out-dir={}", bench_build_dir.as_str());
 
-    let mut ok = false;
-    if let Ok(mut ch) = process::spawn(cmd) {
-        if let Ok(st) = ch.wait() {
-            ok = dutil::exit_code(st) == 0;
+    let build_argv: [str; 9] = [
+        exe.as_str(),
+        "build",
+        "--target=wasm",
+        "-O2",
+        jobs_flag.as_str(),
+        out_dir_flag.as_str(),
+        "-o",
+        warm_out.as_str(),
+        warm_src.as_str(),
+    ];
+    let mut build_cmd = process::Command::new(build_argv[0..9]);
+    build_cmd.program = Some(exe.as_str());
+    build_cmd.cwd = Some(tmp_dir.as_str());
+    build_cmd.env = Some(env_views[0..env_views.len()]);
+    build_cmd.stdin = process::Redirect::Null;
+    build_cmd.stdout = process::Redirect::Null;
+    build_cmd.stderr = process::Redirect::Null;
+
+    let mut build_ok = false;
+    let mut build_ch: Option<process::Child> = None;
+    if let Ok(mut ch) = process::spawn(build_cmd) {
+        if parallel {
+            build_ch = Some(ch);
+        } else if let Ok(st) = ch.wait() {
+            build_ok = dutil::exit_code(st) == 0;
         }
     }
-    if !ok {
-        let _ = pfs::remove_all(&tmp_dir);
-        return 0;
+
+    let test_argv: [str; 10] = [
+        exe.as_str(),
+        "test",
+        "--target=wasm",
+        "--no-run",
+        "-O2",
+        jobs_flag.as_str(),
+        test_out_dir_flag.as_str(),
+        "-o",
+        warm_test_out.as_str(),
+        warm_test_src.as_str(),
+    ];
+    let mut test_cmd = process::Command::new(test_argv[0..10]);
+    test_cmd.program = Some(exe.as_str());
+    test_cmd.cwd = Some(tmp_dir.as_str());
+    test_cmd.env = Some(env_views[0..env_views.len()]);
+    test_cmd.stdin = process::Redirect::Null;
+    test_cmd.stdout = process::Redirect::Null;
+    test_cmd.stderr = process::Redirect::Null;
+
+    let mut test_ch: Option<process::Child> = None;
+    if let Ok(mut ch) = process::spawn(test_cmd) {
+        if parallel {
+            test_ch = Some(ch);
+        } else {
+            let _ = ch.wait();
+        }
     }
 
-    // Also pre-warm every desktop release target from `target::table::TARGETS` so
-    // `.inspect/<os>-<isa>` (`.opt_cache`, `.tu_cache`, `__sc_native`, `__sc_prove*`)
-    // ships inside `cache-bundle.json` and hits in Wasm via `COMPILER_SOURCE_HASH`.
+    let bench_argv: [str; 10] = [
+        exe.as_str(),
+        "bench",
+        "--target=wasm",
+        "--no-run",
+        "--profile=release",
+        jobs_flag.as_str(),
+        bench_out_dir_flag.as_str(),
+        "-o",
+        warm_bench_out.as_str(),
+        warm_bench_src.as_str(),
+    ];
+    let mut bench_cmd = process::Command::new(bench_argv[0..10]);
+    bench_cmd.program = Some(exe.as_str());
+    bench_cmd.cwd = Some(tmp_dir.as_str());
+    bench_cmd.env = Some(env_views[0..env_views.len()]);
+    bench_cmd.stdin = process::Redirect::Null;
+    bench_cmd.stdout = process::Redirect::Null;
+    bench_cmd.stderr = process::Redirect::Null;
+
+    let mut bench_ch: Option<process::Child> = None;
+    if let Ok(mut ch) = process::spawn(bench_cmd) {
+        if parallel {
+            bench_ch = Some(ch);
+        } else {
+            let _ = ch.wait();
+        }
+    }
+
+    let mut ins_chs = Vector::<process::Child>::new();
     let targets: []tgt::Target = tgt::TARGETS;
     for ti in 0..targets.len() {
         let row = targets[ti];
         if row.release_asset.len() == 0 || tgt::os(row.os).own_libc {
             continue;
+        }
+        if !parallel && !build_ok {
+            break;
         }
         let tf = format("--target={}", tgt::os(row.os).name);
         let af = format("--arch={}", tgt::isa(row.isa).name);
@@ -265,7 +623,7 @@ fn stage_wasm_cache(play_dir: str, std_dir: str) usize {
             af.as_str(),
             "--profile=release",
             "--json",
-            "--jobs=1",
+            jobs_flag.as_str(),
             warm_src.as_str(),
         ];
         let mut icmd = process::Command::new(ins_argv[0..8]);
@@ -276,53 +634,170 @@ fn stage_wasm_cache(play_dir: str, std_dir: str) usize {
         icmd.stdout = process::Redirect::Null;
         icmd.stderr = process::Redirect::Null;
         if let Ok(mut ich) = process::spawn(icmd) {
-            let _ = ich.wait();
+            if parallel {
+                ins_chs.push(ich);
+            } else {
+                let _ = ich.wait();
+            }
         }
     }
 
-    let mut entries = Vector::<(String, String)>::new();
-    collect_cache_dir(&cache_dir, ".obj", &mut entries);
-    collect_cache_dir(&cache_dir, ".prove", &mut entries);
-    collect_cache_dir(&cache_dir, ".inspect", &mut entries);
-    let mut json = String::with_capacity(65536);
-    json.push_byte(b'{');
+    let mut lsp_ok = false;
+    let mut lsp_ch: Option<process::Child> = None;
+    if lsp_ready {
+        let lsp_argv: [str; 3] = [exe.as_str(), "lsp", "--target=wasm"];
+        let mut lcmd = process::Command::new(lsp_argv[0..3]);
+        lcmd.program = Some(exe.as_str());
+        lcmd.cwd = Some(lsp_dir.as_str());
+        lcmd.env = Some(lsp_env_views[0..lsp_env_views.len()]);
+        lcmd.stdin = process::Redirect::Path(in_path.as_str());
+        lcmd.stdout = process::Redirect::Path(out_path.as_str());
+        lcmd.stderr = process::Redirect::Null;
+        if let Ok(mut ch) = process::spawn(lcmd) {
+            if parallel {
+                lsp_ch = Some(ch);
+            } else if let Ok(st) = ch.wait() {
+                lsp_ok = dutil::exit_code(st) == 0;
+            }
+        }
+    }
+
+    if let Some(mut ch) = build_ch {
+        if let Ok(st) = ch.wait() {
+            build_ok = dutil::exit_code(st) == 0;
+        }
+    }
+    if let Some(mut ch) = test_ch {
+        let _ = ch.wait();
+    }
+    if let Some(mut ch) = bench_ch {
+        let _ = ch.wait();
+    }
+    for i in 0..ins_chs.len() {
+        let _ = ins_chs.index_mut(i).wait();
+    }
+    if let Some(mut ch) = lsp_ch {
+        if let Ok(st) = ch.wait() {
+            lsp_ok = dutil::exit_code(st) == 0;
+        }
+    }
+
     let mut written: usize = 0;
-    for i in 0..entries.len() {
-        let (vpath, dpath) = (entries.at(i).0.as_str(), entries.at(i).1.as_str());
-        let (rok, bytes) = read_file_bytes(dpath);
-        if !rok {
-            continue;
+    let mut cache_json = String::new();
+    if build_ok {
+        let raw_dir = join_path(&build_dir, "debug/raw");
+        let wu_o = join_path(&raw_dir, "warmup.o");
+        let wu_inst = join_path(&raw_dir, "warmup__inst.o");
+        let wu_man = join_path(&raw_dir, "__sc_manifest");
+        let _ = pfs::unlink(&wu_o);
+        let _ = pfs::unlink(&wu_inst);
+        let _ = pfs::unlink(&wu_man);
+
+        let traw_dir = join_path(&test_build_dir, "debug/raw");
+        let tdrop: [str; 4] = ["warm_test.o", "warm_test__inst.o", "__test_main.o", "__sc_manifest"];
+        for i in 0..4usize {
+            let p = join_path(&traw_dir, tdrop[i]);
+            let _ = pfs::unlink(&p);
         }
+
+        let braw_dir = join_path(&bench_build_dir, "bench/release/raw");
+        let bdrop: [str; 5] = [
+            "warm_bench.o",
+            "warm_bench__inst.o",
+            "bench_root.o",
+            "bench_root__inst.o",
+            "__sc_manifest",
+        ];
+        for i in 0..5usize {
+            let p = join_path(&braw_dir, bdrop[i]);
+            let _ = pfs::unlink(&p);
+        }
+        let broom = join_path(&bench_build_dir, "bench_root.spc");
+        let _ = pfs::unlink(&broom);
+
+        let mut entries = Vector::<(String, String)>::new();
+        collect_cache_dir(&cache_dir, ".obj", &mut entries);
+        collect_cache_dir(&cache_dir, ".prove", &mut entries);
+        collect_cache_dir(&cache_dir, ".play_build", &mut entries);
+        collect_cache_dir(&cache_dir, ".play_build_test", &mut entries);
+        collect_cache_dir(&cache_dir, ".play_build_bench", &mut entries);
+        collect_cache_dir(&cache_dir, ".inspect", &mut entries);
+        cache_json.reserve(65536);
+        cache_json.push_byte(b'{');
+        for i in 0..entries.len() {
+            let (vpath, dpath) = (entries.at(i).0.as_str(), entries.at(i).1.as_str());
+            let (rok, bytes) = read_file_bytes(dpath);
+            if !rok {
+                continue;
+            }
+            if written != 0 {
+                cache_json.push_byte(b',');
+            }
+            push_json_str(&mut cache_json, vpath);
+            cache_json.push_str(":\"");
+            push_base64(&mut cache_json, &bytes);
+            cache_json.push_byte(b'"');
+            written += 1;
+        }
+        cache_json.push_str("}\n");
         if written != 0 {
-            json.push_byte(b',');
+            let dst_cache = join_path(play_dir, "cache-bundle.json");
+            if pfs::publish(&dst_cache, ast::str_bytes(&cache_json)).is_err() {
+                written = 0;
+            }
         }
-        push_json_str(&mut json, vpath);
-        json.push_str(":\"");
-        push_base64(&mut json, &bytes);
-        json.push_byte(b'"');
-        written += 1;
     }
-    json.push_str("}\n");
     let _ = pfs::remove_all(&tmp_dir);
-    if written == 0 {
-        return 0;
+
+    let mut has_lsp = false;
+    let mut lsp_json = String::new();
+    if lsp_ok {
+        if let Some(raw) = loader::read_file(&out_path) {
+            lsp_json = parse_examples_lsp_output(&raw);
+            let dst_lsp = join_path(play_dir, "examples-lsp.json");
+            has_lsp = pfs::publish(&dst_lsp, ast::str_bytes(&lsp_json)).is_ok();
+        }
     }
-    let dst_cache = join_path(play_dir, "cache-bundle.json");
-    if pfs::publish(&dst_cache, ast::str_bytes(&json)).is_err() {
-        return 0;
+    let _ = pfs::remove_all(&lsp_dir);
+
+    if written != 0 && has_lsp {
+        save_play_cache(&cache_root, &key, &cache_json, written, &lsp_json);
     }
-    return written;
+    return written, has_lsp;
 }
 
-fn worker_asset_url() String {
-    let mut out = String::from_str("play-worker.js?v=");
+fn push_hex32(out: &mut String, hv: u32) {
     let hex = "0123456789abcdef";
-    let hv = ast::fnv(play_worker_js()) as u32;
     for i in 0..8usize {
         let shift = (7 - i) * 4;
         let nib = hv >> shift as u32 & 0xF;
         out.push_byte(hex[nib as usize]);
     }
+}
+
+const fn hash_bytes32(bytes: []u8) u32 {
+    let mut h1: u64 = 0x9E3779B97F4A7C15u64;
+    let mut h2: u64 = 0xBF58476D1CE4E5B9u64;
+    if bytes.len() != 0 {
+        ocache::ch_mix_bytes(&mut h1, &mut h2, bytes.as_ptr(), bytes.len());
+    }
+    return (h1 ^ h2 ^ (h1 ^ h2) >> 32) as u32;
+}
+
+fn push_versioned_url(out: &mut String, base: str, hv: u32) {
+    out.push_str(base);
+    out.push_str("?v=");
+    push_hex32(out, hv);
+}
+
+fn worker_asset_url(bundle_hash: u32) String {
+    let mut out = String::from_str("play-worker.js?v=");
+    let wjs = play_worker_js();
+    let mut hv = ast::fnv(wjs) as u32;
+    if bundle_hash != 0 {
+        hv = (hv ^ bundle_hash).wrapping_mul(16777619u32);
+    }
+    push_hex32(&mut out, hv);
     return out;
 }
 
@@ -368,237 +843,27 @@ const fn line_count_of(s: str) usize {
     return n;
 }
 
-/// Pre-compute real `super-c lsp --target=wasm` semantic tokens and inlay hints for the 5 built-in
-/// playground examples into `<play_dir>/examples-lsp.json` so `play.html` renders hints at 0 ms.
-fn stage_examples_lsp(play_dir: str, std_dir: str) bool {
-    if std_dir.len() == 0 {
-        return false;
-    }
-    let exe = dutil::exe_path();
-    if exe.len() == 0 {
-        return false;
-    }
-    let tmp_base = pfs::temp_dir().unwrap_or(String::from_str("/tmp"));
-    let pid = process::pid().unwrap_or(1);
-    let tmp_dir = format("{}/sc_play_lsp_{}", tmp_base.as_str(), pid);
-    let _ = pfs::remove_all(&tmp_dir);
-    if pfs::mkdir_all(&tmp_dir).is_err() {
-        return false;
-    }
-    let btoml = join_path(&tmp_dir, "build.toml");
-    let main_spc = join_path(&tmp_dir, "main.spc");
-    let in_path = join_path(&tmp_dir, "in.lsp");
-    let out_path = join_path(&tmp_dir, "out.lsp");
-    if pfs::publish(&btoml, ast::str_bytes("bin = \"main\"\nroot = \"main.spc\"\n")).is_err() || pfs::publish(
-        &main_spc,
-        ast::str_bytes(EXAMPLE_HELLO),
-    ).is_err() {
-        let _ = pfs::remove_all(&tmp_dir);
-        return false;
-    }
-    let uri = format("file://{}", main_spc.as_str());
-    let root_uri = format("file://{}", tmp_dir.as_str());
-
-    let mut reqs = String::with_capacity(8192);
-    let mut init_b = String::new();
-    init_b.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":");
-    push_json_str(&mut init_b, &root_uri);
-    init_b.push_str(",\"capabilities\":{}}}");
-    push_lsp_frame(&mut reqs, &init_b);
-    push_lsp_frame(&mut reqs, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
-
-    for ei in 0..5usize {
-        let src = example_source_at(ei);
-        let ver = (ei + 1) as u64;
-        let mut ch = String::new();
-        if ei == 0 {
-            ch.push_str(
-                "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":",
-            );
-            push_json_str(&mut ch, &uri);
-            ch.push_str(",\"languageId\":\"super-c\",\"version\":1,\"text\":");
-            push_json_str(&mut ch, src);
-            ch.push_str("}}}");
-        } else {
-            ch.push_str(
-                "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":",
-            );
-            push_json_str(&mut ch, &uri);
-            ch.format_into(",\"version\":{}}},\"contentChanges\":[{{\"text\":", ver);
-            push_json_str(&mut ch, src);
-            ch.push_str("}]}}");
-        }
-        push_lsp_frame(&mut reqs, &ch);
-
-        let tid = 10 + ei as u64 * 2;
-        let hid = tid + 1;
-        let mut tr = String::new();
-        tr.format_into(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"textDocument/semanticTokens/full\",\"params\":{{\"textDocument\":{{\"uri\":",
-            tid,
-        );
-        push_json_str(&mut tr, &uri);
-        tr.push_str("}}}");
-        push_lsp_frame(&mut reqs, &tr);
-
-        let mut hr = String::new();
-        hr.format_into(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"textDocument/inlayHint\",\"params\":{{\"textDocument\":{{\"uri\":",
-            hid,
-        );
-        push_json_str(&mut hr, &uri);
-        hr.format_into(
-            "}},\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}}}}}}",
-            line_count_of(src),
-        );
-        push_lsp_frame(&mut reqs, &hr);
-    }
-    push_lsp_frame(&mut reqs, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\",\"params\":null}");
-    push_lsp_frame(&mut reqs, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
-
-    if pfs::publish(&in_path, ast::str_bytes(&reqs)).is_err() {
-        let _ = pfs::remove_all(&tmp_dir);
-        return false;
-    }
-
-    let argv: [str; 3] = [exe.as_str(), "lsp", "--target=wasm"];
-    let mut env_buf = Vector::<String>::new();
-    let mut env_views = Vector::<str>::new();
-    if let Ok(vars) = penv::vars() {
-        let mut it = vars.iter();
-        while let Some((k, v)) = it.next() {
-            if k == "SC_STD_DIR" || k == "WASI_SYSROOT" {
-                continue;
-            }
-            env_buf.push(format("{}={}", k, v));
-        }
-    }
-    env_buf.push(format("SC_STD_DIR={}", std_dir));
-    env_buf.push(String::from_str("WASI_SYSROOT=/sysroot"));
-    for i in 0..env_buf.len() {
-        env_views.push(env_buf.at(i).as_str());
-    }
-
-    let mut cmd = process::Command::new(argv[0..3]);
-    cmd.program = Some(exe.as_str());
-    cmd.cwd = Some(tmp_dir.as_str());
-    cmd.env = Some(env_views[0..env_views.len()]);
-    cmd.stdin = process::Redirect::Path(in_path.as_str());
-    cmd.stdout = process::Redirect::Path(out_path.as_str());
-    cmd.stderr = process::Redirect::Null;
-
-    let mut ok = false;
-    if let Ok(mut ch) = process::spawn(cmd) {
-        if let Ok(st) = ch.wait() {
-            ok = dutil::exit_code(st) == 0;
-        }
-    }
-    let raw_out = if ok {
-        loader::read_file(&out_path)
-    } else {
-        Option::<String>::None
-    };
-    let _ = pfs::remove_all(&tmp_dir);
-    let raw = switch raw_out {
-        Some(s) => s,
-        None => {
-            return false;
-        },
-    };
-
-    let mut toks: [String; 5] = [
-        String::from_str("[]"),
-        String::from_str("[]"),
-        String::from_str("[]"),
-        String::from_str("[]"),
-        String::from_str("[]"),
-    ];
-    let mut hints: [String; 5] = [
-        String::from_str("[]"),
-        String::from_str("[]"),
-        String::from_str("[]"),
-        String::from_str("[]"),
-        String::from_str("[]"),
-    ];
-    let s = raw.as_str();
-    let mut pos: usize = 0;
-    while pos < s.len() {
-        let sep_rel = s.slice(pos, s.len()).find("\r\n\r\n");
-        if sep_rel < 0 {
-            break;
-        }
-        let sep = pos + sep_rel as usize;
-        let hdr = s.slice(pos, sep);
-        let cl_rel = hdr.find("Content-Length:");
-        if cl_rel < 0 {
-            break;
-        }
-        let len_s = hdr.slice(cl_rel as usize + 15, hdr.len()).trim();
-        let blen = len_s.parse_u64().unwrap_or(0) as usize;
-        let start = sep + 4;
-        if blen == 0 || start + blen > s.len() {
-            break;
-        }
-        let body = s.slice(start, start + blen);
-        pos = start + blen;
-        if let Ok(obj) = ljson::parse(body) {
-            let id = obj.value_i64("id", -1);
-            if id >= 10 && id < 20 {
-                let ei = ((id - 10) / 2) as usize;
-                let is_hint = (id - 10) % 2 == 1;
-                if let Some(res) = obj.value("result") {
-                    if is_hint {
-                        if res.is_array() {
-                            hints[ei] = res.dump();
-                        }
-                    } else if let Some(data) = res.value("data") {
-                        if data.is_array() {
-                            toks[ei] = data.dump();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut out = String::with_capacity(4096);
-    out.push_byte(b'{');
-    for ei in 0..5usize {
-        if ei != 0 {
-            out.push_byte(b',');
-        }
-        push_json_str(&mut out, EXAMPLE_NAMES[ei]);
-        out.push_str(":{\"diagnostics\":[],\"semanticTokens\":");
-        out.push_string(&toks[ei]);
-        out.push_str(",\"inlayHints\":");
-        out.push_string(&hints[ei]);
-        out.push_byte(b'}');
-    }
-    out.push_str("}\n");
-    let dst = join_path(play_dir, "examples-lsp.json");
-    return pfs::publish(&dst, ast::str_bytes(&out)).is_ok();
-}
-
 /// Stage `wasm_path` and a deterministic `std-bundle.json` snapshot of `std/` and `ffi/` under
 /// `<out_dir>/play/` for the in-browser WebAssembly compiler playground.
 ///
-/// Errors: Returns 1 if reading `wasm_path`, walking `std_dir`, or writing output fails; 0 on success.
-pub(package) fn stage_wasm_bundle(out_dir: str, wasm_path: str, std_dir: str) i32 {
+/// Errors: Returns `(1, "")` if reading `wasm_path`, walking `std_dir`, or writing output fails;
+/// `(0, worker_url)` on success.
+pub(package) fn stage_wasm_bundle(out_dir: str, wasm_path: str, std_dir: str, jobs: u32) (i32, String) {
     let play_dir = join_path(out_dir, "play");
     if pfs::mkdir_all(&play_dir).is_err() {
         eprintln("doc: failed to create playground directory '{}'", &play_dir);
-        return 1;
+        return 1, String::new();
     }
     let (ok, wasm_bytes) = read_file_bytes(wasm_path);
     if !ok || wasm_bytes.len() == 0 {
         eprintln("doc: failed to read wasm compiler '{}'", wasm_path);
-        return 1;
+        return 1, String::new();
     }
     let dst_wasm = join_path(&play_dir, "super-c.wasm");
     let wslice = unsafe Slice::<u8> { ptr: wasm_bytes.as_ptr(), len: wasm_bytes.len() };
     if pfs::publish(&dst_wasm, wslice).is_err() {
         eprintln("doc: failed to write '{}'", &dst_wasm);
-        return 1;
+        return 1, String::new();
     }
 
     let mut pairs = Vector::<(String, String)>::new();
@@ -647,30 +912,48 @@ pub(package) fn stage_wasm_bundle(out_dir: str, wasm_path: str, std_dir: str) i3
     let dst_std = join_path(&play_dir, "std-bundle.json");
     if pfs::publish(&dst_std, ast::str_bytes(&bundle)).is_err() {
         eprintln("doc: failed to write '{}'", &dst_std);
-        return 1;
+        return 1, String::new();
     }
 
     let is_real_wasm = wasm_bytes.len() >= 4 && wasm_bytes[0] == 0x00 && wasm_bytes[1] == 0x61 && wasm_bytes[2] == 0x73 && wasm_bytes[3] == 0x6d;
-    let cache_files = if is_real_wasm {
-        stage_wasm_cache(&play_dir, std_dir)
+    let mut cache_files: usize = 0;
+    let mut has_examples_lsp = false;
+    if is_real_wasm {
+        let (cf, hl) = stage_wasm_warm(&play_dir, std_dir, jobs, wslice, &bundle);
+        cache_files = cf;
+        has_examples_lsp = hl;
+    }
+    let wasm_h = hash_bytes32(wslice);
+    let std_h = hash_bytes32(ast::str_bytes(&bundle));
+    let cache_h = if cache_files != 0 {
+        let tuc = dutil::tuc_id();
+        let tuc32 = (tuc ^ tuc >> 32) as u32;
+        (wasm_h ^ std_h).wrapping_mul(16777619u32) ^ tuc32 ^ cache_files as u32
     } else {
-        0usize
+        0u32
     };
-    let has_examples_lsp = if is_real_wasm {
-        stage_examples_lsp(&play_dir, std_dir)
-    } else {
-        false
-    };
-    let worker_url = worker_asset_url();
+    let bundle_h = wasm_h ^ std_h.wrapping_mul(2654435761u32) ^ cache_h.wrapping_mul(2246822519u32);
+    let worker_url = worker_asset_url(bundle_h);
 
-    let mut man = String::from_str(
-        "{\"bundled\":true,\"wasm\":\"play/super-c.wasm\",\"std\":\"play/std-bundle.json\",\"worker\":",
-    );
+    let mut wasm_url = String::with_capacity(32);
+    push_versioned_url(&mut wasm_url, "play/super-c.wasm", wasm_h);
+    let mut std_url = String::with_capacity(36);
+    push_versioned_url(&mut std_url, "play/std-bundle.json", std_h);
+
+    let mut man = String::from_str("{\"bundled\":true,\"wasm\":");
+    push_json_str(&mut man, &wasm_url);
+    man.push_str(",\"std\":");
+    push_json_str(&mut man, &std_url);
+    man.push_str(",\"worker\":");
     push_json_str(&mut man, &worker_url);
     man.push_str(",\"stdFiles\":");
     man.push_u64(written as u64);
     if cache_files != 0 {
-        man.push_str(",\"cache\":\"play/cache-bundle.json\",\"cacheFiles\":");
+        let mut cache_url = String::with_capacity(40);
+        push_versioned_url(&mut cache_url, "play/cache-bundle.json", cache_h);
+        man.push_str(",\"cache\":");
+        push_json_str(&mut man, &cache_url);
+        man.push_str(",\"cacheFiles\":");
         man.push_u64(cache_files as u64);
     }
     if has_examples_lsp {
@@ -680,13 +963,13 @@ pub(package) fn stage_wasm_bundle(out_dir: str, wasm_path: str, std_dir: str) i3
     let dst_man = join_path(&play_dir, "manifest.json");
     if pfs::publish(&dst_man, ast::str_bytes(&man)).is_err() {
         eprintln("doc: failed to write '{}'", &dst_man);
-        return 1;
+        return 1, String::new();
     }
-    return 0;
+    return 0, worker_url;
 }
 
 /// Render the main `<main>` workspace markup for `play.html`.
-pub(package) fn play_main_html(has_wasm: bool) String {
+pub(package) fn play_main_html(has_wasm: bool, worker_url: str) String {
     let mut out = String::with_capacity(4096);
     out.push_str("<main class=\"play-shell\" id=\"top\" data-bundled=\"");
     if has_wasm {
@@ -695,8 +978,12 @@ pub(package) fn play_main_html(has_wasm: bool) String {
         out.push_str("false");
     }
     out.push_str("\" data-worker=\"");
-    let wurl = worker_asset_url();
-    out.push_string(&wurl);
+    if worker_url.len() != 0 {
+        out.push_str(worker_url);
+    } else {
+        let wurl = worker_asset_url(0);
+        out.push_string(&wurl);
+    }
     out.push_str("\">\n");
     out.push_str(
         M"(<div class="play-toolbar">
@@ -712,6 +999,8 @@ pub(package) fn play_main_html(has_wasm: bool) String {
   </div>
   <div class="play-toolbar-actions">
     <button id="btn-run" class="btn btn-primary" type="button" title="Compile to WebAssembly and execute - Ctrl/Cmd+Enter">Run</button>
+    <button id="btn-test" class="btn" type="button" hidden title="Compile and run @test functions">Test</button>
+    <button id="btn-bench" class="btn" type="button" hidden title="Compile and run @bench functions">Bench</button>
     <button id="btn-inspect" class="btn" type="button" title="Inspect LIR, optimized LIR, and machine code">Inspect</button>
     <button id="btn-check" class="btn" type="button" title="Typecheck, borrowcheck, and verify proofs">Check</button>
     <button id="btn-lint" class="btn" type="button" title="Run lint checks including --const and --proofs">Lint</button>
@@ -961,6 +1250,8 @@ pub(package) const fn play_js() str<'static> {
   var profileEl = document.getElementById('play-profile');
   var flagsEl = document.getElementById('play-flags');
   var btnRun = document.getElementById('btn-run');
+  var btnTest = document.getElementById('btn-test');
+  var btnBench = document.getElementById('btn-bench');
   var btnInspect = document.getElementById('btn-inspect');
   var btnCheck = document.getElementById('btn-check');
   var btnLint = document.getElementById('btn-lint');
@@ -974,10 +1265,7 @@ pub(package) const fn play_js() str<'static> {
   var tabs = document.querySelectorAll('.play-tab');
   if (!shell || !codeEl) return;
 
-  var SEM_CLASSES = [
-    'tok-ns', 'tok-type', 'tok-enum', 'tok-enum-mem', 'tok-iface', 'tok-tparam',
-    'tok-param', 'tok-var', 'tok-prop', 'tok-fn', 'tok-method', 'tok-kw'
-  ];
+  var SC_CODE = window.__SC_CODE__;
   var COMP_KINDS = {
     1: { tag: 'T', cls: '' },
     2: { tag: 'm', cls: 'comp-kind-fn' },
@@ -997,26 +1285,6 @@ pub(package) const fn play_js() str<'static> {
     21: { tag: 'C', cls: 'comp-kind-var' },
     22: { tag: 'S', cls: 'comp-kind-type' },
     25: { tag: 'T', cls: 'comp-kind-type' }
-  };
-  var KW_SET = {
-    'fn': 1, 'pub': 1, 'let': 1, 'mut': 1, 'const': 1, 'static': 1, 'return': 1,
-    'if': 1, 'else': 1, 'while': 1, 'for': 1, 'in': 1, 'do': 1, 'loop': 1, 'break': 1,
-    'continue': 1, 'switch': 1, 'case': 1, 'struct': 1, 'enum': 1, 'union': 1, 'interface': 1,
-    'extend': 1, 'type': 1, 'import': 1, 'as': 1, 'extern': 1, 'unsafe': 1, 'move': 1,
-    'dyn': 1, 'where': 1, 'defer': 1, 'requires': 1, 'ensures': 1, 'decreases': 1,
-    'invariant': 1, 'panics': 1, 'spec': 1, 'lemma': 1, 'forall': 1, 'exists': 1,
-    'old': 1, 'ghost': 1, 'assert': 1, 'self': 1, 'Self': 1, 'launch': 1, 'select': 1,
-    'sizeof': 1, 'alignof': 1, 'static_assert': 1, 'inline': 1, 'parallel': 1, 'asm': 1,
-    'by': 1, 'is': 1
-  };
-  var CONST_SET = {
-    'true': 1, 'false': 1, 'null': 1
-  };
-  var TYPE_SET = {
-    'bool': 1, 'char': 1, 'i8': 1, 'i16': 1, 'i32': 1, 'i64': 1, 'isize': 1,
-    'u8': 1, 'u16': 1, 'u32': 1, 'u64': 1, 'usize': 1, 'f32': 1, 'f64': 1,
-    'c32': 1, 'c64': 1, 'va_list': 1, 'void': 1, 'never': 1, 'str': 1,
-    'int': 1, 'nat': 1, 'f32x4': 1, 'f64x2': 1, 'i32x4': 1, 'u8x16': 1
   };
 
   var worker = null;
@@ -1103,6 +1371,8 @@ pub(package) const fn play_js() str<'static> {
   function setBusy(v) {
     busy = v;
     btnRun.disabled = v || !ready;
+    if (btnTest) btnTest.disabled = v || !ready;
+    if (btnBench) btnBench.disabled = v || !ready;
     if (btnInspect) btnInspect.disabled = v || !ready;
     btnCheck.disabled = v || !ready;
     if (btnLint) btnLint.disabled = v || !ready;
@@ -1227,56 +1497,7 @@ pub(package) const fn play_js() str<'static> {
   }
 
   function highlightInspectLine(line, kind) {
-    if (!line) return '&nbsp;';
-    if (/^\s*;/.test(line)) {
-      return '<span class="ins-cmt">' + escHtml(line) + '</span>';
-    }
-    if (kind === 'asm') {
-      if (line.charAt(0) !== ' ' && line.charAt(0) !== '\t' && line.endsWith(':')) {
-        return '<span class="ins-fn-hdr">' + escHtml(line) + '</span>';
-      }
-      var semi = line.indexOf('  ;');
-      var body = semi >= 0 ? line.slice(0, semi) : line;
-      var cmt = semi >= 0 ? line.slice(semi) : '';
-      var m = /^(\s*[0-9a-fA-F]+:\s+)([A-Za-z0-9_.]+)(.*)$/.exec(body);
-      var out;
-      if (m) {
-        var rest = escHtml(m[3]).replace(/\b(0x[0-9a-fA-F]+|-?\d+)\b/g, '<span class="ins-num">$1</span>');
-        out = '<span class="ins-off">' + escHtml(m[1]) + '</span><span class="ins-op">' + escHtml(m[2]) + '</span>' + rest;
-      } else {
-        var m2 = /^(\s*)(\.(?:asciz|ascii|quad|long|short|byte|zero))(\s+)(.*)$/.exec(body);
-        if (m2) {
-          var argHtml = m2[2] === '.asciz' || m2[2] === '.ascii'
-            ? '<span class="ins-str">' + escHtml(m2[4]) + '</span>'
-            : escHtml(m2[4]).replace(/\b(0x[0-9a-fA-F]+|-?\d+)\b/g, '<span class="ins-num">$1</span>');
-          out = escHtml(m2[1]) + '<span class="ins-op">' + escHtml(m2[2]) + '</span>' + escHtml(m2[3]) + argHtml;
-        } else {
-          var m3 = /^(\s*)([A-Za-z0-9_.]+)(.*)$/.exec(body);
-          if (m3) {
-            var rest3 = escHtml(m3[3]).replace(/\b(0x[0-9a-fA-F]+|-?\d+)\b/g, '<span class="ins-num">$1</span>');
-            out = escHtml(m3[1]) + '<span class="ins-op">' + escHtml(m3[2]) + '</span>' + rest3;
-          } else {
-            out = escHtml(body);
-          }
-        }
-      }
-      if (cmt) out += '<span class="ins-cmt">' + escHtml(cmt) + '</span>';
-      return out;
-    }
-    if (/^(?:fn|data)\s/.test(line)) {
-      return '<span class="ins-fn-hdr">' + escHtml(line) + '</span>';
-    }
-    if (/^\s*bb\d+/.test(line) && line.indexOf(':') >= 0) {
-      return '<span class="ins-sym">' + escHtml(line) + '</span>';
-    }
-    var locIdx = line.indexOf(' !');
-    var lbody = locIdx >= 0 ? line.slice(0, locIdx) : line;
-    var lcmt = locIdx >= 0 ? line.slice(locIdx) : '';
-    var escaped = escHtml(lbody)
-      .replace(/(%\w+)/g, '<span class="ins-reg">$1</span>')
-      .replace(/\b(call|ret|br|cbr|switch|load|store|add|sub|mul|div|rem|icmp|fcmp|phi|alloca|gep|cast|zext|sext|trunc|bitcast|mov|select|unreachable)\b/g, '<span class="ins-op">$1</span>');
-    if (lcmt) escaped += '<span class="ins-cmt">' + escHtml(lcmt) + '</span>';
-    return escaped;
+    return SC_CODE.highlightInspectLine(line, kind);
   }
 
   function buildInspectColorMap(stage) {
@@ -1753,157 +1974,6 @@ pub(package) const fn play_js() str<'static> {
     syncScroll();
   }
 
-  function decodeSemanticTokens(data) {
-    var byLine = {};
-    if (!data || data.length < 5) return byLine;
-    var line = 0;
-    var start = 0;
-    for (var i = 0; i + 4 < data.length; i += 5) {
-      var dl = data[i];
-      var ds = data[i + 1];
-      var len = data[i + 2];
-      var ttype = data[i + 3];
-      line += dl;
-      start = dl === 0 ? start + ds : ds;
-      var cls = SEM_CLASSES[ttype] || '';
-      if (cls && len > 0) {
-        if (!byLine[line]) byLine[line] = [];
-        byLine[line].push({ start: start, end: start + len, cls: cls });
-      }
-    }
-    return byLine;
-  }
-
-  function lexLineSpans(line, brkState) {
-    var spans = [];
-    var n = line.length;
-    var i = 0;
-    var prevWord = '';
-    var brk = brkState || { depth: 0 };
-    while (i < n) {
-      var ch = line.charCodeAt(i);
-      if (ch === 47 && i + 1 < n && line.charCodeAt(i + 1) === 47) {
-        spans.push({ start: i, end: n, cls: 'tok-cmt' });
-        break;
-      }
-      if (ch === 34) {
-        var j = i + 1;
-        while (j < n) {
-          var c = line.charCodeAt(j);
-          if (c === 92 && j + 1 < n) { j += 2; continue; }
-          j += 1;
-          if (c === 34) break;
-        }
-        spans.push({ start: i, end: j, cls: 'tok-str' });
-        i = j;
-        prevWord = '';
-        continue;
-      }
-      if (ch === 39) {
-        // Distinguish char literals ('a', '\n', '\x41') from lifetimes ('static, 'a).
-        var jc = i + 1;
-        var isChar = false;
-        if (jc < n && line.charCodeAt(jc) === 92) {
-          jc += 2;
-          while (jc < n && jc < i + 6 && line.charCodeAt(jc) !== 39) jc += 1;
-          if (jc < n && line.charCodeAt(jc) === 39) { jc += 1; isChar = true; }
-        } else if (jc + 1 < n && line.charCodeAt(jc) !== 39 && line.charCodeAt(jc + 1) === 39) {
-          jc += 2;
-          isChar = true;
-        }
-        if (isChar) {
-          spans.push({ start: i, end: jc, cls: 'tok-str' });
-          i = jc;
-          prevWord = '';
-          continue;
-        }
-        i += 1;
-        prevWord = '';
-        continue;
-      }
-      if (ch === 64) {
-        var ja = i + 1;
-        while (ja < n && /[A-Za-z0-9_.]/.test(line.charAt(ja))) ja += 1;
-        if (ja > i + 1) {
-          spans.push({ start: i, end: ja, cls: 'tok-attr' });
-          i = ja;
-          prevWord = '';
-          continue;
-        }
-      }
-      if (ch >= 48 && ch <= 57 && (i === 0 || !/[A-Za-z0-9_]/.test(line.charAt(i - 1)))) {
-        var jn = i + 1;
-        if (ch === 48 && jn < n && (line.charCodeAt(jn) === 120 || line.charCodeAt(jn) === 88)) {
-          jn += 1;
-          while (jn < n && /[0-9a-fA-F_]/.test(line.charAt(jn))) jn += 1;
-        } else if (ch === 48 && jn < n && (line.charCodeAt(jn) === 98 || line.charCodeAt(jn) === 66)) {
-          jn += 1;
-          while (jn < n && /[01_]/.test(line.charAt(jn))) jn += 1;
-        } else {
-          while (jn < n && /[0-9_]/.test(line.charAt(jn))) jn += 1;
-          if (jn + 1 < n && line.charCodeAt(jn) === 46 && line.charCodeAt(jn + 1) >= 48 && line.charCodeAt(jn + 1) <= 57) {
-            jn += 1;
-            while (jn < n && /[0-9_]/.test(line.charAt(jn))) jn += 1;
-          }
-          if (jn < n && (line.charCodeAt(jn) === 101 || line.charCodeAt(jn) === 69)) {
-            var je = jn + 1;
-            if (je < n && (line.charCodeAt(je) === 43 || line.charCodeAt(je) === 45)) je += 1;
-            if (je < n && line.charCodeAt(je) >= 48 && line.charCodeAt(je) <= 57) {
-              jn = je;
-              while (jn < n && /[0-9_]/.test(line.charAt(jn))) jn += 1;
-            }
-          }
-        }
-        while (jn < n && /[a-zA-Z0-9]/.test(line.charAt(jn))) jn += 1;
-        spans.push({ start: i, end: jn, cls: 'tok-num' });
-        i = jn;
-        prevWord = '';
-        continue;
-      }
-      if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95) {
-        var jw = i + 1;
-        while (jw < n && /[A-Za-z0-9_]/.test(line.charAt(jw))) jw += 1;
-        var word = line.slice(i, jw);
-        var nextNonSpace = jw;
-        while (nextNonSpace < n && line.charCodeAt(nextNonSpace) === 32) nextNonSpace += 1;
-        var nextCh = nextNonSpace < n ? line.charAt(nextNonSpace) : '';
-        var cls = '';
-        if (CONST_SET[word]) {
-          cls = 'tok-num';
-        } else if (KW_SET[word]) {
-          cls = 'tok-kw';
-        } else if (TYPE_SET[word]) {
-          cls = 'tok-builtin-type';
-        } else if (prevWord === 'fn' || prevWord === 'lemma' || nextCh === '\x28') {
-          cls = 'tok-fn';
-        } else if (prevWord === 'struct' || prevWord === 'enum' || prevWord === 'union' || prevWord === 'interface' || prevWord === 'type' || (word.charCodeAt(0) >= 65 && word.charCodeAt(0) <= 90)) {
-          cls = 'tok-type';
-        }
-        if (cls) spans.push({ start: i, end: jw, cls: cls });
-        prevWord = word;
-        i = jw;
-        continue;
-      }
-      if (ch === 40 || ch === 91 || ch === 123) {
-        spans.push({ start: i, end: i + 1, cls: 'tok-brk-' + (brk.depth % 3) });
-        brk.depth += 1;
-        prevWord = '';
-        i += 1;
-        continue;
-      }
-      if (ch === 41 || ch === 93 || ch === 125) {
-        if (brk.depth > 0) brk.depth -= 1;
-        spans.push({ start: i, end: i + 1, cls: 'tok-brk-' + (brk.depth % 3) });
-        prevWord = '';
-        i += 1;
-        continue;
-      }
-      if (ch !== 32 && ch !== 9) prevWord = '';
-      i += 1;
-    }
-    return spans;
-  }
-
   function renderEditorOverlay() {
     var text = codeEl.value;
     var lines = text.split('\n');
@@ -1927,20 +1997,7 @@ pub(package) const fn play_js() str<'static> {
       }
     }
 
-    // Update gutter with line numbers + error/warning dots.
-    if (gutterEl) {
-      var gHtml = [];
-      for (var gl = 0; gl < lines.length; gl++) {
-        var gs = lineSev[gl];
-        var gcls = gs === 1 ? ' gut-err' : gs === 2 ? ' gut-warn' : '';
-        gHtml.push('<div class="gut-line' + gcls + '">' + (gl + 1) + '</div>');
-      }
-      gutterEl.innerHTML = gHtml.join('');
-      activeGutterLine = -1;
-    }
-
-    if (!highlightEl) return;
-    var semByLine = decodeSemanticTokens(currentSemTokens);
+    var semByLine = SC_CODE.decodeSemTokens(currentSemTokens);
     var hintsByLine = {};
     if (showHints && currentHints && currentHints.length) {
       for (var hi = 0; hi < currentHints.length; hi++) {
@@ -1955,86 +2012,18 @@ pub(package) const fn play_js() str<'static> {
       }
     }
 
-    var out = [];
-    var brkState = { depth: 0 };
-    for (var li = 0; li < lines.length; li++) {
-      var line = lines[li];
-      var len = line.length;
-      var hlList = hintsByLine[li];
-      if (hlList && hlList.length > 1) {
-        hlList.sort(function (a, b) { return a.col - b.col; });
-      }
-      var hintIdx = 0;
-      if (len === 0) {
-        var emptyBuf = [];
-        if (hlList) {
-          for (; hintIdx < hlList.length; hintIdx++) {
-            emptyBuf.push('<span class="inlay-slot" data-line="' + li + '" data-col="0"><span class="inlay-hint">' + escHtml(hlList[hintIdx].label) + '</span></span>');
-          }
-        }
-        out.push('<div class="ed-line">' + (emptyBuf.length ? emptyBuf.join('') : '&#8203;') + '</div>');
-        continue;
-      }
-      var tokCls = new Array(len);
-      var diagSev = new Array(len);
-      var lex = lexLineSpans(line, brkState);
-      for (var lx = 0; lx < lex.length; lx++) {
-        for (var p = lex[lx].start; p < Math.min(lex[lx].end, len); p++) tokCls[p] = lex[lx].cls;
-      }
-      var sems = semByLine[li];
-      if (sems) {
-        for (var sx = 0; sx < sems.length; sx++) {
-          for (var p2 = sems[sx].start; p2 < Math.min(sems[sx].end, len); p2++) {
-            if (tokCls[p2] !== 'tok-cmt' && tokCls[p2] !== 'tok-str' && tokCls[p2] !== 'tok-builtin-type') {
-              tokCls[p2] = sems[sx].cls;
-            }
-          }
-        }
-      }
-      var dlist = diagByLine[li];
-      if (dlist) {
-        for (var dx = 0; dx < dlist.length; dx++) {
-          var ds = Math.max(0, Math.min(dlist[dx].start, len - 1));
-          var de = Math.max(ds + 1, Math.min(dlist[dx].end, len));
-          for (var p3 = ds; p3 < de; p3++) {
-            if (!diagSev[p3] || dlist[dx].sev < diagSev[p3]) diagSev[p3] = dlist[dx].sev;
-          }
-        }
-      }
-      var lineBuf = [];
-      var cur = 0;
-      while (cur < len) {
-        while (hlList && hintIdx < hlList.length && hlList[hintIdx].col <= cur) {
-          var hCol = Math.max(0, Math.min(hlList[hintIdx].col, len));
-          lineBuf.push('<span class="inlay-slot" data-line="' + li + '" data-col="' + hCol + '"><span class="inlay-hint">' + escHtml(hlList[hintIdx].label) + '</span></span>');
-          hintIdx += 1;
-        }
-        var nextHintCol = (hlList && hintIdx < hlList.length) ? Math.min(hlList[hintIdx].col, len) : len;
-        var tc = tokCls[cur] || '';
-        var dv = diagSev[cur] || 0;
-        var end = cur + 1;
-        while (end < nextHintCol && (tokCls[end] || '') === tc && (diagSev[end] || 0) === dv) end += 1;
-        var seg = escHtml(line.slice(cur, end));
-        var clsParts = [];
-        if (tc) clsParts.push(tc);
-        if (dv === 1) clsParts.push('diag-err');
-        else if (dv === 2) clsParts.push('diag-warn');
-        else if (dv > 2) clsParts.push('diag-info');
-        if (clsParts.length) {
-          lineBuf.push('<span class="' + clsParts.join(' ') + '">' + seg + '</span>');
-        } else {
-          lineBuf.push(seg);
-        }
-        cur = end;
-      }
-      while (hlList && hintIdx < hlList.length) {
-        var hColEnd = Math.max(0, Math.min(hlList[hintIdx].col, len));
-        lineBuf.push('<span class="inlay-slot" data-line="' + li + '" data-col="' + hColEnd + '"><span class="inlay-hint">' + escHtml(hlList[hintIdx].label) + '</span></span>');
-        hintIdx += 1;
-      }
-      out.push('<div class="ed-line">' + lineBuf.join('') + '</div>');
+    var rendered = SC_CODE.renderCodeLines(text, {
+      semByLine: semByLine,
+      diagByLine: diagByLine,
+      lineSev: lineSev,
+      hintsByLine: hintsByLine
+    });
+    if (gutterEl) {
+      gutterEl.innerHTML = rendered.gutterHtml;
+      activeGutterLine = -1;
     }
-    highlightEl.innerHTML = out.join('');
+    if (!highlightEl) return;
+    highlightEl.innerHTML = rendered.highlightHtml;
     measureInlayHints();
     renderCaretAndSelection(false);
   }
@@ -2092,6 +2081,26 @@ pub(package) const fn play_js() str<'static> {
           jumpToRange(diag.range);
         });
         problemsEl.appendChild(row);
+        if (diag.relatedInformation && diag.relatedInformation.length) {
+          for (var ri = 0; ri < diag.relatedInformation.length; ri++) {
+            (function (info) {
+              if (!info || !info.location || !info.location.range || !info.location.range.start) return;
+              var rrow = document.createElement('button');
+              rrow.type = 'button';
+              rrow.className = 'play-prob-row';
+              rrow.style.paddingLeft = '26px';
+              var rl = info.location.range.start.line + 1;
+              var rc = info.location.range.start.character + 1;
+              rrow.innerHTML = '<span class="prob-icon prob-icon-info" aria-hidden="true">i</span>' +
+                '<span class="prob-msg">' + escHtml(info.message || '') + '</span>' +
+                '<span class="prob-loc">[Ln ' + rl + ', Col ' + rc + ']</span>';
+              rrow.addEventListener('click', function () {
+                jumpToRange(info.location.range);
+              });
+              problemsEl.appendChild(rrow);
+            })(diag.relatedInformation[ri]);
+          }
+        }
       })(currentDiags[j]);
     }
   }
@@ -2245,27 +2254,8 @@ pub(package) const fn play_js() str<'static> {
     el.style.top = Math.round(top) + 'px';
   }
 
-  function highlightSuperCLine(line, brkState) {
-    var spans = lexLineSpans(line, brkState);
-    if (!spans.length) return escHtml(line);
-    var out = [];
-    var cur = 0;
-    for (var i = 0; i < spans.length; i++) {
-      var sp = spans[i];
-      if (sp.start > cur) out.push(escHtml(line.slice(cur, sp.start)));
-      out.push('<span class="' + sp.cls + '">' + escHtml(line.slice(sp.start, sp.end)) + '</span>');
-      cur = sp.end;
-    }
-    if (cur < line.length) out.push(escHtml(line.slice(cur)));
-    return out.join('');
-  }
-
   function highlightSuperC(code) {
-    var lines = String(code || '').replace(/\n$/, '').split('\n');
-    var out = [];
-    var brkState = { depth: 0 };
-    for (var i = 0; i < lines.length; i++) out.push(highlightSuperCLine(lines[i], brkState));
-    return out.join('\n');
+    return SC_CODE.highlightSuperC(code);
   }
 
   function renderInlineMd(text) {
@@ -2405,7 +2395,17 @@ pub(package) const fn play_js() str<'static> {
           var cls = sev === 1 ? 'hover-diag-err' : sev === 2 ? 'hover-diag-warn' : 'hover-diag-info';
           var ic = sev === 1 ? '<span class="prob-icon prob-icon-err" aria-hidden="true">&times;</span>' : sev === 2 ? '<span class="prob-icon prob-icon-warn" aria-hidden="true">&#9650;</span>' : '<span class="prob-icon prob-icon-info" aria-hidden="true">i</span>';
           var codeTag = d.code ? ' [' + d.code + ']' : '';
-          rows.push('<div class="hover-row hover-diag ' + cls + '">' + ic + '<span class="hover-diag-msg">' + escHtml((d.message || '') + codeTag) + '</span><span class="hover-diag-src">super-c</span></div>');
+          var relHtml = '';
+          if (d.relatedInformation && d.relatedInformation.length) {
+            for (var ri = 0; ri < d.relatedInformation.length; ri++) {
+              var info = d.relatedInformation[ri];
+              if (!info || !info.location || !info.location.range || !info.location.range.start) continue;
+              var rl = info.location.range.start.line + 1;
+              var rc = info.location.range.start.character + 1;
+              relHtml += '<div style="margin-top:4px;opacity:0.85;font-size:12px">main.spc(' + rl + ', ' + rc + '): ' + escHtml(info.message || '') + '</div>';
+            }
+          }
+          rows.push('<div class="hover-row hover-diag ' + cls + '">' + ic + '<span class="hover-diag-msg">' + escHtml((d.message || '') + codeTag) + relHtml + '</span><span class="hover-diag-src">super-c</span></div>');
         }
       }
     }
@@ -2879,7 +2879,34 @@ pub(package) const fn play_js() str<'static> {
     }
   }
 
+  function primaryExecMode() {
+    var txt = codeEl ? codeEl.value : '';
+    var hasMain = /(?:^|\n)\s*(?:pub\s+)?fn\s+main\s*\x28/.test(txt);
+    if (!hasMain && /(?:^|\n)\s*@test\b/.test(txt)) return 'test';
+    if (!hasMain && /(?:^|\n)\s*@bench\b/.test(txt)) return 'bench';
+    return 'run';
+  }
+
+  function syncTestBenchButtons() {
+    var txt = codeEl ? codeEl.value : '';
+    var hasTest = /(?:^|\n)\s*@test\b/.test(txt);
+    var hasBench = /(?:^|\n)\s*@bench\b/.test(txt);
+    var prim = primaryExecMode();
+    if (btnTest) {
+      btnTest.hidden = !hasTest;
+      btnTest.classList.toggle('btn-primary', prim === 'test');
+    }
+    if (btnBench) {
+      btnBench.hidden = !hasBench;
+      btnBench.classList.toggle('btn-primary', prim === 'bench');
+    }
+    if (btnRun) {
+      btnRun.classList.toggle('btn-primary', prim === 'run');
+    }
+  }
+
   function onEditorChanged(immediateSync) {
+    syncTestBenchButtons();
     shiftCachedLspOverlays(lastSyncedCode, codeEl.value);
     lastSyncedCode = codeEl.value;
     if (!ready && (!currentHints || !currentHints.length)) currentHints = [];
@@ -3166,7 +3193,117 @@ pub(package) const fn play_js() str<'static> {
           }
           return;
         }
-        if (mode === 'hotspot') {
+        if (mode === 'test') {
+        var tCachePath = '/tmp/cache/.play_test/' + hashCodeText(code || '') + '.wasm';
+        var tBytes = fs.readBytes(tCachePath);
+        var tCached = !!(tBytes && tBytes.length > 8);
+        var tCompileMs = 0;
+        var tCompErr = '';
+        if (!tCached) {
+          fs.mkdirp('/tmp/cache/.play_build_test');
+          fs.nodes.delete('/work/test.wasm');
+          var rt = runWasmSync(
+            compilerModule,
+            fs,
+            ['super-c', 'test', '--target=wasm', '--no-run', '--jobs=1', '--out-dir=/tmp/cache/.play_build_test', '-O2', '-o', '/work/test.wasm', '/work/main.spc'],
+            baseEnv
+          );
+          tCompileMs = Date.now() - t0;
+          if (rt.exitCode !== 0) {
+            return {
+              mode: 'test',
+              exitCode: rt.exitCode,
+              stdout: stripWorkPrefix(rt.stdout),
+              stderr: stripWorkPrefix(rt.stderr),
+              compileMs: tCompileMs
+            };
+          }
+          tBytes = fs.readBytes('/work/test.wasm');
+          if (!tBytes || tBytes.length <= 8) {
+            return {
+              mode: 'test',
+              exitCode: 1,
+              stdout: stripWorkPrefix(rt.stdout),
+              stderr: stripWorkPrefix(rt.stderr) + '\nplayground: compiler did not emit /work/test.wasm',
+              compileMs: tCompileMs
+            };
+          }
+          tCompErr = stripWorkPrefix(rt.stderr);
+          fs.mkdirp('/tmp/cache/.play_test');
+          fs.writeBytes(tCachePath, new Uint8Array(tBytes));
+        }
+        var tt1 = Date.now();
+        var testMod = new WebAssembly.Module(tBytes);
+        var testFs = new MemFS();
+        testFs.mkdirp('/work');
+        testFs.mkdirp('/tmp');
+        var trr = runWasmSync(testMod, testFs, ['__tests'], ['HOME=/work', 'TMPDIR=/tmp']);
+        return {
+          mode: 'test',
+          cached: tCached,
+          exitCode: trr.exitCode,
+          stdout: trr.stdout,
+          stderr: (tCompErr ? tCompErr + '\n' : '') + trr.stderr,
+          compileMs: tCompileMs,
+          runMs: Date.now() - tt1
+        };
+      }
+      if (mode === 'bench') {
+        var bCachePath = '/tmp/cache/.play_bench/' + hashCodeText(code || '') + '.wasm';
+        var bBytes = fs.readBytes(bCachePath);
+        var bCached = !!(bBytes && bBytes.length > 8);
+        var bCompileMs = 0;
+        var bCompErr = '';
+        if (!bCached) {
+          fs.mkdirp('/tmp/cache/.play_build_bench');
+          fs.nodes.delete('/work/bench.wasm');
+          var rbn = runWasmSync(
+            compilerModule,
+            fs,
+            ['super-c', 'bench', '--target=wasm', '--no-run', '--profile=release', '--jobs=1', '--out-dir=/tmp/cache/.play_build_bench', '-o', '/work/bench.wasm', '/work/main.spc'],
+            baseEnv
+          );
+          bCompileMs = Date.now() - t0;
+          if (rbn.exitCode !== 0) {
+            return {
+              mode: 'bench',
+              exitCode: rbn.exitCode,
+              stdout: stripWorkPrefix(rbn.stdout),
+              stderr: stripWorkPrefix(rbn.stderr),
+              compileMs: bCompileMs
+            };
+          }
+          bBytes = fs.readBytes('/work/bench.wasm');
+          if (!bBytes || bBytes.length <= 8) {
+            return {
+              mode: 'bench',
+              exitCode: 1,
+              stdout: stripWorkPrefix(rbn.stdout),
+              stderr: stripWorkPrefix(rbn.stderr) + '\nplayground: compiler did not emit /work/bench.wasm',
+              compileMs: bCompileMs
+            };
+          }
+          bCompErr = stripWorkPrefix(rbn.stderr);
+          fs.mkdirp('/tmp/cache/.play_bench');
+          fs.writeBytes(bCachePath, new Uint8Array(bBytes));
+        }
+        var bt1 = Date.now();
+        var benchMod = new WebAssembly.Module(bBytes);
+        var benchFs = new MemFS();
+        benchFs.mkdirp('/work');
+        benchFs.mkdirp('/tmp');
+        var brr = runWasmSync(benchMod, benchFs, ['bench'], ['HOME=/work', 'TMPDIR=/tmp']);
+        return {
+          mode: 'bench',
+          cached: bCached,
+          exitCode: brr.exitCode,
+          stdout: brr.stdout,
+          stderr: (bCompErr ? bCompErr + '\n' : '') + brr.stderr,
+          compileMs: bCompileMs,
+          runMs: Date.now() - bt1
+        };
+      }
+      if (mode === 'hotspot') {
           var hsText = [msg.stdout, msg.stderr].filter(Boolean).join('\n').trim();
           if (msg.exitCode === 0 && hsText) {
             hotspotKey = msg.hotspotKey || codeEl.value;
@@ -3210,8 +3347,8 @@ pub(package) const fn play_js() str<'static> {
           }
         }
         outputEl.textContent = parts.join(parts.length > 1 && !parts[0].endsWith('\n') ? '\n' : '');
-        if (mode === 'run') {
-          var timing = msg.cached ? 'pre-compiled (0 ms)' : ('compile ' + msg.compileMs + ' ms');
+        if (mode === 'run' || mode === 'test' || mode === 'bench') {
+          var timing = msg.cached ? 'cached (0 ms)' : ('compile ' + msg.compileMs + ' ms');
           if (typeof msg.runMs === 'number') timing += ' · run ' + msg.runMs + ' ms';
           metricsEl.textContent = timing + ' · exit ' + msg.exitCode;
         } else if (mode === 'lint') {
@@ -3221,6 +3358,10 @@ pub(package) const fn play_js() str<'static> {
         }
         if (mode === 'lint') {
           setStatus(msg.exitCode === 0 ? 'Lint clean' : 'Lint warnings (exit ' + msg.exitCode + ')', msg.exitCode === 0 ? 'status-ok' : 'status-warn');
+        } else if (mode === 'test') {
+          setStatus(msg.exitCode === 0 ? 'Tests passed' : 'Tests failed (exit ' + msg.exitCode + ')', msg.exitCode === 0 ? 'status-ok' : 'status-err');
+        } else if (mode === 'bench') {
+          setStatus(msg.exitCode === 0 ? 'Bench finished' : 'Bench failed (exit ' + msg.exitCode + ')', msg.exitCode === 0 ? 'status-ok' : 'status-err');
         } else {
           setStatus(msg.exitCode === 0 ? 'Success' : 'Failed (exit ' + msg.exitCode + ')', msg.exitCode === 0 ? 'status-ok' : 'status-err');
         }
@@ -3239,7 +3380,7 @@ pub(package) const fn play_js() str<'static> {
     hideComplete();
     hideHover();
     hideSig();
-    if (mode === 'run' || mode === 'check' || mode === 'lint' || mode === 'fmt') {
+    if (mode === 'run' || mode === 'test' || mode === 'bench' || mode === 'check' || mode === 'lint' || mode === 'fmt') {
       lastOutputMode = mode;
     }
     if (mode === 'fmt' && lspReady) {
@@ -3256,17 +3397,21 @@ pub(package) const fn play_js() str<'static> {
     metricsEl.textContent = '';
     var statusLabel = actualMode === 'run'
       ? 'Compiling & running...'
-      : actualMode === 'inspect'
-        ? 'Inspecting IR & machine code...'
-        : actualMode === 'check'
-          ? 'Checking...'
-          : actualMode === 'lint'
-            ? 'Linting...'
-            : actualMode === 'hotspot'
-              ? 'Analyzing hotspots...'
-              : actualMode === 'emit-c'
-                ? 'Building C11 archive...'
-                : 'Formatting...';
+      : actualMode === 'test'
+        ? 'Compiling & running tests...'
+        : actualMode === 'bench'
+          ? 'Benchmaxxing...'
+          : actualMode === 'inspect'
+            ? 'Inspecting IR & machine code...'
+            : actualMode === 'check'
+              ? 'Checking...'
+              : actualMode === 'lint'
+                ? 'Linting...'
+                : actualMode === 'hotspot'
+                  ? 'Analyzing hotspots...'
+                  : actualMode === 'emit-c'
+                    ? 'Building C11 archive...'
+                    : 'Formatting...';
     setStatus(statusLabel, 'status-busy');
     postWorker({
       type: 'exec',
@@ -3609,7 +3754,7 @@ pub(package) const fn play_js() str<'static> {
     }
     if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
       ev.preventDefault();
-      runAction('run');
+      runAction(primaryExecMode());
       return;
     }
     if (ev.key === 'Tab') {
@@ -3702,6 +3847,8 @@ pub(package) const fn play_js() str<'static> {
   });
 
   btnRun.addEventListener('click', function () { runAction('run'); });
+  if (btnTest) btnTest.addEventListener('click', function () { runAction('test'); });
+  if (btnBench) btnBench.addEventListener('click', function () { runAction('bench'); });
   if (btnInspect) {
     btnInspect.addEventListener('click', function () {
       switchTab('inspect', true);
@@ -3781,15 +3928,9 @@ pub(package) const fn play_js() str<'static> {
   btnShare.addEventListener('click', function () {
     var url = window.location.href.split('#')[0] + '#code=' + encodeShare(codeEl.value);
     window.history.replaceState(null, '', url);
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(url).then(function () {
-        setStatus('Share link copied to clipboard', 'status-ok');
-      }).catch(function () {
-        setStatus('Updated URL hash', 'status-ok');
-      });
-    } else {
-      setStatus('Updated URL hash', 'status-ok');
-    }
+    SC_CODE.copyText(url).then(function (ok) {
+      setStatus(ok ? 'Share link copied to clipboard' : 'Updated URL hash', 'status-ok');
+    });
   });
 
   function tryLoadLocalBundle() {
@@ -3805,7 +3946,7 @@ pub(package) const fn play_js() str<'static> {
       if (!f) return;
       f.arrayBuffer().then(function (buf) {
         localWasmBuf = buf;
-        setStatus(localStdJson ? 'Loading local bundle...' : 'Loaded super-c.wasm — now select std-bundle.json', 'status-busy');
+        setStatus(localStdJson ? 'Loading local bundle...' : 'Loaded super-c.wasm; now select std-bundle.json', 'status-busy');
         tryLoadLocalBundle();
       });
     });
@@ -3816,13 +3957,14 @@ pub(package) const fn play_js() str<'static> {
       if (!f) return;
       f.text().then(function (txt) {
         localStdJson = JSON.parse(txt);
-        setStatus(localWasmBuf ? 'Loading local bundle...' : 'Loaded std-bundle.json — now select super-c.wasm', 'status-busy');
+        setStatus(localWasmBuf ? 'Loading local bundle...' : 'Loaded std-bundle.json; now select super-c.wasm', 'status-busy');
         tryLoadLocalBundle();
       });
     });
   }
 
   loadInitialCode();
+  syncTestBenchButtons();
   setBusy(false);
   startWorker();
 })();
@@ -4517,8 +4659,19 @@ pub(package) const fn play_worker_js() str<'static> {
         }
         return ESUCCESS;
       },
-      clock_time_get: function (_clockId, _precision, timePtr) {
-        dv().setBigUint64(timePtr, BigInt(Date.now()) * 1000000n, true);
+      clock_time_get: function (clockId, _precision, timePtr) {
+        var ns;
+        if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+          if (clockId === 0) {
+            var origin = typeof performance.timeOrigin === 'number' ? performance.timeOrigin : Date.now() - performance.now();
+            ns = BigInt(Math.round((origin + performance.now()) * 1000000));
+          } else {
+            ns = BigInt(Math.round(performance.now() * 1000000));
+          }
+        } else {
+          ns = BigInt(Date.now()) * 1000000n;
+        }
+        dv().setBigUint64(timePtr, ns, true);
         return ESUCCESS;
       },
       random_get: function (bufPtr, bufLen) {
@@ -5050,14 +5203,25 @@ pub(package) const fn play_worker_js() str<'static> {
     return new Uint8Array(0);
   }
 
-  function computeCacheNamespace(wasmBuf, stdFiles) {
+  function computeCacheNamespace(wasmBuf, stdObj) {
     var bytes = new Uint8Array(wasmBuf);
     var h = 2166136261 >>> 0;
     var step = Math.max(1, Math.floor(bytes.length / 4096));
     for (var i = 0; i < bytes.length; i += step) {
       h = Math.imul(h ^ bytes[i], 16777619) >>> 0;
     }
-    return 'v1_' + bytes.length + '_' + stdFiles + '_' + h.toString(16);
+    var keys = Object.keys(stdObj || {}).sort();
+    var sh = 2166136261 >>> 0;
+    for (var ki = 0; ki < keys.length; ki++) {
+      var k = keys[ki];
+      var s = stdObj[k] || '';
+      sh = Math.imul(sh ^ s.length, 16777619) >>> 0;
+      var sstep = Math.max(1, Math.floor(s.length / 32));
+      for (var si = 0; si < s.length; si += sstep) {
+        sh = Math.imul(sh ^ s.charCodeAt(si), 16777619) >>> 0;
+      }
+    }
+    return 'v2_' + bytes.length + '_' + keys.length + '_' + h.toString(16) + '_' + sh.toString(16);
   }
 
   function openCacheDb() {
@@ -5201,10 +5365,10 @@ pub(package) const fn play_worker_js() str<'static> {
         lastWarmWasm = new Uint8Array(prevBytes);
         return { rb: { exitCode: 0, stdout: '', stderr: '' }, compileMs: 0, outBytes: lastWarmWasm, cached: true };
       }
-      fs.removeTree('/work/build');
+      fs.mkdirp('/tmp/cache/.play_build');
       fs.nodes.delete('/work/out.wasm');
       fs.writeText('/work/main.spc', code);
-      var argv = ['super-c', 'build', '--target=wasm', '--jobs=1', '--out-dir=/work/build'].concat(flags, ['/work/main.spc', '-o', '/work/out.wasm']);
+      var argv = ['super-c', 'build', '--target=wasm', '--jobs=1', '--out-dir=/tmp/cache/.play_build'].concat(flags, ['/work/main.spc', '-o', '/work/out.wasm']);
       var t0 = Date.now();
       var rb = runWasmSync(compilerModule, fs, argv, baseEnv);
       var cMs = Date.now() - t0;
@@ -5286,7 +5450,6 @@ pub(package) const fn play_worker_js() str<'static> {
           };
         }
       }
-      fs.removeTree('/work/build');
       fs.removeTree('/work/emitc');
       fs.nodes.delete('/work/out.wasm');
       fs.writeText('/work/main.spc', code);
@@ -5323,6 +5486,116 @@ pub(package) const fn play_worker_js() str<'static> {
           stdout: stripWorkPrefix(rl.stdout),
           stderr: stripWorkPrefix(rl.stderr),
           compileMs: Date.now() - t0
+        };
+      }
+      if (mode === 'test') {
+        var tCachePath = '/tmp/cache/.play_test/' + hashCodeText(code || '') + '.wasm';
+        var tBytes = fs.readBytes(tCachePath);
+        var tCached = !!(tBytes && tBytes.length > 8);
+        var tCompileMs = 0;
+        var tCompErr = '';
+        if (!tCached) {
+          fs.mkdirp('/tmp/cache/.play_build_test');
+          fs.nodes.delete('/work/test.wasm');
+          var rt = runWasmSync(
+            compilerModule,
+            fs,
+            ['super-c', 'test', '--target=wasm', '--no-run', '--jobs=1', '--out-dir=/tmp/cache/.play_build_test', '-O2', '-o', '/work/test.wasm', '/work/main.spc'],
+            baseEnv
+          );
+          tCompileMs = Date.now() - t0;
+          if (rt.exitCode !== 0) {
+            return {
+              mode: 'test',
+              exitCode: rt.exitCode,
+              stdout: stripWorkPrefix(rt.stdout),
+              stderr: stripWorkPrefix(rt.stderr),
+              compileMs: tCompileMs
+            };
+          }
+          tBytes = fs.readBytes('/work/test.wasm');
+          if (!tBytes || tBytes.length <= 8) {
+            return {
+              mode: 'test',
+              exitCode: 1,
+              stdout: stripWorkPrefix(rt.stdout),
+              stderr: stripWorkPrefix(rt.stderr) + '\nplayground: compiler did not emit /work/test.wasm',
+              compileMs: tCompileMs
+            };
+          }
+          tCompErr = stripWorkPrefix(rt.stderr);
+          fs.mkdirp('/tmp/cache/.play_test');
+          fs.writeBytes(tCachePath, new Uint8Array(tBytes));
+        }
+        var tt1 = Date.now();
+        var testMod = new WebAssembly.Module(tBytes);
+        var testFs = new MemFS();
+        testFs.mkdirp('/work');
+        testFs.mkdirp('/tmp');
+        var trr = runWasmSync(testMod, testFs, ['__tests'], ['HOME=/work', 'TMPDIR=/tmp']);
+        return {
+          mode: 'test',
+          cached: tCached,
+          exitCode: trr.exitCode,
+          stdout: trr.stdout,
+          stderr: (tCompErr ? tCompErr + '\n' : '') + trr.stderr,
+          compileMs: tCompileMs,
+          runMs: Date.now() - tt1
+        };
+      }
+      if (mode === 'bench') {
+        var bCachePath = '/tmp/cache/.play_bench/' + hashCodeText(code || '') + '.wasm';
+        var bBytes = fs.readBytes(bCachePath);
+        var bCached = !!(bBytes && bBytes.length > 8);
+        var bCompileMs = 0;
+        var bCompErr = '';
+        if (!bCached) {
+          fs.mkdirp('/tmp/cache/.play_build_bench');
+          fs.nodes.delete('/work/bench.wasm');
+          var rbn = runWasmSync(
+            compilerModule,
+            fs,
+            ['super-c', 'bench', '--target=wasm', '--no-run', '--profile=release', '--jobs=1', '--out-dir=/tmp/cache/.play_build_bench', '-o', '/work/bench.wasm', '/work/main.spc'],
+            baseEnv
+          );
+          bCompileMs = Date.now() - t0;
+          if (rbn.exitCode !== 0) {
+            return {
+              mode: 'bench',
+              exitCode: rbn.exitCode,
+              stdout: stripWorkPrefix(rbn.stdout),
+              stderr: stripWorkPrefix(rbn.stderr),
+              compileMs: bCompileMs
+            };
+          }
+          bBytes = fs.readBytes('/work/bench.wasm');
+          if (!bBytes || bBytes.length <= 8) {
+            return {
+              mode: 'bench',
+              exitCode: 1,
+              stdout: stripWorkPrefix(rbn.stdout),
+              stderr: stripWorkPrefix(rbn.stderr) + '\nplayground: compiler did not emit /work/bench.wasm',
+              compileMs: bCompileMs
+            };
+          }
+          bCompErr = stripWorkPrefix(rbn.stderr);
+          fs.mkdirp('/tmp/cache/.play_bench');
+          fs.writeBytes(bCachePath, new Uint8Array(bBytes));
+        }
+        var bt1 = Date.now();
+        var benchMod = new WebAssembly.Module(bBytes);
+        var benchFs = new MemFS();
+        benchFs.mkdirp('/work');
+        benchFs.mkdirp('/tmp');
+        var brr = runWasmSync(benchMod, benchFs, ['bench'], ['HOME=/work', 'TMPDIR=/tmp']);
+        return {
+          mode: 'bench',
+          cached: bCached,
+          exitCode: brr.exitCode,
+          stdout: brr.stdout,
+          stderr: (bCompErr ? bCompErr + '\n' : '') + brr.stderr,
+          compileMs: bCompileMs,
+          runMs: Date.now() - bt1
         };
       }
       if (mode === 'hotspot') {
@@ -5420,8 +5693,8 @@ pub(package) const fn play_worker_js() str<'static> {
         return {
           mode: 'run',
           exitCode: b.rb.exitCode,
-          stdout: b.rb.stdout,
-          stderr: b.rb.stderr,
+          stdout: stripWorkPrefix(b.rb.stdout),
+          stderr: stripWorkPrefix(b.rb.stderr),
           compileMs: b.compileMs
         };
       }
@@ -5429,8 +5702,8 @@ pub(package) const fn play_worker_js() str<'static> {
         return {
           mode: 'run',
           exitCode: 1,
-          stdout: b.rb.stdout,
-          stderr: b.rb.stderr + '\nplayground: compiler did not emit /work/out.wasm',
+          stdout: stripWorkPrefix(b.rb.stdout),
+          stderr: stripWorkPrefix(b.rb.stderr) + '\nplayground: compiler did not emit /work/out.wasm',
           compileMs: b.compileMs
         };
       }
@@ -5440,11 +5713,12 @@ pub(package) const fn play_worker_js() str<'static> {
       userFs.mkdirp('/work');
       userFs.mkdirp('/tmp');
       var rr = runWasmSync(userMod, userFs, ['main'], ['HOME=/work', 'TMPDIR=/tmp']);
+      var compErr = stripWorkPrefix(b.rb.stderr);
       return {
         mode: 'run',
         exitCode: rr.exitCode,
         stdout: rr.stdout,
-        stderr: (b.rb.stderr ? b.rb.stderr + '\n' : '') + rr.stderr,
+        stderr: (compErr ? compErr + '\n' : '') + rr.stderr,
         compileMs: b.compileMs,
         runMs: Date.now() - t1
       };
@@ -5486,10 +5760,18 @@ pub(package) const fn play_worker_js() str<'static> {
       ''
     ].join('\n');
 
+    var flushTimer = null;
     function flushCacheToIdb() {
       if (!session || !cacheDb || !cacheNs) return;
       var added = session.collectNewCache(persistedKeys);
       if (added.length) idbSaveEntries(cacheDb, cacheNs, added);
+    }
+    function scheduleFlushCacheToIdb() {
+      if (flushTimer !== null) return;
+      flushTimer = setTimeout(function () {
+        flushTimer = null;
+        flushCacheToIdb();
+      }, 50);
     }
 
     function joinBase(baseUrl, rel) {
@@ -5500,20 +5782,32 @@ pub(package) const fn play_worker_js() str<'static> {
     function ensureLoaded(baseUrl, bundledHint, statusPort) {
       if (session) return Promise.resolve(session);
       if (initPromise) return initPromise;
-      var p = bundledHint
-        ? loadFromUrls(joinBase(baseUrl, 'play/super-c.wasm'), joinBase(baseUrl, 'play/std-bundle.json'), joinBase(baseUrl, 'play/cache-bundle.json'), statusPort)
-        : fetch(joinBase(baseUrl, 'play/manifest.json')).then(function (r) {
-            if (!r.ok) throw new Error('missing');
-            return r.json();
-          }).then(function (man) {
-            if (!man || !man.bundled) throw new Error('not-bundled');
-            return loadFromUrls(
-              joinBase(baseUrl, man.wasm || 'play/super-c.wasm'),
-              joinBase(baseUrl, man.std || 'play/std-bundle.json'),
-              joinBase(baseUrl, man.cache || 'play/cache-bundle.json'),
-              statusPort
-            );
-          });
+      var p = fetch(joinBase(baseUrl, 'play/manifest.json'), { cache: 'no-cache' }).then(function (r) {
+        if (!r.ok) {
+          if (bundledHint) return null;
+          throw new Error('missing');
+        }
+        return r.json();
+      }).catch(function (err) {
+        if (bundledHint) return null;
+        throw err;
+      }).then(function (man) {
+        if (man) {
+          if (!man.bundled) throw new Error('not-bundled');
+          return loadFromUrls(
+            joinBase(baseUrl, man.wasm || 'play/super-c.wasm'),
+            joinBase(baseUrl, man.std || 'play/std-bundle.json'),
+            man.cache ? joinBase(baseUrl, man.cache) : null,
+            statusPort
+          );
+        }
+        return loadFromUrls(
+          joinBase(baseUrl, 'play/super-c.wasm'),
+          joinBase(baseUrl, 'play/std-bundle.json'),
+          joinBase(baseUrl, 'play/cache-bundle.json'),
+          statusPort
+        );
+      });
       initPromise = p.catch(function (err) {
         initPromise = null;
         throw err;
@@ -5529,25 +5823,20 @@ pub(package) const fn play_worker_js() str<'static> {
         }
         var base = msg.baseUrl || '';
         ensureLoaded(base, true, null).then(function (sess) {
+          // Signal readiness immediately so visible snippet lsp-sync requests run without waiting
+          // behind full compile/inspect prewarming.
+          port.postMessage({ type: 'prewarmed' });
           if (!prewarmDone) {
             prewarmDone = true;
             var src = msg.code || DEFAULT_HELLO;
-            try {
-              sess.lsp.sync(src, 1, true, true);
-              flushCacheToIdb();
-            } catch (_) {}
-            try {
-              sess.warmup(src, ['-O2']);
-              flushCacheToIdb();
-            } catch (_) {}
-            try {
-              var pt = (msg.target && typeof msg.target === 'string') ? msg.target : 'linux';
-              var pa = (msg.arch && typeof msg.arch === 'string') ? msg.arch : 'x86_64';
-              sess.exec('inspect', src, { target: pt, arch: pa, flags: ['--profile=release'] });
-              flushCacheToIdb();
-            } catch (_) {}
+            setTimeout(function () {
+              if (!session) return;
+              try {
+                session.warmup(src, ['-O2']);
+                scheduleFlushCacheToIdb();
+              } catch (_) {}
+            }, 120);
           }
-          port.postMessage({ type: 'prewarmed' });
         }).catch(function () {
           port.postMessage({ type: 'prewarmed' });
         });
@@ -5572,7 +5861,7 @@ pub(package) const fn play_worker_js() str<'static> {
           session = createSession(mod, msg.stdBundle || {}, null);
           port.postMessage({ type: 'ready', stdFiles: session.stdFiles });
         } catch (err) {
-          port.postMessage({ type: 'error', error: String(err) });
+          port.postMessage({ type: 'error', id: msg.id, error: String(err) });
         }
         return;
       }
@@ -5580,8 +5869,8 @@ pub(package) const fn play_worker_js() str<'static> {
         if (!session) return;
         try {
           var wr = session.warmup(msg.code || '', ['-O2']);
-          flushCacheToIdb();
           port.postMessage({ type: 'warmed', ok: wr.ok, compileMs: wr.compileMs, cached: wr.cached });
+          scheduleFlushCacheToIdb();
           var wOpts = msg.opts && typeof msg.opts === 'object' ? msg.opts : null;
           var wCode = msg.code || '';
           var wInsFlags = wOpts && Array.isArray(wOpts.flags) ? wOpts.flags : ['--profile=release'];
@@ -5590,7 +5879,7 @@ pub(package) const fn play_worker_js() str<'static> {
               if (!session) return;
               try {
                 session.exec('inspect', wCode, { target: wOpts.target, arch: wOpts.arch, flags: wInsFlags });
-                flushCacheToIdb();
+                scheduleFlushCacheToIdb();
               } catch (_) {}
             }, 0);
           }
@@ -5601,11 +5890,11 @@ pub(package) const fn play_worker_js() str<'static> {
         if (!session) return;
         try {
           var sr = session.lsp.sync(msg.code || '', msg.version || 1, !!msg.wantTokens, !!msg.wantHints);
-          flushCacheToIdb();
           sr.type = 'lsp-sync';
           sr.id = msg.id;
           sr.version = msg.version;
           port.postMessage(sr);
+          scheduleFlushCacheToIdb();
         } catch (_) {}
         return;
       }
@@ -5668,14 +5957,14 @@ pub(package) const fn play_worker_js() str<'static> {
         }
         try {
           var res = session.exec(msg.mode || 'run', msg.code || '', msg.opts || {});
-          flushCacheToIdb();
           res.type = 'result';
           res.id = msg.id;
           if (msg.inspectKey) res.inspectKey = msg.inspectKey;
           if (msg.hotspotKey) res.hotspotKey = msg.hotspotKey;
           port.postMessage(res);
+          scheduleFlushCacheToIdb();
         } catch (err) {
-          port.postMessage({ type: 'error', error: String(err) });
+          port.postMessage({ type: 'error', id: msg.id, error: String(err) });
         }
       }
     }
@@ -5711,8 +6000,7 @@ pub(package) const fn play_worker_js() str<'static> {
         var stdObj = quad[1];
         var bundledCache = quad[2];
         cacheDb = quad[3];
-        var stdCount = Object.keys(stdObj || {}).length;
-        cacheNs = computeCacheNamespace(wasmBuf, stdCount);
+        cacheNs = computeCacheNamespace(wasmBuf, stdObj);
         if (statusPort) statusPort.postMessage({ type: 'status', text: 'Compiling WebAssembly module...' });
         return Promise.all([
           WebAssembly.compile(wasmBuf),

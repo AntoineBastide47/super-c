@@ -532,7 +532,11 @@ fn html_markdown_llms_escaping_and_determinism() {
     assert(play_js.as_str().contains("performRedo"), "play.js implements redo history");
     assert(play_js.as_str().contains("updateCompleteSelection"), "play.js navigates completions without DOM rebuild");
     assert(play_js.as_str().contains("suppressNextContextMenu"), "play.js handles Ctrl+Click on macOS");
-    assert(play_js.as_str().contains("inlay-hint"), "play.js renders inline VS Code inlay hint pills");
+    assert(play_js.as_str().contains("hintsByLine: hintsByLine"), "play.js passes inlay hints to shared renderer");
+    assert(
+        read_rel(&out1, "search.js").as_str().contains("inlay-hint"),
+        "shared renderer emits inline VS Code inlay hint pills",
+    );
     assert(!play_js.as_str().contains("tok-hint"), "play.js removes trailing comment-style inlay hints");
     assert(play_js.as_str().contains("posToSurfaceCoords"), "play.js computes inlay-aware surface coordinates");
     assert(play_js.as_str().contains("renderCaretAndSelection"), "play.js renders custom caret and selections");
@@ -564,6 +568,18 @@ fn html_markdown_llms_escaping_and_determinism() {
     assert(worker_js.as_str().contains("SharedWorkerGlobalScope"), "play-worker.js supports SharedWorker");
     assert(worker_js.as_str().contains("prewarm"), "play-worker.js supports site-wide prewarm");
     assert(worker_js.as_str().contains(".play_wasm/"), "play-worker.js caches compiled wasm in IndexedDB");
+    assert(
+        worker_js.as_str().contains("--out-dir=/tmp/cache/.play_build"),
+        "play-worker.js persists build .tu_cache and .opt_cache under /tmp/cache/.play_build",
+    );
+    assert(
+        !worker_js.as_str().contains("removeTree('/work/build')"),
+        "play-worker.js never wipes the incremental build cache between compiles",
+    );
+    assert(
+        worker_js.as_str().contains("scheduleFlushCacheToIdb"),
+        "play-worker.js defers IndexedDB cache flush until after posting results to UI",
+    );
     assert(worker_js.as_str().contains("emittedCFiles"), "play-worker.js returns full C11 file list for tar download");
     assert(worker_js.as_str().contains("'--const', '--proofs'"), "play-worker.js wires super-c lint --const --proofs");
     assert(worker_js.as_str().contains("'hotspot', '--static'"), "play-worker.js wires super-c hotspot --static");
@@ -913,4 +929,161 @@ fn module_tree_ui_hierarchy_auto_expand_and_controls() {
     let css = read_rel(&out, "style.css");
     assert(css.as_str().contains(".sidebar ul.tree-children"), "nested tree ul overrides sidebar ul padding");
     assert(css.as_str().contains(".tree-summary::marker"), "native details marker suppressed");
+}
+
+@test
+fn book_tree_ui_chapters_auto_expand_and_pager() {
+    let p = cli::proj_new();
+    let root = p.dir();
+
+    p.mkfile("src/lib.spc", "// Demo crate.\n\n/// Demo entry.\npub fn demo() i32 { return 1; }\n");
+    p.mkfile("docs/book/SUMMARY.md", "# The Demo Book\n\nTable of contents for the demo book.\n");
+    p.mkfile("docs/book/01-getting-started/01-install.md", "# 1.1 Installation\n\nInstall instructions.\n");
+    p.mkfile(
+        "docs/book/01-getting-started/02-hello.md",
+        "# 1.2 Hello World\n\nFirst program.\n\n```superc\n# import std::math;\nprintln(\"hi\");\n```\n\n```superc,hotspot,inspect\nfn hot() i32 { return 1; }\n```\n\n```superc,compile_fail\nlet x: i32 = \"bad\";\n```\n\n```superc,no_run\nfn demo_only() {}\n```\n\n```superc,ignore\nnot valid syntax\n```\n",
+    );
+    p.mkfile("docs/book/02-project-cli/01-args.md", "# 2.1 Parsing CLI Args\n\nCommand line arguments.\n");
+    p.mkfile("docs/guide/tour.md", "# Language Tour\n\nQuick tour.\n");
+
+    let mut files = Vector::<String>::new();
+    files.push(format("{}/src/lib.spc", root));
+    let out = format("{}/site", root);
+    let mut opts = ddrv::default_opts();
+    opts.out_dir = out.clone();
+    opts.site_name = String::from_str("BookDemo");
+    opts.guide_paths.push(format("{}/docs", root));
+    opts.jobs = 1;
+    assert(ddrv::run_doc_files(&files, root, "", &opts) == 0, "book site builds");
+
+    let idx = read_rel(&out, "index.html");
+    assert(idx.as_str().contains(">Book</a>"), "masthead has Book link");
+    assert(idx.as_str().contains(">Guides</a>"), "masthead has Guides link");
+    assert(idx.as_str().contains("Read the Book &rarr;"), "hero CTA points to Book");
+    assert(idx.as_str().contains("<nav class=\"book-tree\">"), "sidebar renders book tree");
+    assert(idx.as_str().contains("data-tree-target=\".book-tree\""), "book tree has expand/collapse controls");
+    assert(idx.as_str().contains("01. Getting Started"), "formatted chapter label in book tree");
+    assert(idx.as_str().contains("02. Project CLI"), "acronym uppercased in chapter label");
+    assert(idx.as_str().contains("<section class=\"book-list\">"), "index has dedicated The Book section");
+    assert(idx.as_str().contains("2 sections"), "chapter card summarizes section count");
+
+    // SUMMARY.md sorts first among book pages; next goes to 01-install.
+    let summary = read_rel(&out, "guides/book-SUMMARY.html");
+    assert(
+        summary.as_str().contains("href=\"../guides/book-01-getting-started-01-install.html\""),
+        "SUMMARY next link goes to first chapter section",
+    );
+
+    // Chapter 1 auto-opens on a Chapter 1 page while Chapter 2 stays collapsed.
+    let hello = read_rel(&out, "guides/book-01-getting-started-02-hello.html");
+    assert(
+        hello.as_str().contains(
+            "<details class=\"tree-dir\" data-default-open=\"1\" open><summary class=\"tree-summary\"><span class=\"tree-chev\" aria-hidden=\"true\"></span><span class=\"tree-folder\" title=\"01. Getting Started\">01. Getting Started</span>",
+        ),
+        "active book chapter auto-opens",
+    );
+    assert(
+        hello.as_str().contains(
+            "<details class=\"tree-dir\" data-default-open=\"0\"><summary class=\"tree-summary\"><span class=\"tree-chev\" aria-hidden=\"true\"></span><span class=\"tree-folder\" title=\"02. Project CLI\">02. Project CLI</span>",
+        ),
+        "inactive book chapter stays collapsed",
+    );
+
+    // Pager stays inside book/ and does not jump into guide/tour.md at the end of the book.
+    let last_book = read_rel(&out, "guides/book-02-project-cli-01-args.html");
+    assert(!last_book.as_str().contains("pager-next"), "last book page has no next pager into Guides");
+    assert(
+        last_book.as_str().contains("href=\"../guides/book-01-getting-started-02-hello.html\""),
+        "last book page prev link stays inside Book",
+    );
+
+    // Inline snippet runner metadata: hidden `# ` lines stripped from display but kept in data-code-b64,
+    // fence modifiers preserved in data-fence, and search.js / style.css wire Run + output + Edit.
+    assert(!hello.as_str().contains("import std::math"), "hidden setup line omitted from raw displayed HTML");
+    assert(
+        hello.as_str().contains("data-lang=\"superc\" data-code-b64=\"") && hello.as_str().contains(
+            "><code>println(&quot;hi&quot;);\n</code>",
+        ),
+        "hidden setup line encoded in data-code-b64 while visible code displays cleanly",
+    );
+    assert(
+        hello.as_str().contains("data-lang=\"superc\" data-tools=\"hotspot,inspect\""),
+        "hotspot and inspect fence tools emitted in data-tools",
+    );
+    assert(
+        hello.as_str().contains("data-lang=\"superc\" data-fence=\"compile_fail\""),
+        "compile_fail fence attribute emitted",
+    );
+    assert(hello.as_str().contains("data-lang=\"superc\" data-fence=\"no_run\""), "no_run fence attribute emitted");
+    assert(hello.as_str().contains("data-lang=\"superc\" data-fence=\"ignore\""), "ignore fence attribute emitted");
+
+    let js = read_rel(&out, "search.js");
+    assert(js.as_str().contains("window.__SC_CODE__"), "search.js exports shared code highlighter/viewer helpers");
+    assert(js.as_str().contains("play-editor-readonly"), "search.js uses unified readonly playground editor DOM");
+    assert(js.as_str().contains("COPY_ICON_SVG"), "search.js uses standardized copy icon SVG");
+    assert(js.as_str().contains("fallbackCopyText"), "search.js includes clipboard fallback for non-secure contexts");
+    assert(js.as_str().contains("cls = 'tok-var'"), "lexLineSpans colors variables immediately without waiting for LSP");
+    assert(js.as_str().contains("code-tool-run"), "search.js wires Run button");
+    assert(js.as_str().contains("code-tool-test"), "search.js wires Test button");
+    assert(js.as_str().contains("code-tool-bench"), "search.js wires Bench button");
+    assert(js.as_str().contains("code-tool-hotspot"), "search.js wires Hotspot button");
+    assert(js.as_str().contains("code-tool-inspect"), "search.js wires Inspect button");
+    assert(js.as_str().contains("code-inspect-panel"), "search.js renders inline inspect controls");
+    assert(js.as_str().contains("code-tool-lint"), "search.js wires Lint button");
+    assert(js.as_str().contains("code-tool-edit"), "search.js wires Edit button");
+    assert(js.as_str().contains("code-output-body"), "search.js renders inline output panel");
+    assert(js.as_str().contains("type: 'exec', id: id, mode: mode"), "search.js executes snippets in worker");
+    assert(js.as_str().contains("execSnippet('lint'"), "search.js runs lint mode from Lint button");
+    assert(js.as_str().contains("execSnippet('test'"), "search.js runs test mode from Test button");
+    assert(js.as_str().contains("execSnippet('bench'"), "search.js runs bench mode from Bench button");
+    assert(js.as_str().contains("execSnippet('hotspot'"), "search.js runs hotspot mode from Hotspot button");
+    assert(js.as_str().contains("execSnippet('inspect'"), "search.js runs inspect mode from Inspect button");
+    assert(
+        js.as_str().contains("Compiler crash (exit "),
+        "search.js treats compiler crashes as errors even on compile_fail",
+    );
+    assert(
+        js.as_str().contains("ev.key === 'ArrowLeft'") && js.as_str().contains("a.pager-prev[href]"),
+        "search.js navigates to previous chapter on Left arrow",
+    );
+    assert(
+        js.as_str().contains("ev.key === 'ArrowRight'") && js.as_str().contains("a.pager-next[href]"),
+        "search.js navigates to next chapter on Right arrow",
+    );
+    assert(js.as_str().contains("type: 'prewarm', baseUrl: ''"), "prewarm uses worker-relative baseUrl");
+    assert(js.as_str().contains("decodeSemTokens"), "search.js decodes LSP semantic tokens for snippet coloring");
+    assert(js.as_str().contains("wantTokens: true"), "search.js requests semantic tokens from worker LSP");
+    assert(js.as_str().contains("wantHints: false"), "search.js leaves out inlay hints and diagnostics on snippets");
+    let play_html = read_rel(&out, "play.html");
+    assert(play_html.as_str().contains("id=\"btn-test\""), "play.html has Test button");
+    assert(play_html.as_str().contains("id=\"btn-bench\""), "play.html has Bench button");
+    let play_js = read_rel(&out, "play.js");
+    assert(play_js.as_str().contains("SC_CODE.renderCodeLines"), "play.js reuses shared renderCodeLines");
+    assert(play_js.as_str().contains("syncTestBenchButtons"), "play.js toggles Test and Bench buttons");
+    assert(!play_js.as_str().contains("function lexLineSpans"), "play.js does not duplicate lexLineSpans");
+    let worker_js = read_rel(&out, "play-worker.js");
+    assert(worker_js.as_str().contains("if (mode === 'test')"), "play-worker.js supports test mode");
+    assert(worker_js.as_str().contains("if (mode === 'bench')"), "play-worker.js supports bench mode");
+    assert(
+        worker_js.as_str().contains("fetch(joinBase(baseUrl, 'play/manifest.json'), { cache: 'no-cache' })"),
+        "play-worker.js fetches manifest.json with no-cache for versioned bundle URLs",
+    );
+    assert(
+        worker_js.as_str().contains("computeCacheNamespace(wasmBuf, stdObj)"),
+        "play-worker.js hashes std bundle contents into IndexedDB cache namespace",
+    );
+    let search_js = read_rel(&out, "search.js");
+    assert(
+        search_js.as_str().contains("function tryStartMatchertext("),
+        "search.js lexes verbatim and interpolating matchertext literals",
+    );
+    let css = read_rel(&out, "style.css");
+    assert(css.as_str().contains(".code-output-body"), "style.css styles inline output drawer");
+    assert(css.as_str().contains(".code-tool-run"), "style.css styles Run button");
+    assert(css.as_str().contains(".play-editor-readonly"), "style.css styles unified readonly snippet editor");
+    assert(
+        css.as_str().contains(".code-wrap.code-wrap-sc .code-pane-head { position: sticky; top: var(--mast-h);"),
+        "style.css makes snippet header sticky below masthead",
+    );
+    assert(css.as_str().contains(".code-tool-copy"), "style.css styles copy icon button");
 }

@@ -117,12 +117,14 @@ keys (last wins). Both key the emit stamp and native object keys. `-march=C` and
 
 ## Build Cache, Proofs, and Wasm C Library
 
-- **Cache layout (`$SC_CACHE_DIR`, else `~/.super-c/cache`):** four shared directories across all
+- **Cache layout (`$SC_CACHE_DIR`, else `~/.super-c/cache`):** five shared directories across all
   projects and scripts: `<base>/.prelude` (prelude images), `<base>/.prove` (proof records),
-  `<base>/.obj` (shared native objects), and `<base>/.inspect/<os>-<isa>` (shared `super-c inspect`
-  `.tu_cache`, `.opt_cache`, `__sc_native`, and `__sc_prove*` guarded by an exclusive `.lock`).
-  Sweeps run at most every 30 min after builds (or via `super-c clean`); `super-c clean --full`
-  deletes out-dir and emitted trees below root without removing the shared cache.
+  `<base>/.obj` (shared native objects), `<base>/.inspect/<os>-<isa>` (shared `super-c inspect`
+  `.tu_cache`, `.opt_cache`, `__sc_native`, and `__sc_prove*` guarded by an exclusive `.lock`), and
+  `<base>/.play_doc/<key>` (content-addressed `super-c doc --wasm` playground `cache-bundle.json`
+  and `examples-lsp.json` snapshots). Sweeps run at most every 30 min after builds (or via
+  `super-c clean`); `super-c clean --full` deletes out-dir and emitted trees below root without
+  removing the shared cache.
 - **Prelude image (`<base>/.prelude/<key><prelude_id>.img`):** caches checked std prelude keyed by
   std dir, target/arch/features/profile/flags/budgets, stamped `PRELUDE_SOURCE_HASH` (`prelude_id()`),
   and std file hashes + dir listings. Omits disk-backed `std` sources and rebuildable hash tables,

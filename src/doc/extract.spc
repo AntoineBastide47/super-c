@@ -179,7 +179,7 @@ const fn is_decl_prefix(pre: str) bool {
     return true;
 }
 
-fn classify_fence_lang(lang: str) u8 {
+pub(package) const fn classify_fence_lang(lang: str) u8 {
     let t = lang.trim();
     if t.len() == 0 {
         return FENCE_OTHER;
