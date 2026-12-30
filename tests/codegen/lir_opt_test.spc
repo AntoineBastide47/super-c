@@ -33945,3 +33945,281 @@ b2:
     same_result(&sb, &sa, "u_dec_ge", [10u64, 5u64], 1);
     same_result(&sb, &sa, "u_dec_ge", [0u64, 0u64], 0);
 }
+
+// Basic-block-local adjacent constant print coalescing: merges consecutive same-stream constant
+// `sugar_write_out`/`sugar_write_err`/`puts` calls across pure speculable ops while respecting
+// stream boundaries, calls, trapping ops, loads, basic-block edges, size cap, and shared large data.
+@test
+fn test_coalesce_const_prints() {
+    let src = M"(lir ptr 8
+sym @s_a data local
+data @s_a size 5 align 0 ro bytes 61310a0000
+sym @s_b data local
+data @s_b size 5 align 0 ro bytes 62320a0000
+sym @s_c data local
+data @s_c size 5 align 0 ro bytes 63330a0000
+sym @s_e1 data local
+data @s_e1 size 4 align 0 ro bytes 65310a00
+sym @s_e2 data local
+data @s_e2 size 4 align 0 ro bytes 65320a00
+sym @s_p1 data local
+data @s_p1 size 3 align 0 ro bytes 686900
+sym @s_p2 data local
+data @s_p2 size 4 align 0 ro bytes 62796500
+sym @s_big1 data local
+data @s_big1 size 2048 align 0 ro bytes 41
+sym @s_big2 data local
+data @s_big2 size 2048 align 0 ro bytes 42
+sym @s_shared data local
+data @s_shared size 300 align 0 ro bytes 53
+sym @sugar_write_out fn global
+sym @sugar_write_err fn global
+sym @SugarPrintBuf__push_bytes fn global
+sym @sugar_pw_finish_ln fn global
+sym @puts fn global ext
+sym @may_panic fn global
+sym @use_ptr fn global
+sym @merge_out_pure fn global
+sym @stream_split fn global
+sym @call_barrier fn global
+sym @trap_and_load_barriers fn global
+sym @puts_merge fn global
+sym @puts_used_ret fn global
+sym @puts_plus_out fn global
+sym @size_cap fn global
+sym @shared_large_no_dup fn global
+sym @buf_then_coalesce fn global
+sym @cross_block_no_merge fn global
+fn @merge_out_pure
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = symaddr @s_a
+  v2 = iconst.i64 3
+  call @sugar_write_out(v1, v2) : (ptr, i64) -> void
+  v3 = iconst.i64 7
+  v4 = add.i64 v0, v3
+  v5 = symaddr @s_b
+  call @sugar_write_out(v5, v2) : (ptr, i64) -> void
+  v6 = symaddr @s_c
+  call @sugar_write_out(v6, v2) : (ptr, i64) -> void
+  ret v4
+fn @stream_split
+  sig () -> void
+b0:
+  v0 = symaddr @s_a
+  v1 = symaddr @s_b
+  v2 = symaddr @s_e1
+  v3 = symaddr @s_e2
+  v4 = symaddr @s_c
+  v5 = iconst.i64 3
+  call @sugar_write_out(v0, v5) : (ptr, i64) -> void
+  call @sugar_write_out(v1, v5) : (ptr, i64) -> void
+  call @sugar_write_err(v2, v5) : (ptr, i64) -> void
+  call @sugar_write_err(v3, v5) : (ptr, i64) -> void
+  call @sugar_write_out(v4, v5) : (ptr, i64) -> void
+  ret
+fn @call_barrier
+  sig () -> void
+b0:
+  v0 = symaddr @s_a
+  v1 = symaddr @s_b
+  v2 = iconst.i64 3
+  call @sugar_write_out(v0, v2) : (ptr, i64) -> void
+  call @may_panic() : () -> void
+  call @sugar_write_out(v1, v2) : (ptr, i64) -> void
+  ret
+fn @trap_and_load_barriers
+  sig (i64, ptr) -> i64
+b0(v0: i64, v1: ptr):
+  v2 = symaddr @s_a
+  v3 = symaddr @s_b
+  v4 = symaddr @s_c
+  v5 = iconst.i64 3
+  call @sugar_write_out(v2, v5) : (ptr, i64) -> void
+  v6 = sdiv.i64 v5, v0
+  call @sugar_write_out(v3, v5) : (ptr, i64) -> void
+  v7 = load.i64 v1 align 3
+  call @sugar_write_out(v4, v5) : (ptr, i64) -> void
+  v8 = add.i64 v6, v7
+  ret v8
+fn @puts_merge
+  sig () -> void
+b0:
+  v0 = symaddr @s_p1
+  v1 = symaddr @s_p2
+  v2 = call.i32 @puts(v0) : (ptr) -> i32
+  v3 = call.i32 @puts(v1) : (ptr) -> i32
+  ret
+fn @puts_used_ret
+  sig () -> i32
+b0:
+  v0 = symaddr @s_p1
+  v1 = symaddr @s_p2
+  v2 = call.i32 @puts(v0) : (ptr) -> i32
+  v3 = call.i32 @puts(v1) : (ptr) -> i32
+  v4 = add.i32 v2, v3
+  ret v4
+fn @puts_plus_out
+  sig () -> void
+b0:
+  v0 = symaddr @s_p1
+  v1 = symaddr @s_b
+  v2 = iconst.i64 3
+  v3 = call.i32 @puts(v0) : (ptr) -> i32
+  call @sugar_write_out(v1, v2) : (ptr, i64) -> void
+  ret
+fn @size_cap
+  sig () -> void
+b0:
+  v0 = symaddr @s_big1
+  v1 = symaddr @s_big2
+  v2 = symaddr @s_a
+  v3 = iconst.i64 2048
+  v4 = iconst.i64 3
+  call @sugar_write_out(v0, v3) : (ptr, i64) -> void
+  call @sugar_write_out(v1, v3) : (ptr, i64) -> void
+  call @sugar_write_out(v2, v4) : (ptr, i64) -> void
+  ret
+fn @shared_large_no_dup
+  sig () -> void
+b0:
+  v0 = symaddr @s_a
+  v1 = iconst.i64 3
+  v2 = symaddr @s_shared
+  v3 = iconst.i64 300
+  call @sugar_write_out(v0, v1) : (ptr, i64) -> void
+  call @sugar_write_out(v2, v3) : (ptr, i64) -> void
+  call @use_ptr(v2) : (ptr) -> void
+  ret
+fn @buf_then_coalesce
+  sig () -> void
+  slot s0 size 272 align 3
+  slot s1 size 272 align 3
+b0:
+  v0 = slotaddr s0
+  v1 = slotaddr s1
+  v2 = iconst.i64 0
+  v3 = iconst.i8 0
+  v4 = symaddr @s_p1
+  v5 = iconst.i64 2
+  v6 = symaddr @s_p2
+  v7 = iconst.i64 3
+  store v2, v0 align 3
+  store v3, v0+264 align 0
+  call @SugarPrintBuf__push_bytes(v0, v4, v5) : (ptr, ptr, i64) -> void
+  call @sugar_pw_finish_ln(v0) : (ptr) -> void
+  store v2, v1 align 3
+  store v3, v1+264 align 0
+  call @SugarPrintBuf__push_bytes(v1, v6, v7) : (ptr, ptr, i64) -> void
+  call @sugar_pw_finish_ln(v1) : (ptr) -> void
+  ret
+fn @cross_block_no_merge
+  sig (i32) -> void
+b0(v0: i32):
+  v1 = symaddr @s_a
+  v2 = iconst.i64 3
+  call @sugar_write_out(v1, v2) : (ptr, i64) -> void
+  v3 = iconst.i32 0
+  v4 = icmp.ne v0, v3
+  br v4, b1, b2
+b1:
+  v5 = symaddr @s_b
+  call @sugar_write_out(v5, v2) : (ptr, i64) -> void
+  ret
+b2:
+  ret
+)";
+    let pa = optimized_only(src);
+
+    // 1. Three adjacent stdout prints across pure add collapse to 1 call of 9 bytes ("a1\nb2\nc3\n").
+    let t_merge = text_of(&pa, "merge_out_pure");
+    assert_eq(count_of(&t_merge, "call @sugar_write_out("), 1u32);
+    assert(t_merge.contains("iconst.i64 9"), t_merge.as_str());
+    let bm = &pa.bodies[pa.syms[pa.find_symbol("merge_out_pure") as usize].def as usize];
+    let mut got_merged = false;
+    for i in 0..bm.insts.len() {
+        let t = bm.insts[i];
+        if t.op == O_CALL {
+            let pa_v = bm.pool[t.c as usize];
+            let ds = bm.syms[bm.insts[pa_v as usize].a as usize];
+            let dd = pa.data[pa.syms[ds as usize].def as usize];
+            let bs = pa.data_bytes(&dd);
+            assert_eq(bs.len(), 10usize);
+            assert_eq(bs[0], 'a' as u8);
+            assert_eq(bs[3], 'b' as u8);
+            assert_eq(bs[6], 'c' as u8);
+            assert_eq(bs[8], 10u8);
+            assert_eq(bs[9], 0u8);
+            got_merged = true;
+        }
+    }
+    assert(got_merged, "expected single merged sugar_write_out call");
+
+    // 2. Streams never merge: out(6) -> err(6) -> out(3).
+    let t_split = text_of(&pa, "stream_split");
+    assert_eq(count_of(&t_split, "call @sugar_write_out("), 2u32);
+    assert_eq(count_of(&t_split, "call @sugar_write_err("), 1u32);
+    assert(t_split.contains("iconst.i64 6"), t_split.as_str());
+    assert(t_split.contains("iconst.i64 3"), t_split.as_str());
+
+    // 3. Intervening call prevents coalescing.
+    let t_cb = text_of(&pa, "call_barrier");
+    assert_eq(count_of(&t_cb, "call @sugar_write_out("), 2u32);
+
+    // 4. Intervening sdiv (may trap) and load (may fault) prevent coalescing.
+    let t_tl = text_of(&pa, "trap_and_load_barriers");
+    assert_eq(count_of(&t_tl, "call @sugar_write_out("), 3u32);
+
+    // 5. Unused-return puts calls coalesce into a single puts("hi\nbye").
+    let t_pm = text_of(&pa, "puts_merge");
+    assert_eq(count_of(&t_pm, "call.i32 @puts("), 1u32);
+    let bp = &pa.bodies[pa.syms[pa.find_symbol("puts_merge") as usize].def as usize];
+    let mut got_puts = false;
+    for i in 0..bp.insts.len() {
+        let t = bp.insts[i];
+        if t.op == O_CALL {
+            let pa_v = bp.pool[t.c as usize];
+            let ds = bp.syms[bp.insts[pa_v as usize].a as usize];
+            let dd = pa.data[pa.syms[ds as usize].def as usize];
+            let bs = pa.data_bytes(&dd);
+            assert_eq(bs.len(), 7usize);
+            assert_eq(bs[0], 'h' as u8);
+            assert_eq(bs[2], 10u8);
+            assert_eq(bs[3], 'b' as u8);
+            assert_eq(bs[6], 0u8);
+            got_puts = true;
+        }
+    }
+    assert(got_puts, "expected single merged puts call");
+
+    // 6. Used return values on puts prevent coalescing.
+    let t_pu = text_of(&pa, "puts_used_ret");
+    assert_eq(count_of(&t_pu, "call.i32 @puts("), 2u32);
+
+    // 7. Unused puts + sugar_write_out coalesce into one sugar_write_out("hi\nb2\n", 6).
+    let t_po = text_of(&pa, "puts_plus_out");
+    assert_eq(count_of(&t_po, "call.i32 @puts("), 0u32);
+    assert_eq(count_of(&t_po, "call @sugar_write_out("), 1u32);
+    assert(t_po.contains("iconst.i64 6"), t_po.as_str());
+
+    // 8. Coalescing respects the 4096-byte cap: 2048 + 2048 merge into 4096, trailing 3 stays separate.
+    let t_cap = text_of(&pa, "size_cap");
+    assert_eq(count_of(&t_cap, "call @sugar_write_out("), 2u32);
+    assert(t_cap.contains("iconst.i64 4096"), t_cap.as_str());
+    assert(t_cap.contains("iconst.i64 3"), t_cap.as_str());
+
+    // 9. Shared large (> 256 B) literal is not duplicated into adjacent print.
+    let t_sh = text_of(&pa, "shared_large_no_dup");
+    assert_eq(count_of(&t_sh, "call @sugar_write_out("), 2u32);
+
+    // 10. Two SugarPrintBuf constant lifecycles fold to sugar_write_out and coalesce into one 7-byte call with 0 slots.
+    let t_bc = text_of(&pa, "buf_then_coalesce");
+    assert_eq(count_of(&t_bc, "call @sugar_write_out("), 1u32);
+    assert(t_bc.contains("iconst.i64 7"), t_bc.as_str());
+    let bbc = &pa.bodies[pa.syms[pa.find_symbol("buf_then_coalesce") as usize].def as usize];
+    assert_eq(bbc.slots.len(), 0usize);
+
+    // 11. Basic-block-local: prints across distinct blocks stay separate.
+    let t_xb = text_of(&pa, "cross_block_no_merge");
+    assert_eq(count_of(&t_xb, "call @sugar_write_out("), 2u32);
+}

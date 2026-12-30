@@ -2639,6 +2639,9 @@ extend LoopOpt {
             }
             return self.vbytes < 32 || eb < 4 || op == O_ASHR && eb == 8;
         }
+        if op != O_SITOFP && op != O_UITOFP && op != O_FPTOSI && op != O_FPTOUI {
+            return false;
+        }
         let ft = b.type_of(t.a);
         let wider = is_int(ft) && type_bytes(ft, ptr) < eb;
         return (op == O_SITOFP || op == O_UITOFP) && t.ty == T_F64 || op == O_FPTOSI && t.ty == T_I64 || op == O_UITOFP && !wider || op == O_FPTOUI;

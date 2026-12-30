@@ -376,3 +376,60 @@ fn inspect_uses_and_preserves_cache_parity() {
     assert(rs1.ok() && rs2.ok(), "inspect --std with cache succeeds");
     assert_eq(rs1.text(), rs2.text());
 }
+
+const COALESCE_REFLECT_SRC: str = M"(struct User {
+    pub id: u64,
+    pub name: str<'static>,
+    pub active: bool,
+}
+
+fn dump_layout<T>(val: &T) {
+    let info = Reflect::type_info::<T>();
+    println("{} ({} bytes):", info.name, info.size);
+    inline for f in Reflect::fields(val) {
+        println("  field '{}' (offset {}, {} bytes)", f.name, f.offset, f.size);
+    }
+}
+
+pub fn main() i32 {
+    let u = User { id: 7, name: "Ada", active: true };
+    dump_layout(&u);
+    return 0;
+}
+)";
+
+@test
+fn inspect_reflect_print_coalescing() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile("main.spc", COALESCE_REFLECT_SRC);
+    let root = p.dir();
+
+    let r = cli::superc_in(root, "inspect --opt-lir -O2 --fn=main main.spc");
+    assert(r.ok(), "inspect --opt-lir on reflection dump_layout succeeds");
+    let text = r.text();
+    let fm = fn_section(text, "main");
+    let mut n_write: u32 = 0;
+    let mut pos: usize = 0;
+    while pos < fm.len() {
+        let hit = fm.as_str().slice(pos, fm.len()).find("call @sugar_write_out(");
+        if hit < 0 {
+            break;
+        }
+        n_write += 1;
+        pos += hit as usize + 22;
+    }
+    assert_eq(n_write, 1u32);
+    assert(fm.as_str().contains("iconst.i64 124"), fm.as_str());
+
+    let rb = p.native_build("-O2", "main.spc");
+    assert(rb.ok(), "build -O2 reflection dump_layout succeeds");
+    let rr = p.run_bin_env("");
+    assert(rr.ok(), "running built reflection dump_layout succeeds");
+    assert_eq(
+        rr.text(),
+        "User (32 bytes):\n  field 'id' (offset 0, 8 bytes)\n  field 'name' (offset 8, 16 bytes)\n  field 'active' (offset 24, 1 bytes)\n",
+    );
+}

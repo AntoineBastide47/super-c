@@ -3072,7 +3072,7 @@ fn lane_changed(a: u64, bt: u8, bs: bool, d: u64, rt: u8, rs: bool) bool {
     return !lane_fits(av, rw, rs);
 }
 
-fn lane_float(c: u8, num: bool, a0: u64, c20: u64, c30: u64, lt: u8, bit: &mut bool) u64 {
+const fn lane_float(c: u8, num: bool, a0: u64, c20: u64, c30: u64, lt: u8, bit: &mut bool) u64 {
     let f32l = lt == T_F32;
     let a = to_f64(lt, a0);
     let c2 = to_f64(lt, c20);

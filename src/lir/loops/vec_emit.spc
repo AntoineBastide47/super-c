@@ -2389,6 +2389,9 @@ extend LoopOpt {
     }
 
     pub(module) fn unroll_chain_factor(self: &mut Self, b: &Body, h: u32, u: u32, budget: u32) u32 {
+        if (b.blocks[h as usize].flags & BLOCK_EPI) != 0 {
+            return 0;
+        }
         let mut n: u32 = 0;
         let hc = term(b, h).a;
         for r in 0..self.uchain.len() {
@@ -2396,8 +2399,7 @@ extend LoopOpt {
             let bb = b.blocks[bk as usize];
             n += bb.len - 1;
             for i in bb.start..bb.start + bb.len - 1 {
-                let op = b.insts[i as usize].op;
-                if op == O_CALL || op == O_CALLIND || op == O_ASM {
+                if blocks_unroll(b.insts[i as usize]) {
                     return 0;
                 }
             }
@@ -2514,7 +2516,7 @@ extend LoopOpt {
     }
 
     pub(module) fn unroll_factor(self: &mut Self, b: &Body, ptr: u32, fmath: u8, h: u32, u: u32, budget: u32) u32 {
-        if self.vexit {
+        if self.vexit || (b.blocks[h as usize].flags & BLOCK_EPI) != 0 {
             return 0;
         }
         let ub = b.blocks[u as usize];
@@ -2527,8 +2529,7 @@ extend LoopOpt {
             return 0;
         }
         for i in ub.start..ub.start + n {
-            let op = b.insts[i as usize].op;
-            if op == O_CALL || op == O_CALLIND || op == O_ASM {
+            if blocks_unroll(b.insts[i as usize]) {
                 return 0;
             }
         }
@@ -2853,7 +2854,7 @@ extend LoopOpt {
         self.vblock(b, sp, sstart, sps, hb.param_len, hb.flags, g);
         let pe = term(b, p).a;
         b.pool[pe as usize] = g;
-        b.blocks.index_mut(h as usize).flags |= BLOCK_NOVEC;
+        b.blocks.index_mut(h as usize).flags |= BLOCK_NOVEC | BLOCK_EPI;
     }
 
     fn copy_unrolled(self: &mut Self, b: &mut Body, i: u32, h: u32) Value {
@@ -3962,4 +3963,16 @@ extend LoopOpt {
         }
         return true;
     }
+}
+
+pub(module) const fn is_volatile_mem(t: Inst) bool {
+    return (t.op == O_LOAD || t.op == O_STORE) && (t.aux & MEM_VOLATILE) != 0;
+}
+
+pub(module) const fn is_atomic_sync(op: u8) bool {
+    return op == O_ACAS || op == O_ARMW || op == O_FENCE;
+}
+
+pub(module) const fn blocks_unroll(t: Inst) bool {
+    return t.op == O_CALL || t.op == O_CALLIND || t.op == O_ASM || is_atomic_sync(t.op) || is_volatile_mem(t);
 }

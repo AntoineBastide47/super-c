@@ -700,6 +700,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
         }
     }
     // Phase 3: lower each LIR block in RPO order into staged MIR instructions.
+    let mut zcache = ZeroVecCache::new();
     for q in 0..n_ord {
         let k = cr.lv.order[q];
         let bk = b.blocks[k as usize];
@@ -715,6 +716,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
         cx.ret_part_zero = 0;
         avx_st.reset_blk(bk.start + bk.len, blk_ones16[k as usize], blk_ones32[k as usize]);
         cx.begin_sb(sb);
+        zcache.reset(sb, cx.sinsts.len());
         if q == 0 {
             cx.cur_line = 0;
             cx.lower_entry(cr, cfg, mf);
@@ -851,6 +853,10 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             }
             if op == O_FCONST {
                 let bits = t.b as u64 << 32 | t.a as u64;
+                if bits == 0 {
+                    cx.inst_vreg[i as usize] = zcache.get(&mut cx, mf, 16, m::NO_REG);
+                    continue;
+                }
                 let mut ins = m::minit(m::MI_FP_MOVI, type_bytes(t.ty, 8) as u8);
                 ins.dst = cx.inst_vreg[i as usize];
                 ins.imm_idx = mf.push_imm(bits as i64);
@@ -902,6 +908,17 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 let nb = type_bytes(t.ty, 8);
                 let nw = t.b as usize;
                 if xsimd::in_reg_of(cfg.cpu, t.ty) {
+                    let mut all_zero = true;
+                    for wi in 0..nw {
+                        if b.words[t.a as usize + wi] != 0 {
+                            all_zero = false;
+                            break;
+                        }
+                    }
+                    if all_zero {
+                        cx.inst_vreg[i as usize] = zcache.get(&mut cx, mf, nb, cx.inst_vreg[i as usize]);
+                        continue;
+                    }
                     let mut ins = m::minit(m::MI_FP_MOVI, nb as u8);
                     ins.dst = cx.inst_vreg[i as usize];
                     let base_idx = mf.imm_pool.len() as u32;
@@ -918,20 +935,32 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     continue;
                 }
                 if vec_is_pair(cfg.cpu, t.ty) {
-                    let mut ins = m::minit(m::MI_FP_MOVI, 16);
-                    ins.dst = cx.inst_vreg[i as usize];
-                    ins.imm_idx = mf.push_imm(b.words[t.a as usize] as i64);
-                    let _ = mf.push_imm(b.words[t.a as usize + 1] as i64);
-                    ins.fl |= m::MIF_FP | m::MIF_REMAT;
-                    mf.vreg_remat[(ins.dst - m::VREG_BASE) as usize] = true;
-                    cx.emit(ins);
-                    let mut ins2 = m::minit(m::MI_FP_MOVI, 16);
-                    ins2.dst = cx.inst_vreg_hi[i as usize];
-                    ins2.imm_idx = mf.push_imm(b.words[t.a as usize + 2] as i64);
-                    let _ = mf.push_imm(b.words[t.a as usize + 3] as i64);
-                    ins2.fl |= m::MIF_FP | m::MIF_REMAT;
-                    mf.vreg_remat[(ins2.dst - m::VREG_BASE) as usize] = true;
-                    cx.emit(ins2);
+                    let w0 = b.words[t.a as usize];
+                    let w1 = b.words[t.a as usize + 1];
+                    let w2 = b.words[t.a as usize + 2];
+                    let w3 = b.words[t.a as usize + 3];
+                    if w0 == 0 && w1 == 0 {
+                        cx.inst_vreg[i as usize] = zcache.get(&mut cx, mf, 16, cx.inst_vreg[i as usize]);
+                    } else {
+                        let mut ins = m::minit(m::MI_FP_MOVI, 16);
+                        ins.dst = cx.inst_vreg[i as usize];
+                        ins.imm_idx = mf.push_imm(w0 as i64);
+                        let _ = mf.push_imm(w1 as i64);
+                        ins.fl |= m::MIF_FP | m::MIF_REMAT;
+                        mf.vreg_remat[(ins.dst - m::VREG_BASE) as usize] = true;
+                        cx.emit(ins);
+                    }
+                    if w2 == 0 && w3 == 0 {
+                        cx.inst_vreg_hi[i as usize] = zcache.get(&mut cx, mf, 16, cx.inst_vreg_hi[i as usize]);
+                    } else {
+                        let mut ins2 = m::minit(m::MI_FP_MOVI, 16);
+                        ins2.dst = cx.inst_vreg_hi[i as usize];
+                        ins2.imm_idx = mf.push_imm(w2 as i64);
+                        let _ = mf.push_imm(w3 as i64);
+                        ins2.fl |= m::MIF_FP | m::MIF_REMAT;
+                        mf.vreg_remat[(ins2.dst - m::VREG_BASE) as usize] = true;
+                        cx.emit(ins2);
+                    }
                     continue;
                 }
                 let doff = cx.inst_vec_slot[i as usize] as i32;
@@ -955,19 +984,11 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 let lt = lane_type(t.ty);
                 let eb = type_bytes(lt, 8);
                 let nb = type_bytes(t.ty, 8);
+                let mut cv: u64 = 0;
+                let splat_zero = !is_float(lt) && lv::const_of(b, t.a, &mut cv) && cv == 0 || is_float(lt) && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && b.insts[t.a as usize].op == O_FCONST && (b.insts[t.a as usize].b as u64 << 32 | b.insts[t.a as usize].a as u64) == 0;
                 if xsimd::in_reg_of(cfg.cpu, t.ty) {
-                    let mut cv: u64 = 0;
-                    if !is_float(lt) && lv::const_of(b, t.a, &mut cv) && cv == 0 {
-                        let mut ins = m::minit(m::MI_FP_MOVI, nb as u8);
-                        ins.dst = cx.inst_vreg[i as usize];
-                        let base_idx = mf.imm_pool.len() as u32;
-                        for _ in 0..(nb / 8).max(1) {
-                            let _ = mf.push_imm(0);
-                        }
-                        ins.imm_idx = base_idx;
-                        ins.fl |= m::MIF_FP | m::MIF_REMAT;
-                        mf.vreg_remat[(ins.dst - m::VREG_BASE) as usize] = true;
-                        cx.emit(ins);
+                    if splat_zero {
+                        cx.inst_vreg[i as usize] = zcache.get(&mut cx, mf, nb, cx.inst_vreg[i as usize]);
                         continue;
                     }
                     if nb <= 16 {
@@ -1022,22 +1043,10 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     continue;
                 }
                 if vec_is_pair(cfg.cpu, t.ty) {
-                    let mut cv: u64 = 0;
-                    if !is_float(lt) && lv::const_of(b, t.a, &mut cv) && cv == 0 {
-                        let mut ins = m::minit(m::MI_FP_MOVI, 16);
-                        ins.dst = cx.inst_vreg[i as usize];
-                        ins.imm_idx = mf.push_imm(0);
-                        let _ = mf.push_imm(0);
-                        ins.fl |= m::MIF_FP | m::MIF_REMAT;
-                        mf.vreg_remat[(ins.dst - m::VREG_BASE) as usize] = true;
-                        cx.emit(ins);
-                        let mut ins2 = m::minit(m::MI_FP_MOVI, 16);
-                        ins2.dst = cx.inst_vreg_hi[i as usize];
-                        ins2.imm_idx = mf.push_imm(0);
-                        let _ = mf.push_imm(0);
-                        ins2.fl |= m::MIF_FP | m::MIF_REMAT;
-                        mf.vreg_remat[(ins2.dst - m::VREG_BASE) as usize] = true;
-                        cx.emit(ins2);
+                    if splat_zero {
+                        let zv = zcache.get(&mut cx, mf, 16, cx.inst_vreg[i as usize]);
+                        cx.inst_vreg[i as usize] = zv;
+                        cx.inst_vreg_hi[i as usize] = zv;
                         continue;
                     }
                     let mut ins = m::minit(m::MI_FP_CVT, eb as u8);
@@ -2455,29 +2464,21 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                         bi.fl |= m::MIF_EARLY_CLOB;
                     }
                     cx.emit(bi);
+                } else if bits == 16 {
+                    let mut sh = m::minit(m::MI_SHIFT_RI, 2);
+                    sh.sub = x::ROL as u8;
+                    sh.dst = dst;
+                    sh.src0 = src;
+                    sh.imm_idx = mf.push_imm(8);
+                    sh.disp = 8;
+                    sh.fl |= m::MIF_TIED | m::MIF_WFLAGS;
+                    cx.emit(sh);
                 } else {
-                    if bits == 16 {
-                        let tmp = mf.new_vreg(false);
-                        let mut bi = m::minit(m::MI_BIT, 4);
-                        bi.sub = m::BIT_BSWAP;
-                        bi.dst = tmp;
-                        bi.src0 = src;
-                        cx.emit(bi);
-                        let mut sh = m::minit(m::MI_SHIFT_RI, 4);
-                        sh.sub = x::SHR as u8;
-                        sh.dst = dst;
-                        sh.src0 = tmp;
-                        sh.imm_idx = mf.push_imm(16);
-                        sh.disp = 16;
-                        sh.fl |= m::MIF_TIED | m::MIF_WFLAGS;
-                        cx.emit(sh);
-                    } else {
-                        let mut bi = m::minit(m::MI_BIT, (bits / 8) as u8);
-                        bi.sub = m::BIT_BSWAP;
-                        bi.dst = dst;
-                        bi.src0 = src;
-                        cx.emit(bi);
-                    }
+                    let mut bi = m::minit(m::MI_BIT, (bits / 8) as u8);
+                    bi.sub = m::BIT_BSWAP;
+                    bi.dst = dst;
+                    bi.src0 = src;
+                    cx.emit(bi);
                 }
                 continue;
             }
@@ -3775,17 +3776,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     };
                     let mut zxmm = m::NO_REG;
                     if use_xmm_zero {
-                        zxmm = if zstep >= 32 {
-                            mf.new_vec_vreg(zstep as u8)
-                        } else {
-                            mf.new_vreg(true)
-                        };
-                        let mut zi = m::minit(m::MI_FP_MOVI, 8);
-                        zi.dst = zxmm;
-                        zi.imm_idx = mf.push_imm(0);
-                        zi.fl |= m::MIF_FP | m::MIF_REMAT;
-                        mf.vreg_remat[(zxmm - m::VREG_BASE) as usize] = true;
-                        cx.emit(zi);
+                        zxmm = zcache.get_for_store(&mut cx, mf, zstep);
                     }
                     let use_imm = const_val && (pat as i64 >= -2147483648 && pat as i64 <= 2147483647);
                     let mut pat_v = m::NO_REG;
@@ -3923,9 +3914,26 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             // Memory fences and atomic load/store/RMW/CAS operations.
             if op == O_FENCE {
                 if (t.aux & 7) == MO_SEQ_CST {
-                    let mut fi = m::minit(m::MI_FENCE, 0);
-                    fi.fl |= m::MIF_VOLATILE | m::MIF_WFLAGS;
-                    cx.emit(fi);
+                    let lo = cx.sblks[cx.cur_sb as usize].insts_lo as usize;
+                    let mut elide = false;
+                    let mut idx = cx.sinsts.len();
+                    while idx > lo {
+                        idx -= 1;
+                        let prev = cx.sinsts[idx];
+                        if prev.op == m::MI_ATOMIC && prev.sub <= m::AT_LOCK_XOR {
+                            elide = true;
+                            break;
+                        }
+                        let skip_reg_only = (prev.fl & m::MIF_VOLATILE) == 0 && (prev.op == m::MI_COPY || prev.op == m::MI_SETCC || prev.op == m::MI_MOVI || prev.op == m::MI_LEA || prev.op == m::MI_MOVSX || prev.op == m::MI_MOVZX);
+                        if !skip_reg_only {
+                            break;
+                        }
+                    }
+                    if !elide {
+                        let mut fi = m::minit(m::MI_FENCE, 0);
+                        fi.fl |= m::MIF_VOLATILE | m::MIF_WFLAGS;
+                        cx.emit(fi);
+                    }
                 }
                 continue;
             }
@@ -4795,6 +4803,119 @@ const fn lea_scaled_parts(b: &Body, st: Inst) (Value, u8) {
         1
     };
     return (mv, sc);
+}
+
+// Per-block cache of materialized read-only zero vector vregs, invalidated
+// on staging-block switches and call/asm/sys clobber boundaries.
+struct ZeroVecCache {
+    sb: u32,
+    scan_hi: usize,
+    xmm: u32,
+    ymm: u32,
+    zmm: u32,
+}
+
+extend ZeroVecCache {
+    const fn new() ZeroVecCache {
+        return ZeroVecCache { sb: m::NONE_BLK, scan_hi: 0, xmm: m::NO_REG, ymm: m::NO_REG, zmm: m::NO_REG };
+    }
+
+    const fn reset(self: &mut Self, sb: u32, sinsts_len: usize) {
+        self.sb = sb;
+        self.scan_hi = sinsts_len;
+        self.xmm = m::NO_REG;
+        self.ymm = m::NO_REG;
+        self.zmm = m::NO_REG;
+    }
+
+    const fn sync(self: &mut Self, cx: &Isel) {
+        if cx.cur_sb != self.sb {
+            self.reset(cx.cur_sb, cx.sinsts.len());
+            return;
+        }
+        let n = cx.sinsts.len();
+        for k in self.scan_hi..n {
+            let op = cx.sinsts[k].op;
+            if op == m::MI_CALL || op == m::MI_TAILCALL || op == m::MI_ASM || op == m::MI_SYS {
+                self.xmm = m::NO_REG;
+                self.ymm = m::NO_REG;
+                self.zmm = m::NO_REG;
+                break;
+            }
+        }
+        self.scan_hi = n;
+    }
+
+    fn get(self: &mut Self, cx: &mut Isel, mf: &mut m::MirFn, bytes: u32, prefer_vreg: u32) u32 {
+        self.sync(cx);
+        let width: u32 = if bytes >= 64 {
+            64
+        } else if bytes >= 32 {
+            32
+        } else {
+            16
+        };
+        if width == 64 && self.zmm != m::NO_REG {
+            return self.zmm;
+        }
+        if width == 32 && self.ymm != m::NO_REG {
+            return self.ymm;
+        }
+        if width == 16 && self.xmm != m::NO_REG {
+            return self.xmm;
+        }
+        let use_pref = prefer_vreg != m::NO_REG && prefer_vreg >= m::VREG_BASE && (prefer_vreg - m::VREG_BASE) as usize < mf.vreg_vec_sz.len() && mf.vreg_vec_sz[(prefer_vreg - m::VREG_BASE) as usize] == width as u8;
+        let dst = if use_pref {
+            prefer_vreg
+        } else {
+            mf.new_vec_vreg(width as u8)
+        };
+        let mut zi = m::minit(m::MI_FP_MOVI, width as u8);
+        zi.dst = dst;
+        let base_idx = mf.imm_pool.len() as u32;
+        for _ in 0..(width / 8) as usize {
+            let _ = mf.push_imm(0);
+        }
+        zi.imm_idx = base_idx;
+        zi.fl |= m::MIF_FP | m::MIF_REMAT;
+        mf.vreg_remat[(dst - m::VREG_BASE) as usize] = true;
+        cx.emit(zi);
+        self.scan_hi = cx.sinsts.len();
+        if width == 64 {
+            self.zmm = dst;
+        } else if width == 32 {
+            self.ymm = dst;
+        } else {
+            self.xmm = dst;
+        }
+        return dst;
+    }
+
+    fn get_for_store(self: &mut Self, cx: &mut Isel, mf: &mut m::MirFn, bytes: u32) u32 {
+        self.sync(cx);
+        if bytes <= 16 {
+            if self.xmm != m::NO_REG {
+                return self.xmm;
+            }
+            if self.ymm != m::NO_REG {
+                return self.ymm;
+            }
+            if self.zmm != m::NO_REG {
+                return self.zmm;
+            }
+            return self.get(cx, mf, 16, m::NO_REG);
+        }
+        if bytes <= 32 {
+            if self.ymm != m::NO_REG {
+                return self.ymm;
+            }
+            if self.zmm != m::NO_REG {
+                return self.zmm;
+            }
+            return self.get(cx, mf, 32, m::NO_REG);
+        }
+        return self.get(cx, mf, 64, m::NO_REG);
+    }
 }
 
 const fn lea_disp_parts(b: &Body, st: Inst, bits: u32) (Value, i32) {

@@ -1295,6 +1295,10 @@ pub(package) fn const_slots(pk: &mut Package, pre: &mut Vector<Option<Box<Body>>
 }
 
 const MAX_PB_FOLD_BYTES: usize = 4096;
+const MAX_PB_COALESCE_SHARED: usize = 256;
+const PW_STREAM_NONE: u8 = 0;
+const PW_STREAM_OUT: u8 = 1;
+const PW_STREAM_ERR: u8 = 2;
 
 pub(module) struct PrintSyms {
     pub(module) push_bytes: u32,
@@ -1315,6 +1319,7 @@ pub(module) struct PrintSyms {
     pub(module) write_err: u32,
     pub(module) write_out_ln: u32,
     pub(module) write_err_ln: u32,
+    pub(module) puts: u32,
     pub(module) pw_i64: u32,
     pub(module) pw_u64: u32,
     pub(module) pw_isize: u32,
@@ -1364,6 +1369,7 @@ extend PrintSyms {
             write_err: NONE,
             write_out_ln: NONE,
             write_err_ln: NONE,
+            puts: NONE,
             pw_i64: NONE,
             pw_u64: NONE,
             pw_isize: NONE,
@@ -1437,6 +1443,8 @@ extend PrintSyms {
                 ps.write_out_ln = s;
             } else if nm == "sugar_write_err_ln" {
                 ps.write_err_ln = s;
+            } else if nm == "puts" && y.def == NONE {
+                ps.puts = s;
             } else if nm == "sugar_pw_i64" {
                 ps.pw_i64 = s;
             } else if nm == "sugar_pw_u64" {
@@ -1495,7 +1503,7 @@ extend PrintSyms {
     }
 
     pub(module) const fn any(self: &Self) bool {
-        return self.push_bytes != NONE || self.push_byte != NONE || self.pw_finish != NONE || self.pw_finish_ln != NONE || self.write_out_ln != NONE || self.write_err_ln != NONE;
+        return self.push_bytes != NONE || self.push_byte != NONE || self.pw_finish != NONE || self.pw_finish_ln != NONE || self.write_out != NONE || self.write_err != NONE || self.write_out_ln != NONE || self.write_err_ln != NONE || self.puts != NONE;
     }
 
     const fn is_known(self: &Self, sym: u32) bool {
@@ -1843,10 +1851,9 @@ fn pb_try_fold_push(pk: &Package, b: &Body, k_start: u32, at_inst: u32, t: Inst,
     return false;
 }
 
-fn pb_rodata(pk: &mut Package, buf: &String) u32 {
-    let mut bytes = Vector::<u8>::with_capacity(buf.len() + 1);
+fn pb_rodata_bytes(pk: &mut Package, bs: str) u32 {
+    let mut bytes = Vector::<u8>::with_capacity(bs.len() + 1);
     let mut h: u64 = 0xcbf29ce484222325u64;
-    let bs = buf.as_str();
     for q in 0..bs.len() {
         let bv = bs.byte_at(q);
         bytes.push(bv);
@@ -1866,6 +1873,10 @@ fn pb_rodata(pk: &mut Package, buf: &String) u32 {
         }
     }
     return d;
+}
+
+fn pb_rodata(pk: &mut Package, buf: &String) u32 {
+    return pb_rodata_bytes(pk, buf.as_str());
 }
 
 fn pb_flush_run(
@@ -1936,9 +1947,285 @@ fn pb_flush_run(
     *run_pure_bytes = false;
 }
 
+const fn pb_rodata_shared(pk: &Package, b: &Body, o: &Opt, pa: Value) bool {
+    let ds = b.syms[b.insts[pa as usize].a as usize];
+    let y = pk.syms[ds as usize];
+    if y.own || y.ext || y.used {
+        return true;
+    }
+    let mut uses: u32 = 0;
+    for idx in 0..b.insts.len() {
+        let t = b.insts[idx];
+        if t.op == O_SYMADDR && b.syms[t.a as usize] == ds {
+            let u = if idx < o.icount.len() {
+                o.icount[idx] as u32
+            } else {
+                1u32
+            };
+            uses += u;
+            if uses > 1 {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn pb_const_write(
+    pk: &Package,
+    b: &Body,
+    o: &Opt,
+    i: u32,
+    t: Inst,
+    ps: &PrintSyms,
+    out: &mut String,
+    is_puts: &mut bool,
+) u8 {
+    out.clear();
+    *is_puts = false;
+    if t.op != O_CALL {
+        return PW_STREAM_NONE;
+    }
+    let sym = b.syms[t.a as usize];
+    if (sym == ps.write_out || sym == ps.write_err) && t.aux == 2 && t.ty == T_NONE {
+        let nopt = int_bits(b, b.pool[(t.c + 1) as usize]);
+        if nopt.is_none() || nopt.unwrap() > MAX_PB_FOLD_BYTES as u64 {
+            return PW_STREAM_NONE;
+        }
+        let n = nopt.unwrap() as i64;
+        if n > 0 {
+            let pa = b.pool[t.c as usize];
+            let (di, off) = ro_span(pk, b, pa, 0, n);
+            if di == NONE {
+                return PW_STREAM_NONE;
+            }
+            if n > MAX_PB_COALESCE_SHARED as i64 && pb_rodata_shared(pk, b, o, pa) {
+                return PW_STREAM_NONE;
+            }
+            let d = pk.data[di as usize];
+            for q in 0..n {
+                let at = off + q;
+                let bv: u8 = if at < d.nbytes as i64 {
+                    pk.bytes[(d.bytes as i64 + at) as usize]
+                } else {
+                    0
+                };
+                out.push_byte(bv);
+            }
+        }
+        return ast::pick(sym == ps.write_err, PW_STREAM_ERR, PW_STREAM_OUT);
+    }
+    if sym == ps.puts && t.aux == 1 && t.ty == T_I32 && i as usize < o.icount.len() && o.icount[i as usize] == 0 {
+        let pa = b.pool[t.c as usize];
+        let (di, off) = ro_span(pk, b, pa, 0, 1);
+        if di == NONE {
+            return PW_STREAM_NONE;
+        }
+        let d = pk.data[di as usize];
+        let mut found_nul = false;
+        let mut at = off;
+        while at < d.size as i64 {
+            let bv: u8 = if at < d.nbytes as i64 {
+                pk.bytes[(d.bytes as i64 + at) as usize]
+            } else {
+                0
+            };
+            if bv == 0 {
+                found_nul = true;
+                break;
+            }
+            if out.len() >= MAX_PB_FOLD_BYTES - 1 {
+                return PW_STREAM_NONE;
+            }
+            out.push_byte(bv);
+            at += 1;
+        }
+        if !found_nul {
+            return PW_STREAM_NONE;
+        }
+        let slen = at - off;
+        let (di2, _) = ro_span(pk, b, pa, 0, slen + 1);
+        if di2 == NONE {
+            return PW_STREAM_NONE;
+        }
+        if slen > MAX_PB_COALESCE_SHARED as i64 && pb_rodata_shared(pk, b, o, pa) {
+            return PW_STREAM_NONE;
+        }
+        out.push_byte(10u8);
+        *is_puts = true;
+        return PW_STREAM_OUT;
+    }
+    return PW_STREAM_NONE;
+}
+
+fn pb_flush_coalesce(
+    pk: &mut Package,
+    o: &mut Opt,
+    b: &mut Body,
+    k: u32,
+    ps: &PrintSyms,
+    ptr_ty: u8,
+    c_stream: &mut u8,
+    c_calls: &mut Vector<u32>,
+    c_buf: &mut String,
+    c_all_puts: &mut bool,
+    any: &mut bool,
+) {
+    let nc = c_calls.len();
+    if nc >= 2 {
+        let first_i = c_calls[0];
+        if c_buf.len() == 0 {
+            for q in 0..nc {
+                o.repl[c_calls[q] as usize] = DROPPED;
+            }
+            *any = true;
+        } else if *c_stream == PW_STREAM_OUT && *c_all_puts && ps.puts != NONE && c_buf.as_str().byte_at(
+            c_buf.len() - 1,
+        ) == 10u8 {
+            let mut has_nul = false;
+            let bs = c_buf.as_str();
+            for q in 0..bs.len() - 1 {
+                if bs.byte_at(q) == 0 {
+                    has_nul = true;
+                    break;
+                }
+            }
+            if !has_nul {
+                let d = pb_rodata_bytes(pk, bs.slice(0, bs.len() - 1));
+                if d != NONE {
+                    for q in 1..nc {
+                        o.repl[c_calls[q] as usize] = DROPPED;
+                    }
+                    let dr = b.ref_sym(d);
+                    let vp = o.before(b, k, first_i, Inst { op: O_SYMADDR, ty: T_PTR, aux: 0, a: dr, b: 0, c: VNONE });
+                    let parms: [u32; 1] = [T_PTR as u32];
+                    let sig = b.signature(parms, 1, false, T_I32);
+                    let args = b.pool.len() as u32;
+                    b.pool.push(vp);
+                    let sr = b.ref_sym(ps.puts);
+                    b.insts[first_i as usize] = Inst { op: O_CALL, ty: T_I32, aux: 1, a: sr, b: sig, c: args };
+                    *any = true;
+                }
+            }
+        } else {
+            let wsym = ast::pick(*c_stream == PW_STREAM_ERR, ps.write_err, ps.write_out);
+            if wsym != NONE {
+                let d = pb_rodata(pk, c_buf);
+                if d != NONE {
+                    for q in 1..nc {
+                        o.repl[c_calls[q] as usize] = DROPPED;
+                    }
+                    let dr = b.ref_sym(d);
+                    let vp = o.before(b, k, first_i, Inst { op: O_SYMADDR, ty: T_PTR, aux: 0, a: dr, b: 0, c: VNONE });
+                    let vn = o.before(b, k, first_i, iconst(ptr_ty, c_buf.len() as u64));
+                    let parms: [u32; 2] = [T_PTR as u32, ptr_ty as u32];
+                    let sig = b.signature(parms, 2, false, T_NONE);
+                    let args = b.pool.len() as u32;
+                    b.pool.push(vp);
+                    b.pool.push(vn);
+                    let sr = b.ref_sym(wsym);
+                    b.insts[first_i as usize] = Inst { op: O_CALL, ty: T_NONE, aux: 2, a: sr, b: sig, c: args };
+                    *any = true;
+                }
+            }
+        }
+    }
+    *c_stream = PW_STREAM_NONE;
+    c_calls.truncate(0);
+    c_buf.clear();
+    *c_all_puts = true;
+}
+
+fn pb_coalesce_writes(
+    pk: &mut Package,
+    o: &mut Opt,
+    b: &mut Body,
+    unit: u32,
+    ps: &PrintSyms,
+    ptr_ty: u8,
+    c_calls: &mut Vector<u32>,
+    c_buf: &mut String,
+    tmp_buf: &mut String,
+) bool {
+    let mut n_out: u32 = 0;
+    let mut n_err: u32 = 0;
+    for i in 0..b.insts.len() {
+        let t = b.insts[i];
+        if t.op == O_CALL {
+            let sym = b.syms[t.a as usize];
+            if sym == ps.write_out || sym == ps.puts {
+                n_out += 1;
+            } else if sym == ps.write_err {
+                n_err += 1;
+            }
+        }
+    }
+    if n_out < 2 && n_err < 2 {
+        return false;
+    }
+
+    o.forget();
+    o.unit = unit;
+    o.tables(pk, b, K_GRAPH);
+    o.readers(b);
+    o.fresh(b);
+    let mut any = false;
+
+    for k in 0..b.blocks.len() as u32 {
+        let bk = b.blocks[k as usize];
+        let mut c_stream = PW_STREAM_NONE;
+        let mut c_all_puts = true;
+        c_calls.truncate(0);
+        c_buf.clear();
+
+        for i in bk.start..bk.start + bk.len {
+            let t = b.insts[i as usize];
+            if t.op == O_ICONST || t.op == O_FCONST || t.op == O_WCONST || t.op == O_SLOTADDR || t.op == O_SYMADDR && !tls_addr(
+                pk,
+                b,
+                t,
+            ) || pure_op(t.op) && speculable(pk, b, t) && t.op != O_LOAD {
+                continue;
+            }
+            if t.op == O_CALL {
+                let mut is_puts = false;
+                let stream = pb_const_write(pk, b, o, i, t, ps, tmp_buf, &mut is_puts);
+                if stream != PW_STREAM_NONE {
+                    if c_stream != stream || c_buf.len() + tmp_buf.len() > MAX_PB_FOLD_BYTES {
+                        pb_flush_coalesce(
+                            pk,
+                            o,
+                            b,
+                            k,
+                            ps,
+                            ptr_ty,
+                            &mut c_stream,
+                            c_calls,
+                            c_buf,
+                            &mut c_all_puts,
+                            &mut any,
+                        );
+                        c_stream = stream;
+                        c_all_puts = is_puts;
+                    } else if !is_puts {
+                        c_all_puts = false;
+                    }
+                    c_buf.push_str(tmp_buf.as_str());
+                    c_calls.push(i);
+                    continue;
+                }
+            }
+            pb_flush_coalesce(pk, o, b, k, ps, ptr_ty, &mut c_stream, c_calls, c_buf, &mut c_all_puts, &mut any);
+        }
+        pb_flush_coalesce(pk, o, b, k, ps, ptr_ty, &mut c_stream, c_calls, c_buf, &mut c_all_puts, &mut any);
+    }
+    return any;
+}
+
 /// Fold constant `SugarPrintBuf` push sequences, merge trailing `\n` into `sugar_pw_finish`,
-/// lower 1-byte literal pushes to `push_byte`, and collapse fully-constant print lifecycles
-/// directly into `sugar_write_out` / `sugar_write_err` with zero stack buffer.
+/// lower 1-byte literal pushes to `push_byte`, collapse fully-constant print lifecycles
+/// directly into `sugar_write_out` / `sugar_write_err` with zero stack buffer, and coalesce
+/// adjacent same-stream constant prints within a basic block.
 pub(package) fn fold_print_bufs(pk: &mut Package, pre: &mut Vector<Option<Box<Body>>>, o: &mut Opt) {
     let ps = PrintSyms::collect(pk);
     if !ps.any() {
@@ -1964,8 +2251,10 @@ pub(package) fn fold_print_bufs(pk: &mut Package, pre: &mut Vector<Option<Box<Bo
         if owner[j] == NONE || pk.bodies[j].naked || pk.bodies[j].ct || pk.bodies[j].insts.len() == 0 {
             continue;
         }
-        // Quick filter: skip bodies with no print-buffer calls.
-        let mut has_call = false;
+        // Quick filter: skip bodies with no print-buffer calls and < 2 same-stream constant print calls.
+        let mut has_buf_call = false;
+        let mut out_writes: u32 = 0;
+        let mut err_writes: u32 = 0;
         {
             let b = &pk.bodies[j];
             for i in 0..b.insts.len() {
@@ -1973,76 +2262,17 @@ pub(package) fn fold_print_bufs(pk: &mut Package, pre: &mut Vector<Option<Box<Bo
                 if t.op == O_CALL {
                     let sym = b.syms[t.a as usize];
                     if ps.is_known(sym) || sym == ps.write_out_ln || sym == ps.write_err_ln {
-                        has_call = true;
-                        break;
+                        has_buf_call = true;
+                    } else if sym == ps.write_out || sym == ps.puts {
+                        out_writes += 1;
+                    } else if sym == ps.write_err {
+                        err_writes += 1;
                     }
                 }
             }
         }
-        if !has_call {
+        if !has_buf_call && out_writes < 2 && err_writes < 2 {
             continue;
-        }
-
-        // Check which local slots are non-escaping SugarPrintBuf candidates.
-        let ns = pk.bodies[j].slots.len();
-        fill(&mut slot_ok, ns, false);
-        for s in 0..ns {
-            slot_ok[s] = pk.bodies[j].slots[s].size == want_sz;
-        }
-        if ns != 0 {
-            let b = &pk.bodies[j];
-            for i in 0..b.insts.len() {
-                let t = b.insts[i];
-                if t.op == O_SLOTADDR {
-                    continue;
-                }
-                if t.op >= O_JMP && t.op <= O_SWITCH {
-                    b.succ_edges(t, &mut es);
-                    for q in 0..es.len() {
-                        for x in 0..b.edge_nargs(es[q]) {
-                            let v = b.edge_arg(es[q], x);
-                            if is_op(b, v, O_SLOTADDR) {
-                                slot_ok[b.insts[v as usize].a as usize] = false;
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if t.op == O_STORE {
-                    if is_op(b, t.b, O_SLOTADDR) {
-                        slot_ok[b.insts[t.b as usize].a as usize] = false;
-                    }
-                    if is_op(b, t.a, O_SLOTADDR) {
-                        let s = b.insts[t.a as usize].a as usize;
-                        let off = (t.c as i32) as i64;
-                        let ok_off = (t.aux & MEM_VOLATILE) == 0 && (off == 0 || off == err_off || off == ptr as i64);
-                        if !ok_off {
-                            slot_ok[s] = false;
-                        }
-                    }
-                    continue;
-                }
-                if t.op == O_CALL {
-                    let sym = b.syms[t.a as usize];
-                    for q in 0..t.aux {
-                        let v = b.pool[(t.c + q) as usize];
-                        if is_op(b, v, O_SLOTADDR) {
-                            let s = b.insts[v as usize].a as usize;
-                            if !(q == 0 && ps.is_known(sym)) {
-                                slot_ok[s] = false;
-                            }
-                        }
-                    }
-                    continue;
-                }
-                lv::uses(b, t, &mut us);
-                for q in 0..us.len() {
-                    let v = us[q];
-                    if is_op(b, v, O_SLOTADDR) {
-                        slot_ok[b.insts[v as usize].a as usize] = false;
-                    }
-                }
-            }
         }
 
         let ow = pk.syms[owner[j] as usize];
@@ -2052,327 +2282,155 @@ pub(package) fn fold_print_bufs(pk: &mut Package, pre: &mut Vector<Option<Box<Bo
         } else {
             None
         };
-        o.forget();
-        o.unit = ow.unit;
-        o.tables(pk, &b, K_GRAPH);
-        o.fresh(&b);
         let mut any = false;
 
-        for k in 0..b.blocks.len() as u32 {
-            let bk = b.blocks[k as usize];
-            let mut run_w = VNONE;
-            let mut run_pure_bytes = false;
-            run_calls.truncate(0);
-            run_buf.clear();
-            let mut init_slot = NONE;
-            let mut init_has_len = false;
-            let mut init_has_err = false;
-            let mut init_err: u8 = 0;
-            let mut init_clean = false;
-            let mut dyn_call = NONE;
-            let mut dyn_ptr = VNONE;
-            let mut dyn_len = VNONE;
-            init_insts.truncate(0);
-
-            for i in bk.start..bk.start + bk.len {
-                let t = b.insts[i as usize];
-                if t.op == O_ICONST || t.op == O_FCONST || t.op == O_WCONST || t.op == O_SLOTADDR || t.op == O_SYMADDR && !tls_addr(
-                    pk,
-                    &b,
-                    t,
-                ) || pure_op(t.op) && speculable(pk, &b, t) && t.op != O_LOAD {
-                    continue;
-                }
-                if t.op == O_LOAD && (t.aux & MEM_VOLATILE) == 0 && dyn_call == NONE && run_calls.len() == 0 {
-                    continue;
-                }
-                if t.op == O_STORE && is_op(&b, t.a, O_SLOTADDR) {
-                    let s = b.insts[t.a as usize].a;
-                    if s as usize < ns && slot_ok[s as usize] {
-                        pb_flush_run(
-                            pk,
-                            o,
-                            &mut b,
-                            k,
-                            &ps,
-                            ptr_ty,
-                            &mut run_w,
-                            &mut run_calls,
-                            &mut run_buf,
-                            &mut run_pure_bytes,
-                            &mut any,
-                        );
-                        let off = (t.c as i32) as i64;
-                        let val = int_bits(&b, t.b);
-                        if s != init_slot || !init_clean || dyn_call != NONE || off == 0 && init_has_len || off == err_off && init_has_err {
-                            init_slot = s;
-                            init_has_len = false;
-                            init_has_err = false;
-                            init_err = 0;
-                            init_clean = true;
-                            dyn_call = NONE;
-                            init_insts.truncate(0);
-                        }
-                        if off == 0 && val == Some(0u64) {
-                            init_has_len = true;
-                            init_insts.push(i);
-                        } else if off == err_off && val.is_some() && val.unwrap() <= 1 {
-                            init_has_err = true;
-                            init_err = val.unwrap() as u8;
-                            init_insts.push(i);
-                        } else if off == ptr as i64 && val == Some(0u64) {
-                            init_insts.push(i);
-                        } else {
-                            init_slot = NONE;
-                            init_clean = false;
-                            dyn_call = NONE;
-                            init_insts.truncate(0);
+        if has_buf_call {
+            // Check which local slots are non-escaping SugarPrintBuf candidates.
+            let ns = b.slots.len();
+            fill(&mut slot_ok, ns, false);
+            for s in 0..ns {
+                slot_ok[s] = b.slots[s].size == want_sz;
+            }
+            if ns != 0 {
+                for i in 0..b.insts.len() {
+                    let t = b.insts[i];
+                    if t.op == O_SLOTADDR {
+                        continue;
+                    }
+                    if t.op >= O_JMP && t.op <= O_SWITCH {
+                        b.succ_edges(t, &mut es);
+                        for q in 0..es.len() {
+                            for x in 0..b.edge_nargs(es[q]) {
+                                let v = b.edge_arg(es[q], x);
+                                if is_op(&b, v, O_SLOTADDR) {
+                                    slot_ok[b.insts[v as usize].a as usize] = false;
+                                }
+                            }
                         }
                         continue;
                     }
+                    if t.op == O_STORE {
+                        if is_op(&b, t.b, O_SLOTADDR) {
+                            slot_ok[b.insts[t.b as usize].a as usize] = false;
+                        }
+                        if is_op(&b, t.a, O_SLOTADDR) {
+                            let s = b.insts[t.a as usize].a as usize;
+                            let off = (t.c as i32) as i64;
+                            let ok_off = (t.aux & MEM_VOLATILE) == 0 && (off == 0 || off == err_off || off == ptr as i64);
+                            if !ok_off {
+                                slot_ok[s] = false;
+                            }
+                        }
+                        continue;
+                    }
+                    if t.op == O_CALL {
+                        let sym = b.syms[t.a as usize];
+                        for q in 0..t.aux {
+                            let v = b.pool[(t.c + q) as usize];
+                            if is_op(&b, v, O_SLOTADDR) {
+                                let s = b.insts[v as usize].a as usize;
+                                if !(q == 0 && ps.is_known(sym)) {
+                                    slot_ok[s] = false;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    lv::uses(&b, t, &mut us);
+                    for q in 0..us.len() {
+                        let v = us[q];
+                        if is_op(&b, v, O_SLOTADDR) {
+                            slot_ok[b.insts[v as usize].a as usize] = false;
+                        }
+                    }
                 }
-                if t.op == O_CALL {
-                    let sym = b.syms[t.a as usize];
-                    if (sym == ps.pw_new_out || sym == ps.pw_new_err) && t.aux == 1 {
-                        let w = b.pool[t.c as usize];
-                        if is_op(&b, w, O_SLOTADDR) {
-                            let s = b.insts[w as usize].a;
-                            if s as usize < ns && slot_ok[s as usize] {
-                                pb_flush_run(
-                                    pk,
-                                    o,
-                                    &mut b,
-                                    k,
-                                    &ps,
-                                    ptr_ty,
-                                    &mut run_w,
-                                    &mut run_calls,
-                                    &mut run_buf,
-                                    &mut run_pure_bytes,
-                                    &mut any,
-                                );
+            }
+
+            o.forget();
+            o.unit = ow.unit;
+            o.tables(pk, &b, K_GRAPH);
+            o.fresh(&b);
+
+            for k in 0..b.blocks.len() as u32 {
+                let bk = b.blocks[k as usize];
+                let mut run_w = VNONE;
+                let mut run_pure_bytes = false;
+                run_calls.truncate(0);
+                run_buf.clear();
+                let mut init_slot = NONE;
+                let mut init_has_len = false;
+                let mut init_has_err = false;
+                let mut init_err: u8 = 0;
+                let mut init_clean = false;
+                let mut dyn_call = NONE;
+                let mut dyn_ptr = VNONE;
+                let mut dyn_len = VNONE;
+                init_insts.truncate(0);
+
+                for i in bk.start..bk.start + bk.len {
+                    let t = b.insts[i as usize];
+                    if t.op == O_ICONST || t.op == O_FCONST || t.op == O_WCONST || t.op == O_SLOTADDR || t.op == O_SYMADDR && !tls_addr(
+                        pk,
+                        &b,
+                        t,
+                    ) || pure_op(t.op) && speculable(pk, &b, t) && t.op != O_LOAD {
+                        continue;
+                    }
+                    if t.op == O_LOAD && (t.aux & MEM_VOLATILE) == 0 && dyn_call == NONE && run_calls.len() == 0 {
+                        continue;
+                    }
+                    if t.op == O_STORE && is_op(&b, t.a, O_SLOTADDR) {
+                        let s = b.insts[t.a as usize].a;
+                        if s as usize < ns && slot_ok[s as usize] {
+                            pb_flush_run(
+                                pk,
+                                o,
+                                &mut b,
+                                k,
+                                &ps,
+                                ptr_ty,
+                                &mut run_w,
+                                &mut run_calls,
+                                &mut run_buf,
+                                &mut run_pure_bytes,
+                                &mut any,
+                            );
+                            let off = (t.c as i32) as i64;
+                            let val = int_bits(&b, t.b);
+                            if s != init_slot || !init_clean || dyn_call != NONE || off == 0 && init_has_len || off == err_off && init_has_err {
                                 init_slot = s;
-                                init_has_len = true;
-                                init_has_err = true;
-                                init_err = (sym == ps.pw_new_err) as u8;
+                                init_has_len = false;
+                                init_has_err = false;
+                                init_err = 0;
                                 init_clean = true;
                                 dyn_call = NONE;
                                 init_insts.truncate(0);
+                            }
+                            if off == 0 && val == Some(0u64) {
+                                init_has_len = true;
                                 init_insts.push(i);
-                                continue;
-                            }
-                        }
-                    }
-                    if pb_try_fold_push(pk, &b, bk.start, i, t, &ps, &mut tmp_buf) {
-                        let w = b.pool[t.c as usize];
-                        if dyn_call != NONE {
-                            init_clean = false;
-                            dyn_call = NONE;
-                        }
-                        if run_w != w || run_buf.len() + tmp_buf.len() > MAX_PB_FOLD_BYTES {
-                            let overflow_same = run_w == w && run_calls.len() != 0;
-                            pb_flush_run(
-                                pk,
-                                o,
-                                &mut b,
-                                k,
-                                &ps,
-                                ptr_ty,
-                                &mut run_w,
-                                &mut run_calls,
-                                &mut run_buf,
-                                &mut run_pure_bytes,
-                                &mut any,
-                            );
-                            if overflow_same && init_slot != NONE && is_op(&b, w, O_SLOTADDR) && b.insts[w as usize].a == init_slot {
-                                init_clean = false;
-                            }
-                            run_w = w;
-                        }
-                        if init_slot != NONE && (!is_op(&b, w, O_SLOTADDR) || b.insts[w as usize].a != init_slot) {
-                            init_clean = false;
-                        }
-                        if run_calls.len() == 0 {
-                            run_pure_bytes = sym == ps.push_bytes && (tmp_buf.len() > 1 || tmp_buf.len() == 1 && ps.push_byte == NONE);
-                        } else {
-                            run_pure_bytes = false;
-                        }
-                        run_buf.push_str(&tmp_buf);
-                        run_calls.push(i);
-                        continue;
-                    }
-                    if (sym == ps.pw_finish || sym == ps.pw_finish_ln) && t.aux == 1 {
-                        let w = b.pool[t.c as usize];
-                        let same_init = init_slot != NONE && init_clean && init_has_len && init_has_err && is_op(
-                            &b,
-                            w,
-                            O_SLOTADDR,
-                        ) && b.insts[w as usize].a == init_slot;
-                        let full_const = same_init && dyn_call == NONE && (run_w == VNONE || run_w == w);
-                        let write_sym = ast::pick(init_err != 0, ps.write_err, ps.write_out);
-                        if full_const && write_sym != NONE {
-                            if sym == ps.pw_finish_ln {
-                                run_buf.push_byte(10u8);
-                            }
-                            if run_buf.len() == 0 {
-                                for q in 0..init_insts.len() {
-                                    o.repl[init_insts[q] as usize] = DROPPED;
-                                }
-                                for q in 0..run_calls.len() {
-                                    o.repl[run_calls[q] as usize] = DROPPED;
-                                }
-                                o.repl[i as usize] = DROPPED;
-                                any = true;
+                            } else if off == err_off && val.is_some() && val.unwrap() <= 1 {
+                                init_has_err = true;
+                                init_err = val.unwrap() as u8;
+                                init_insts.push(i);
+                            } else if off == ptr as i64 && val == Some(0u64) {
+                                init_insts.push(i);
                             } else {
-                                let d = pb_rodata(pk, &run_buf);
-                                if d != NONE {
-                                    for q in 0..init_insts.len() {
-                                        o.repl[init_insts[q] as usize] = DROPPED;
-                                    }
-                                    for q in 0..run_calls.len() {
-                                        o.repl[run_calls[q] as usize] = DROPPED;
-                                    }
-                                    let dr = b.ref_sym(d);
-                                    let vp = o.before(
-                                        &mut b,
-                                        k,
-                                        i,
-                                        Inst { op: O_SYMADDR, ty: T_PTR, aux: 0, a: dr, b: 0, c: VNONE },
-                                    );
-                                    let vn = o.before(&mut b, k, i, iconst(ptr_ty, run_buf.len() as u64));
-                                    let parms: [u32; 2] = [T_PTR as u32, ptr_ty as u32];
-                                    let sig = b.signature(parms, 2, false, T_NONE);
-                                    let args = b.pool.len() as u32;
-                                    b.pool.push(vp);
-                                    b.pool.push(vn);
-                                    let sr = b.ref_sym(write_sym);
-                                    b.insts[i as usize] = Inst {
-                                        op: O_CALL,
-                                        ty: T_NONE,
-                                        aux: 2,
-                                        a: sr,
-                                        b: sig,
-                                        c: args,
-                                    };
-                                    any = true;
-                                }
+                                init_slot = NONE;
+                                init_clean = false;
+                                dyn_call = NONE;
+                                init_insts.truncate(0);
                             }
-                            run_w = VNONE;
-                            run_calls.truncate(0);
-                            run_buf.clear();
-                            run_pure_bytes = false;
-                            init_slot = NONE;
-                            init_clean = false;
-                            dyn_call = NONE;
-                            init_insts.truncate(0);
-                            continue;
-                        }
-                        let dyn_write = if sym == ps.pw_finish_ln {
-                            ast::pick(init_err != 0, ps.write_err_ln, ps.write_out_ln)
-                        } else {
-                            write_sym
-                        };
-                        if same_init && dyn_call != NONE && run_calls.len() == 0 && dyn_write != NONE {
-                            for q in 0..init_insts.len() {
-                                o.repl[init_insts[q] as usize] = DROPPED;
-                            }
-                            o.repl[dyn_call as usize] = DROPPED;
-                            let parms: [u32; 2] = [T_PTR as u32, ptr_ty as u32];
-                            let sig = b.signature(parms, 2, false, T_NONE);
-                            let args = b.pool.len() as u32;
-                            b.pool.push(dyn_ptr);
-                            b.pool.push(dyn_len);
-                            let sr = b.ref_sym(dyn_write);
-                            b.insts[i as usize] = Inst { op: O_CALL, ty: T_NONE, aux: 2, a: sr, b: sig, c: args };
-                            any = true;
-                            run_w = VNONE;
-                            run_calls.truncate(0);
-                            run_buf.clear();
-                            run_pure_bytes = false;
-                            init_slot = NONE;
-                            init_clean = false;
-                            dyn_call = NONE;
-                            init_insts.truncate(0);
-                            continue;
-                        }
-                        if sym == ps.pw_finish_ln && ps.pw_finish != NONE && run_w == w && run_calls.len() != 0 && run_buf.len() < MAX_PB_FOLD_BYTES && ps.push_bytes != NONE {
-                            run_buf.push_byte(10u8);
-                            run_pure_bytes = false;
-                            pb_flush_run(
-                                pk,
-                                o,
-                                &mut b,
-                                k,
-                                &ps,
-                                ptr_ty,
-                                &mut run_w,
-                                &mut run_calls,
-                                &mut run_buf,
-                                &mut run_pure_bytes,
-                                &mut any,
-                            );
-                            b.insts.index_mut(i as usize).a = b.ref_sym(ps.pw_finish);
-                            any = true;
-                        } else {
-                            pb_flush_run(
-                                pk,
-                                o,
-                                &mut b,
-                                k,
-                                &ps,
-                                ptr_ty,
-                                &mut run_w,
-                                &mut run_calls,
-                                &mut run_buf,
-                                &mut run_pure_bytes,
-                                &mut any,
-                            );
-                        }
-                        init_slot = NONE;
-                        init_clean = false;
-                        dyn_call = NONE;
-                        init_insts.truncate(0);
-                        continue;
-                    }
-                    // Dynamic single `push_bytes(w, p, n)` on a fresh buffer: hold for `finish`/`finish_ln`.
-                    if sym == ps.push_bytes && t.aux == 3 && init_slot != NONE && init_clean && init_has_len && init_has_err && dyn_call == NONE && run_calls.len() == 0 {
-                        let w = b.pool[t.c as usize];
-                        if is_op(&b, w, O_SLOTADDR) && b.insts[w as usize].a == init_slot {
-                            dyn_call = i;
-                            dyn_ptr = b.pool[(t.c + 1) as usize];
-                            dyn_len = b.pool[(t.c + 2) as usize];
                             continue;
                         }
                     }
-                    // Direct `sugar_write_out_ln`/`sugar_write_err_ln` on constant rodata -> `sugar_write_out`/`sugar_write_err` with embedded `\n`.
-                    if (sym == ps.write_out_ln || sym == ps.write_err_ln) && t.aux == 2 {
-                        let wsym = ast::pick(sym == ps.write_err_ln, ps.write_err, ps.write_out);
-                        if wsym != NONE {
-                            let nopt = int_bits(&b, b.pool[(t.c + 1) as usize]);
-                            if nopt.is_some() && nopt.unwrap() < MAX_PB_FOLD_BYTES as u64 {
-                                let n = nopt.unwrap() as i64;
-                                let mut ok_ro = n == 0;
-                                tmp_buf.clear();
-                                if n > 0 {
-                                    let pa = b.pool[t.c as usize];
-                                    let (di, off) = ro_span(pk, &b, pa, 0, n);
-                                    if di != NONE {
-                                        let d = pk.data[di as usize];
-                                        for q in 0..n {
-                                            let at = off + q;
-                                            let bv: u8 = if at < d.nbytes as i64 {
-                                                pk.bytes[(d.bytes as i64 + at) as usize]
-                                            } else {
-                                                0
-                                            };
-                                            tmp_buf.push_byte(bv);
-                                        }
-                                        ok_ro = true;
-                                    } else if pb_slot_bytes(&b, ptr, &ps, bk.start, i, pa, n, &mut tmp_buf) {
-                                        ok_ro = true;
-                                    }
-                                }
-                                if ok_ro {
+                    if t.op == O_CALL {
+                        let sym = b.syms[t.a as usize];
+                        if (sym == ps.pw_new_out || sym == ps.pw_new_err) && t.aux == 1 {
+                            let w = b.pool[t.c as usize];
+                            if is_op(&b, w, O_SLOTADDR) {
+                                let s = b.insts[w as usize].a;
+                                if s as usize < ns && slot_ok[s as usize] {
                                     pb_flush_run(
                                         pk,
                                         o,
@@ -2386,9 +2444,87 @@ pub(package) fn fold_print_bufs(pk: &mut Package, pre: &mut Vector<Option<Box<Bo
                                         &mut run_pure_bytes,
                                         &mut any,
                                     );
-                                    tmp_buf.push_byte(10u8);
-                                    let d = pb_rodata(pk, &tmp_buf);
+                                    init_slot = s;
+                                    init_has_len = true;
+                                    init_has_err = true;
+                                    init_err = (sym == ps.pw_new_err) as u8;
+                                    init_clean = true;
+                                    dyn_call = NONE;
+                                    init_insts.truncate(0);
+                                    init_insts.push(i);
+                                    continue;
+                                }
+                            }
+                        }
+                        if pb_try_fold_push(pk, &b, bk.start, i, t, &ps, &mut tmp_buf) {
+                            let w = b.pool[t.c as usize];
+                            if dyn_call != NONE {
+                                init_clean = false;
+                                dyn_call = NONE;
+                            }
+                            if run_w != w || run_buf.len() + tmp_buf.len() > MAX_PB_FOLD_BYTES {
+                                let overflow_same = run_w == w && run_calls.len() != 0;
+                                pb_flush_run(
+                                    pk,
+                                    o,
+                                    &mut b,
+                                    k,
+                                    &ps,
+                                    ptr_ty,
+                                    &mut run_w,
+                                    &mut run_calls,
+                                    &mut run_buf,
+                                    &mut run_pure_bytes,
+                                    &mut any,
+                                );
+                                if overflow_same && init_slot != NONE && is_op(&b, w, O_SLOTADDR) && b.insts[w as usize].a == init_slot {
+                                    init_clean = false;
+                                }
+                                run_w = w;
+                            }
+                            if init_slot != NONE && (!is_op(&b, w, O_SLOTADDR) || b.insts[w as usize].a != init_slot) {
+                                init_clean = false;
+                            }
+                            if run_calls.len() == 0 {
+                                run_pure_bytes = sym == ps.push_bytes && (tmp_buf.len() > 1 || tmp_buf.len() == 1 && ps.push_byte == NONE);
+                            } else {
+                                run_pure_bytes = false;
+                            }
+                            run_buf.push_str(&tmp_buf);
+                            run_calls.push(i);
+                            continue;
+                        }
+                        if (sym == ps.pw_finish || sym == ps.pw_finish_ln) && t.aux == 1 {
+                            let w = b.pool[t.c as usize];
+                            let same_init = init_slot != NONE && init_clean && init_has_len && init_has_err && is_op(
+                                &b,
+                                w,
+                                O_SLOTADDR,
+                            ) && b.insts[w as usize].a == init_slot;
+                            let full_const = same_init && dyn_call == NONE && (run_w == VNONE || run_w == w);
+                            let write_sym = ast::pick(init_err != 0, ps.write_err, ps.write_out);
+                            if full_const && write_sym != NONE {
+                                if sym == ps.pw_finish_ln {
+                                    run_buf.push_byte(10u8);
+                                }
+                                if run_buf.len() == 0 {
+                                    for q in 0..init_insts.len() {
+                                        o.repl[init_insts[q] as usize] = DROPPED;
+                                    }
+                                    for q in 0..run_calls.len() {
+                                        o.repl[run_calls[q] as usize] = DROPPED;
+                                    }
+                                    o.repl[i as usize] = DROPPED;
+                                    any = true;
+                                } else {
+                                    let d = pb_rodata(pk, &run_buf);
                                     if d != NONE {
+                                        for q in 0..init_insts.len() {
+                                            o.repl[init_insts[q] as usize] = DROPPED;
+                                        }
+                                        for q in 0..run_calls.len() {
+                                            o.repl[run_calls[q] as usize] = DROPPED;
+                                        }
                                         let dr = b.ref_sym(d);
                                         let vp = o.before(
                                             &mut b,
@@ -2396,13 +2532,13 @@ pub(package) fn fold_print_bufs(pk: &mut Package, pre: &mut Vector<Option<Box<Bo
                                             i,
                                             Inst { op: O_SYMADDR, ty: T_PTR, aux: 0, a: dr, b: 0, c: VNONE },
                                         );
-                                        let vn = o.before(&mut b, k, i, iconst(ptr_ty, tmp_buf.len() as u64));
+                                        let vn = o.before(&mut b, k, i, iconst(ptr_ty, run_buf.len() as u64));
                                         let parms: [u32; 2] = [T_PTR as u32, ptr_ty as u32];
                                         let sig = b.signature(parms, 2, false, T_NONE);
                                         let args = b.pool.len() as u32;
                                         b.pool.push(vp);
                                         b.pool.push(vn);
-                                        let sr = b.ref_sym(wsym);
+                                        let sr = b.ref_sym(write_sym);
                                         b.insts[i as usize] = Inst {
                                             op: O_CALL,
                                             ty: T_NONE,
@@ -2413,14 +2549,189 @@ pub(package) fn fold_print_bufs(pk: &mut Package, pre: &mut Vector<Option<Box<Bo
                                         };
                                         any = true;
                                     }
-                                    init_clean = false;
-                                    dyn_call = NONE;
-                                    continue;
+                                }
+                                run_w = VNONE;
+                                run_calls.truncate(0);
+                                run_buf.clear();
+                                run_pure_bytes = false;
+                                init_slot = NONE;
+                                init_clean = false;
+                                dyn_call = NONE;
+                                init_insts.truncate(0);
+                                continue;
+                            }
+                            let dyn_write = if sym == ps.pw_finish_ln {
+                                ast::pick(init_err != 0, ps.write_err_ln, ps.write_out_ln)
+                            } else {
+                                write_sym
+                            };
+                            if same_init && dyn_call != NONE && run_calls.len() == 0 && dyn_write != NONE {
+                                for q in 0..init_insts.len() {
+                                    o.repl[init_insts[q] as usize] = DROPPED;
+                                }
+                                o.repl[dyn_call as usize] = DROPPED;
+                                let parms: [u32; 2] = [T_PTR as u32, ptr_ty as u32];
+                                let sig = b.signature(parms, 2, false, T_NONE);
+                                let args = b.pool.len() as u32;
+                                b.pool.push(dyn_ptr);
+                                b.pool.push(dyn_len);
+                                let sr = b.ref_sym(dyn_write);
+                                b.insts[i as usize] = Inst { op: O_CALL, ty: T_NONE, aux: 2, a: sr, b: sig, c: args };
+                                any = true;
+                                run_w = VNONE;
+                                run_calls.truncate(0);
+                                run_buf.clear();
+                                run_pure_bytes = false;
+                                init_slot = NONE;
+                                init_clean = false;
+                                dyn_call = NONE;
+                                init_insts.truncate(0);
+                                continue;
+                            }
+                            if sym == ps.pw_finish_ln && ps.pw_finish != NONE && run_w == w && run_calls.len() != 0 && run_buf.len() < MAX_PB_FOLD_BYTES && ps.push_bytes != NONE {
+                                run_buf.push_byte(10u8);
+                                run_pure_bytes = false;
+                                pb_flush_run(
+                                    pk,
+                                    o,
+                                    &mut b,
+                                    k,
+                                    &ps,
+                                    ptr_ty,
+                                    &mut run_w,
+                                    &mut run_calls,
+                                    &mut run_buf,
+                                    &mut run_pure_bytes,
+                                    &mut any,
+                                );
+                                b.insts.index_mut(i as usize).a = b.ref_sym(ps.pw_finish);
+                                any = true;
+                            } else {
+                                pb_flush_run(
+                                    pk,
+                                    o,
+                                    &mut b,
+                                    k,
+                                    &ps,
+                                    ptr_ty,
+                                    &mut run_w,
+                                    &mut run_calls,
+                                    &mut run_buf,
+                                    &mut run_pure_bytes,
+                                    &mut any,
+                                );
+                            }
+                            init_slot = NONE;
+                            init_clean = false;
+                            dyn_call = NONE;
+                            init_insts.truncate(0);
+                            continue;
+                        }
+                        // Dynamic single `push_bytes(w, p, n)` on a fresh buffer: hold for `finish`/`finish_ln`.
+                        if sym == ps.push_bytes && t.aux == 3 && init_slot != NONE && init_clean && init_has_len && init_has_err && dyn_call == NONE && run_calls.len() == 0 {
+                            let w = b.pool[t.c as usize];
+                            if is_op(&b, w, O_SLOTADDR) && b.insts[w as usize].a == init_slot {
+                                dyn_call = i;
+                                dyn_ptr = b.pool[(t.c + 1) as usize];
+                                dyn_len = b.pool[(t.c + 2) as usize];
+                                continue;
+                            }
+                        }
+                        // Direct `sugar_write_out_ln`/`sugar_write_err_ln` on constant rodata -> `sugar_write_out`/`sugar_write_err` with embedded `\n`.
+                        if (sym == ps.write_out_ln || sym == ps.write_err_ln) && t.aux == 2 {
+                            let wsym = ast::pick(sym == ps.write_err_ln, ps.write_err, ps.write_out);
+                            if wsym != NONE {
+                                let nopt = int_bits(&b, b.pool[(t.c + 1) as usize]);
+                                if nopt.is_some() && nopt.unwrap() < MAX_PB_FOLD_BYTES as u64 {
+                                    let n = nopt.unwrap() as i64;
+                                    let mut ok_ro = n == 0;
+                                    tmp_buf.clear();
+                                    if n > 0 {
+                                        let pa = b.pool[t.c as usize];
+                                        let (di, off) = ro_span(pk, &b, pa, 0, n);
+                                        if di != NONE {
+                                            let d = pk.data[di as usize];
+                                            for q in 0..n {
+                                                let at = off + q;
+                                                let bv: u8 = if at < d.nbytes as i64 {
+                                                    pk.bytes[(d.bytes as i64 + at) as usize]
+                                                } else {
+                                                    0
+                                                };
+                                                tmp_buf.push_byte(bv);
+                                            }
+                                            ok_ro = true;
+                                        } else if pb_slot_bytes(&b, ptr, &ps, bk.start, i, pa, n, &mut tmp_buf) {
+                                            ok_ro = true;
+                                        }
+                                    }
+                                    if ok_ro {
+                                        pb_flush_run(
+                                            pk,
+                                            o,
+                                            &mut b,
+                                            k,
+                                            &ps,
+                                            ptr_ty,
+                                            &mut run_w,
+                                            &mut run_calls,
+                                            &mut run_buf,
+                                            &mut run_pure_bytes,
+                                            &mut any,
+                                        );
+                                        tmp_buf.push_byte(10u8);
+                                        let d = pb_rodata(pk, &tmp_buf);
+                                        if d != NONE {
+                                            let dr = b.ref_sym(d);
+                                            let vp = o.before(
+                                                &mut b,
+                                                k,
+                                                i,
+                                                Inst { op: O_SYMADDR, ty: T_PTR, aux: 0, a: dr, b: 0, c: VNONE },
+                                            );
+                                            let vn = o.before(&mut b, k, i, iconst(ptr_ty, tmp_buf.len() as u64));
+                                            let parms: [u32; 2] = [T_PTR as u32, ptr_ty as u32];
+                                            let sig = b.signature(parms, 2, false, T_NONE);
+                                            let args = b.pool.len() as u32;
+                                            b.pool.push(vp);
+                                            b.pool.push(vn);
+                                            let sr = b.ref_sym(wsym);
+                                            b.insts[i as usize] = Inst {
+                                                op: O_CALL,
+                                                ty: T_NONE,
+                                                aux: 2,
+                                                a: sr,
+                                                b: sig,
+                                                c: args,
+                                            };
+                                            any = true;
+                                        }
+                                        init_clean = false;
+                                        dyn_call = NONE;
+                                        continue;
+                                    }
                                 }
                             }
                         }
+                        // Dynamic print call or unrelated side-effecting call.
+                        pb_flush_run(
+                            pk,
+                            o,
+                            &mut b,
+                            k,
+                            &ps,
+                            ptr_ty,
+                            &mut run_w,
+                            &mut run_calls,
+                            &mut run_buf,
+                            &mut run_pure_bytes,
+                            &mut any,
+                        );
+                        init_clean = false;
+                        dyn_call = NONE;
+                        continue;
                     }
-                    // Dynamic print call or unrelated side-effecting call.
+                    // Any other memory / control / potentially trapping instruction.
                     pb_flush_run(
                         pk,
                         o,
@@ -2434,11 +2745,11 @@ pub(package) fn fold_print_bufs(pk: &mut Package, pre: &mut Vector<Option<Box<Bo
                         &mut run_pure_bytes,
                         &mut any,
                     );
+                    init_slot = NONE;
                     init_clean = false;
                     dyn_call = NONE;
-                    continue;
+                    init_insts.truncate(0);
                 }
-                // Any other memory / control / potentially trapping instruction.
                 pb_flush_run(
                     pk,
                     o,
@@ -2452,32 +2763,26 @@ pub(package) fn fold_print_bufs(pk: &mut Package, pre: &mut Vector<Option<Box<Bo
                     &mut run_pure_bytes,
                     &mut any,
                 );
-                init_slot = NONE;
-                init_clean = false;
-                dyn_call = NONE;
-                init_insts.truncate(0);
             }
-            pb_flush_run(
-                pk,
-                o,
-                &mut b,
-                k,
-                &ps,
-                ptr_ty,
-                &mut run_w,
-                &mut run_calls,
-                &mut run_buf,
-                &mut run_pure_bytes,
-                &mut any,
-            );
+            if any {
+                o.rebuild(pk, &mut b);
+                let _ = o.run(pk, &mut b, true);
+            }
         }
 
-        if any {
+        let any_coal = if any || out_writes >= 2 || err_writes >= 2 {
+            pb_coalesce_writes(pk, o, &mut b, ow.unit, &ps, ptr_ty, &mut run_calls, &mut run_buf, &mut tmp_buf)
+        } else {
+            false
+        };
+        if any_coal {
+            o.rebuild(pk, &mut b);
+            let _ = o.run(pk, &mut b, true);
+        }
+        if any || any_coal {
             if snap.is_some() {
                 pre.set(j, snap);
             }
-            o.rebuild(pk, &mut b);
-            let _ = o.run(pk, &mut b, true);
             o.estimate(pk, &mut b);
         }
         o.forget();

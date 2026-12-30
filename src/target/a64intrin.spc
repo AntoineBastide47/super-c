@@ -4,7 +4,7 @@
 // constant arguments. Rows stay sorted by name for binary search in `target::intrin`.
 
 /// Sorted ascending by intrinsic name for binary search.
-pub(package) const ROWS: [(str<'static>, str<'static>); 520] = [
+pub(package) const ROWS: [(str<'static>, str<'static>); 522] = [
     ("__crc32b", "crc32b w0, w0, w1"),
     ("__crc32cb", "crc32cb w0, w0, w1"),
     ("__crc32cd", "crc32cx w0, w0, x1"),
@@ -23,6 +23,8 @@ pub(package) const ROWS: [(str<'static>, str<'static>); 520] = [
     ("fmaxf", "fmaxnm s0, s0, s1"),
     ("fmin", "fminnm d0, d0, d1"),
     ("fminf", "fminnm s0, s0, s1"),
+    ("nearbyint", "frintn d0, d0"),
+    ("nearbyintf", "frintn s0, s0"),
     ("round", "frinta d0, d0"),
     ("roundf", "frinta s0, s0"),
     ("trunc", "frintz d0, d0"),

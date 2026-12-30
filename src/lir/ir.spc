@@ -1427,7 +1427,7 @@ pub(package) const fn pure_libm(name0: str) bool {
     } else {
         name
     };
-    return n == "fabs" || n == "floor" || n == "ceil" || n == "trunc" || n == "round" || n == "fmin" || n == "fmax" || n == "copysign";
+    return n == "fabs" || n == "floor" || n == "ceil" || n == "trunc" || n == "round" || n == "nearbyint" || n == "fmin" || n == "fmax" || n == "copysign";
 }
 
 pub(package) const TEXT_VERSION: u32 = 1;

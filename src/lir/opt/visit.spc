@@ -2040,6 +2040,207 @@ extend Opt {
         return VNONE;
     }
 
+    fn note_deref_nonnull(self: &mut Self, b: &Body, ptr: Value, inst_off: i64) {
+        let mut has_nn = self.ub_has(NONNULL_KEY);
+        let mut cur = ptr;
+        let mut off = inst_off;
+        for _ in 0..8 {
+            if cur == VNONE || (cur & VFLAG) != 0 {
+                break;
+            }
+            if (cur & VPARAM) == 0 {
+                let op = b.insts[cur as usize].op;
+                if op == O_SLOTADDR || op == O_SYMADDR {
+                    break;
+                }
+            }
+            if off >= 0 && off < 4096 && (!has_nn || self.ub.get(&(NONNULL_KEY | cur as u64)).is_none()) {
+                self.enter(LOG_UB, NONNULL_KEY | cur as u64, 1);
+                has_nn = true;
+            }
+            if (cur & VPARAM) != 0 {
+                break;
+            }
+            let x = b.insts[cur as usize];
+            if x.op != O_PTRADD || x.b != VNONE {
+                break;
+            }
+            off += x.c as i32;
+            cur = x.a;
+        }
+    }
+
+    const fn narrow_rotate_lshr_src(
+        self: &Self,
+        pk: &Package,
+        b: &Body,
+        v0: Value,
+        nty: u8,
+        nb: u64,
+        wmask: u64,
+        nmask: u64,
+    ) (u8, Value) {
+        let v = self.val(v0);
+        if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+            return (0, VNONE);
+        }
+        let vi = b.insts[v as usize];
+        if vi.op == O_ZEXT {
+            let vt = b.type_of(vi.a);
+            if vt == nty {
+                return (1, self.val(vi.a));
+            }
+            if is_int(vt) && vt != T_I128 && type_bits(vt, pk.ptr_bytes) < nb as u32 {
+                return (2, self.val(vi.a));
+            }
+            return (0, VNONE);
+        }
+        if vi.op == O_AND {
+            let (u0, kc_opt) = if let Some(kc) = int_bits(b, vi.b) {
+                (vi.a, Some(kc))
+            } else if let Some(kc) = int_bits(b, vi.a) {
+                (vi.b, Some(kc))
+            } else {
+                (VNONE, Option::<u64>::None)
+            };
+            if let Some(kc) = kc_opt {
+                let km = kc & wmask;
+                if (km & ~nmask) == 0 {
+                    if km == nmask {
+                        let u = self.val(u0);
+                        if u != VNONE && (u & (VPARAM | VFLAG)) == 0 && b.insts[u as usize].op == O_ZEXT {
+                            let ut = b.type_of(b.insts[u as usize].a);
+                            if ut == nty {
+                                return (1, self.val(b.insts[u as usize].a));
+                            }
+                            if is_int(ut) && ut != T_I128 && type_bits(ut, pk.ptr_bytes) < nb as u32 {
+                                return (2, self.val(b.insts[u as usize].a));
+                            }
+                        }
+                        return (3, u);
+                    }
+                    return (3, v);
+                }
+            }
+        }
+        return (0, VNONE);
+    }
+
+    fn narrow_widened_rotate(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst, w: Inst) bool {
+        if w.op != O_OR && w.op != O_XOR && w.op != O_ADD || !is_int(w.ty) || w.ty == T_I128 || t.ty == T_I128 {
+            return false;
+        }
+        let nb = type_bits(t.ty, pk.ptr_bytes) as u64;
+        let wb = type_bits(w.ty, pk.ptr_bytes) as u64;
+        if nb == 0 || nb >= wb {
+            return false;
+        }
+        let wa = self.val(w.a);
+        let wbv = self.val(w.b);
+        if wa == VNONE || wbv == VNONE || (wa & (VPARAM | VFLAG)) != 0 || (wbv & (VPARAM | VFLAG)) != 0 {
+            return false;
+        }
+        let pa = b.insts[wa as usize];
+        let pb = b.insts[wbv as usize];
+        let (shl, lshr) = if pa.op == O_SHL && pb.op == O_LSHR {
+            (pa, pb)
+        } else if pa.op == O_LSHR && pb.op == O_SHL {
+            (pb, pa)
+        } else {
+            return false;
+        };
+        if shl.ty != w.ty || lshr.ty != w.ty {
+            return false;
+        }
+        let kl_opt = int_bits(b, shl.b);
+        let kr_opt = int_bits(b, lshr.b);
+        if kl_opt.is_none() || kr_opt.is_none() {
+            return false;
+        }
+        let kl = kl_opt.unwrap();
+        let kr = kr_opt.unwrap();
+        if kl == 0 || kl >= nb || kl + kr != nb {
+            return false;
+        }
+        let wmask = width_mask(w.ty, pk.ptr_bytes);
+        let nmask = width_mask(t.ty, pk.ptr_bytes);
+        let (r_kind, rx) = self.narrow_rotate_lshr_src(pk, b, lshr.a, t.ty, nb, wmask, nmask);
+        if r_kind == 0 || rx == VNONE {
+            return false;
+        }
+        self.readers(b);
+        if t.a as usize < self.icount.len() && self.icount[t.a as usize] != 1 {
+            return false;
+        }
+        let nx_r = if r_kind == 1 {
+            rx
+        } else if r_kind == 2 {
+            self.made(pk, b, k, i, Inst { op: O_ZEXT, ty: t.ty, aux: 0, a: rx, b: VNONE, c: VNONE })
+        } else {
+            self.made(pk, b, k, i, Inst { op: O_TRUNC, ty: t.ty, aux: 0, a: rx, b: VNONE, c: VNONE })
+        };
+        let ra = self.val(lshr.a);
+        let sa = self.val(shl.a);
+        let nx_l = if sa == ra || r_kind == 3 && sa == rx {
+            nx_r
+        } else if sa != VNONE && (sa & (VPARAM | VFLAG)) == 0 {
+            let si = b.insts[sa as usize];
+            if (si.op == O_ZEXT || si.op == O_SEXT) && b.type_of(si.a) == t.ty {
+                let sv = self.val(si.a);
+                if r_kind == 1 && sv == rx {
+                    nx_r
+                } else {
+                    sv
+                }
+            } else if si.op == O_ZEXT && is_int(b.type_of(si.a)) && b.type_of(si.a) != T_I128 && type_bits(
+                b.type_of(si.a),
+                pk.ptr_bytes,
+            ) < nb as u32 {
+                let sv = self.val(si.a);
+                if r_kind == 2 && sv == rx {
+                    nx_r
+                } else {
+                    self.made(pk, b, k, i, Inst { op: O_ZEXT, ty: t.ty, aux: 0, a: sv, b: VNONE, c: VNONE })
+                }
+            } else {
+                let mut u2 = VNONE;
+                if si.op == O_AND {
+                    if let Some(kc2) = int_bits(b, si.b) {
+                        if (kc2 & nmask) == nmask {
+                            u2 = self.val(si.a);
+                        }
+                    } else if let Some(kc2) = int_bits(b, si.a) {
+                        if (kc2 & nmask) == nmask {
+                            u2 = self.val(si.b);
+                        }
+                    }
+                }
+                if u2 != VNONE {
+                    if r_kind == 3 && u2 == rx {
+                        nx_r
+                    } else if (u2 & (VPARAM | VFLAG)) == 0 && (b.insts[u2 as usize].op == O_ZEXT || b.insts[u2 as usize].op == O_SEXT) && b.type_of(
+                        b.insts[u2 as usize].a,
+                    ) == t.ty {
+                        self.val(b.insts[u2 as usize].a)
+                    } else {
+                        self.made(pk, b, k, i, Inst { op: O_TRUNC, ty: t.ty, aux: 0, a: u2, b: VNONE, c: VNONE })
+                    }
+                } else {
+                    self.made(pk, b, k, i, Inst { op: O_TRUNC, ty: t.ty, aux: 0, a: sa, b: VNONE, c: VNONE })
+                }
+            }
+        } else {
+            self.made(pk, b, k, i, Inst { op: O_TRUNC, ty: t.ty, aux: 0, a: sa, b: VNONE, c: VNONE })
+        };
+        let ck = self.constant(b, t.ty, kl);
+        let cr = self.constant(b, t.ty, kr);
+        let nshl = self.made(pk, b, k, i, Inst { op: O_SHL, ty: t.ty, aux: 0, a: nx_l, b: ck, c: VNONE });
+        let nlshr = self.made(pk, b, k, i, Inst { op: O_LSHR, ty: t.ty, aux: 0, a: nx_r, b: cr, c: VNONE });
+        b.insts[i as usize] = Inst { op: w.op, ty: t.ty, aux: 0, a: nshl, b: nlshr, c: VNONE };
+        self.refold = true;
+        return true;
+    }
+
     pub(module) fn visit(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let op = b.insts[i as usize].op;
         if unlikely(op == O_ASSUME) {
@@ -2102,6 +2303,9 @@ extend Opt {
         } else {
             switch t.op {
                 ir::O_LOAD | ir::O_STORE | ir::O_PTRADD => {
+                    if t.op != O_PTRADD {
+                        self.note_deref_nonnull(b, t.a, t.c as i32);
+                    }
                     if t.op != O_PTRADD && (t.aux & MEM_BLOCK) == 0 {
                         let mut best_a = (t.aux & 0xF) as u32;
                         if self.ub_has(ALIGN_KEY) {
@@ -2217,6 +2421,7 @@ extend Opt {
                     b.insts[i as usize] = t;
                 },
                 ir::O_ALOAD | ir::O_ASTORE | ir::O_ARMW => {
+                    self.note_deref_nonnull(b, t.a, t.c as i32);
                     if (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_PTRADD && b.insts[t.a as usize].b == VNONE {
                         let off = (t.c as i32) as i64 + (b.insts[t.a as usize].c as i32) as i64;
                         if off >= -0x80000000 && off <= 0x7FFFFFFF {
@@ -2267,7 +2472,8 @@ extend Opt {
                         t.a,
                     ) == Some(0u64)) {
                         let z_rhs = int_bits(b, t.b) == Some(0u64);
-                        let mut base = ast::pick(z_rhs, t.a, t.b);
+                        let orig = ast::pick(z_rhs, t.a, t.b);
+                        let mut base = orig;
                         let mut stripped = false;
                         for _ in 0..4 {
                             if is_op(b, base, O_PTRTOINT) && type_bits(b.type_of(base), pk.ptr_bytes) == pk.ptr_bytes * 8 && b.type_of(
@@ -2286,6 +2492,14 @@ extend Opt {
                         if stripped {
                             t.a = base;
                             t.b = self.constant(b, T_PTR, 0);
+                        }
+                        if base != orig && (nonnull(b, base, pk.ptr_bytes) || nonzero_int(b, base, pk.ptr_bytes) || self.param_nonzero(
+                            b,
+                            k,
+                            base,
+                            pk.ptr_bytes,
+                        ) || self.ub_has(NONNULL_KEY) && self.ub.get(&(NONNULL_KEY | base as u64)).is_some()) {
+                            t = iconst(t.ty, (t.aux == C_NE) as u64);
                         }
                     }
                     if t.op == O_ICMP && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
@@ -2593,7 +2807,7 @@ extend Opt {
                         if t.a as usize >= self.icount.len() || self.icount[t.a as usize] == 1 {
                             b.insts[i as usize] = Inst { op: w.op, ty: t.ty, aux: 0, a: x, b: y, c: VNONE };
                         }
-                    }
+                    } else if self.narrow_widened_rotate(pk, b, k, i, t, w) {}
                 } else if w.op == O_LSHR && is_int(w.ty) && w.ty != T_I128 || w.op == O_LOAD && is_int(w.ty) && w.ty != T_I128 {
                     let (wa, kc_opt) = if w.op == O_LOAD {
                         (t.a, Some(0u64))
@@ -2912,6 +3126,9 @@ extend Opt {
                                 let rf = self.floor_sub(b, i);
                                 if rf != VNONE {
                                     self.repl[i as usize] = rf;
+                                    return true;
+                                }
+                                if self.select_edge_phi(pk, b, k, i) {
                                     return true;
                                 }
                                 self.flag_next(b, k, i);
@@ -3540,6 +3757,8 @@ extend Opt {
             if self.hoist(pk, b, k, i, false, false, false) {
                 return true;
             }
+        } else if t.op == O_ACAS {
+            self.note_deref_nonnull(b, t.a, 0);
         }
         return !same(t, t0);
     }

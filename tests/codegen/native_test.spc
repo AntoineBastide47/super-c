@@ -916,7 +916,7 @@ b0(v0: ptr):
     assert_eq(elf_text_count(&o, 0xFFE08000, 0x9B000000), 0);
     assert_eq(elf_text_count(&o, 0xFFE0FC00, 0x8B001800), 1);
     assert_eq(elf_text_count(&o, 0xFFE0FC00, 0x8B003000), 1);
-    assert_eq(elf_text_count(&o, 0xFFFFFFFF, 0x6F00E41F), 2);
+    assert_eq(elf_text_count(&o, 0xFFFFFFFF, 0x6F00E41F), 1);
     assert_eq(elf_text_count(&o, 0xFFC00000, 0xAD000000), 4);
     assert_eq(elf_text_count(&o, 0xFFFFFC1F, 0x91100011), 1);
     if !cli::has_cc() {

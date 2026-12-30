@@ -607,7 +607,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
         128
     };
     let mut end_mat = Vector::<u64>::new();
-    end_mat.resize_default(nb * 32);
+    end_mat.resize_default(nb * 64);
     let mut end_valid = Vector::<bool>::new();
     end_valid.resize_default(nb);
     let mut zero_edge_blk = Vector::<u32>::new();
@@ -620,9 +620,10 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
     slot_reg.resize_default(track_slots);
     let mut slot_sz = Vector::<u8>::new();
     slot_sz.resize_default(track_slots);
+    let mut fp_rodata = Vector::<(u8, u64, u64)>::new();
 
     for b in 0..nb {
-        let mut mat_key: [u64; 32] = [0; 32];
+        let mut mat_key: [u64; 64] = [0; 64];
         let mut copy_of: [u32; 64] = [m::NO_REG; 64];
         let mut copy_sz: [u8; 64] = [0; 64];
         for s in 0..track_slots {
@@ -644,13 +645,13 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
             }
             if all_ready {
                 let pb0 = pred_list[p0] as usize;
-                for r in 0..32usize {
-                    mat_key[r] = end_mat[pb0 * 32 + r];
+                for r in 0..64usize {
+                    mat_key[r] = end_mat[pb0 * 64 + r];
                 }
                 for pi in 1..pc {
                     let pb = pred_list[p0 + pi] as usize;
-                    for r in 0..32usize {
-                        if mat_key[r] != end_mat[pb * 32 + r] {
+                    for r in 0..64usize {
+                        if mat_key[r] != end_mat[pb * 64 + r] {
                             mat_key[r] = 0;
                         }
                     }
@@ -711,7 +712,8 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
                 }
             }
 
-            // 1c. Materialization CSE (`AI_MOVI` multi-word + zero self-kill, pure `AI_SYMADDR`, `AI_ADROFF`).
+            // 1c. Materialization CSE (`AI_MOVI` multi-word + zero self-kill, `AI_FMOVI` zero + rodata,
+            // pure `AI_SYMADDR`, `AI_ADROFF`).
             let mut mkey: u64 = 0;
             let mut self_only = false;
             if ins.op == m::AI_MOVI && m::is_gp(ins.dst) {
@@ -727,6 +729,36 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
                             v & 0xFFFFFFFFu64
                         },
                     );
+                }
+            } else if ins.op == m::AI_FMOVI && m::is_fp(ins.dst) {
+                let w0 = if ins.imm_idx != m::NO_REG && ins.imm_idx as usize < mf.imm_pool.len() {
+                    mf.imm_pool[ins.imm_idx as usize] as u64
+                } else {
+                    0u64
+                };
+                let w1 = if ins.sz == 16 && ins.imm_idx != m::NO_REG && ins.imm_idx as usize + 1 < mf.imm_pool.len() {
+                    mf.imm_pool[ins.imm_idx as usize + 1] as u64
+                } else {
+                    0u64
+                };
+                if w0 == 0 && w1 == 0 {
+                    mkey = 1u64;
+                    self_only = true;
+                } else if fconst_is_rodata(ins.sz, w0, w1) {
+                    let mut fp_id = fp_rodata.len();
+                    for fi in 0..fp_rodata.len() {
+                        let e = fp_rodata[fi];
+                        if e.0 == ins.sz && e.1 == w0 && e.2 == w1 {
+                            fp_id = fi;
+                            break;
+                        }
+                    }
+                    if fp_id == fp_rodata.len() && fp_rodata.len() < 256 {
+                        fp_rodata.push((ins.sz, w0, w1));
+                    }
+                    if fp_id < fp_rodata.len() {
+                        mkey = 0x8000000000000000u64 | fp_id as u64 + 1u64;
+                    }
                 }
             } else if ins.op == m::AI_SYMADDR && (ins.sub == m::SYM_DIRECT || ins.sub == m::SYM_GOT || ins.sub == m::SYM_RODATA) && m::is_gp(
                 ins.dst,
@@ -746,25 +778,48 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
             }
             if mkey != 0 {
                 let d = ins.dst as usize;
-                let z_hit = self_only && d < 31 && (mat_key[d] == pr::mat_const_key(0) || ins.sz == 4 && mat_key[d] == (pr::mat_const_key(
+                let is_fp_dst = m::is_fp(ins.dst);
+                let z_hit = self_only && !is_fp_dst && d < 31 && (mat_key[d] == pr::mat_const_key(0) || ins.sz == 4 && mat_key[d] == (pr::mat_const_key(
                     0,
                 ) ^ 1u64));
-                if d < 31 && (mat_key[d] == mkey || z_hit) {
+                if (is_fp_dst && d < 64 || !is_fp_dst && d < 31) && (mat_key[d] == mkey || z_hit) {
                     mf.insts.index_mut(i).fl |= m::AIF_DEAD;
                     continue;
                 }
                 if !self_only {
+                    let lo_r: usize = if is_fp_dst {
+                        32
+                    } else {
+                        0
+                    };
+                    let hi_r: usize = if is_fp_dst {
+                        64
+                    } else {
+                        31
+                    };
                     let mut found: u32 = m::NO_REG;
-                    for r in 0..31usize {
+                    for r in lo_r..hi_r {
                         if mat_key[r] == mkey {
                             found = r as u32;
                             break;
                         }
                     }
                     if found != m::NO_REG {
-                        let mut cp = m::minit(m::AI_COPY, 8);
+                        let mut cp = m::minit(
+                            m::AI_COPY,
+                            if is_fp_dst {
+                                ins.sz
+                            } else {
+                                8u8
+                            },
+                        );
                         cp.dst = ins.dst;
                         cp.src0 = found;
+                        cp.fl = if is_fp_dst {
+                            m::AIF_FP
+                        } else {
+                            0u16
+                        };
                         cp.line_idx = ins.line_idx;
                         mf.insts[i] = cp;
                     }
@@ -778,16 +833,22 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
             }
             let wr = inst_writes_mask(mf, &ins2);
 
-            // Invalidate overwritten GP mat_keys, copies, and spill-slot bindings.
+            // Invalidate overwritten GP/FP mat_keys, copies, and spill-slot bindings.
             let mut wm = wr;
             while wm != 0 {
                 let r = wm.trailing_zeros();
                 wm &= wm - 1;
-                if r < 32 {
+                if r < 64 {
                     mat_key[r] = 0;
                 }
                 copy_of[r] = m::NO_REG;
                 copy_sz[r] = 0;
+            }
+            if ins2.op == m::AI_CALL {
+                // Calls preserve only the low 64 bits of v8..v15, clobbering the upper 64 bits.
+                for r in (m::FP_BASE + 8) as usize..(m::FP_BASE + 16) as usize {
+                    mat_key[r] = 0;
+                }
             }
             if wr != 0 {
                 for r in 0..64usize {
@@ -807,10 +868,12 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
             }
 
             // Record new facts.
-            if mkey != 0 && ins2.dst < 31 {
+            if mkey != 0 && (ins2.dst < 31 || m::is_fp(ins2.dst)) {
                 mat_key[ins2.dst as usize] = mkey;
             } else if ins2.op == m::AI_COPY && ins2.dst < 64 && ins2.src0 < 64 && ins2.dst != ins2.src0 {
                 if ins2.dst < 31 && ins2.src0 < 31 && ins2.sz == 8 {
+                    mat_key[ins2.dst as usize] = mat_key[ins2.src0 as usize];
+                } else if m::is_fp(ins2.dst) && m::is_fp(ins2.src0) && (ins2.sz == 16 || mat_key[ins2.src0 as usize] == 1u64) {
                     mat_key[ins2.dst as usize] = mat_key[ins2.src0 as usize];
                 }
                 let root = if copy_of[ins2.src0 as usize] < 64 && copy_sz[ins2.src0 as usize] >= ins2.sz {
@@ -855,8 +918,8 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
                 break;
             }
         }
-        for r in 0..32usize {
-            end_mat[b * 32 + r] = mat_key[r];
+        for r in 0..64usize {
+            end_mat[b * 64 + r] = mat_key[r];
         }
         end_valid[b] = true;
     }
@@ -1472,6 +1535,7 @@ struct EmitCtx<'a> {
     vol_ranges: &'a mut Vector<u64>,
     no_ldp: &'a mut Vector<u32>,
     cfg: &'a m::MirCfg,
+    fp_zero_mask: u32,
     warm_uses_stack: bool,
     warm_uses_fp: bool,
     in_warm: bool,
@@ -1737,6 +1801,15 @@ extend EmitCtx<'_> {
 
     fn emit_fconst(self: &mut Self, vreg: u32, sz: u8, w0: u64, w1: u64) {
         let vr = vreg & 31;
+        let zbit = 1u32 << vr;
+        if w0 == 0 && w1 == 0 {
+            if (self.fp_zero_mask & zbit) != 0 {
+                return;
+            }
+            self.fp_zero_mask |= zbit;
+        } else {
+            self.fp_zero_mask &= ~zbit;
+        }
         if sz == 16 {
             let mw = movi_vec_word(16, w0, w1);
             if mw != 0xFFFFFFFF {
@@ -1934,9 +2007,13 @@ extend EmitCtx<'_> {
             }
             if qpair_fits(doff) && qpair_fits(doff + (n as i64 & ~31i64) - 32) {
                 if const_byte == 0 {
-                    self.put(0x6F00E41F); // movi v31.2d, #0
+                    if (self.fp_zero_mask & 1u32 << 31) == 0 {
+                        self.put(0x6F00E41F); // movi v31.2d, #0
+                        self.fp_zero_mask |= 1u32 << 31;
+                    }
                 } else {
                     self.put(0x4E010C00u32 | a::IP0 << 5 | 31); // dup v31.16b, w16
+                    self.fp_zero_mask &= ~(1u32 << 31);
                 }
                 self.note_base(db);
                 let qmode = if nt {
@@ -2000,17 +2077,24 @@ extend EmitCtx<'_> {
         let acq = ma.ord == MO_ACQUIRE || ma.ord == MO_ACQ_REL || ma.ord == MO_SEQ_CST;
         let rel = ma.ord == MO_RELEASE || ma.ord == MO_ACQ_REL || ma.ord == MO_SEQ_CST;
         let (base, off) = self.resolve_mem_base(ins.base, ins.disp);
-        let rp = if base == a::SP || base == a::FP || off != 0 {
+        if ma.op == O_ALOAD && !acq {
+            self.mem(mkind_of(ma.bytes, false, false), true, ins.dst & 31, base, off);
+            return;
+        }
+        if ma.op == O_ASTORE && !rel {
+            self.mem(mkind_of(ma.bytes, false, false), false, ins.src0 & 31, base, off);
+            return;
+        }
+        let rp = if off != 0 {
             self.add_off(a::IP1, base, off);
             a::IP1
         } else {
+            self.note_base(base);
             base
         };
         if ma.op == O_ALOAD {
             let rd = ins.dst & 31;
-            if !acq {
-                self.mem(mkind_of(ma.bytes, false, false), true, rd, base, off);
-            } else if ma.ord == MO_ACQUIRE && self.cfg.cpu.rcpc {
+            if ma.ord == MO_ACQUIRE && self.cfg.cpu.rcpc {
                 self.put(a::ldapr(size, rd, rp));
             } else {
                 self.put(a::ldar(size, true, rd, rp));
@@ -2018,12 +2102,7 @@ extend EmitCtx<'_> {
             return;
         }
         if ma.op == O_ASTORE {
-            let rv = ins.src0 & 31;
-            if !rel {
-                self.mem(mkind_of(ma.bytes, false, false), false, rv, base, off);
-            } else {
-                self.put(a::ldar(size, false, rv, rp));
-            }
+            self.put(a::ldar(size, false, ins.src0 & 31, rp));
             return;
         }
         if ma.op == O_ARMW {
@@ -2256,6 +2335,7 @@ pub(package) fn emit(
         vol_ranges: vol_ranges,
         no_ldp: no_ldp,
         cfg: cfg,
+        fp_zero_mask: 0,
         warm_uses_stack: false,
         warm_uses_fp: false,
         in_warm: false,
@@ -2584,6 +2664,7 @@ pub(package) fn emit(
             out.warm_csr |= m::rbit(a::FP);
         }
         ctx.in_warm = ctx.cr.shrink && ctx.cr.fat == NONE;
+        ctx.fp_zero_mask = 0;
         let at = ctx.code.len() as u32;
         mblk_at[b] = at;
         if blk.lir_blk != m::NONE_BLK && blk.lir_blk as usize < nb_lir {
@@ -2656,6 +2737,7 @@ pub(package) fn emit(
                         }
                         let wm_r = inst_writes_mask(mf, &r_ins);
                         written_all |= wm_r;
+                        ctx.fp_zero_mask &= ~((wm_r >> 32) as u32);
                         if ctx.in_warm {
                             warm_written |= wm_r | inst_reads_mask(mf, &r_ins);
                         }
@@ -2752,15 +2834,31 @@ pub(package) fn emit(
                 m::AI_NOP => {},
                 m::AI_COPY => {
                     if (ins.fl & m::AIF_FP) != 0 {
-                        if ins.dst != ins.src0 {
-                            let d = ins.dst & 31;
-                            let s = ins.src0 & 31;
-                            if ins.sz == 16 {
-                                ctx.put(a::vmov(true, d, s));
-                            } else if ins.sz == 4 {
-                                ctx.put(a::fmov(false, d, s));
-                            } else {
-                                ctx.put(a::fmov(true, d, s));
+                        let d = ins.dst & 31;
+                        let s = ins.src0 & 31;
+                        let dbit = 1u32 << d;
+                        let sbit = 1u32 << s;
+                        if (ctx.fp_zero_mask & sbit) != 0 {
+                            if (ctx.fp_zero_mask & dbit) == 0 {
+                                if ins.sz == 16 {
+                                    ctx.put(a::vmov(true, d, s));
+                                } else if ins.sz == 4 {
+                                    ctx.put(a::fmov(false, d, s));
+                                } else {
+                                    ctx.put(a::fmov(true, d, s));
+                                }
+                                ctx.fp_zero_mask |= dbit;
+                            }
+                        } else {
+                            ctx.fp_zero_mask &= ~dbit;
+                            if ins.dst != ins.src0 {
+                                if ins.sz == 16 {
+                                    ctx.put(a::vmov(true, d, s));
+                                } else if ins.sz == 4 {
+                                    ctx.put(a::fmov(false, d, s));
+                                } else {
+                                    ctx.put(a::fmov(true, d, s));
+                                }
                             }
                         }
                     } else {
@@ -3575,6 +3673,11 @@ pub(package) fn emit(
                 },
             }
 
+            if ins.op == m::AI_CALL || ins.op == m::AI_TAILCALL || ins.op == m::AI_JMP || ins.op == m::AI_BCC || ins.op == m::AI_CBZ || ins.op == m::AI_TBZ || ins.op == m::AI_JTBL || ins.op == m::AI_ASM || ins.op == m::AI_INTRIN || ins.op == m::AI_RET || ins.op == m::AI_TRAP || ins.op == m::AI_CANARY_CHK {
+                ctx.fp_zero_mask = 0;
+            } else if ins.op != m::AI_FMOVI && ins.op != m::AI_MEMSET && !(ins.op == m::AI_COPY && (ins.fl & m::AIF_FP) != 0) {
+                ctx.fp_zero_mask &= ~((wm >> 32) as u32);
+            }
             if (ins.fl & m::AIF_VOLATILE) != 0 && ctx.code.len() as u32 > vol_start {
                 ctx.vol_ranges.push(vol_start as u64 << 32 | ctx.code.len() as u64);
             }

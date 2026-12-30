@@ -320,6 +320,7 @@ extend LoopOpt {
                 }
                 let mut warm_calls: u32 = 0;
                 let mut has_cold_call = false;
+                let mut has_atomic_sync = false;
                 if n != 0 && n - last > 1 {
                     for j in 0..self.lblocks.len() {
                         let lk = self.lblocks[j];
@@ -327,8 +328,13 @@ extend LoopOpt {
                         let te = b.insts[(bk.start + bk.len - 1) as usize].op;
                         let rare = (bk.flags & BLOCK_RARE) != 0 || te == O_PANIC || te == O_UNREACHABLE;
                         for i in bk.start..bk.start + bk.len - 1 {
-                            let op = b.insts[i as usize].op;
-                            if op == O_CALL || op == O_CALLIND || op == O_ASM {
+                            let t = b.insts[i as usize];
+                            let op = t.op;
+                            if is_atomic_sync(op) {
+                                has_atomic_sync = true;
+                                break;
+                            }
+                            if op == O_CALL || op == O_CALLIND || op == O_ASM || is_volatile_mem(t) {
                                 if rare {
                                     has_cold_call = true;
                                 } else {
@@ -336,12 +342,15 @@ extend LoopOpt {
                                 }
                             }
                         }
+                        if has_atomic_sync {
+                            break;
+                        }
                     }
                 }
                 let mut res_cost: u32 = 0;
                 let mut warm_ok = warm_calls == 0;
-                if n != 0 && (!has_cold_call || n - last <= 8) {
-                    res_cost = self.residual(b);
+                if n != 0 && !has_atomic_sync && (!has_cold_call || n - last <= 8) {
+                    res_cost = self.peel_cost(b);
                     if !warm_ok && n - last <= 4 && warm_calls * (n - last) <= 12 {
                         // Allow tiny warm-call loops to peel only when fixing the counter
                         // resolves a read-only indexed load or a non-exit branch/select.
@@ -443,7 +452,7 @@ extend LoopOpt {
                         }
                     }
                 }
-                if n != 0 && warm_ok && (!has_cold_call || n - last <= 8) && (n - last) * res_cost + last <= peel_bu {
+                if n != 0 && !has_atomic_sync && warm_ok && (!has_cold_call || n - last <= 8) && (n - last) * res_cost + last <= peel_bu {
                     let vok = bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && (b.blocks[h as usize].flags & (BLOCK_EPI | BLOCK_NOVEC)) == 0;
                     if vok {
                         let planned = self.vplan(b, ptr, fmath, h, p, u, cl, false);
@@ -502,7 +511,7 @@ extend LoopOpt {
                 self.wq = NONE;
                 continue;
             }
-            if (b.blocks[h as usize].flags & BLOCK_EPI) != 0 {
+            if (b.blocks[h as usize].flags & (BLOCK_EPI | BLOCK_NOVEC)) == BLOCK_EPI {
                 if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && self.vplan(b, ptr, fmath, h, p, u, cl, false) {
                     let (main_step, rem_max) = self.epi_bounds(b, p);
                     let mtail = self.masked_tail(b, u, 1);
@@ -723,7 +732,7 @@ extend LoopOpt {
                 nodup_nt += 1;
                 continue;
             }
-            if part_bu != 0 && !pgo_low_trip {
+            if part_bu != 0 && !pgo_low_trip && (b.blocks[h as usize].flags & BLOCK_EPI) == 0 {
                 if self.counted(b, h, u) {
                     let k = self.unroll_factor(b, ptr, fmath, h, u, part_bu);
                     if k != 0 {
@@ -857,8 +866,7 @@ extend LoopOpt {
                 }
                 let bk = b.blocks[k as usize];
                 for i in bk.start..bk.start + bk.len {
-                    let op = b.insts[i as usize].op;
-                    if op == O_CALL || op == O_CALLIND {
+                    if blocks_unroll(b.insts[i as usize]) {
                         ok = false;
                         break;
                     }
@@ -877,7 +885,7 @@ extend LoopOpt {
                 n = self.trip(b, ptr, h, p, u, u);
                 last = 0;
             }
-            if n < 2 || n - last > 8 || (n - last) * self.residual(b) + last > peel_bu {
+            if n < 2 || n - last > 8 || (n - last) * self.peel_cost(b) + last > peel_bu {
                 continue;
             }
             let ctr = self.ctr;
@@ -3180,6 +3188,41 @@ extend LoopOpt {
             }
         }
     }
+
+    fn peel_cost(self: &mut Self, b: &Body) u32 {
+        let mut cost = self.residual(b);
+        let multi = self.lblocks.len() > 2;
+        for j in 0..self.lblocks.len() {
+            let bk = b.blocks[self.lblocks[j] as usize];
+            for i in bk.start..bk.start + bk.len - 1 {
+                if !self.fixed[i as usize] && is_volatile_mem(b.insts[i as usize]) {
+                    cost += 15;
+                }
+            }
+            let term_i = b.insts[(bk.start + bk.len - 1) as usize];
+            if term_i.op == O_BR && !self.decided(b, term_i.a) {
+                if is_panic_target(b, b.edge_target(term_i.b)) || is_panic_target(b, b.edge_target(term_i.c)) {
+                    cost += 6;
+                } else if multi {
+                    cost += 3;
+                }
+            } else if term_i.op == O_SWITCH && !self.decided(b, term_i.a) && multi {
+                cost += 4;
+            }
+        }
+        return cost;
+    }
+}
+
+const fn is_panic_target(b: &Body, tg: u32) bool {
+    let t = term(b, tg);
+    if t.op == O_PANIC {
+        return true;
+    }
+    if t.op == O_JMP {
+        return term(b, b.edge_target(t.a)).op == O_PANIC;
+    }
+    return false;
 }
 
 const fn epi_branch_step(b: &Body, cond: Value, p_on_true: bool) u32 {

@@ -762,7 +762,7 @@ pub(package) const ROWS: [(str<'static>, str<'static>); 718] = [
 ];
 
 /// SSE4.1 overrides (`roundsd`/`roundss`, `blendv*`) layered over `ROWS` when `Package.sse41` is set.
-pub(package) const SSE41_ROWS: [(str<'static>, str<'static>); 12] = [
+pub(package) const SSE41_ROWS: [(str<'static>, str<'static>); 14] = [
     ("ceil", "roundsd $10, %xmm0, %xmm0"),
     ("ceilf", "roundss $10, %xmm0, %xmm0"),
     ("floor", "roundsd $9, %xmm0, %xmm0"),
@@ -783,6 +783,8 @@ pub(package) const SSE41_ROWS: [(str<'static>, str<'static>); 12] = [
         "fminf",
         "movaps %xmm1, %xmm2\ncmpss $0, %xmm0, %xmm2\nandps %xmm1, %xmm2\nmovaps %xmm1, %xmm3\nminss %xmm0, %xmm3\norps %xmm2, %xmm3\ncmpss $3, %xmm0, %xmm0\nblendvps %xmm0, %xmm1, %xmm3\nmovaps %xmm3, %xmm0"
     ),
+    ("nearbyint", "roundsd $8, %xmm0, %xmm0"),
+    ("nearbyintf", "roundss $8, %xmm0, %xmm0"),
     (
         "round",
         "pcmpeqd %xmm1, %xmm1\npsrlq $2, %xmm1\npcmpeqd %xmm2, %xmm2\npsrlq $63, %xmm2\npsllq $53, %xmm2\npxor %xmm2, %xmm1\npsllq $10, %xmm2\nandpd %xmm0, %xmm2\norpd %xmm2, %xmm1\naddsd %xmm0, %xmm1\nroundsd $11, %xmm1, %xmm0"

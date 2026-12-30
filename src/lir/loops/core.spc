@@ -2999,6 +2999,8 @@ pub(package) const fn lane_fn(name: str) u8 {
         core::SIMD_TRUNC
     } else if n == "round" {
         ROUND_AWAY
+    } else if n == "nearbyint" {
+        core::SIMD_ROUND_EVEN
     } else if n == "fma" {
         core::SIMD_FMA
     } else if n == "fmin" {

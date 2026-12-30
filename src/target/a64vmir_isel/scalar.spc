@@ -1265,9 +1265,14 @@ extend Isel {
             } else if bits == 32 {
                 self.emit_raw1(mf, a::dp1(false, a::DP1_REV32, 0, 0), dst, rn, 0);
             } else if bits == 16 {
-                let tmp = mf.new_vreg(false, 8);
-                self.emit_raw1(mf, a::dp1(false, a::DP1_REV16, 0, 0), tmp, rn, 0);
-                self.emit_raw1(mf, a::uxt(0, 0, 16), dst, tmp, 0);
+                let ax = self.vx(t.a) as usize;
+                if (t.a & VFLAG) == 0 && self.clean[ax] || cr.is_clean_z(t.a, false) || cr.arrived_ext(t.a, false) {
+                    self.emit_raw1(mf, a::dp1(false, a::DP1_REV16, 0, 0), dst, rn, 0);
+                } else {
+                    let tmp = mf.new_vreg(false, 8);
+                    self.emit_raw1(mf, a::dp1(false, a::DP1_REV16, 0, 0), tmp, rn, 0);
+                    self.emit_raw1(mf, a::uxt(0, 0, 16), dst, tmp, 0);
+                }
                 self.clean[i as usize] = true;
             } else {
                 self.emit_copy(mf, dst, rn, false, 4);
@@ -4015,7 +4020,17 @@ extend Isel {
         let bytes = type_bytes(ty, 8) as u8;
         let ord = (t.aux & 7) as u8;
         let ord_fail = (t.aux >> 3 & 7) as u8;
-        let rmw_op = (t.aux >> 4) as u8;
+        let mut rmw_op = (t.aux >> 4) as u8;
+        let mut fold_sub = false;
+        let mut fold_neg_k: u64 = 0;
+        if cfg.cpu.lse && op == O_ARMW && rmw_op == RMW_SUB as u8 {
+            let mut k: u64 = 0;
+            if cr.const_of(t.b, &mut k) {
+                rmw_op = RMW_ADD as u8;
+                fold_neg_k = 0u64.wrapping_sub(k) & mask_of(type_bits(ty, 8));
+                fold_sub = true;
+            }
+        }
         let ai = mf.atomics.len() as u32;
         mf.atomics.push(
             m::MirAtomic { op: op, rmw_op: rmw_op, ord: ord, ord_fail: ord_fail, bytes: bytes, has_lse: cfg.cpu.lse },
@@ -4040,8 +4055,16 @@ extend Isel {
             ins.src0 = self.val_reg(cr, cfg, mf, t.b);
         } else if op == O_ARMW {
             ins.dst = self.ensure_vreg(mf, i, t.ty);
-            ins.src0 = self.val_reg(cr, cfg, mf, t.b);
-            ins.fl |= m::AIF_EARLY_CLOB;
+            ins.src0 = if fold_sub {
+                let rv = mf.new_vreg(false, 8);
+                self.emit_movi(mf, rv, fold_neg_k, bytes == 8, true);
+                rv
+            } else {
+                self.val_reg(cr, cfg, mf, t.b)
+            };
+            if !cfg.cpu.lse {
+                ins.fl |= m::AIF_EARLY_CLOB;
+            }
             if bytes < 4 {
                 self.clean[i as usize] = true;
             }

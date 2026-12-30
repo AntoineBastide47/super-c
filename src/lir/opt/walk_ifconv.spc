@@ -2339,6 +2339,7 @@ extend Opt {
             if !same || is_vec(ty) || b.type_of(c) != ty || (t.a & VFLAG) != 0 || (c & VFLAG) != 0 {
                 break;
             }
+            self.selected = true;
             self.speculate(b, k, x);
             for q in 0..b.edge_nargs(u.c) {
                 let at = (u.c + 2 + q) as usize;

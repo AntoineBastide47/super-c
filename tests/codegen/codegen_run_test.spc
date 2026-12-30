@@ -2118,6 +2118,70 @@ fn main() i32 {
 })",
         0,
     );
+    b.add(
+        "? From conversion into larger owned error struct",
+        M"(fn heap(tag: str) String {
+    let mut s = String::from_str("converted error payload longer than twenty-three bytes: ");
+    s.push_str(tag);
+    return s;
+}
+struct BigErr {
+    pub code: i32,
+    pub detail: String,
+    pub extra: i64,
+}
+extend BigErr as From<i32> {
+    fn from(code: i32) BigErr {
+        return BigErr { code: code * 10 + 7, detail: heap("i32"), extra: 999 };
+    }
+}
+extend BigErr as From<String> {
+    fn from(msg: String) BigErr {
+        let len = msg.len() as i64;
+        return BigErr { code: 42, detail: msg, extra: len };
+    }
+}
+fn fail_i32(ok: bool) Result<i64, i32> {
+    if ok { return Result::<i64, i32>::Ok(123); }
+    return Result::<i64, i32>::Err(5);
+}
+fn fail_str(ok: bool) Result<i64, String> {
+    if ok { return Result::<i64, String>::Ok(456); }
+    return Result::<i64, String>::Err(heap("str"));
+}
+fn run_from_i32(ok: bool) Result<i64, BigErr> {
+    let v = fail_i32(ok)?;
+    return Result::<i64, BigErr>::Ok(v + 1);
+}
+fn run_from_str(ok: bool) Result<i64, BigErr> {
+    let v = fail_str(ok)?;
+    return Result::<i64, BigErr>::Ok(v + 2);
+}
+fn main() i32 {
+    if run_from_i32(true).unwrap() != 124 {
+        return 1;
+    }
+    let bad1 = switch run_from_i32(false) {
+        Ok(_) => true,
+        Err(e) => e.code != 57 || e.extra != 999 || e.detail.as_str() != "converted error payload longer than twenty-three bytes: i32",
+    };
+    if bad1 {
+        return 2;
+    }
+    if run_from_str(true).unwrap() != 458 {
+        return 3;
+    }
+    let bad2 = switch run_from_str(false) {
+        Ok(_) => true,
+        Err(e) => e.code != 42 || e.extra != 59 || e.detail.as_str() != "converted error payload longer than twenty-three bytes: str",
+    };
+    if bad2 {
+        return 4;
+    }
+    return 0;
+})",
+        0,
+    );
 }
 
 // A `for` over an array literal lowers like one over a bound array. By value, the loop consumes the
