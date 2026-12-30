@@ -1712,6 +1712,7 @@ fn qualifier_tokens(p: &loader::Package, a: &Ast, mi: usize, i: NodeId, out: &mu
         segs.reverse();
     }
     let mut prefix = String::new();
+    let mut last_mod: i64 = -1;
     for k in 0..segs.len() {
         let sg = segs[k];
         if k != 0 {
@@ -1724,8 +1725,16 @@ fn qualifier_tokens(p: &loader::Package, a: &Ast, mi: usize, i: NodeId, out: &mu
             mi,
             &prefix,
         )) {
-            let sp = a.at_const(sg).span;
-            tok_push(out, sp.start, sp.end, 0, 0);
+            last_mod = k as i64;
+        }
+    }
+    if last_mod >= 0 {
+        for k in 0..(last_mod + 1) as usize {
+            let sg = segs[k];
+            if a.resolution_def(sg).node == NODE_NONE {
+                let sp = a.at_const(sg).span;
+                tok_push(out, sp.start, sp.end, 0, 0);
+            }
         }
     }
 }
@@ -1880,7 +1889,13 @@ pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
         }
         let mut mods: u32 = 0;
         let da = mod_ast(p, d.module as usize);
-        if is_synthetic_let(da, d.node) {
+        if is_sugar_shim(p, d, src, sp) {
+            if sp.start < sp.end && sp.end as usize <= src.len() {
+                let w = src.slice(sp.start as usize, sp.end as usize);
+                if w == "M" || w == "print" || w == "println" || w == "eprint" || w == "eprintln" || w == "format" || w == "panic" {
+                    tok_push(&mut out, sp.start, sp.end, 9, 0);
+                }
+            }
             continue;
         }
         let dk = da.at_const(d.node).kind;
@@ -1896,6 +1911,25 @@ pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
         let i = a.nth_id(i0);
         spec_node_word(a, src, i, &mut out);
         let k = a.at_const(i).kind;
+        if k == NodeKind::NODE_IMPORT {
+            let im = a.at_const(i).as_import();
+            let plen = im.path.len as usize;
+            for pk in 0..plen {
+                let seg = a.list(im.path)[pk];
+                let sp = a.at_const(seg).span;
+                let mods: u32 = if im.alias == NODE_NONE && !im.glob && pk + 1 == plen {
+                    1
+                } else {
+                    0
+                };
+                tok_push(&mut out, sp.start, sp.end, 0, mods);
+            }
+            if im.alias != NODE_NONE && a.at_const(im.alias).kind == NodeKind::NODE_IDENTIFIER {
+                let sp = a.at_const(im.alias).span;
+                tok_push(&mut out, sp.start, sp.end, 0, 1);
+            }
+            continue;
+        }
         if k == NodeKind::NODE_FOR || k == NodeKind::NODE_INLINE_FOR || k == NodeKind::NODE_PARALLEL_FOR || k == NodeKind::NODE_FORALL || k == NodeKind::NODE_EXISTS {
             let b = a.ext(i).for_stmt.binding;
             if a.at_const(b).kind == NodeKind::NODE_IDENTIFIER {

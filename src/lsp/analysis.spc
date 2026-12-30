@@ -54,6 +54,9 @@ pub(package) struct DiagRec {
     pub(package) fix_start: u32,
     pub(package) fix_end: u32,
     pub(package) fix_text: String,
+    pub(package) rel_start: u32,
+    pub(package) rel_len: u32,
+    pub(package) rel_msg: String,
 }
 
 fn rec_msg(e: &diag::Errors, d: &diag::Diagnostic) String {
@@ -65,7 +68,12 @@ fn rec_msg(e: &diag::Errors, d: &diag::Diagnostic) String {
     let mut out = String::from_str(s.slice(0, end));
     let mut n = d.note_head;
     while n != diag::NOTE_NONE {
-        let t = e.note_pool.at(n as usize).text.as_str();
+        let note = e.note_pool.at(n as usize);
+        if note.has_span {
+            n = note.next;
+            continue;
+        }
+        let t = note.text.as_str();
         let mut le: usize = 0;
         while le < t.len() && t[le] != b'\n' {
             le += 1;
@@ -78,7 +86,7 @@ fn rec_msg(e: &diag::Errors, d: &diag::Diagnostic) String {
             out.push_str("= note: ");
             out.push_str(t.slice(0, le));
         }
-        n = e.note_pool.at(n as usize).next;
+        n = note.next;
     }
     return out;
 }
@@ -116,6 +124,24 @@ fn drain_errors(e: &diag::Errors, m: u32, phase: u8, diags: &mut Vector<DiagRec>
                 }
             }
             let d = records.at(k);
+            let mut rs: u32 = 0;
+            let mut rl: u32 = 0;
+            let mut rm = String::new();
+            let mut nn = d.note_head;
+            while nn != diag::NOTE_NONE {
+                let note = e.note_pool.at(nn as usize);
+                if note.has_span {
+                    rs = note.start;
+                    rl = if note.len > 0 {
+                        note.len
+                    } else {
+                        1
+                    };
+                    rm = note.text.clone();
+                    break;
+                }
+                nn = note.next;
+            }
             diags.push(
                 DiagRec {
                     code: d.code,
@@ -129,6 +155,9 @@ fn drain_errors(e: &diag::Errors, m: u32, phase: u8, diags: &mut Vector<DiagRec>
                     fix_start: fs,
                     fix_end: fe,
                     fix_text: ftx,
+                    rel_start: rs,
+                    rel_len: rl,
+                    rel_msg: rm,
                 },
             );
         }

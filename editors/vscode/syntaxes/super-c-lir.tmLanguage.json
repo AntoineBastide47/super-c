@@ -1,0 +1,61 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Super-C LIR",
+  "scopeName": "source.super-c-lir",
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#location" },
+    { "include": "#string" },
+    { "include": "#symbol" },
+    { "include": "#block-label" },
+    { "include": "#type" },
+    { "include": "#keyword" },
+    { "include": "#ssa-value" },
+    { "include": "#number" }
+  ],
+  "repository": {
+    "comment": {
+      "match": ";.*$",
+      "name": "comment.line.semicolon.super-c-lir"
+    },
+    "location": {
+      "match": "(?<=\\s)![0-9]+:[0-9]+\\b",
+      "name": "comment.line.location.super-c-lir"
+    },
+    "string": {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.super-c-lir",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.super-c-lir"
+        }
+      ]
+    },
+    "symbol": {
+      "match": "@[A-Za-z0-9_.$]+",
+      "name": "entity.name.function.super-c-lir"
+    },
+    "block-label": {
+      "match": "\\bbb?[0-9]+\\b",
+      "name": "entity.name.label.super-c-lir"
+    },
+    "type": {
+      "match": "\\b(?:i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|f32|f64|ptr|void|bool|v[0-9]+(?:i8|i16|i32|i64|u8|u16|u32|u64|f32|f64))\\b",
+      "name": "storage.type.super-c-lir"
+    },
+    "keyword": {
+      "match": "\\b(?:lir|sym|summary|fn|data|sig|file|range|rel|retseed|ref|total|noalias|readonly|nonnull|cold|align|global|local|ext|iconst|fconst|vconst|call|icall|tailcall|ret|br|cbr|jmp|switch|load|store|memcpy|memset|alloca|slot|addr|ptradd|gep|add|addo|sub|subo|mul|mulo|div|sdiv|udiv|rem|srem|urem|and|or|xor|shl|shr|ashr|lshr|neg|not|fadd|fsub|fmul|fdiv|fneg|fma|icmp|fcmp|phi|cast|zext|sext|trunc|bitcast|itof|ftoi|fext|ftrunc|mov|select|splat|vop|extract|insert|shuffle|panic|assume|trap|fence|atomic|asm|unreachable)\\b",
+      "name": "keyword.operator.super-c-lir"
+    },
+    "ssa-value": {
+      "match": "\\b(?:v[0-9]+|p[0-9]+)\\b|%[A-Za-z0-9_]+",
+      "name": "variable.other.super-c-lir"
+    },
+    "number": {
+      "match": "\\b0x[0-9a-fA-F]+\\b|(?<![A-Za-z0-9_])-?[0-9]+\\b",
+      "name": "constant.numeric.super-c-lir"
+    }
+  }
+}

@@ -1,10 +1,10 @@
 # Super-C for VS Code
 
-Language support for Super-C (`.spc`) and `build.toml` manifests, backed by `super-c lsp`.
+Language support for Super-C (`.spc`), standalone LIR (`.lir`), and `build.toml` manifests, backed by `super-c lsp`.
 
 ## Features
 
-- Live diagnostics for `.spc` files and `build.toml` manifests
+- Live diagnostics for `.spc` files, `.lir` modules (parse + verify), and `build.toml` manifests
 - Hover for types, signatures, and documentation
 - Go-to-definition, go-to-type-definition, and go-to-implementation
 - Find references and document highlights

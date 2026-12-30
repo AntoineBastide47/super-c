@@ -17,6 +17,7 @@ import lsp::analysis as analysis;
 import lsp::features as feat;
 import driver::util as dutil;
 import lsp::buildtoml as btoml;
+import lsp::lir as llir;
 import ast::ast as astn;
 import utils::diag_codes as dc;
 
@@ -247,7 +248,7 @@ fn send_error(f: *mut stdio::FILE, id: &json::JSON, code: i64, msg: str) {
 fn register_watchers(f: *mut stdio::FILE) {
     transport::write_message(
         f,
-        M"({"jsonrpc":"2.0","id":"sc-reg-watch","method":"client/registerCapability","params":{"registrations":[{"id":"sc-watch","method":"workspace/didChangeWatchedFiles","registerOptions":{"watchers":[{"globPattern":"**/*.spc"},{"globPattern":"**/build.toml"}]}}]}})",
+        M"({"jsonrpc":"2.0","id":"sc-reg-watch","method":"client/registerCapability","params":{"registrations":[{"id":"sc-watch","method":"workspace/didChangeWatchedFiles","registerOptions":{"watchers":[{"globPattern":"**/*.spc"},{"globPattern":"**/build.toml"},{"globPattern":"**/*.lir"}]}}]}})",
     );
 }
 
@@ -369,6 +370,10 @@ const fn doc_uri(req: &json::JSON) str {
 
 const fn is_manifest_path(path: str) bool {
     return path.ends_with("build.toml");
+}
+
+const fn is_lir_path(path: str) bool {
+    return path.ends_with(".lir");
 }
 
 // Resolved cursor or selection target locating root `r`, module `m`, and byte range `[off, end)`.
@@ -1353,7 +1358,19 @@ extend Server {
                 lm.update(r, d.module, src);
                 range_json(src, &lm.ls, d.start, d.len)
             };
-            let dj = diag_json(range, d.severity, d.code, "super-c", &d.msg);
+            let mut dj = diag_json(range, d.severity, d.code, "super-c", &d.msg);
+            if !evicted && d.rel_len > 0 {
+                let src = root.pkg.source_of(m);
+                let mut loc = json::JSON::object();
+                loc.emplace("uri", json::JSON::str(ps.uris.at(sl as usize).as_str()));
+                loc.emplace("range", range_json(src, &lm.ls, d.rel_start, d.rel_len));
+                let mut ri = json::JSON::object();
+                ri.emplace("location", loc);
+                ri.emplace("message", json::JSON::str(&d.rel_msg));
+                let mut rels = json::JSON::array();
+                rels.push_back(ri);
+                dj.emplace("relatedInformation", rels);
+            }
             ps.arrs[sl as usize].push_back(dj);
         }
         if evicted {
@@ -1511,6 +1528,26 @@ extend Server {
         }
     }
 
+    fn publish_lir_diags(self: &Self, ps: &mut PubSet) {
+        for d in 0..self.docs.len() {
+            let doc = self.docs.at(d);
+            if !is_lir_path(&doc.path) {
+                continue;
+            }
+            let src = doc.txt.as_str();
+            let ls = text::line_starts(src);
+            let diags = llir::diagnostics(src);
+            let mut any = json::JSON::array();
+            for i in 0..diags.len() {
+                let dg = diags.at(i);
+                let mut dj = diag_json(range_json(src, &ls, dg.start, dg.len), 1, dc::NONE, "lir", &dg.msg);
+                dj.emplace("code", json::JSON::str(dg.code));
+                any.push_back(dj);
+            }
+            ps.push_all(doc.uri.clone(), any);
+        }
+    }
+
     fn rebuild_all(self: &mut Self, f: *mut stdio::FILE, incr: bool, rescan: bool) {
         let ef = Vector::<str>::new();
         let et = Vector::<str>::new();
@@ -1571,6 +1608,7 @@ extend Server {
     fn publish_set(self: &mut Self, f: *mut stdio::FILE, ps: &mut PubSet) {
         self.bc_unpublished = false;
         self.publish_manifest_diags(ps);
+        self.publish_lir_diags(ps);
         for i in 0..ps.uris.len() {
             let mut params = json::JSON::object();
             params.emplace("uri", json::JSON::str(ps.uris.at(i).as_str()));
@@ -2551,10 +2589,7 @@ extend Server {
         respond(f, req.at_key("id"), &arr);
     }
 
-    fn token_data(self: &Self, r: usize, m: usize, w_start: u32, w_end: u32) Vector<u32> {
-        let pkg = &self.roots.at(r).pkg;
-        let toks = feat::semantic_tokens(pkg, m);
-        let src = pkg.source_of(m);
+    fn encode_tokens(src: str, toks: &Vector<feat::Tok>, w_start: u32, w_end: u32) Vector<u32> {
         let ls = text::line_starts(src);
         let mut data = Vector::<u32>::new();
         let mut prev_line: u32 = 0;
@@ -2578,6 +2613,40 @@ extend Server {
             prev_char = pos.character;
         }
         return data;
+    }
+
+    fn token_data(self: &Self, r: usize, m: usize, w_start: u32, w_end: u32) Vector<u32> {
+        let pkg = &self.roots.at(r).pkg;
+        let toks = feat::semantic_tokens(pkg, m);
+        return Server::encode_tokens(pkg.source_of(m), &toks, w_start, w_end);
+    }
+
+    fn lir_token_data(self: &Self, di: usize, req: &json::JSON, ranged: bool) Vector<u32> {
+        let src = self.docs.at(di).txt.as_str();
+        let mut w_start: u32 = 0;
+        let mut w_end = src.len() as u32;
+        if ranged {
+            if let Some(params) = req.value("params") {
+                if let Some(rv) = params.value("range") {
+                    if let Some(v) = rv.value("start") {
+                        w_start = text::pos_to_offset_direct(
+                            src,
+                            v.value_i64("line", 0) as u32,
+                            v.value_i64("character", 0) as u32,
+                        );
+                    }
+                    if let Some(v) = rv.value("end") {
+                        w_end = text::pos_to_offset_direct(
+                            src,
+                            v.value_i64("line", 0) as u32,
+                            v.value_i64("character", 0) as u32,
+                        );
+                    }
+                }
+            }
+        }
+        let toks = llir::semantic_tokens(src);
+        return Server::encode_tokens(src, &toks, w_start, w_end);
     }
 
     const fn data_json(data: &Vector<u32>) json::JSON {
@@ -2644,6 +2713,12 @@ extend Server {
 
     fn on_semantic_tokens(self: &mut Self, req: &json::JSON, f: *mut stdio::FILE, ranged: bool) {
         let uri = doc_uri(req);
+        let di = self.find_doc(uri);
+        if di >= 0 && is_lir_path(&self.docs.at(di as usize).path) {
+            let data = self.lir_token_data(di as usize, req, ranged);
+            self.respond_tokens_full(req, f, uri, data, !ranged && self.cap_delta_tokens);
+            return;
+        }
         let h = self.doc_hit(uri);
         if !h.ok {
             respond_null(f, req);
@@ -2669,13 +2744,18 @@ extend Server {
         if let Some(params) = req.value("params") {
             prev_id = params.value_str("previousResultId");
         }
-        let h = self.doc_hit(uri);
-        if !h.ok {
-            respond_null(f, req);
-            return;
-        }
-        let src_len = self.roots.at(h.r).pkg.modules.at(h.m).orig_source().len();
-        let data = self.token_data(h.r, h.m, 0, src_len as u32);
+        let di = self.find_doc(uri);
+        let data = if di >= 0 && is_lir_path(&self.docs.at(di as usize).path) {
+            self.lir_token_data(di as usize, req, false)
+        } else {
+            let h = self.doc_hit(uri);
+            if !h.ok {
+                respond_null(f, req);
+                return;
+            }
+            let src_len = self.roots.at(h.r).pkg.modules.at(h.m).orig_source().len();
+            self.token_data(h.r, h.m, 0, src_len as u32)
+        };
         let mut have_prev = false;
         let mut old = Vector::<u32>::new();
         let slot = self.token_slot(uri);
@@ -4243,6 +4323,8 @@ extend Server {
         }
         if is_manifest_path(&path) {
             self.publish_manifest_diags(&mut ps);
+        } else if is_lir_path(&path) {
+            self.publish_lir_diags(&mut ps);
         }
         let want = text::path_to_uri(&path);
         for i in 0..ps.uris.len() {

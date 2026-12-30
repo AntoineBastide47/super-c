@@ -2388,3 +2388,108 @@ fn main() i32 {
     assert(resumed, "proof yielded with tmp_hold hydrated dependency");
     assert(ended && left == 0, "resumed proof completed after type publication");
 }
+
+@test
+fn matchertext_interp_m_prefix_colored_as_function() {
+    let a0: str = M"(pub fn main() i32 {
+    let raw: str = M"(plain)";
+    let user = "ada";
+    let g: String = M{}"(Welcome, {user}!)";
+    let p: String = M[]"({"user": "[user]", "n": [user.len()]})";
+    println("{} {} {}", raw, g.as_str(), p.as_str());
+    return 0;
+}
+)";
+    let ws = ws_of(a0, "", "", "");
+    let mut ovf = Vector::<String>::new();
+    let mut ovt = Vector::<String>::new();
+    ov(&ws, "a.spc", a0, &mut ovf, &mut ovt);
+    let mut diags = Vector::<an::DiagRec>::new();
+    let p = fresh(&ws, &ovf, &ovt, &mut diags);
+    let m = mod_of(&p, "/a.spc");
+    let toks = feat::semantic_tokens(&p, m);
+    let m_raw = a0.find("M\"(plain)") as u32;
+    let m1 = a0.find("M{}") as u32;
+    let m2 = a0.find("M[]") as u32;
+    let u_hole = a0.find("{user}") as u32 + 1;
+    let pr = a0.find("println") as u32;
+    let mut has_m1 = false;
+    let mut has_m2 = false;
+    let mut has_user = false;
+    let mut has_println = false;
+    for t in toks.iter() {
+        assert(t.start != m_raw, "verbatim matchertext M prefix stays a string literal");
+        if t.start == m1 && t.end == m1 + 1 && t.ty == 9 {
+            has_m1 = true;
+        }
+        if t.start == m2 && t.end == m2 + 1 && t.ty == 9 {
+            has_m2 = true;
+        }
+        if t.start == u_hole && t.end == u_hole + 4 && t.ty == 7 {
+            has_user = true;
+        }
+        if t.start == pr && t.end == pr + 7 && t.ty == 9 {
+            has_println = true;
+        }
+    }
+    assert(has_m1 && has_m2, "interpolating matchertext M prefix gets function semantic token");
+    assert(has_user, "interpolated variable still gets variable semantic token");
+    assert(has_println, "builtin println still gets function semantic token");
+}
+
+@test
+fn import_and_qualified_module_segments_get_namespace_tokens() {
+    let a0: str = M"(import std::simd;
+import std::platform::fs as pfs;
+
+pub fn main() i32 {
+    let a: f32x4 = [1.0, 2.0, 3.0, 4.0];
+    let _ = simd::reduce_add_ordered(a);
+    let _ = std::simd::reduce_add_ordered(a);
+    let _ = pfs::FileKind::Dir;
+    let _ = std::platform::fs::FileKind::Dir;
+    return 0;
+}
+)";
+    let ws = ws_of(a0, "", "", "");
+    let mut ovf = Vector::<String>::new();
+    let mut ovt = Vector::<String>::new();
+    ov(&ws, "a.spc", a0, &mut ovf, &mut ovt);
+    let mut diags = Vector::<an::DiagRec>::new();
+    let p = fresh(&ws, &ovf, &ovt, &mut diags);
+    let m = mod_of(&p, "/a.spc");
+    let toks = feat::semantic_tokens(&p, m);
+    let l1_std = a0.find("std::simd;") as u32;
+    let l1_simd = l1_std + 5;
+    let l2_std = a0.find("std::platform::fs as pfs") as u32;
+    let l2_plat = l2_std + 5;
+    let l2_fs = l2_plat + 10;
+    let l2_pfs = l2_fs + 6;
+    let q_simd_std = a0.find("std::simd::reduce_add_ordered") as u32;
+    let q_simd = q_simd_std + 5;
+    let q_fs_std = a0.find("std::platform::fs::FileKind") as u32;
+    let q_fs_plat = q_fs_std + 5;
+    let q_fs = q_fs_plat + 10;
+    let want = [
+        (l1_std, 3u32, "import std"),
+        (l1_simd, 4u32, "import simd"),
+        (l2_std, 3u32, "import alias std"),
+        (l2_plat, 8u32, "import alias platform"),
+        (l2_fs, 2u32, "import alias fs"),
+        (l2_pfs, 3u32, "import alias pfs"),
+        (q_simd_std, 3u32, "qualified std in std::simd"),
+        (q_simd, 4u32, "qualified simd in std::simd"),
+        (q_fs_std, 3u32, "qualified std in std::platform::fs"),
+        (q_fs_plat, 8u32, "qualified platform in std::platform::fs"),
+        (q_fs, 2u32, "qualified fs in std::platform::fs"),
+    ];
+    for w in want {
+        let mut hit = false;
+        for t in toks.iter() {
+            if t.start == w.0 && t.end == w.0 + w.1 && t.ty == 0 {
+                hit = true;
+            }
+        }
+        assert(hit, w.2);
+    }
+}

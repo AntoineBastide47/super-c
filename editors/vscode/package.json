@@ -1,7 +1,7 @@
 {
   "name": "super-c",
   "displayName": "Super-C",
-  "description": "Super-C language support via `super-c lsp`: diagnostics (including build.toml), hover, definition/type-def/implementation, references, highlights, rename, completion, signature help, symbols, folding, selection ranges, inlay hints, semantic tokens, formatting, and quick fixes.",
+  "description": "Super-C language support via `super-c lsp`: diagnostics (including build.toml and .lir), hover, definition/type-def/implementation, references, highlights, rename, completion, signature help, symbols, folding, selection ranges, inlay hints, semantic tokens, formatting, and quick fixes.",
   "version": "0.1.0",
   "publisher": "super-c",
   "license": "MIT",
@@ -15,7 +15,8 @@
   "activationEvents": [
     "onLanguage:super-c",
     "workspaceContains:**/build.toml",
-    "onLanguage:superc-manifest"
+    "onLanguage:superc-manifest",
+    "onLanguage:super-c-lir"
   ],
   "contributes": {
     "languages": [
@@ -39,6 +40,17 @@
           "build.toml"
         ],
         "configuration": "./language-configuration-toml.json"
+      },
+      {
+        "id": "super-c-lir",
+        "aliases": [
+          "Super-C LIR",
+          "lir"
+        ],
+        "extensions": [
+          ".lir"
+        ],
+        "configuration": "./language-configuration-lir.json"
       }
     ],
     "grammars": [
@@ -51,6 +63,11 @@
         "language": "superc-manifest",
         "scopeName": "source.superc-manifest",
         "path": "./syntaxes/build-toml.tmLanguage.json"
+      },
+      {
+        "language": "super-c-lir",
+        "scopeName": "source.super-c-lir",
+        "path": "./syntaxes/super-c-lir.tmLanguage.json"
       }
     ],
     "configuration": {

@@ -12,7 +12,8 @@
     { "include": "#verification" },
     { "include": "#types" },
     { "include": "#declarations" },
-    { "include": "#functions" }
+    { "include": "#functions" },
+    { "include": "#identifiers" }
   ],
   "repository": {
     "comments": {
@@ -114,6 +115,23 @@
     },
     "keywords": {
       "patterns": [
+        {
+          "begin": "\\b(import)\\b",
+          "beginCaptures": {
+            "1": { "name": "keyword.other.super-c" }
+          },
+          "end": ";|$",
+          "patterns": [
+            {
+              "name": "keyword.other.super-c",
+              "match": "\\bas\\b"
+            },
+            {
+              "name": "entity.name.namespace.super-c",
+              "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+            }
+          ]
+        },
         {
           "match": "\\b(pub)\\s*\\(\\s*(module|package)\\s*\\)",
           "captures": {
@@ -226,6 +244,26 @@
         {
           "name": "entity.name.function.call.super-c",
           "match": "\\b[a-z_][A-Za-z0-9_]*(?=\\s*\\()"
+        }
+      ]
+    },
+    "identifiers": {
+      "patterns": [
+        {
+          "name": "storage.modifier.lifetime.super-c",
+          "match": "'[a-z_][A-Za-z0-9_]*\\b"
+        },
+        {
+          "name": "entity.name.namespace.super-c",
+          "match": "\\b[a-z_][A-Za-z0-9_]*(?=\\s*::)"
+        },
+        {
+          "name": "variable.other.property.super-c",
+          "match": "(?<=\\.)[a-z_][A-Za-z0-9_]*\\b"
+        },
+        {
+          "name": "variable.other.super-c",
+          "match": "\\b[a-z_][A-Za-z0-9_]*\\b"
         }
       ]
     }

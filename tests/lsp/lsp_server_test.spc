@@ -1137,3 +1137,136 @@ fn lsp_close_and_watched_file_incremental() {
         "closed-file didChangeWatchedFiles updates helper.spc incrementally",
     );
 }
+
+// Standalone `.lir` files are served by `super-c lsp`: live parse + verifier diagnostics (push and
+// pull) plus full, ranged, and delta semantic tokens.
+@test
+fn lsp_lir_diagnostics_and_semantic_tokens() {
+    let LIR_OK: str = M"(lir v1 ptr 8 vec 0
+sym @add1 fn global
+fn @add1
+  sig (i64) -> i64
+  range p0 s 0 100
+b0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = add.i64 v0, v1
+  ret v2
+)";
+    let LIR_BAD_VERIFY: str = M"(lir v1 ptr 8 vec 0
+sym @bad fn global
+fn @bad
+  sig (i64) -> i64
+  retseed 1 0 0 0
+b0(v0: i64):
+  ret v0
+)";
+    let LIR_BAD_PARSE: str = "lir v99 ptr 8 vec 0\n";
+
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/main.spc", MAIN_OK);
+    p.mkfile("sample.lir", LIR_OK);
+    let root = p.dir();
+
+    let mut ses = String::new();
+    let mut b = String::new();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"rootUri\":\"file://{}\",\"capabilities\":{{\"textDocument\":{{\"semanticTokens\":{{\"requests\":{{\"full\":{{\"delta\":true}}}}}}}}}}}}}}",
+        root,
+    );
+    frame(&mut ses, &b);
+    b.clear();
+    b.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    frame(&mut ses, &b);
+
+    // 1. Open valid `.lir`: expect clean diagnostics + semantic tokens (full, range, delta).
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/sample.lir\",\"languageId\":\"super-c-lir\",\"version\":1,\"text\":",
+        root,
+    );
+    json::dump_escaped(LIR_OK, &mut b);
+    b.push_str("}}}");
+    frame(&mut ses, &b);
+
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/semanticTokens/full\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/sample.lir\"}}}}}}",
+        root,
+    );
+    frame(&mut ses, &b);
+
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/semanticTokens/range\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/sample.lir\"}},\"range\":{{\"start\":{{\"line\":5,\"character\":0}},\"end\":{{\"line\":8,\"character\":0}}}}}}}}",
+        root,
+    );
+    frame(&mut ses, &b);
+
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/semanticTokens/full/delta\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/sample.lir\"}},\"previousResultId\":\"1\"}}}}",
+        root,
+    );
+    frame(&mut ses, &b);
+
+    // 2. Edit to a verifier error and pull diagnostics.
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/sample.lir\",\"version\":2}},\"contentChanges\":[{{\"text\":",
+        root,
+    );
+    json::dump_escaped(LIR_BAD_VERIFY, &mut b);
+    b.push_str("}]}}");
+    frame(&mut ses, &b);
+
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/diagnostic\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/sample.lir\"}}}}}}",
+        root,
+    );
+    frame(&mut ses, &b);
+
+    // 3. Edit to a parse error.
+    b.clear();
+    b.format_into(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}/sample.lir\",\"version\":3}},\"contentChanges\":[{{\"text\":",
+        root,
+    );
+    json::dump_escaped(LIR_BAD_PARSE, &mut b);
+    b.push_str("}]}}");
+    frame(&mut ses, &b);
+
+    b.clear();
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"shutdown\",\"params\":null}");
+    frame(&mut ses, &b);
+    b.clear();
+    b.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+    frame(&mut ses, &b);
+    p.mkfile("session.bin", &ses);
+
+    let rc = lsp_run(root);
+    assert_eq(rc, 0);
+
+    let mut op = String::from_str(root);
+    op.push_str("/out.txt");
+    let out = loader::read_file(&op).unwrap();
+    let o = out.as_str();
+    assert(o.contains("/sample.lir\",\"version\":1,\"diagnostics\":[]"), "valid LIR publishes empty diagnostics");
+    assert(
+        o.contains("\"id\":2,\"result\":{\"resultId\":\"1\",\"data\":[0,0,3,11,0,"),
+        "full semantic tokens start with `lir` keyword",
+    );
+    assert(o.contains("\"id\":3,\"result\":{\"data\":["), "range semantic tokens return data");
+    assert(
+        o.contains("\"id\":4,\"result\":{\"resultId\":\"2\",\"edits\":[]}"),
+        "delta semantic tokens return empty edits when unchanged",
+    );
+    assert(
+        o.contains("\"source\":\"lir\"") && o.contains("\"code\":\"lir-verify\""),
+        "verifier failure publishes lir-verify diagnostic",
+    );
+    assert(o.contains("retseed nonnull requires a pointer return type"), "verifier error message propagated");
+    assert(o.contains("\"id\":5,\"result\":{\"kind\":\"full\""), "pull diagnostics return verifier error");
+    assert(o.contains("\"code\":\"lir-parse\""), "parse failure publishes lir-parse diagnostic");
+}

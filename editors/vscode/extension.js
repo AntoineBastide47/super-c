@@ -47,6 +47,7 @@ function activate(context) {
     documentSelector: [
       { language: "super-c" },
       { language: "superc-manifest" },
+      { language: "super-c-lir" },
     ],
   };
 
