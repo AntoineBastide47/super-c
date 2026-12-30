@@ -1,35 +1,6 @@
-# CLI, Build System, Targets, and Emitted C
+# 18.1 CLI, Build System, Targets, and Emitted C
 
-## Installation and Quick Start
-
-Super-C ships as a single native binary together with `std/` and `ffi/`. It needs no C compiler or
-system linker.
-
-### macOS (Apple Silicon) and Linux (x86-64)
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/AntoineBastide47/super-c/main/install.sh | sh
-```
-
-The installer places the release in `~/.super-c` and adds `~/.super-c/bin` to `PATH` (zsh and bash).
-
-### Windows (x86-64)
-
-Download `super-c-windows-x86_64.zip` from
-[GitHub Releases](https://github.com/AntoineBastide47/super-c/releases), extract it, and add the
-`super-c-windows-x86_64` directory to `PATH`.
-
-### WebAssembly (WASI Preview 1)
-
-Each release includes `super-c-wasm32-wasip1.tar.gz`. Pass the current directory, the unpacked
-release directory `D`, and the module's absolute path as `--argv0` so it locates `std/` beside it:
-
-```sh
-wasmtime run --dir=. --dir="$D" --argv0 "$D/super-c.wasm" "$D/super-c.wasm" lint app.spc
-```
-
-Because WASI cannot spawn subprocesses, the WASI build supports `--emit-c`, `fmt`, and `lint`;
-process-spawning commands (`build`, `run`, `test`, `bench`) require the native binary.
+Concise reference for `build.toml`, profiles, optimization flags, target matrices, CLI subcommands, and `--emit-c` output layout. For installation and your first project, see [Chapter 1](../01-getting-started/01-installation.md).
 
 ### C Headers, Sysroots, and `std/` Discovery
 
@@ -44,17 +15,6 @@ library:
 
 Pass `--sysroot=DIR` to override sysroot discovery. The compiler finds `std/` and `ffi/` beside its
 own binary or up to two parent directories above it; set `SC_STD_DIR` when moving the binary.
-
-### First Project
-
-```sh
-super-c new hello                 # creates build.toml, src/main.spc, .gitignore, and runs git init
-cd hello
-super-c run                       # build and execute
-
-super-c build path/to/app.spc -o app    # compile and link a single file (default output: a.out)
-super-c build --emit-c path/to/app.spc  # emit C11 into build/debug/raw/ without linking
-```
 
 ## `build.toml` Manifest Reference
 
@@ -181,11 +141,25 @@ defaults (last wins):
 ## Targets, Architectures, and CPU Features
 
 ```sh
-super-c build --target=wasm                        # windows | macos | linux | ios | android | wasm
-super-c build --target=linux --arch=aarch64        # x86_64 | aarch64 | wasm32
-super-c build --target-feature=+i8mm,-sve          # enable or disable ISA features
-super-c release --target-cpu=x86-64-v3             # native, or x86-64, x86-64-v2[+], -v3[+], -v4[+]
+super-c build --target=wasm
 ```
+
+```sh
+super-c build --target=linux --arch=aarch64
+```
+
+```sh
+super-c build --target-feature=+i8mm,-sve
+```
+
+```sh
+super-c release --target-cpu=x86-64-v3
+```
+
+- `--target=`: `windows`, `macos`, `linux`, `ios`, `android`, `wasm`
+- `--arch=`: `x86_64`, `aarch64`, `wasm32`
+- `--target-feature=`: enable (`+`) or disable (`-`) ISA features
+- `--target-cpu=`: `native`, or `x86-64`, `x86-64-v2[+]`, `-v3[+]`, `-v4[+]`
 
 - **Architectures and features:**
   - `x86_64`: baseline `sse2`; levels `x86-64`, `x86-64-v2`, `x86-64-v3`, `x86-64-v4`; extensions
@@ -204,15 +178,13 @@ super-c release --target-cpu=x86-64-v3             # native, or x86-64, x86-64-v
 
 ### Build, Run, Clean, and Scaffolding
 
-```sh
-super-c build [<dir/file>] [-o path] [--profile=P] [--bin=NAME|--lib] [--out-dir=D] [--jobs=N] [--emit-c]
-super-c release [<dir/file>]          # alias for build --profile=release
-super-c run [--bin=NAME]              # build and run the project binary
-super-c clean [--full]                # sweep caches and idle outputs (--full: delete out-dir)
-super-c new <name>                    # scaffold a new project directory
-super-c init                          # scaffold a project in the current directory
-super-c command <name>                # run [command.<name>] from build.toml
-```
+- `super-c build [<dir/file>] [-o path] [--profile=P] [--bin=NAME|--lib] [--out-dir=D] [--jobs=N] [--emit-c]`: build a project or single file
+- `super-c release [<dir/file>]`: build in release mode
+- `super-c run [--bin=NAME]`: build and run the project binary
+- `super-c clean [--full]`: sweep caches and idle outputs (`--full` deletes `out-dir`)
+- `super-c new <name>`: scaffold a new project directory
+- `super-c init`: scaffold a project in the current directory
+- `super-c command <name>`: run `[command.<name>]` from `build.toml`
 
 Additional `build`/`release` flags:
 
@@ -285,10 +257,10 @@ files build Guides). Defaults can also be configured under `[doc]` in `build.tom
 - `-o DIR` / `--out-dir=DIR`: output directory (default `build/doc`).
 - `--name=TITLE`: site title.
 - `--include=PATH`: include an extra `.spc`/`.md` file or directory (repeatable; e.g. `--include=std`, `--include=README.md`).
-- `--wasm=PATH`: stage a compiled `super-c.wasm` binary plus a deterministic `std-bundle.json`
-  snapshot of `std/` and `ffi/` under `<out-dir>/play/` for zero-server in-browser compilation and
-  execution (Run, Check, Emit C11, Format). Build the compiler bundle with
-  `super-c build --target=wasm --profile=release -o build/wasm/super-c.wasm`.
+- `--wasm=PATH`: stage a compiled `super-c.wasm` binary plus deterministic `std-bundle.json` and
+  `cache-bundle.json` snapshots under `<out-dir>/play/` for zero-server in-browser compilation and
+  execution (`Run`, `Lint`, `Format`, `Inspect`, `Test`, `Bench`). Build the compiler bundle with
+  `super-c release --target=wasm -o build/wasm/super-c.wasm`.
 - `--open`: open the generated `index.html` in the default browser.
 - `--std`: include `std` modules (also enabled automatically when `std` is passed via path or `--include`).
 - `--private`: include non-public items.
@@ -297,8 +269,9 @@ files build Guides). Defaults can also be configured under `[doc]` in `build.tom
 - `--check`: validate doc structure and intra-doc links without writing files.
 - `--test`: compile and run fenced Super-C doc-tests in `.spc` comments and `.md` files. Supported
   fence modifiers: ```` ```superc ```` (compile and run), ```` ```superc,no_run ```` (compile only),
-  ```` ```superc,compile_fail ```` (must fail compilation), and ```` ```superc,ignore ```` (skip).
-  Lines starting with `# ` compile with the prefix stripped and stay hidden in rendered docs.
+  ```` ```superc,compile_fail ```` (must fail compilation), ```` ```superc,ignore ```` (skip), plus
+  interactive playground modifiers `inspect`, `hotspot`, `test`, and `bench`. Lines starting with
+  `# ` compile with the prefix stripped and stay hidden in rendered docs.
 - `--inventory`, `--excuses`, `--strip` (with `--write`, `--keep-triple`, `--keep-header`): audit
   or strip comments during documentation maintenance.
 
@@ -314,13 +287,15 @@ help, call and type hierarchy, document and workspace symbols, folding, selectio
 hints, semantic tokens, formatting, quick fixes, and `build.toml` checks). `editors/vscode/`
 connects it to VS Code.
 
-### Profiling, Auditing, API Diff, and LIR (`hotspot`, `audit`, `api`, `lir`)
+### Profiling, Inspection, Auditing, API Diff, and LIR (`hotspot`, `inspect`, `audit`, `api`, `lir`)
 
 ```sh
 super-c hotspot [<file>] [-o out] [--profile=P] [-O0..-O3] [--jobs=N]
                 [--sample[=HZ]|--block-counts|--static] [--profile-file=P]
                 [--sort=self|incl|calls] [--top=N] [--std] [--cold] [--suggest] [--verbose] [--json]
                 [-- <args>...]
+super-c inspect [<file>] [--lir] [--opt-lir] [--asm] [--std] [--fn=NAME] [--json] [-o <path>]
+                [-O0..-O3|-Os|-Oz] [--target=T --arch=A --target-cpu=C --target-feature=F]
 super-c audit [--std] [--json] [--jobs=N] [<path>...]
 super-c api dump [path] [-o out.json] [--jobs=N]
 super-c api diff old.json new.json [--json] [--fail-on-breaking] [--jobs=N]
@@ -332,6 +307,8 @@ super-c lir <file.lir> [-o out] [-O0..-O3|-Os|-Oz] [--target=T --arch=A --target
   analysis and native in-process statistical CPU sampling (999 Hz, `--sample[=HZ]`, zero external
   tools) or exact block counts (`--block-counts`), and reports rewrite suggestions not already
   eliminated by the optimizer.
+- `inspect` dumps unoptimized LIR, optimized LIR, and disassembled native machine code in memory
+  with source-line attribution (`--fn=NAME` filters by symbol; `--json` emits structured spans).
 - `audit` inventories every trusted-code site (`unsafe`, `extern`, `@trusted`, `@unsafe`, `asm`,
   `volatile`, `static mut`) per package.
 - `api dump` / `api diff` capture contract-aware public API snapshots (types, fields, `@attribute`

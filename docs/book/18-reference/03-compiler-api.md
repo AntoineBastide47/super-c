@@ -1,4 +1,4 @@
-# Super-C Compiler API
+# 18.3 Super-C Compiler API and SDK
 
 The SDK is the compiler source at a release tag. Vendor the repository and import modules under
 `src/api/`:
@@ -7,7 +7,7 @@ The SDK is the compiler source at a release tag. Vendor the repository and impor
 super-c vendor <compiler repository> superc --ref=<release tag>
 ```
 
-```superc
+```superc,ignore
 import vendor::superc::src::api::session as ses;
 ```
 
@@ -15,16 +15,16 @@ Only `src/api/` is visible to clients. All other compiler items are `pub(package
 directly or through a glob import causes a visibility error. Facade items expose only client-visible
 types.
 
-See the [Language Guide](../guide/README.md) for language documentation.
+For compiler pipeline internals and standalone LIR details, see [Chapter 16](../16-for-the-compiler-nerds/01-pipeline-and-ir.md).
 
 ## Integration Modes
 
 | Mode | Description | Entry point |
 | --- | --- | --- |
-| Native | Import facade modules and build the tool with `super-c build`. | [examples](examples) |
+| Native | Import facade modules and build the tool with `super-c build`. | [examples](../../compiler-api/examples) |
 | Compiled-in tools | List analyzer and hook modules in `build.toml` (`[tools] analyzers`, `[tools] hooks`). `super-c lint`, `build`, and `run` compile them with the vendored source and run them. | `api::analysis`, `api::build` |
-| C ABI | Build a shared library from `src/api/c_abi.spc` with `[lib] type = ["shared"]` and `exports = "c"`, and include [`sdk/libsuperc.h`](../../sdk/libsuperc.h). | `api::c_abi` |
-| Process protocol | Run `super-c tool-server --stdio` (or `--socket=PATH`) and exchange JSON frames. [`sdk/protocol/v1.transcript`](../../sdk/protocol/v1.transcript) records requests and exact replies. | `api::protocol` |
+| C ABI | Build a shared library from `src/api/c_abi.spc` with `[lib] type = ["shared"]` and `exports = "c"`, and include [`sdk/libsuperc.h`](../../../sdk/libsuperc.h). | `api::c_abi` |
+| Process protocol | Run `super-c tool-server --stdio` (or `--socket=PATH`) and exchange JSON frames. [`sdk/protocol/v1.transcript`](../../../sdk/protocol/v1.transcript) records requests and exact replies. | `api::protocol` |
 
 ## Modules and Stability
 
@@ -89,10 +89,10 @@ The API does not guarantee:
 
 | Example | Demonstrates |
 | --- | --- |
-| [diagnostics](examples/diagnostics/main.spc) | Check a project and print diagnostics with error codes. |
-| [rename](examples/rename/main.spc) | Rename a declaration and print the resulting edits. |
-| [lir](examples/lir/main.spc) | Build a function as LIR text, verify it, evaluate it, and compile an object file. |
-| [build-hook](examples/build-hook/main.spc) | Plan and run a build with a hook that writes an artifact. |
+| [diagnostics](../../compiler-api/examples/diagnostics/main.spc) | Check a project and print diagnostics with error codes. |
+| [rename](../../compiler-api/examples/rename/main.spc) | Rename a declaration and print the resulting edits. |
+| [lir](../../compiler-api/examples/lir/main.spc) | Build a function as LIR text, verify it, evaluate it, and compile an object file. |
+| [build-hook](../../compiler-api/examples/build-hook/main.spc) | Plan and run a build with a hook that writes an artifact. |
 
 Each example is a standalone project. Copy its directory, vendor the compiler into `vendor/superc`,
 and run `super-c build`.

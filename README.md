@@ -171,12 +171,10 @@ Super-C source (.spc)
 
 | Document | Contents |
 | --- | --- |
-| [User Guide Index](docs/guide/README.md) | Overview and reading order for the Super-C guides |
-| [Language Tour](docs/guide/language-tour.md) | Syntax, types, ownership, proofs, FFI, attributes, and CTFE |
-| [Standard Library & Concurrency](docs/guide/stdlib-and-concurrency.md) | Collections, `std::crypto`, `Simd<T, N>`, `launch`, channels, and async I/O |
-| [CLI & Build System](docs/guide/cli-and-build.md) | `build.toml`, profiles, targets, CPU features, testing, and tooling |
-| [Environment Variables](docs/guide/env-vars.md) | Toolchain, cache, compiler-debug, LSP, and runtime variables |
-| [Compiler API & SDK](docs/compiler-api/README.md) | Native SDK (`src/api/`), C ABI (`libsuperc.h`), and `tool-server` protocol |
+| [The Super-C Book](docs/book/SUMMARY.md) | Complete guide to the language, ownership, proofs, concurrency, SIMD, C FFI, and compiler internals |
+| [CLI & Build System](docs/book/18-reference/01-cli-and-build.md) | `build.toml`, profiles, targets, CPU features, testing, and tooling |
+| [Environment Variables](docs/book/18-reference/02-env-vars.md) | Toolchain, cache, compiler-debug, LSP, and runtime variables |
+| [Compiler API & SDK](docs/book/18-reference/03-compiler-api.md) | Native SDK (`src/api/`), C ABI (`libsuperc.h`), and `tool-server` protocol |
 | [VS Code Extension](editors/vscode/README.md) | Editor setup and settings for `super-c lsp` |
 
 Generate local HTML docs, zero-server search (`search-index.js` / `search-index.json`), and
