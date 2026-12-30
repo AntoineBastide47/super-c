@@ -33,7 +33,8 @@ Monomorphized (`fn id<T>(x: T) T`, `struct Pair<A, B>`, `Array<T, const N>`, tur
     `index_range`/`index_range_mut`, slice patterns via `SeqIndex<T, S>: Index<T, S> + Len`,
     custom pattern views via `MatchView::view -> Self::View`) dispatch through conformances on
     aggregates, builtins with custom RHS (`extend f32 as Mul<V>`), and bounded type params.
-  - Interface methods may be generic (`fn conv<U: Num>(self: &Self) U`, non-dyn-compatible).
+  - Interface methods may be generic (`fn conv<U: Num>(self: &Self) U`); they are dyn-compatible
+    unless a method bound or `where` clause mentions `Self`.
   - `Self::` names the implementing type (or implementor in defaults).
 
 ## Closures and Function Types
@@ -89,6 +90,18 @@ extend Circle as Shape {
 - Generic interfaces erase with exact arguments (`&dyn I<bool>`). Vtables include superinterface
   methods and support implicit or `as` upcasts to superinterfaces with matching arguments.
   `&Box<dyn I>` dispatches directly and borrows as `&dyn I`.
-- **Dyn-compatibility:** all methods take `Self` by ref, no generic methods, `Self` only as
-  receiver, each superinterface reached with one `Self`-free arg list, no duplicate method names
-  across hierarchy. Tuple and fixed-array returns are allowed.
+- **Dyn-compatibility:**
+  - By-value `self: Self` methods are allowed and callable on owned `Box<dyn I>` (consuming the
+    box and freeing its allocation without double-dropping `Self`); calling them through `&dyn I`,
+    `&mut dyn I`, or `&Box<dyn I>` is rejected.
+  - Generic methods (`fn foo<U>(...)`) are allowed via closed-world whole-program vtable slots
+    when no method generic bound or `where` clause mentions `Self`.
+  - `Self` in return types is allowed in erasable positions: `Self` (implicitly boxes to
+    `Box<dyn I>`, tied to receiver lifetime), `&Self`/`&mut Self` (`&dyn I`/`&mut dyn I`),
+    `Box<Self>` (`Box<Self, A>` where `A: Default`), and recursively inside `Option`, `Result`,
+    tuples, and multi-returns. Tuple and fixed-array returns are allowed.
+  - Rejected: `Self` in non-receiver parameters, `Self` in generic method bounds/`where` clauses,
+    non-erasable `Self` return containers (`*const Self`, `[Self; N]`, `&&Self`, `Vector<Self>`,
+    user structs), conflicting/`Self`-mentioning superinterface args, and duplicate method names
+    across the hierarchy. Static methods (no receiver) stay static-only and are omitted from
+    vtables.

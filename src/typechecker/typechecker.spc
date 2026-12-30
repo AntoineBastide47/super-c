@@ -3838,6 +3838,7 @@ extend<'a> TypeChecker<'a> {
                     e,
                 ),
             );
+            self.note_capturing_fn_ptr(found, &e, false);
             return;
         }
         self.errors.emit_span(
@@ -11299,6 +11300,139 @@ extend<'a> TypeChecker<'a> {
         return false;
     }
 
+    fn tc_is_direct_self(self: &Self, imod: ModuleId, tn: NodeId, iface: DefId) bool {
+        if tn == NODE_NONE {
+            return false;
+        }
+        let ia = self.mod_ast_ref(imod);
+        if ia.at_const(tn).kind != NodeKind::NODE_TYPE_PATH {
+            return false;
+        }
+        let d = ia.resolution_def(tn);
+        return d.module == iface.module && d.node == iface.node;
+    }
+
+    fn tc_dyn_ret_self_ok(self: &mut Self, imod: ModuleId, tn: NodeId, iface: DefId) bool {
+        if tn == NODE_NONE || !self.tc_mentions_self(imod, tn, iface) {
+            return true;
+        }
+        let ia = self.mod_ast_ref(imod);
+        let n = *ia.at_const(tn);
+        if n.kind == NodeKind::NODE_TYPE_PATH {
+            let d = ia.resolution_def(tn);
+            if d.module == iface.module && d.node == iface.node {
+                return true;
+            }
+            let args = n.as_data.type_path.args;
+            if d.module == self.ph_box.mid && d.node == self.ph_box.node {
+                if args.len == 1 {
+                    return self.tc_is_direct_self(imod, ia.list(args)[0], iface);
+                }
+                if args.len == 2 {
+                    let a0 = ia.list(args)[0];
+                    let a1 = ia.list(args)[1];
+                    if !self.tc_is_direct_self(imod, a0, iface) || self.tc_mentions_self(imod, a1, iface) {
+                        return false;
+                    }
+                    let aty = self.lower_type_in(imod, a1);
+                    if aty == TYPE_NONE || aty == TYPE_ERROR {
+                        return false;
+                    }
+                    let dh = self.pkg().prelude_lookup("Default", true);
+                    return self.type_satisfies(aty, DefId { module: dh.mid, node: dh.node }, 0);
+                }
+                return false;
+            }
+            if d.module == self.ph_option.mid && d.node == self.ph_option.node && args.len == 1 {
+                return self.tc_dyn_ret_self_ok(imod, ia.list(args)[0], iface);
+            }
+            if d.module == self.ph_result.mid && d.node == self.ph_result.node && args.len == 2 {
+                let a0 = ia.list(args)[0];
+                let a1 = ia.list(args)[1];
+                return self.tc_dyn_ret_self_ok(imod, a0, iface) && self.tc_dyn_ret_self_ok(imod, a1, iface);
+            }
+            return false;
+        }
+        if n.kind == NodeKind::NODE_REFERENCE_TYPE {
+            return self.tc_is_direct_self(imod, n.as_data.indirect_type.ty, iface);
+        }
+        if n.kind == NodeKind::NODE_TUPLE_TYPE {
+            let elems = n.as_data.array_literal.elements;
+            for i in 0..elems.len {
+                if !self.tc_dyn_ret_self_ok(imod, self.mod_ast_ref(imod).list(elems)[i as usize], iface) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    fn tc_dyn_erase_self(self: &mut Self, ty: TypeId, self_iface: DefId, recv_dyn: TypeId) TypeId {
+        if ty == TYPE_NONE || ty == TYPE_ERROR || recv_dyn == TYPE_NONE {
+            return ty;
+        }
+        let ry = *self.type_at(recv_dyn);
+        if ry.kind != TypeKind::TYPE_DYN {
+            return ty;
+        }
+        let di = *self.ast_ref().instance(ry.as_data.inst);
+        let y = *self.type_at(ty);
+        if y.kind == TypeKind::TYPE_GENERIC && y.module == self_iface.module && y.as_data.decl == self_iface.node {
+            return self.ast_mut().intern_dyn(
+                di.module,
+                di.decl,
+                di.args[0..di.n as usize],
+                TypeQualifier::TYPE_QUAL_NONE as u8,
+            );
+        }
+        if y.kind == TypeKind::TYPE_REFERENCE {
+            let ey = *self.type_at(y.as_data.elem);
+            if ey.kind == TypeKind::TYPE_GENERIC && ey.module == self_iface.module && ey.as_data.decl == self_iface.node {
+                let dq = if (y.qualifier & 3) == TypeQualifier::TYPE_QUAL_MUT as u8 {
+                    TypeQualifier::TYPE_QUAL_MUT as u8
+                } else {
+                    TypeQualifier::TYPE_QUAL_CONST as u8
+                };
+                return self.ast_mut().intern_dyn(di.module, di.decl, di.args[0..di.n as usize], dq);
+            }
+            return ty;
+        }
+        if y.kind == TypeKind::TYPE_INSTANCE {
+            let it = *self.ast_ref().instance(y.as_data.inst);
+            if it.module == self.ph_box.mid && it.decl == self.ph_box.node && it.n >= 1 {
+                let a0 = *self.type_at(it.args[0]);
+                if a0.kind == TypeKind::TYPE_GENERIC && a0.module == self_iface.module && a0.as_data.decl == self_iface.node {
+                    return self.ast_mut().intern_dyn(
+                        di.module,
+                        di.decl,
+                        di.args[0..di.n as usize],
+                        TypeQualifier::TYPE_QUAL_NONE as u8,
+                    );
+                }
+            }
+            let mut wrap = it.module == self.ph_option.mid && it.decl == self.ph_option.node && it.n == 1 || it.module == self.ph_result.mid && it.decl == self.ph_result.node && it.n == 2;
+            if !wrap && it.n >= 2 && it.n <= TUPLE_MAX as u8 {
+                let th = self.ph_tuple[it.n as usize];
+                wrap = th.node != NODE_NONE && it.module == th.mid && it.decl == th.node;
+            }
+            if wrap {
+                let mut na = Tys8 {};
+                let mut ch = false;
+                for k in 0..it.n {
+                    na[k as usize] = self.tc_dyn_erase_self(it.args[k as usize], self_iface, recv_dyn);
+                    if na[k as usize] != it.args[k as usize] {
+                        ch = true;
+                    }
+                }
+                if ch {
+                    return self.ast_mut().intern_instance(it.module, it.decl, na.as_slice()[0..it.n as usize]);
+                }
+            }
+        }
+        return ty;
+    }
+
     fn dyn_iface_methods_ok(self: &mut Self, iface: DefId, why: &mut str, mnp: &mut tok::Span) bool {
         let idn = self.mod_ast_ref(iface.module).ext(iface.node).interface_def;
         let mut i: u32 = 0;
@@ -11307,16 +11441,38 @@ extend<'a> TypeChecker<'a> {
             if self.tc_takes_self(DefId { module: iface.module, node: mid }) {
                 let m = self.mod_ast_ref(iface.module).ext(mid).function;
                 *mnp = self.mod_ast_ref(iface.module).at_const(m.name).as_data.name.text;
-                let p0 = self.mod_ast_ref(iface.module).list(m.params)[0];
-                let st = self.mod_ast_ref(iface.module).at_const(p0).as_data.parameter.ty;
-                let mut sk = NodeKind::NODE_NONE_KIND;
-                if st != NODE_NONE {
-                    sk = self.mod_ast_ref(iface.module).at_const(st).kind;
-                }
-                if m.generics.len != 0 {
-                    *why = "a method has its own generic parameters";
-                } else if sk != NodeKind::NODE_REFERENCE_TYPE && sk != NodeKind::NODE_POINTER_TYPE {
-                    *why = "a method takes 'Self' by value";
+                let mut g: u32 = 0;
+                while why.len() == 0 && g < m.generics.len {
+                    let gid = self.mod_ast_ref(iface.module).list(m.generics)[g as usize];
+                    let bs = self.mod_ast_ref(iface.module).ext(gid).generic_param.bounds;
+                    for b in 0..bs.len {
+                        let bid = self.mod_ast_ref(iface.module).list(bs)[b as usize];
+                        if self.tc_mentions_self(iface.module, bid, iface) {
+                            *why = "a generic method bound mentions 'Self'";
+                            break;
+                        }
+                    }
+                    if why.len() == 0 {
+                        for w in 0..self.mod_ast_ref(iface.module).where_bounds.len() {
+                            let sc = self.mod_ast_ref(iface.module).where_scope(w, gid, mid);
+                            if sc == WHERE_OWN || sc == WHERE_IN {
+                                let pred = self.mod_ast_ref(iface.module).at_const(
+                                    self.mod_ast_ref(iface.module).where_bounds.at(w).pred,
+                                ).as_data.where_predicate;
+                                for b in 0..pred.bounds.len {
+                                    let bid = self.mod_ast_ref(iface.module).list(pred.bounds)[b as usize];
+                                    if self.tc_mentions_self(iface.module, bid, iface) {
+                                        *why = "a generic method bound mentions 'Self'";
+                                        break;
+                                    }
+                                }
+                            }
+                            if why.len() != 0 {
+                                break;
+                            }
+                        }
+                    }
+                    g = g + 1;
                 }
                 let mut p: u32 = 1;
                 while why.len() == 0 && p < m.params.len {
@@ -11334,8 +11490,8 @@ extend<'a> TypeChecker<'a> {
                 while why.len() == 0 && r < m.returns.len {
                     let rid = self.mod_ast_ref(iface.module).list(m.returns)[r as usize];
                     let tn = self.mod_ast_ref(iface.module).slot_type_node(rid);
-                    if self.tc_mentions_self(iface.module, tn, iface) {
-                        *why = "a method mentions 'Self' outside the receiver";
+                    if !self.tc_dyn_ret_self_ok(iface.module, tn, iface) {
+                        *why = "a method returns 'Self' in a position that cannot erase to 'dyn'";
                     }
                     r = r + 1;
                 }
@@ -27610,6 +27766,67 @@ extend TypeChecker {
         return self.mret_result(id);
     }
 
+    fn note_capturing_fn_ptr(self: &mut Self, found: TypeId, sig: str, include_fix: bool) {
+        let fy = self.type_at(found);
+        let mut names = String::new();
+        if fy.kind == TypeKind::TYPE_FUNCTION {
+            let a = self.mod_ast_ref(fy.module);
+            let fnn = a.at_const(fy.as_data.decl);
+            if fnn.kind == NodeKind::NODE_CLOSURE {
+                let caps = a.ext(fy.as_data.decl).closure.captures;
+                let src = self.pkg().source_of(fy.module as usize);
+                let shown = if caps.len > 4 {
+                    4u32
+                } else {
+                    caps.len
+                };
+                for i in 0..shown {
+                    let cid = a.list(caps)[i as usize];
+                    let sp = a.decl_name_span(cid);
+                    if sp.end > sp.start && sp.end as usize <= src.len() {
+                        if names.len() != 0 {
+                            names.push_str(", ");
+                        }
+                        names.push_byte(b'\'');
+                        names.push_str(diag::span_str(src, sp.start, sp.end));
+                        names.push_byte(b'\'');
+                    }
+                }
+                if caps.len > 4 && names.len() != 0 {
+                    names.push_str(", ...");
+                }
+            }
+        }
+        let fn_sig = if sig.len() != 0 {
+            sig
+        } else {
+            "fn(...)"
+        };
+        if names.len() != 0 {
+            self.errors.note(
+                format(
+                    "this closure captures {}, so it needs an environment; a bare '{}' pointer holds only a code address",
+                    names.as_str(),
+                    fn_sig,
+                ),
+            );
+        } else {
+            self.errors.note(
+                format("capturing closures carry an environment; a bare '{}' pointer holds only a code address", fn_sig),
+            );
+        }
+        if include_fix {
+            self.errors.note(
+                format(
+                    "accept a generic '<F: {}>(f: F)' parameter for zero-cost static dispatch, or '&dyn {}' / 'Box<dyn {}>' for dynamic dispatch",
+                    fn_sig,
+                    fn_sig,
+                    fn_sig,
+                ),
+            );
+        }
+    }
+
     fn tc_check_fn_arg(
         self: &mut Self,
         pt: TypeId,
@@ -27626,11 +27843,13 @@ extend TypeChecker {
         let at = self.ast_ref().type_of(aid);
         if pt != at && at != TYPE_NONE && self.fn_is_capturing(at) {
             let asp = self.ast_ref().at_const(aid).span;
+            let sig = self.tc_type_text(pt, ann_mod, ann_node);
             self.errors.emit_span(
                 dc::CAPTURING_CLOSURE_CANNOT_PASSED_BARE_FN,
                 asp,
                 format("a capturing closure cannot be passed as a bare 'fn' pointer"),
             );
+            self.note_capturing_fn_ptr(at, &sig, true);
         } else if at == TYPE_NONE || self.type_at(at).kind != TypeKind::TYPE_FUNCTION || !self.fn_compatible_subst(
             pt,
             at,
@@ -27803,6 +28022,8 @@ extend TypeChecker {
         let mut rsubp = Defs8 {};
         let mut rsuba = Tys8 {};
         let mut nrsub: i32 = 0;
+        let mut dyn_recv_ty = TYPE_NONE;
+        let mut dyn_self_iface = DefId { module: 0, node: NODE_NONE };
         let mut conv_target = TYPE_NONE;
         if cn_kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
             let inner = self.ast_ref().at_const(callee_id).as_data.specialization.expression;
@@ -27862,6 +28083,11 @@ extend TypeChecker {
                     let dinst = *self.ast_ref().instance(rvy2.as_data.inst);
                     if dinst.decl != NODE_NONE && self.mod_ast_ref(dinst.module).at_const(dinst.decl).kind == NodeKind::NODE_INTERFACE {
                         nrsub = self.tc_dyn_method_args(&rvy2, md, &mut rsubp, &mut rsuba, nrsub);
+                        let mtr = self.enclosing(md.module, md.node, NodeKind::NODE_INTERFACE);
+                        if mtr != NODE_NONE {
+                            dyn_recv_ty = recvbase;
+                            dyn_self_iface = DefId { module: md.module, node: mtr };
+                        }
                     }
                 }
             }
@@ -28191,7 +28417,11 @@ extend TypeChecker {
                     }
                     if unresolved {
                         let r0 = self.mod_ast_ref(fmod).list(returns)[0];
-                        let rty = self.subst_type(self.node_type_in(fmod, r0), &rsubp[0], &rsuba[0], nrsub);
+                        let mut rbase = self.node_type_in(fmod, r0);
+                        if dyn_recv_ty != TYPE_NONE {
+                            rbase = self.tc_dyn_erase_self(rbase, dyn_self_iface, dyn_recv_ty);
+                        }
+                        let rty = self.subst_type(rbase, &rsubp[0], &rsuba[0], nrsub);
                         self.tc_infer_ev(rty, self.strip(want), true);
                         self.tc_infer_worklist(fmod, fdecl, gens, &mut bound, g, &mut processed, &mut ambig);
                     }
@@ -28529,6 +28759,27 @@ extend TypeChecker {
         }
         if skip == 1 && cn_kind == NodeKind::NODE_MEMBER && params.len > 0 {
             let selfp = *self.type_at(self.decl_type_in(fmod, self.mod_ast_ref(fmod).list(params)[0]));
+            if selfp.kind != TypeKind::TYPE_REFERENCE && selfp.kind != TypeKind::TYPE_POINTER {
+                let recv = self.ast_ref().at_const(callee_id).as_data.member.object;
+                let rty0 = self.ast_ref().type_of(recv);
+                let rvt = *self.type_at(rty0);
+                let rsp = self.ast_ref().at_const(recv).span;
+                if rvt.kind == TypeKind::TYPE_DYN && rvt.qualifier != TypeQualifier::TYPE_QUAL_NONE as u8 {
+                    self.errors.emit_span(
+                        dc::CANNOT_CALL_VALUE_SELF_METHOD_THROUGH,
+                        rsp,
+                        format("cannot call a by-value 'self' method through '&dyn' (use 'Box<dyn>')"),
+                    );
+                } else if (rvt.kind == TypeKind::TYPE_REFERENCE || rvt.kind == TypeKind::TYPE_POINTER) && self.type_at(
+                    self.strip(rty0),
+                ).kind == TypeKind::TYPE_DYN {
+                    self.errors.emit_span(
+                        dc::CANNOT_CALL_VALUE_SELF_METHOD_THROUGH,
+                        rsp,
+                        format("cannot call a by-value 'self' method through a reference to 'Box<dyn>'"),
+                    );
+                }
+            }
             if (selfp.kind == TypeKind::TYPE_REFERENCE || selfp.kind == TypeKind::TYPE_POINTER) && selfp.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
                 let recv = self.ast_ref().at_const(callee_id).as_data.member.object;
                 let rvt = *self.type_at(self.ast_ref().type_of(recv));
@@ -28571,7 +28822,10 @@ extend TypeChecker {
                 self.icx.mret_total = returns.len;
                 for i in 0..self.icx.mret_n {
                     let mrid = self.mod_ast_ref(fmod).list(returns)[i as usize];
-                    let mrt = self.node_type_in(fmod, mrid);
+                    let mut mrt = self.node_type_in(fmod, mrid);
+                    if dyn_recv_ty != TYPE_NONE {
+                        mrt = self.tc_dyn_erase_self(mrt, dyn_self_iface, dyn_recv_ty);
+                    }
                     self.icx.mret_types[i as usize] = self.subst_type(
                         self.subst_type(mrt, &gparams[0], &gargs[0], gn),
                         &rsubp[0],
@@ -28587,7 +28841,10 @@ extend TypeChecker {
             return TYPE_ERROR;
         }
         let r0 = self.mod_ast_ref(fmod).list(returns)[0];
-        let ret = self.node_type_in(fmod, r0);
+        let mut ret = self.node_type_in(fmod, r0);
+        if dyn_recv_ty != TYPE_NONE {
+            ret = self.tc_dyn_erase_self(ret, dyn_self_iface, dyn_recv_ty);
+        }
         return self.subst_type(self.subst_type(ret, &rsubp[0], &rsuba[0], nrsub), &gparams[0], &gargs[0], gn);
     }
 
@@ -28759,6 +29016,9 @@ extend TypeChecker {
                     } else {
                         String::from_str(diag::span_str(self.mod_src(fmod), bsp.start, bsp.end))
                     };
+                    if bs.as_str() == "Sync" {
+                        self.emit_parfor_disjoint_fails(sp);
+                    }
                     self.errors.emit_span(
                         dc::TYPE_DOES_NOT_SATISFY_BOUND,
                         sp,
@@ -29102,6 +29362,44 @@ extend TypeChecker {
                 );
                 self.tc_note_blanket_conf(bi);
             }
+        }
+    }
+
+    fn emit_parfor_disjoint_fails(self: &mut Self, sp: tok::Span) {
+        let n = self.ast_ref().parfor_disjoint_fails.len();
+        if n == 0 {
+            return;
+        }
+        for i in 0..n {
+            let f = *self.ast_ref().parfor_disjoint_fails.at(i);
+            if f.kw_start != sp.start || f.kw_end != sp.end {
+                continue;
+            }
+            let site = tok::Span::new(f.site_start, f.site_end);
+            let msg = if f.name_end > f.name_start {
+                let name = diag::span_str(self.mod_src(self.cur_module()), f.name_start, f.name_end);
+                format("cannot prove writes to '{}' in 'parallel for' are disjoint across iterations", name)
+            } else {
+                String::from_str("cannot prove writes in 'parallel for' are disjoint across iterations")
+            };
+            self.errors.emit_span(dc::PARFOR_WRITE_NOT_DISJOINT, site, msg);
+            let why = if f.reason == PF_FAIL_CONST {
+                "index does not depend on the parallel loop variable, so multiple iterations write the same element"
+            } else if f.reason == PF_FAIL_OVERLAP {
+                "access offsets overlap across adjacent iterations of the parallel loop"
+            } else if f.reason == PF_FAIL_TILE {
+                "inner tile span exceeds the outer iteration stride"
+            } else if f.reason == PF_FAIL_NONLINEAR {
+                "index is not a provably injective expression of the parallel loop variable"
+            } else {
+                "buffer is accessed outside a single provably disjoint index pattern"
+            };
+            self.errors.note(String::from_str(why));
+            self.errors.note(
+                String::from_str(
+                    "index by the parallel loop variable (e.g. 'buf[i]', affine/tiled, 'Distinct<usize>', or 'DisjointRanges<usize>'), or synchronize shared writes with an Atomic or Mutex",
+                ),
+            );
         }
     }
 

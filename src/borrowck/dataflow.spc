@@ -19,6 +19,7 @@ pub(package) struct MoveErr {
     pub(package) kind: u8, // ME_UNINIT, ME_MOVED, ME_DOUBLE_MOVE, or ME_PARTIAL
     pub(package) path: u32, // move-path id in `MoveForest`
     pub(package) point: u32, // Core IR program point of the offending event
+    pub(package) block: u32, // Core IR basic block of the offending event
     pub(package) span: tok::Span,
 }
 
@@ -359,6 +360,7 @@ extend FlowCtx {
     fn step(
         self: &mut Self,
         forest: &mp::MoveForest,
+        bi: u32,
         ev: &bf::Event,
         scratch: &mut Vector<u32>,
         sub: &mut Vector<u32>,
@@ -400,13 +402,13 @@ extend FlowCtx {
                 if ev.kind() == bf::EV_MOVE {
                     k = ME_DOUBLE_MOVE;
                 }
-                errs.push(MoveErr { kind: k, path: ev.path(), point: ev.point, span: ev.span });
+                errs.push(MoveErr { kind: k, path: ev.path(), point: ev.point, block: bi, span: ev.span });
             } else if !di_any {
-                errs.push(MoveErr { kind: ME_UNINIT, path: ev.path(), point: ev.point, span: ev.span });
+                errs.push(MoveErr { kind: ME_UNINIT, path: ev.path(), point: ev.point, block: bi, span: ev.span });
             } else if !mm_here {
                 for i in 0..sub.len() {
                     if bit_get(&self.mm, sub[i]) && !bit_get(&self.di, sub[i]) {
-                        errs.push(MoveErr { kind: ME_PARTIAL, path: sub[i], point: ev.point, span: ev.span });
+                        errs.push(MoveErr { kind: ME_PARTIAL, path: sub[i], point: ev.point, block: bi, span: ev.span });
                         break;
                     }
                 }
@@ -416,6 +418,17 @@ extend FlowCtx {
             transfer(forest, bf::EV_MOVE, ev.path(), sub, &mut self.mi, &mut self.di, &mut self.mm);
         }
     }
+}
+
+const fn path_covers(forest: &mp::MoveForest, ancestor: u32, target: u32) bool {
+    let mut p = target;
+    while p != mp::MP_NONE {
+        if p == ancestor {
+            return true;
+        }
+        p = forest.parent[p as usize];
+    }
+    return false;
 }
 
 pub(package) fn solve_moves(b: &ir::CoreBody, forest: &mp::MoveForest, f: &bf::BodyFacts, c: &Cfg) MoveFlow {
@@ -435,6 +448,150 @@ extend MoveFlow {
 
     pub(package) const fn reached(self: &Self, bi: u32) bool {
         return bi as usize < self.s_reached.len() && self.s_reached[bi as usize];
+    }
+
+    /// Cold-path backward search for the reaching `EV_MOVE` span that moved `er.path` (or an ancestor).
+    @cold
+    pub(package) fn find_move_span(self: &Self, forest: &mp::MoveForest, f: &bf::BodyFacts, c: &Cfg, er: &MoveErr) tok::Span {
+        if er.block >= c.nblocks {
+            return tok::Span::new(0, 0);
+        }
+        // First scan backward inside `er.block` strictly before `er.point`.
+        let mut killed_here = false;
+        let es0 = f.mev_start[er.block as usize];
+        let ee0 = f.mev_start[er.block as usize + 1];
+        let mut idx = ee0;
+        while idx > es0 {
+            idx -= 1;
+            let ev = *f.mev.at(idx as usize);
+            if ev.point >= er.point {
+                continue;
+            }
+            if !path_covers(forest, ev.path(), er.path) {
+                continue;
+            }
+            if ev.kind() == bf::EV_MOVE {
+                return ev.span;
+            }
+            if ev.kind() == bf::EV_ASSIGN || ev.kind() == bf::EV_DEAD {
+                killed_here = true;
+                break;
+            }
+        }
+        if killed_here {
+            return tok::Span::new(0, 0);
+        }
+        // Build predecessor CSR locally when `c.pred` has not been populated.
+        let n = c.nblocks as usize;
+        let mut pstart = Vector::<u32>::new();
+        let mut preds = Vector::<u32>::new();
+        let use_cfg_preds = c.pred_start.len() == n + 1;
+        if !use_cfg_preds {
+            let mut deg = Vector::<u32>::new();
+            deg.assign_fill(n, 0);
+            for u in 0..n {
+                for s in c.succ_start[u]..c.succ_start[u + 1] {
+                    let v = c.succ[s as usize] as usize;
+                    if v < n {
+                        deg.set(v, deg[v] + 1);
+                    }
+                }
+            }
+            pstart.reserve(n + 1);
+            let mut acc: u32 = 0;
+            for v in 0..n {
+                pstart.push(acc);
+                acc += deg[v];
+            }
+            pstart.push(acc);
+            preds.assign_fill(acc as usize, 0);
+            let mut cur = pstart.clone();
+            for u in 0..n {
+                for s in c.succ_start[u]..c.succ_start[u + 1] {
+                    let v = c.succ[s as usize] as usize;
+                    if v < n {
+                        let pos = cur[v] as usize;
+                        preds.set(pos, u as u32);
+                        cur.set(v, cur[v] + 1);
+                    }
+                }
+            }
+        }
+        let mut vis = Vector::<bool>::new();
+        vis.assign_fill(n, false);
+        let mut q = Vector::<u32>::new();
+        let mut head: usize = 0;
+        let ps0 = if use_cfg_preds {
+            c.pred_start[er.block as usize]
+        } else {
+            pstart[er.block as usize]
+        };
+        let pe0 = if use_cfg_preds {
+            c.pred_start[er.block as usize + 1]
+        } else {
+            pstart[er.block as usize + 1]
+        };
+        for pi in ps0..pe0 {
+            let pb = if use_cfg_preds {
+                c.pred[pi as usize]
+            } else {
+                preds[pi as usize]
+            };
+            if self.reached(pb) && !vis[pb as usize] {
+                vis.set(pb as usize, true);
+                q.push(pb);
+            }
+        }
+        while head < q.len() {
+            let pb = q[head];
+            head += 1;
+            let es = f.mev_start[pb as usize];
+            let ee = f.mev_start[pb as usize + 1];
+            let mut j = ee;
+            let mut killed = false;
+            while j > es {
+                j -= 1;
+                let ev = *f.mev.at(j as usize);
+                if pb == er.block && ev.point < er.point {
+                    break;
+                }
+                if !path_covers(forest, ev.path(), er.path) {
+                    continue;
+                }
+                if ev.kind() == bf::EV_MOVE {
+                    return ev.span;
+                }
+                if ev.kind() == bf::EV_ASSIGN || ev.kind() == bf::EV_DEAD {
+                    killed = true;
+                    break;
+                }
+            }
+            if killed {
+                continue;
+            }
+            let ps = if use_cfg_preds {
+                c.pred_start[pb as usize]
+            } else {
+                pstart[pb as usize]
+            };
+            let pe = if use_cfg_preds {
+                c.pred_start[pb as usize + 1]
+            } else {
+                pstart[pb as usize + 1]
+            };
+            for pi in ps..pe {
+                let pp = if use_cfg_preds {
+                    c.pred[pi as usize]
+                } else {
+                    preds[pi as usize]
+                };
+                if self.reached(pp) && !vis[pp as usize] {
+                    vis.set(pp as usize, true);
+                    q.push(pp);
+                }
+            }
+        }
+        return tok::Span::new(0, 0);
     }
 
     /// Return true when `path` (or any uncovered descendant) may hold a value before `point` in `bi`.
@@ -458,7 +615,7 @@ extend MoveFlow {
             if ev.point >= point {
                 break;
             }
-            self.s_ctx.step(forest, &ev, &mut self.s_scratch, &mut self.s_sub, false, &mut self.errs);
+            self.s_ctx.step(forest, bi, &ev, &mut self.s_scratch, &mut self.s_sub, false, &mut self.errs);
         }
         if forest.is_leaf(path) {
             return bit_get(&self.s_ctx.mi, path);
@@ -566,7 +723,7 @@ extend MoveFlow {
                     } else {
                         *f.mev.at(e as usize)
                     };
-                    mf.s_ctx.step(forest, &ev, &mut mf.s_scratch, &mut mf.s_sub, fused, &mut mf.errs);
+                    mf.s_ctx.step(forest, bi, &ev, &mut mf.s_scratch, &mut mf.s_sub, fused, &mut mf.errs);
                 }
                 from_ctx = true;
             }
@@ -653,7 +810,7 @@ extend MoveFlow {
             copy_words(mf.s_ctx.mm[0..wu], mf.mm[base..base + wu]);
             for e in f.ev_start[bi as usize]..f.ev_start[bi as usize + 1] {
                 let ev = *f.events.at(e as usize);
-                mf.s_ctx.step(forest, &ev, &mut mf.s_scratch, &mut mf.s_sub, true, &mut mf.errs);
+                mf.s_ctx.step(forest, bi, &ev, &mut mf.s_scratch, &mut mf.s_sub, true, &mut mf.errs);
             }
         }
     }

@@ -96,10 +96,19 @@ saturates (`runtime::deadline_after`, used by `time::deadline_in`).
 ## Shutdown
 
 ```superc
-runtime::shutdown();   // drain the pool, join all workers
+runtime::shutdown();   // optional: drain the pool early and join all workers
 ```
 
-The program is responsible for calling `shutdown()` before exit. The shutdown report
-names any tasks that were still running.
+When a binary links `std::parallel::io`, `std::parallel::blocking`, or `std::parallel::runtime`,
+the compiler's generated `main` wrapper calls their `@export("__sc_parallel_*_auto_shutdown")`
+hooks in dependency order (`io`, `blocking`, `runtime`) after `__sc_user_main` returns (both
+native LIR and `--emit-c`; binaries that do not link those modules pay nothing).
+
+Calling `runtime::shutdown()` or `runtime::try_shutdown(opts)` explicitly before `main` returns
+is optional and idempotent: the automatic hooks check `runtime::shutdown_attempted()` so an
+explicit shutdown (including `try_shutdown` with `abort_on_unresponsive = false`) is never
+overridden at exit. Clean pool teardown resets the attempted flag, so a pool restarted after an
+explicit `shutdown()` is still torn down automatically on exit. The shutdown report names any
+tasks that were still running.
 
 See [primitives.md](primitives.md) for the full API reference.

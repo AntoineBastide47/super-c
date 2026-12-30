@@ -595,8 +595,9 @@ pub(package) const DOC_MISSING_PUB: u16 = 589;
 pub(package) const DOC_PRIVATE_ITEM: u16 = 590;
 pub(package) const DOC_BROKEN_LINK: u16 = 591;
 pub(package) const DOC_MISSING_MODULE_HEADER: u16 = 592;
+pub(package) const PARFOR_WRITE_NOT_DISJOINT: u16 = 593;
 
-pub(package) const COUNT: u16 = 593;
+pub(package) const COUNT: u16 = 594;
 
 /// Return the stable snake_case name of `code`, or empty for `NONE` or unknown codes.
 pub(package) const fn name(code: u16) str<'static> {
@@ -1192,6 +1193,7 @@ pub(package) const fn name(code: u16) str<'static> {
         590 => "doc_private_item",
         591 => "doc_broken_link",
         592 => "doc_missing_module_header",
+        593 => "parfor_write_not_disjoint",
         _ => "",
     };
 }

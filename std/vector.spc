@@ -65,6 +65,9 @@ extend<T, A: Allocator> Vector<T, A> {
     pub const fn new_in(alloc: A) Vector<T, A>
         ensures |r| r.view() == Seq::<T>::empty()
     {
+        if sizeof(T) == 0 {
+            return Vector::<T, A> { ptr: dangling::<T>(), len: 0, cap: ~(0 as usize), alloc: alloc };
+        }
         return Vector::<T, A> { ptr: null, len: 0, cap: 0, alloc: alloc };
     }
 
@@ -951,6 +954,22 @@ extend<'a, T> VecIter<'a, T> as Iterator<&'a T> {
             0
         };
         return (n, Option::<usize>::Some(n));
+    }
+
+    pub const fn advance_by(self: &mut VecIter<'a, T>, n: usize) bool {
+        let rem = if self.idx <= self.stop {
+            self.stop - self.idx
+        } else {
+            0
+        };
+        if n <= rem {
+            self.idx = self.idx + n;
+            return true;
+        }
+        if self.idx < self.stop {
+            self.idx = self.stop;
+        }
+        return false;
     }
 }
 

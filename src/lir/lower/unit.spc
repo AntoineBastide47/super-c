@@ -411,17 +411,43 @@ extend Lower {
                 let fa = Lower::ast(c, t.callee.module);
                 let fd = fa.ext(t.callee.node).function;
                 let rs = fd.returns;
-                for k in 0..rs.len {
-                    tys.push(fa.type_of(fa.list(rs)[k as usize]));
-                }
                 tm = t.callee.module;
+                let mut dm0 = b.module;
+                let mut dt0 = TYPE_NONE;
+                let mut st0: u32 = 0;
+                let is_dyn = c.dyn_recv_of(b, t, &mut dm0, &mut dt0, &mut st0) != irc::IR_NONE;
+                let mut gdt0 = dt0;
+                let mut dit = TyInstance { decl: NODE_NONE };
+                if is_dyn {
+                    let _ = c.mg.ground(dm0, dt0, dm0, &mut gdt0);
+                    if c.dyn_iface_inst(dm0, gdt0, t.callee, &mut dit) {
+                        let ifn = Lower::ast(c, dit.module).ext(dit.decl).interface_def;
+                        nb += c.mg.push_generics(dit.module, ifn.generics, dm0, &dit);
+                    }
+                }
                 let own = fd.generics.len;
                 let tn = ast::pick(own < t.targs_len, own, t.targs_len);
                 for k in 0..tn {
                     let at = b.targ_pool[(t.targs_start + t.targs_len - tn + k) as usize];
                     c.mg.push_sub(tm, fa.list(fd.generics)[(own - tn + k) as usize], b.module, at);
                 }
-                nb = tn as usize;
+                nb += tn as usize;
+                let mut raw_tys = Vector::<TypeId>::new();
+                for k in 0..rs.len {
+                    raw_tys.push(fa.type_of(fa.list(rs)[k as usize]));
+                }
+                if is_dyn && dit.decl != NODE_NONE {
+                    let _ = c.dyn_erase_rtys(
+                        tm,
+                        &raw_tys,
+                        DefId { module: dit.module, node: dit.decl },
+                        dm0,
+                        gdt0,
+                        &mut tys,
+                    );
+                } else {
+                    tys = raw_tys;
+                }
             } else {
                 let mut rm = b.module;
                 let mut rt = TYPE_NONE;
@@ -1627,11 +1653,19 @@ extend Lower {
         if cl.node == NODE_NONE {
             return false;
         }
-        let fd = Lower::ast(c, cl.module).at_const(cl.node);
-        return fd.kind == NodeKind::NODE_FUNCTION && (Lower::ast(c, cl.module).ext(cl.node).function.generics.len != 0 || c.mg.in_generic_extend(
+        let fa = Lower::ast(c, cl.module);
+        let fd = fa.at_const(cl.node);
+        if fd.kind != NodeKind::NODE_FUNCTION {
+            return false;
+        }
+        if fa.ext(cl.node).function.generics.len != 0 || c.mg.in_generic_extend(cl.module, cl.node) || c.mg.in_keyed_extend(
             cl.module,
             cl.node,
-        ) || c.mg.in_keyed_extend(cl.module, cl.node));
+        ) {
+            return true;
+        }
+        let ino = c.mg.in_interface(cl.module, cl.node);
+        return ino != NODE_NONE && fa.ext(ino).interface_def.generics.len != 0;
     }
 
     pub(module) fn bind_callee(
@@ -3302,23 +3336,50 @@ extend Lower {
         return s != NONE && self.pkg.syms[s as usize].def != NONE;
     }
 
-    /// Lower dyn vtable slot thunk `sym(self, args)` calling `callee` (forwarding `self` first when `env` is true).
-    pub(package) fn dyn_thunk(
+    /// Extended dyn thunk lowering supporting by-value `self: Self` consumption and `Self` return erasure.
+    pub(package) fn dyn_thunk_ex(
         self: &mut Self,
         c: &mut cbe::CEmit,
         m: ModuleId,
         ps: &Vector<TypeId>,
-        rs: &Vector<TypeId>,
+        raw_rs: &Vector<TypeId>,
+        erased_rs: &Vector<TypeId>,
         sym: str,
         callee: str,
         env: bool,
+        by_val: bool,
+        need_conv: bool,
+        self_iface: DefId,
+        srm: ModuleId,
+        srt: TypeId,
+        am: ModuleId,
+        at: TypeId,
+        vpm: ModuleId,
+        vdt: TypeId,
         unit: ModuleId,
     ) bool {
         if self.defined(sym) {
             return true;
         }
         let (cd, ro) = self.synth_begin(c, m);
-        let ok = self.thunk_i(c, m, ps, rs, callee, env);
+        let ok = self.thunk_i(
+            c,
+            m,
+            ps,
+            raw_rs,
+            erased_rs,
+            callee,
+            env,
+            by_val,
+            need_conv,
+            self_iface,
+            srm,
+            srt,
+            am,
+            at,
+            vpm,
+            vdt,
+        );
         if !self.synth_end(c, cd, ro, sym, ok) {
             return false;
         }
@@ -3326,14 +3387,340 @@ extend Lower {
         return true;
     }
 
+    fn dyn_dealloc_ptr(self: &mut Self, c: &mut cbe::CEmit, p: Value, ti: TyI, am: ModuleId, at: TypeId) bool {
+        if ti.size == 0 {
+            return true;
+        }
+        let pi = self.ptr_int();
+        let sz = self.iconst(pi, ti.size);
+        let al = self.iconst(pi, ast::pick(ti.align == 0, 1u32, ti.align));
+        let dt: []u32 = [T_PTR as u32, T_PTR as u32, pi as u32, pi as u32];
+        if at == TYPE_NONE {
+            let g = self.sentinel1(c);
+            let args: []Value = [g, p, sz, al];
+            let _ = self.call_sym("Global__dealloc", args, dt, T_NONE);
+            return true;
+        }
+        let mut ds = String::new();
+        let mut dd = String::new();
+        let mut ai = TyI { cls: 0 };
+        if !c.mg.method_by_name(am, at, "default", &mut ds) || !c.mg.method_by_name(am, at, "dealloc", &mut dd) || !self.ty(
+            c,
+            am,
+            at,
+            &mut ai,
+        ) {
+            return self.fail("dyn-free-allocator");
+        }
+        let none: []Value = [];
+        let nt: []u32 = [];
+        let mut a = VNONE;
+        if ai.cls == VC_ZST {
+            let _ = self.call_sym(&ds, none, nt, T_NONE);
+            a = self.sentinel(c, am, at);
+        } else if ai.cls == VC_SCALAR {
+            let v = self.call_sym(&ds, none, nt, sig_code(ai.mty, Lower::signed(c, am, at)));
+            a = self.new_slot(ai);
+            self.store(v, a, 0, false);
+        } else {
+            a = self.new_slot(ai);
+            let sr: []Value = [a];
+            let _ = self.call_sym(&ds, sr, nt, AGG | self.layout_of(c, am, at, ai));
+        }
+        let args: []Value = [a, p, sz, al];
+        let _ = self.call_sym(&dd, args, dt, T_NONE);
+        return true;
+    }
+
+    fn lir_dyn_ret_conv(
+        self: &mut Self,
+        c: &mut cbe::CEmit,
+        dm: ModuleId,
+        raw_t: TypeId,
+        erased_t: TypeId,
+        self_iface: DefId,
+        srm: ModuleId,
+        srt: TypeId,
+        vpm: ModuleId,
+        vdt: TypeId,
+        src_addr: Value,
+        dst_addr: Value,
+        depth: u32,
+    ) bool {
+        if depth > 12 {
+            return self.fail("dyn-ret-depth");
+        }
+        if !c.dyn_ty_mentions_self(dm, raw_t, self_iface) {
+            let mut eti = TyI { cls: 0 };
+            if !self.ty(c, dm, erased_t, &mut eti) {
+                return false;
+            }
+            if eti.cls != VC_ZST && src_addr != VNONE {
+                self.memcpy(dst_addr, src_addr, eti.size);
+            }
+            return true;
+        }
+        let pb = self.pkg.ptr_bytes;
+        let da = Lower::ast(c, dm);
+        let ry = *da.type_at(raw_t);
+        if c.dyn_ty_is_self(dm, raw_t, self_iface) {
+            let mut pair = String::new();
+            if !c.dyn_pair(vpm, vdt, srm, srt, true, 0, TYPE_NONE, &mut pair) {
+                return self.fail("dyn-ret-self");
+            }
+            let mut sti = TyI { cls: 0 };
+            if !self.ty(c, srm, srt, &mut sti) {
+                return false;
+            }
+            let p = if sti.cls == VC_ZST {
+                self.sentinel(c, srm, srt)
+            } else {
+                let pa = self.sentinel1(c);
+                let pi = self.ptr_int();
+                let sz = self.iconst(pi, sti.size);
+                let al = self.iconst(pi, ast::pick(sti.align == 0, 1u32, sti.align));
+                let aargs: []Value = [pa, sz, al];
+                let atys: []u32 = [T_PTR as u32, pi as u32, pi as u32];
+                let hp = self.call_sym("Global__alloc", aargs, atys, T_PTR);
+                self.memcpy(hp, src_addr, sti.size);
+                hp
+            };
+            pair.push_str("__vtbl");
+            let vt = self.symaddr(&pair, SK_DATA);
+            self.store(p, dst_addr, 0, false);
+            self.store(vt, dst_addr, pb, false);
+            return true;
+        }
+        if ry.kind == TypeKind::TYPE_REFERENCE && c.dyn_ty_is_self(dm, ry.as_data.elem, self_iface) {
+            let mut pair = String::new();
+            if !c.dyn_pair(vpm, vdt, srm, srt, false, 0, TYPE_NONE, &mut pair) {
+                return self.fail("dyn-ret-ref");
+            }
+            let p = self.load(T_PTR, src_addr, 0, false);
+            pair.push_str("__vtbl");
+            let vt = self.symaddr(&pair, SK_DATA);
+            self.store(p, dst_addr, 0, false);
+            self.store(vt, dst_addr, pb, false);
+            return true;
+        }
+        if ry.kind == TypeKind::TYPE_INSTANCE {
+            let rit = *da.instance(ry.as_data.inst);
+            if c.is_prelude(rit.module, rit.decl, "Box") && rit.n >= 1 && c.dyn_ty_is_self(dm, rit.args[0], self_iface) {
+                let mut alm = dm;
+                let mut alt = TYPE_NONE;
+                if rit.n >= 2 {
+                    if c.mg.resolve(dm, rit.args[1], &mut alm, &mut alt) && c.mg.is_global(alm, alt) {
+                        alt = TYPE_NONE;
+                    }
+                }
+                let mut pair = String::new();
+                if !c.dyn_pair(vpm, vdt, srm, srt, true, alm, alt, &mut pair) {
+                    return self.fail("dyn-ret-box");
+                }
+                let mut f = FIELD_NONE;
+                if !self.named_field(c, dm, raw_t, "ptr", &mut f) {
+                    return self.fail("dyn-ret-box-ptr");
+                }
+                let p = self.load(T_PTR, src_addr, f.off, false);
+                pair.push_str("__vtbl");
+                let vt = self.symaddr(&pair, SK_DATA);
+                self.store(p, dst_addr, 0, false);
+                self.store(vt, dst_addr, pb, false);
+                return true;
+            }
+            let ey = *da.type_at(erased_t);
+            let eit = *da.instance(ey.as_data.inst);
+            if c.is_prelude(rit.module, rit.decl, "Option") && rit.n == 1 || c.is_prelude(
+                rit.module,
+                rit.decl,
+                "Result",
+            ) && rit.n == 2 {
+                let mut rel = EnumL { ok: false };
+                let mut eel = EnumL { ok: false };
+                if !self.enum_of(c, dm, raw_t, &mut rel) || !self.enum_of(c, dm, erased_t, &mut eel) {
+                    return self.fail("dyn-ret-enum");
+                }
+                let ea = Lower::ast(c, rit.module);
+                let ms = ea.ext(rit.decl).aggregate.members;
+                let v0 = ea.list(ms)[0];
+                let v1 = ea.list(ms)[1];
+                let b_v0 = self.block();
+                let b_v1 = self.block();
+                let b_join = self.block();
+                let mut cond = VNONE;
+                let mut swap = false;
+                if rel.niche.kind != lay::NK_NONE {
+                    cond = self.niche_some(rel.niche, src_addr);
+                    swap = rel.some == v1;
+                } else {
+                    let tag = self.load(rel.tag, src_addr, 0, false);
+                    cond = self.icmp(C_EQ, tag, self.iconst(rel.tag, 0));
+                }
+                let e0 = self.edge(ast::pick(swap, b_v1, b_v0), NONE, NONE);
+                let e1 = self.edge(ast::pick(swap, b_v0, b_v1), NONE, NONE);
+                let _ = self.inst(O_BR, T_NONE, 0, cond, e0, e1);
+                for bi in 0..2 {
+                    let vid = ast::pick(bi == 0, v0, v1);
+                    self.b.begin(ast::pick(bi == 0, b_v0, b_v1));
+                    self.memset0(dst_addr, eel.size);
+                    let has_pl = ea.at_const(vid).as_data.variant.payload.len != 0;
+                    if eel.niche.kind != lay::NK_NONE {
+                        if vid != eel.some {
+                            let w = self.iconst(niche_int(eel.niche), eel.niche.none);
+                            self.store(w, dst_addr, eel.niche.off, false);
+                        } else if has_pl {
+                            let sp = if src_addr == VNONE || rel.payload_off == 0 {
+                                src_addr
+                            } else {
+                                self.inst(O_PTRADD, T_PTR, 0, src_addr, VNONE, rel.payload_off)
+                            };
+                            let dp = if eel.payload_off == 0 {
+                                dst_addr
+                            } else {
+                                self.inst(O_PTRADD, T_PTR, 0, dst_addr, VNONE, eel.payload_off)
+                            };
+                            if !self.lir_dyn_ret_conv(
+                                c,
+                                dm,
+                                rit.args[bi],
+                                eit.args[bi],
+                                self_iface,
+                                srm,
+                                srt,
+                                vpm,
+                                vdt,
+                                sp,
+                                dp,
+                                depth + 1,
+                            ) {
+                                return false;
+                            }
+                        }
+                    } else {
+                        self.store(self.iconst(eel.tag, bi as u64), dst_addr, 0, false);
+                        if has_pl {
+                            let sp = if src_addr == VNONE || rel.payload_off == 0 {
+                                src_addr
+                            } else {
+                                self.inst(O_PTRADD, T_PTR, 0, src_addr, VNONE, rel.payload_off)
+                            };
+                            let dp = if eel.payload_off == 0 {
+                                dst_addr
+                            } else {
+                                self.inst(O_PTRADD, T_PTR, 0, dst_addr, VNONE, eel.payload_off)
+                            };
+                            if !self.lir_dyn_ret_conv(
+                                c,
+                                dm,
+                                rit.args[bi],
+                                eit.args[bi],
+                                self_iface,
+                                srm,
+                                srt,
+                                vpm,
+                                vdt,
+                                sp,
+                                dp,
+                                depth + 1,
+                            ) {
+                                return false;
+                            }
+                        }
+                    }
+                    let ej = self.edge(b_join, NONE, NONE);
+                    let _ = self.inst(O_JMP, T_NONE, 0, ej, VNONE, VNONE);
+                }
+                self.b.begin(b_join);
+                return true;
+            }
+            if c.dyn_is_tuple(rit.module, rit.decl) == rit.n && rit.n >= 2 {
+                let mut eti = TyI { cls: 0 };
+                if !self.ty(c, dm, erased_t, &mut eti) {
+                    return false;
+                }
+                self.memset0(dst_addr, eti.size);
+                let mut rfl = self.take_fields();
+                let mut efl = self.take_fields();
+                let okf = self.fields_of(c, dm, raw_t, &mut rfl) && self.fields_of(c, dm, erased_t, &mut efl);
+                if !okf {
+                    self.give_fields(efl);
+                    self.give_fields(rfl);
+                    return self.fail("dyn-ret-tuple");
+                }
+                let mut ok = true;
+                for k in 0..rit.n as usize {
+                    let mut fi = TyI { cls: 0 };
+                    if !self.ty(c, dm, eit.args[k], &mut fi) {
+                        ok = false;
+                        break;
+                    }
+                    if fi.cls == VC_ZST {
+                        continue;
+                    }
+                    let roff = if k < rfl.len() {
+                        rfl[k].off
+                    } else {
+                        0u32
+                    };
+                    let eoff = if k < efl.len() {
+                        efl[k].off
+                    } else {
+                        0u32
+                    };
+                    let sp = if src_addr == VNONE || roff == 0 {
+                        src_addr
+                    } else {
+                        self.inst(O_PTRADD, T_PTR, 0, src_addr, VNONE, roff)
+                    };
+                    let dp = if eoff == 0 {
+                        dst_addr
+                    } else {
+                        self.inst(O_PTRADD, T_PTR, 0, dst_addr, VNONE, eoff)
+                    };
+                    if !self.lir_dyn_ret_conv(
+                        c,
+                        dm,
+                        rit.args[k],
+                        eit.args[k],
+                        self_iface,
+                        srm,
+                        srt,
+                        vpm,
+                        vdt,
+                        sp,
+                        dp,
+                        depth + 1,
+                    ) {
+                        ok = false;
+                        break;
+                    }
+                }
+                self.give_fields(efl);
+                self.give_fields(rfl);
+                return ok;
+            }
+        }
+        return self.fail("dyn-ret-unsupported");
+    }
+
     fn thunk_i(
         self: &mut Self,
         c: &mut cbe::CEmit,
         m: ModuleId,
         ps: &Vector<TypeId>,
-        rs: &Vector<TypeId>,
+        raw_rs: &Vector<TypeId>,
+        erased_rs: &Vector<TypeId>,
         callee: str,
         env: bool,
+        by_val: bool,
+        need_conv: bool,
+        self_iface: DefId,
+        srm: ModuleId,
+        srt: TypeId,
+        am: ModuleId,
+        at: TypeId,
+        vpm: ModuleId,
+        vdt: TypeId,
     ) bool {
         let mut ptys = Vector::<u32>::new();
         let mut etys = Vector::<u8>::new();
@@ -3354,47 +3741,219 @@ extend Lower {
         }
         let mut ret = T_NONE as u32;
         let mut rty = T_NONE;
-        if rs.len() == 1 {
-            let mut ri = TyI { cls: 0 };
-            if !self.ty(c, m, rs[0], &mut ri) {
+        let mut er_offs = Vector::<u32>::new();
+        let mut er_size: u32 = 0;
+        let mut er_ti = TyI { cls: 0 };
+        if erased_rs.len() == 1 {
+            if !self.ty(c, m, erased_rs[0], &mut er_ti) {
                 return false;
             }
-            if ri.cls == VC_SCALAR {
-                ret = ret_code(c, m, rs[0], ri.mty);
-                rty = ri.mty;
-            } else if ri.cls == VC_MEM {
-                ret = AGG | self.layout_of(c, m, rs[0], ri);
+            if er_ti.cls == VC_SCALAR {
+                ret = ret_code(c, m, erased_rs[0], er_ti.mty);
+                rty = er_ti.mty;
+            } else if er_ti.cls == VC_MEM {
+                ret = AGG | self.layout_of(c, m, erased_rs[0], er_ti);
+                er_size = er_ti.size;
             }
-        } else if rs.len() > 1 {
-            let lt = self.pack(c, m, rs);
+        } else if erased_rs.len() > 1 {
+            let saved = replace(&mut self.ret_off, Vector::<u32>::new());
+            let lt = self.pack(c, m, erased_rs);
+            er_offs = replace(&mut self.ret_off, saved);
             if lt == NONE && self.err.len() != 0 {
                 return false;
             }
             if lt != NONE {
                 ret = AGG | lt;
+                er_size = self.b.pool[lt as usize];
             }
         }
+        let n_non_sret = etys.len() as u32;
         if (ret & AGG) != 0 {
             etys.push(T_PTR);
         }
         let n = ptys.len() as u32;
         self.b.sig = self.b.signature(ptys[0..ptys.len()], n, false, ret);
-        let skip = ast::pick(env, 0u32, 1u32);
-        let csig = if env {
-            self.b.sig
-        } else {
-            self.b.signature(ptys[1..ptys.len()], n - 1, false, ret)
-        };
         let b0 = self.b.add_block(etys[0..etys.len()]);
         self.b.begin(b0);
-        let mut args = Vector::<Value>::new();
-        for k in skip..etys.len() as u32 {
-            args.push(self.b.param(b0, k));
+        if !by_val && !need_conv {
+            let skip = ast::pick(env, 0u32, 1u32);
+            let csig = if env {
+                self.b.sig
+            } else {
+                self.b.signature(ptys[1..ptys.len()], n - 1, false, ret)
+            };
+            let mut args = Vector::<Value>::new();
+            for k in skip..etys.len() as u32 {
+                args.push(self.b.param(b0, k));
+            }
+            let kf = self.sym(callee, SK_FUNC);
+            let at_p = self.b.pool_list(args[0..args.len()]);
+            let r = self.inst(O_CALL, rty, args.len() as u16, kf, csig, at_p);
+            let _ = self.inst(O_RET, T_NONE, 0, ast::pick(rty != T_NONE, r, VNONE), VNONE, VNONE);
+            return true;
         }
+        let mut cptys = Vector::<u32>::new();
+        let mut cargs = Vector::<Value>::new();
+        if env {
+            let self_p = self.b.param(b0, 0);
+            if !by_val {
+                cptys.push(T_PTR);
+                cargs.push(self_p);
+            } else {
+                let mut sti = TyI { cls: 0 };
+                if !self.ty(c, srm, srt, &mut sti) {
+                    return false;
+                }
+                if sti.cls == VC_ZST {
+                    // ZST receiver: no value argument, no heap deallocation.
+                } else if sti.cls == VC_SCALAR {
+                    let sv = self.load(sti.mty, self_p, 0, false);
+                    if !self.dyn_dealloc_ptr(c, self_p, sti, am, at) {
+                        return false;
+                    }
+                    cptys.push(sig_code(sti.mty, Lower::signed(c, srm, srt)));
+                    cargs.push(sv);
+                } else {
+                    let sslot = self.new_slot(sti);
+                    self.memcpy(sslot, self_p, sti.size);
+                    if !self.dyn_dealloc_ptr(c, self_p, sti, am, at) {
+                        return false;
+                    }
+                    cptys.push(self.param_sig(c, srm, srt, sti));
+                    cargs.push(sslot);
+                }
+            }
+        }
+        for k in 1..n_non_sret {
+            cptys.push(ptys[k as usize]);
+            cargs.push(self.b.param(b0, k));
+        }
+        if !need_conv {
+            let cn = cptys.len() as u32;
+            let csig = self.b.signature(cptys[0..cptys.len()], cn, false, ret);
+            if (ret & AGG) != 0 {
+                cargs.push(self.b.param(b0, n_non_sret));
+            }
+            let kf = self.sym(callee, SK_FUNC);
+            let at_p = self.b.pool_list(cargs[0..cargs.len()]);
+            let r = self.inst(O_CALL, rty, cargs.len() as u16, kf, csig, at_p);
+            let _ = self.inst(O_RET, T_NONE, 0, ast::pick(rty != T_NONE, r, VNONE), VNONE, VNONE);
+            return true;
+        }
+        // Push `Self := (srm, srt)` while lowering concrete return and conversion.
+        c.mg.push_sub(self_iface.module, self_iface.node, srm, srt);
+        let mut cret = T_NONE as u32;
+        let mut crty = T_NONE;
+        let mut raw_slot = VNONE;
+        let mut raw_ti = TyI { cls: 0 };
+        let mut raw_offs = Vector::<u32>::new();
+        let mut ok = true;
+        if raw_rs.len() == 1 {
+            if !self.ty(c, m, raw_rs[0], &mut raw_ti) {
+                ok = false;
+            } else if raw_ti.cls == VC_SCALAR {
+                cret = ret_code(c, m, raw_rs[0], raw_ti.mty);
+                crty = raw_ti.mty;
+            } else if raw_ti.cls == VC_MEM {
+                cret = AGG | self.layout_of(c, m, raw_rs[0], raw_ti);
+                raw_slot = self.new_slot(raw_ti);
+                cargs.push(raw_slot);
+            }
+        } else if raw_rs.len() > 1 {
+            let saved = replace(&mut self.ret_off, Vector::<u32>::new());
+            let rlt = self.pack(c, m, raw_rs);
+            raw_offs = replace(&mut self.ret_off, saved);
+            if rlt == NONE && self.err.len() != 0 {
+                ok = false;
+            } else if rlt != NONE {
+                cret = AGG | rlt;
+                let rsz = self.b.pool[rlt as usize];
+                let ral = 1u32 << self.b.pool[rlt as usize + 1];
+                raw_slot = self.new_slot(TyI { cls: VC_MEM, mty: T_NONE, size: rsz, align: ral });
+                cargs.push(raw_slot);
+            }
+        }
+        if !ok {
+            c.mg.pop_subs(1);
+            return false;
+        }
+        let cn = cptys.len() as u32;
+        let csig = self.b.signature(cptys[0..cptys.len()], cn, false, cret);
         let kf = self.sym(callee, SK_FUNC);
-        let at = self.b.pool_list(args[0..args.len()]);
-        let r = self.inst(O_CALL, rty, args.len() as u16, kf, csig, at);
-        let _ = self.inst(O_RET, T_NONE, 0, ast::pick(rty != T_NONE, r, VNONE), VNONE, VNONE);
+        let at_p = self.b.pool_list(cargs[0..cargs.len()]);
+        let cr = self.inst(O_CALL, crty, cargs.len() as u16, kf, csig, at_p);
+        if crty != T_NONE {
+            raw_slot = self.new_slot(raw_ti);
+            self.store(cr, raw_slot, 0, false);
+        }
+        let out_addr = if (ret & AGG) != 0 {
+            self.b.param(b0, n_non_sret)
+        } else if rty != T_NONE {
+            self.new_slot(er_ti)
+        } else {
+            VNONE
+        };
+        if erased_rs.len() == 1 {
+            if out_addr != VNONE {
+                ok = self.lir_dyn_ret_conv(
+                    c,
+                    m,
+                    raw_rs[0],
+                    erased_rs[0],
+                    self_iface,
+                    srm,
+                    srt,
+                    vpm,
+                    vdt,
+                    raw_slot,
+                    out_addr,
+                    0,
+                );
+            }
+        } else if erased_rs.len() > 1 && out_addr != VNONE {
+            self.memset0(out_addr, er_size);
+            for k in 0..erased_rs.len() {
+                let mut efi = TyI { cls: 0 };
+                if !self.ty(c, m, erased_rs[k], &mut efi) {
+                    ok = false;
+                    break;
+                }
+                if efi.cls == VC_ZST {
+                    continue;
+                }
+                let mut rfi = TyI { cls: 0 };
+                if !self.ty(c, m, raw_rs[k], &mut rfi) {
+                    ok = false;
+                    break;
+                }
+                let sp = if raw_slot == VNONE || rfi.cls == VC_ZST {
+                    VNONE
+                } else if raw_offs[k] == 0 {
+                    raw_slot
+                } else {
+                    self.inst(O_PTRADD, T_PTR, 0, raw_slot, VNONE, raw_offs[k])
+                };
+                let dp = if er_offs[k] == 0 {
+                    out_addr
+                } else {
+                    self.inst(O_PTRADD, T_PTR, 0, out_addr, VNONE, er_offs[k])
+                };
+                if !self.lir_dyn_ret_conv(c, m, raw_rs[k], erased_rs[k], self_iface, srm, srt, vpm, vdt, sp, dp, 0) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        c.mg.pop_subs(1);
+        if !ok {
+            return false;
+        }
+        let rv = if rty != T_NONE {
+            self.load(rty, out_addr, 0, false)
+        } else {
+            VNONE
+        };
+        let _ = self.inst(O_RET, T_NONE, 0, rv, VNONE, VNONE);
         return true;
     }
 
@@ -3435,47 +3994,8 @@ extend Lower {
         if !self.ty(c, sm, st, &mut ti) || c.is_destructible(rm, rt) && !self.drop_at(c, rm, rt, p, 0) {
             return false;
         }
-        if ti.size == 0 {
-            let _ = self.inst(O_RET, T_NONE, 0, VNONE, VNONE, VNONE);
-            return true;
-        }
-        let pi = self.ptr_int();
-        let sz = self.iconst(pi, ti.size);
-        let al = self.iconst(pi, ast::pick(ti.align == 0, 1u32, ti.align));
-        let dt: []u32 = [T_PTR as u32, T_PTR as u32, pi as u32, pi as u32];
-        if at == TYPE_NONE {
-            let g = self.sentinel1(c);
-            let args: []Value = [g, p, sz, al];
-            let _ = self.call_sym("Global__dealloc", args, dt, T_NONE);
-        } else {
-            let mut ds = String::new();
-            let mut dd = String::new();
-            let mut ai = TyI { cls: 0 };
-            if !c.mg.method_by_name(am, at, "default", &mut ds) || !c.mg.method_by_name(am, at, "dealloc", &mut dd) || !self.ty(
-                c,
-                am,
-                at,
-                &mut ai,
-            ) {
-                return self.fail("dyn-free-allocator");
-            }
-            let none: []Value = [];
-            let nt: []u32 = [];
-            let mut a = VNONE;
-            if ai.cls == VC_ZST {
-                let _ = self.call_sym(&ds, none, nt, T_NONE);
-                a = self.sentinel(c, am, at);
-            } else if ai.cls == VC_SCALAR {
-                let v = self.call_sym(&ds, none, nt, sig_code(ai.mty, Lower::signed(c, am, at)));
-                a = self.new_slot(ai);
-                self.store(v, a, 0, false);
-            } else {
-                a = self.new_slot(ai);
-                let sr: []Value = [a];
-                let _ = self.call_sym(&ds, sr, nt, AGG | self.layout_of(c, am, at, ai));
-            }
-            let args: []Value = [a, p, sz, al];
-            let _ = self.call_sym(&dd, args, dt, T_NONE);
+        if !self.dyn_dealloc_ptr(c, p, ti, am, at) {
+            return false;
         }
         let _ = self.inst(O_RET, T_NONE, 0, VNONE, VNONE, VNONE);
         return true;
@@ -3509,8 +4029,10 @@ extend Lower {
             at += pb;
         }
         for k in 0..slots.len() {
-            let kd = ast::pick(data[k], SK_DATA, SK_FUNC);
-            rs.push(Reloc { offset: at, sym: self.pkg.symbol(slots.at(k).as_str(), kd), addend: 0 });
+            if slots.at(k).len() != 0 {
+                let kd = ast::pick(data[k], SK_DATA, SK_FUNC);
+                rs.push(Reloc { offset: at, sym: self.pkg.symbol(slots.at(k).as_str(), kd), addend: 0 });
+            }
             at += pb;
         }
         let s = self.pkg.symbol(sym, SK_DATA);
@@ -3620,10 +4142,10 @@ extend Lower {
         return true;
     }
 
-    /// Lower C entry `main(argc, argv)` forwarding to `__sc_user_main` and registering active profiling/instrumentation hooks.
-    pub(package) fn main_wrapper(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, argv: bool) bool {
+    /// Lower C entry `main(argc, argv)` forwarding to `__sc_user_main`, registering active profiling/instrumentation hooks, and tearing down linked parallel runtimes.
+    pub(package) fn main_wrapper(self: &mut Self, c: &mut cbe::CEmit, m: ModuleId, argv: bool, shut: u32) bool {
         let (cd, ro) = self.synth_begin(c, m);
-        let ok = self.main_i(c, argv);
+        let ok = self.main_i(c, argv, shut);
         return self.synth_end(c, cd, ro, "main", ok);
     }
 
@@ -3996,7 +4518,7 @@ extend Lower {
         self.pkg.syms.index_mut(s as usize).own = true;
     }
 
-    fn main_i(self: &mut Self, c: &mut cbe::CEmit, wants: bool) bool {
+    fn main_i(self: &mut Self, c: &mut cbe::CEmit, wants: bool, shut: u32) bool {
         let pb = self.pkg.ptr_bytes;
         let pi = self.ptr_int();
         let np = wants as u32;
@@ -4090,6 +4612,19 @@ extend Lower {
         let uat = self.b.pool_list(args[0..args.len()]);
         let uk = self.sym("__sc_user_main", SK_FUNC);
         let r = self.inst(O_CALL, T_I32, np as u16, uk, usg, uat);
+        if shut != 0 {
+            let noa: []Value = [];
+            let not: []u32 = [];
+            if (shut & 1) != 0 {
+                let _ = self.call_sym("__sc_parallel_io_auto_shutdown", noa, not, T_NONE);
+            }
+            if (shut & 2) != 0 {
+                let _ = self.call_sym("__sc_parallel_blocking_auto_shutdown", noa, not, T_NONE);
+            }
+            if (shut & 4) != 0 {
+                let _ = self.call_sym("__sc_parallel_runtime_auto_shutdown", noa, not, T_NONE);
+            }
+        }
         let _ = self.inst(O_RET, T_NONE, 0, r, VNONE, VNONE);
         return true;
     }

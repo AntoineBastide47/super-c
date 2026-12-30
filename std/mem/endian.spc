@@ -77,8 +77,10 @@ const fn to_be<T: EndianScalar>(x: T) T {
 }
 
 @always_inline
-const fn fits(len: usize, off: usize, n: usize) bool {
-    return n <= len && off <= len - n;
+const fn fits(len: usize, off: usize, n: usize) bool
+    ensures |r| r == (n <= len && off <= len - n)
+{
+    return off <= usize::MAX - n && off.wrapping_add(n) <= len;
 }
 
 /// Read a little-endian `T` from byte offset `off` of `b`.

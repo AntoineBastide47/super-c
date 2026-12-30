@@ -344,12 +344,22 @@ pub(package) fn block_ct(key: [Secret<u8>; 32], counter: u32, nonce: [u8; 12]) [
     ];
 }
 
+@always_inline
+@constant_time
+fn stream_byte_ref(w: &[Secret<u32>; 16], j: usize) Secret<u8>
+    requires j < 64
+    ensures |r| r.value() == byte_of(values(*w), j)
+{
+    return (w[j / 4] >> j % 4 * 8).cast::<u8>();
+}
+
+@always_inline
 @constant_time
 pub(package) fn stream_byte(w: [Secret<u32>; 16], j: usize) Secret<u8>
     requires j < 64
     ensures |r| r.value() == byte_of(values(w), j)
 {
-    return (w[j / 4] >> j % 4 * 8).cast::<u8>();
+    return stream_byte_ref(&w, j);
 }
 
 lemma block_index(p: usize, j: usize)
@@ -398,11 +408,11 @@ fn xor_block(
     output: []mut Secret<u8>,
     p: usize,
     m: usize,
-    w: [Secret<u32>; 16],
+    w: &[Secret<u32>; 16],
 )
     requires output.len() == input.len()
     requires p % 64 == 0 && m <= 64 && p as int + m as int <= input.len() as int
-    requires values(w) == block(key, counter.wrapping_add((p / 64) as u32), nonce)
+    requires values(*w) == block(key, counter.wrapping_add((p / 64) as u32), nonce)
     requires forall k in 0..p {
         output.view()[k as int].value() == (input[k].value() ^ stream(key, nonce, counter, k as int))
     }
@@ -417,8 +427,8 @@ fn xor_block(
             output.view()[k as int].value() == (input[k].value() ^ stream(key, nonce, counter, k as int))
         }
     {
-        stream_at(key, nonce, counter, p, j, values(w));
-        output[p + j] = input[p + j] ^ stream_byte(w, j);
+        stream_at(key, nonce, counter, p, j, values(*w));
+        output[p + j] = input[p + j] ^ stream_byte_ref(w, j);
     }
 }
 
@@ -448,7 +458,7 @@ pub fn chacha20(key: [Secret<u8>; 32], nonce: [u8; 12], counter: u32, input: []S
         } else {
             64
         };
-        xor_block(key, nonce, counter, input, output, p, m, w);
+        xor_block(key, nonce, counter, input, output, p, m, &w);
         p += m;
     }
 }

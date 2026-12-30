@@ -309,6 +309,9 @@ struct CapProof {
     sites: Vector<NodeId>, // AST `NODE_INDEX` sites on this capture
     distinct_nodes: Vector<NodeId>, // witness index nodes to rewrite for PROOF_DISTINCT
     range_nodes: Vector<NodeId>, // range witness index nodes to rewrite for PROOF_RANGES
+    fail_reason: u8, // PF_FAIL_* code recorded on first transition to PROOF_FAILED
+    fail_site: NodeId, // offending `NODE_INDEX` site for PROOF_FAILED
+    bad_site: NodeId, // first escaping/unindexed use site when `bad_use` is set
 }
 
 // Inner `for j in 0..W` loop tracked on `ParforCtx.tile_loops` for `PROOF_TILED` proofs.
@@ -765,11 +768,19 @@ fn parse_linear(ast: &Ast, src: str, ctx: &ParforCtx, id: NodeId) LinearExpr {
     return linear_fail();
 }
 
+const fn fail_cap_proof(cap: &mut CapProof, reason: u8, site: NodeId) {
+    if cap.kind != PROOF_FAILED {
+        cap.kind = PROOF_FAILED;
+        cap.fail_reason = reason;
+        cap.fail_site = site;
+    }
+}
+
 // Classifies one index access on captured buffer `cap_i` into a disjoint-write proof family
 // (`PROOF_RANGES`, `PROOF_DISTINCT`, `PROOF_TILED`, or `PROOF_AFFINE`) and joins it with prior
 // accesses on the same buffer. Any incompatible family, witness, or overlapping offset window
 // transitions `cap_i` monotonically to `PROOF_FAILED`.
-fn prove_index_access(ast: &Ast, src: str, ctx: &mut ParforCtx, cap_i: usize, idx_expr: NodeId) {
+fn prove_index_access(ast: &Ast, src: str, ctx: &mut ParforCtx, cap_i: usize, site_id: NodeId, idx_expr: NodeId) {
     if ctx.caps[cap_i].kind == PROOF_FAILED {
         return;
     }
@@ -798,7 +809,7 @@ fn prove_index_access(ast: &Ast, src: str, ctx: &mut ParforCtx, cap_i: usize, id
                         vec_push_unique(&mut ctx.caps[cap_i].range_nodes, n1);
                         return;
                     }
-                    ctx.caps[cap_i].kind = PROOF_FAILED;
+                    fail_cap_proof(&mut ctx.caps[cap_i], PF_FAIL_MIXED, site_id);
                     return;
                 }
             }
@@ -835,7 +846,7 @@ fn prove_index_access(ast: &Ast, src: str, ctx: &mut ParforCtx, cap_i: usize, id
             vec_push_unique(&mut ctx.caps[cap_i].distinct_nodes, dnode);
             return;
         }
-        ctx.caps[cap_i].kind = PROOF_FAILED;
+        fail_cap_proof(&mut ctx.caps[cap_i], PF_FAIL_MIXED, site_id);
         return;
     }
 
@@ -843,7 +854,7 @@ fn prove_index_access(ast: &Ast, src: str, ctx: &mut ParforCtx, cap_i: usize, id
     // `PROOF_AFFINE` (`a*i + c`, `max_c - min_c < |a|`).
     let lin = parse_linear(ast, src, ctx, idx_expr);
     if !lin.ok {
-        ctx.caps[cap_i].kind = PROOF_FAILED;
+        fail_cap_proof(&mut ctx.caps[cap_i], PF_FAIL_NONLINEAR, site_id);
         return;
     }
 
@@ -856,7 +867,12 @@ fn prove_index_access(ast: &Ast, src: str, ctx: &mut ParforCtx, cap_i: usize, id
             valid_tile = true;
         }
         if !valid_tile {
-            ctx.caps[cap_i].kind = PROOF_FAILED;
+            let reason = if lin.a_i == 0 && lin.a_i_inv.node == NODE_NONE {
+                PF_FAIL_CONST
+            } else {
+                PF_FAIL_TILE
+            };
+            fail_cap_proof(&mut ctx.caps[cap_i], reason, site_id);
             return;
         }
         if ctx.caps[cap_i].kind == PROOF_NONE {
@@ -893,8 +909,10 @@ fn prove_index_access(ast: &Ast, src: str, ctx: &mut ParforCtx, cap_i: usize, id
                 ctx.caps[cap_i].max_off = new_max;
                 return;
             }
+            fail_cap_proof(&mut ctx.caps[cap_i], PF_FAIL_TILE, site_id);
+            return;
         }
-        ctx.caps[cap_i].kind = PROOF_FAILED;
+        fail_cap_proof(&mut ctx.caps[cap_i], PF_FAIL_MIXED, site_id);
         return;
     }
 
@@ -931,10 +949,19 @@ fn prove_index_access(ast: &Ast, src: str, ctx: &mut ParforCtx, cap_i: usize, id
                 ctx.caps[cap_i].max_off = new_max;
                 return;
             }
+            fail_cap_proof(&mut ctx.caps[cap_i], PF_FAIL_OVERLAP, site_id);
+            return;
         }
+        fail_cap_proof(&mut ctx.caps[cap_i], PF_FAIL_MIXED, site_id);
+        return;
     }
 
-    ctx.caps[cap_i].kind = PROOF_FAILED;
+    let reason = if lin.a_i == 0 && lin.a_i_inv.node == NODE_NONE {
+        PF_FAIL_CONST
+    } else {
+        PF_FAIL_NONLINEAR
+    };
+    fail_cap_proof(&mut ctx.caps[cap_i], reason, site_id);
 }
 
 fn written_cap_root(ast: &Ast, ctx: &ParforCtx, expr0: NodeId) i32 {
@@ -1137,6 +1164,9 @@ fn taint_caps_in_subtree(ast: &Ast, ctx: &mut ParforCtx, id: NodeId) {
             let ci = find_cap(ctx, d.node);
             if ci >= 0 {
                 ctx.caps[ci as usize].bad_use = true;
+                if ctx.caps[ci as usize].bad_site == NODE_NONE {
+                    ctx.caps[ci as usize].bad_site = id;
+                }
             }
         }
         return;
@@ -1148,6 +1178,9 @@ fn taint_caps_in_subtree(ast: &Ast, ctx: &mut ParforCtx, id: NodeId) {
             let ci = find_cap(ctx, cdecl);
             if ci >= 0 {
                 ctx.caps[ci as usize].bad_use = true;
+                if ctx.caps[ci as usize].bad_site == NODE_NONE {
+                    ctx.caps[ci as usize].bad_site = id;
+                }
             }
         }
         taint_caps_in_subtree(ast, ctx, cl.body);
@@ -1257,6 +1290,9 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
                 let ci = find_cap(ctx, d.node);
                 if ci >= 0 {
                     ctx.caps[ci as usize].bad_use = true;
+                    if ctx.caps[ci as usize].bad_site == NODE_NONE {
+                        ctx.caps[ci as usize].bad_site = id;
+                    }
                 }
             }
         },
@@ -1273,9 +1309,12 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
                         let cui = ci as usize;
                         if ast.at_const(ast.peel(ix.index, false)).kind == NodeKind::NODE_RANGE {
                             ctx.caps[cui].bad_use = true;
+                            if ctx.caps[cui].bad_site == NODE_NONE {
+                                ctx.caps[cui].bad_site = id;
+                            }
                         } else {
                             ctx.caps[cui].sites.push(id);
-                            prove_index_access(ast, src, ctx, cui, ix.index);
+                            prove_index_access(ast, src, ctx, cui, id, ix.index);
                         }
                     }
                 }
@@ -1650,6 +1689,9 @@ fn lower_parfor_disjoint(
                 sites: Vector::<NodeId>::new(),
                 distinct_nodes: Vector::<NodeId>::new(),
                 range_nodes: Vector::<NodeId>::new(),
+                fail_reason: 0,
+                fail_site: NODE_NONE,
+                bad_site: NODE_NONE,
             },
         );
     }
@@ -1663,6 +1705,36 @@ fn lower_parfor_disjoint(
     for ci in 0..ctx.caps.len() {
         let ok = ctx.caps[ci].written && !ctx.caps[ci].bad_use && ctx.caps[ci].sites.len() != 0 && ctx.caps[ci].kind != PROOF_NONE && ctx.caps[ci].kind != PROOF_FAILED;
         if !ok {
+            if ctx.caps[ci].written {
+                let mut fsite = ctx.caps[ci].fail_site;
+                let mut freason = ctx.caps[ci].fail_reason;
+                if fsite == NODE_NONE && ctx.caps[ci].bad_site != NODE_NONE {
+                    fsite = ctx.caps[ci].bad_site;
+                    freason = PF_FAIL_MIXED;
+                }
+                if fsite == NODE_NONE && ctx.caps[ci].sites.len() != 0 {
+                    fsite = ctx.caps[ci].sites[0];
+                    freason = PF_FAIL_MIXED;
+                }
+                if freason == 0 {
+                    freason = PF_FAIL_MIXED;
+                }
+                if fsite != NODE_NONE {
+                    let fsp = ast.at_const(fsite).span;
+                    let nsp = ast.decl_name_span(ctx.caps[ci].decl);
+                    ast.parfor_disjoint_fails.push(
+                        ParforDisjointFail {
+                            kw_start: kw.start,
+                            kw_end: kw.end,
+                            site_start: fsp.start,
+                            site_end: fsp.end,
+                            name_start: nsp.start,
+                            name_end: nsp.end,
+                            reason: freason,
+                        },
+                    );
+                }
+            }
             promoted.push(NODE_NONE);
             continue;
         }

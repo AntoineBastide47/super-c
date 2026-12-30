@@ -397,6 +397,20 @@ fn note_chan_owner(slot: &mut u64) {
     }
 }
 
+@noinline
+@cold
+fn note_sender_owner<T>(inner: &ChannelInner<T>) {
+    let mut g = inner.state.lock();
+    note_chan_owner(&mut g.get_mut().sole_sender);
+}
+
+@noinline
+@cold
+fn note_receiver_owner<T>(inner: &ChannelInner<T>) {
+    let mut g = inner.state.lock();
+    note_chan_owner(&mut g.get_mut().sole_receiver);
+}
+
 const fn single_owner(slot: u64, handles: i64) u64 {
     if handles == 1 && slot != 0 && slot != MULTI_OWNER {
         return slot;
@@ -565,22 +579,50 @@ unsafe fn lf_drop_buffered<T>(p: *mut ChannelInner<T>)
     }
 }
 
-/// Atomically decrement the handle count of `p`, dropping buffered items and freeing the block on zero; internal linkage helper.
-///
-/// Safety: caller must own one strong reference count unit on `p`.
-pub unsafe fn release<T>(p: *mut ChannelInner<T>)
-    requires rc_share(p, 0, 1)
+@noinline
+@cold
+unsafe fn release_slow<T>(p: *mut ChannelInner<T>)
+    requires chan_guard(p)
 {
-    let prev = atomic::sub_usize(&mut (*p).strong, 1, atomics::MemoryOrder::AcqRel as i32);
-    if prev != 1 {
-        return;
-    }
     let bytes = (*p).bytes;
     lf_drop_buffered(p);
     let sp = (&mut (*p).state) as *mut sync::Mutex<ChannelState<T>>;
     (*sp).free();
     let mut g = Global {};
     g.dealloc(p, bytes, block_align::<T>());
+}
+
+@noinline
+@cold
+unsafe fn wake_last_waiters<T>(p: *mut ChannelInner<T>, wake_senders: bool) {
+    let w = if wake_senders {
+        (*p).send_wait.get_mut()
+    } else {
+        (*p).recv_wait.get_mut()
+    };
+    if (*p).lf {
+        atomic::fence(4);
+        sync::raw_mutex_lock(&mut w.lock);
+        w.cv.notify_all();
+        sync::raw_mutex_unlock(&mut w.lock);
+    } else {
+        let _g = (*p).state.lock();
+        w.cv.notify_all();
+    }
+}
+
+/// Atomically decrement the handle count of `p`, dropping buffered items and freeing the block on zero; internal linkage helper.
+///
+/// Safety: caller must own one strong reference count unit on `p`.
+@inline
+pub unsafe fn release<T>(p: *mut ChannelInner<T>)
+    requires rc_share(p, 0, 1)
+{
+    let prev = atomic::sub_usize(&mut (*p).strong, 1, atomics::MemoryOrder::AcqRel as i32);
+    if likely(prev != 1) {
+        return;
+    }
+    release_slow(p);
 }
 
 const LF_WAIT_SPINS: i32 = 32;
@@ -608,9 +650,9 @@ fn lf_try_push<T>(p: *mut ChannelInner<T>, value: T) LfPush<T> {
         let sl = unsafe (slots + idx);
         let seq = unsafe atomic::load_usize(&mut (*sl).seq, 1);
         let turn = pos << 1;
-        let dif = seq as isize - turn as isize;
+        let dif = seq.wrapping_sub(turn) as isize;
         if dif == 0 {
-            if unsafe atomic::cas_usize((*p).lf_tail.as_mut_ptr(), pos, pos + 1, false, 0, 0) {
+            if unsafe atomic::cas_usize((*p).lf_tail.as_mut_ptr(), pos, pos.wrapping_add(1), false, 0, 0) {
                 unsafe (*sl).val = value;
                 unsafe atomic::store_usize(&mut (*sl).seq, turn | 1, LF_PUB_ORDER);
                 return Pushed;
@@ -646,13 +688,13 @@ fn lf_try_pop<T>(p: *mut ChannelInner<T>) Option<T> {
         let sl = unsafe (slots + idx);
         let seq = unsafe atomic::load_usize(&mut (*sl).seq, 1);
         let want = pos << 1 | 1;
-        let dif = seq as isize - want as isize;
+        let dif = seq.wrapping_sub(want) as isize;
         if dif == 0 {
-            if unsafe atomic::cas_usize((*p).lf_head.as_mut_ptr(), pos, pos + 1, false, 0, 0) {
+            if unsafe atomic::cas_usize((*p).lf_head.as_mut_ptr(), pos, pos.wrapping_add(1), false, 0, 0) {
                 let v = unsafe {
                     (*sl).val
                 };
-                unsafe atomic::store_usize(&mut (*sl).seq, pos + cap << 1, LF_PUB_ORDER);
+                unsafe atomic::store_usize(&mut (*sl).seq, pos.wrapping_add(cap) << 1, LF_PUB_ORDER);
                 return Some(v);
             }
         } else if dif < 0 {
@@ -770,7 +812,7 @@ fn lf_try_push_batch<T>(p: *mut ChannelInner<T>, items: &mut Vector<T>) isize
         };
         let sl0 = unsafe (slots + idx0);
         let seq0 = unsafe atomic::load_usize(&mut (*sl0).seq, 0);
-        let dif0 = seq0 as isize - (pos << 1) as isize;
+        let dif0 = seq0.wrapping_sub(pos << 1) as isize;
         if dif0 < 0 {
             return 0;
         }
@@ -855,7 +897,7 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
         };
         let sl0 = unsafe (slots + idx0);
         let seq0 = unsafe atomic::load_usize(&mut (*sl0).seq, 0);
-        let dif0 = seq0 as isize - (pos << 1 | 1) as isize;
+        let dif0 = seq0.wrapping_sub(pos << 1 | 1) as isize;
         if dif0 < 0 {
             return 0;
         }
@@ -947,31 +989,45 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
     }
 }
 
+@noinline
+@cold
+fn lf_wake_recv_slow<T>(p: *mut ChannelInner<T>, n: usize) {
+    let inner = &unsafe p[0];
+    unsafe sync::raw_mutex_lock(&mut (*p).recv_wait.get_mut().lock);
+    if n == 1 {
+        inner.recv_wait.get().cv.notify_one();
+    } else {
+        inner.recv_wait.get().cv.notify_some(n);
+    }
+    unsafe sync::raw_mutex_unlock(&mut (*p).recv_wait.get_mut().lock);
+}
+
 fn lf_wake_recv<T>(p: *mut ChannelInner<T>, n: usize) {
     lf_wake_fence();
     let inner = &unsafe p[0];
     if unlikely(unsafe lf_lock_is_locked(&mut (*p).recv_wait.get_mut().lock) || inner.recv_wait.get().cv.has_waiters()) {
-        unsafe sync::raw_mutex_lock(&mut (*p).recv_wait.get_mut().lock);
-        if n == 1 {
-            inner.recv_wait.get().cv.notify_one();
-        } else {
-            inner.recv_wait.get().cv.notify_some(n);
-        }
-        unsafe sync::raw_mutex_unlock(&mut (*p).recv_wait.get_mut().lock);
+        lf_wake_recv_slow(p, n);
     }
+}
+
+@noinline
+@cold
+fn lf_wake_send_slow<T>(p: *mut ChannelInner<T>, n: usize) {
+    let inner = &unsafe p[0];
+    unsafe sync::raw_mutex_lock(&mut (*p).send_wait.get_mut().lock);
+    if n == 1 {
+        inner.send_wait.get().cv.notify_one();
+    } else {
+        inner.send_wait.get().cv.notify_some(n);
+    }
+    unsafe sync::raw_mutex_unlock(&mut (*p).send_wait.get_mut().lock);
 }
 
 fn lf_wake_send<T>(p: *mut ChannelInner<T>, n: usize) {
     lf_wake_fence();
     let inner = &unsafe p[0];
     if unlikely(unsafe lf_lock_is_locked(&mut (*p).send_wait.get_mut().lock) || inner.send_wait.get().cv.has_waiters()) {
-        unsafe sync::raw_mutex_lock(&mut (*p).send_wait.get_mut().lock);
-        if n == 1 {
-            inner.send_wait.get().cv.notify_one();
-        } else {
-            inner.send_wait.get().cv.notify_some(n);
-        }
-        unsafe sync::raw_mutex_unlock(&mut (*p).send_wait.get_mut().lock);
+        lf_wake_send_slow(p, n);
     }
 }
 
@@ -1038,101 +1094,108 @@ extend<T> Sender<T> {
     pub fn send_deadline(self: &Sender<T>, value: T, deadline: u64) SendResult<T> {
         let inner = self.get();
         if likely(inner.lf) {
-            // Lock-free Vyukov ring path: try push, briefly spin under multi-worker load, then park on `send_wait`
-            // with a SeqCst fence before re-checking `lf_try_push` to eliminate missed wakeups.
             if unlikely(runtime::deadlock_detect_on()) {
-                let mut g = inner.state.lock();
-                note_chan_owner(&mut g.get_mut().sole_sender);
+                note_sender_owner(inner);
             }
-            let mut val = value;
-            loop {
-                switch lf_try_push(self.inner, val) {
-                    Pushed => {
-                        lf_wake_recv(self.inner, 1);
-                        return Sent;
-                    },
-                    Closed(v) => {
-                        return Rejected(v);
-                    },
-                    Full(v) => {
-                        val = v;
-                    },
-                }
-                if !inner.send_wait.get().cv.has_waiters() && runtime::worker_count() > 1 {
-                    let mut spins: i32 = 0;
-                    while spins < LF_WAIT_SPINS {
-                        sc_runtime::sc_rt_cpu_relax();
-                        switch lf_try_push(self.inner, val) {
-                            Pushed => {
-                                lf_wake_recv(self.inner, 1);
-                                return Sent;
-                            },
-                            Closed(v) => {
-                                return Rejected(v);
-                            },
-                            Full(v) => {
-                                val = v;
-                            },
-                        }
-                        if inner.send_wait.get().cv.has_waiters() {
-                            break;
-                        }
-                        spins = spins + 1;
-                    }
-                }
-                let mut holder: u64 = 0;
-                if unlikely(runtime::deadlock_detect_on()) {
-                    let g = inner.state.lock();
-                    let n_rcv = unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1);
-                    holder = single_owner(g.get().sole_receiver, n_rcv);
-                }
-                unsafe sync::raw_mutex_lock(&mut (*self.inner).send_wait.get_mut().lock);
-                atomic::fence(4);
-                switch lf_try_push(self.inner, val) {
-                    Pushed => {
-                        unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_wait.get_mut().lock);
-                        lf_wake_recv(self.inner, 1);
-                        return Sent;
-                    },
-                    Closed(v) => {
-                        unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_wait.get_mut().lock);
-                        return Rejected(v);
-                    },
-                    Full(v) => {
-                        val = v;
-                    },
-                }
-                if runtime::tracing() {
-                    runtime::trace("channel: send blocks (full)", runtime::current_id());
-                }
-                let mut eff_dl = deadline;
-                let sd = runtime::current_deadline();
-                if sd != 0 && (eff_dl == 0 || sd < eff_dl) {
-                    eff_dl = sd;
-                }
-                if eff_dl != 0 && time::remaining_ns(eff_dl) == 0 {
-                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_wait.get_mut().lock);
-                    return Rejected(val);
-                }
-                let n_senders = (unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1)) as u64;
-                let n_receivers = (unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1)) as u64;
-                let r = unsafe inner.send_wait.get().cv.wait_raw_ex_unlock(
-                    &mut (*self.inner).send_wait.get_mut().lock,
-                    eff_dl,
-                    true,
-                    runtime::WK_CHANNEL_SEND,
-                    0,
-                    holder,
-                    n_senders,
-                    n_receivers,
-                );
-                if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
-                    let _ = runtime::cancel_after_wait(true);
-                    return Rejected(val);
-                }
+            switch lf_try_push(self.inner, value) {
+                Pushed => {
+                    lf_wake_recv(self.inner, 1);
+                    return Sent;
+                },
+                Closed(v) => {
+                    return Rejected(v);
+                },
+                Full(v) => {
+                    return self.send_deadline_lf_slow(v, deadline);
+                },
             }
         }
-        // Mutex-guarded path (unbounded or small/non-LF channels): wait on `send_wait` while full.
+        return self.send_deadline_mutex(value, deadline);
+    }
+    @noinline
+    @cold
+    fn send_deadline_lf_slow(self: &Sender<T>, value: T, deadline: u64) SendResult<T> {
+        let inner = self.get();
+        let mut val = value;
+        loop {
+            if !inner.send_wait.get().cv.has_waiters() && runtime::worker_count() > 1 {
+                let mut spins: i32 = 0;
+                while spins < LF_WAIT_SPINS {
+                    sc_runtime::sc_rt_cpu_relax();
+                    switch lf_try_push(self.inner, val) {
+                        Pushed => {
+                            lf_wake_recv(self.inner, 1);
+                            return Sent;
+                        },
+                        Closed(v) => {
+                            return Rejected(v);
+                        },
+                        Full(v) => {
+                            val = v;
+                        },
+                    }
+                    if inner.send_wait.get().cv.has_waiters() {
+                        break;
+                    }
+                    spins = spins + 1;
+                }
+            }
+            let mut holder: u64 = 0;
+            if unlikely(runtime::deadlock_detect_on()) {
+                let g = inner.state.lock();
+                let n_rcv = unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1);
+                holder = single_owner(g.get().sole_receiver, n_rcv);
+            }
+            unsafe sync::raw_mutex_lock(&mut (*self.inner).send_wait.get_mut().lock);
+            atomic::fence(4);
+            switch lf_try_push(self.inner, val) {
+                Pushed => {
+                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_wait.get_mut().lock);
+                    lf_wake_recv(self.inner, 1);
+                    return Sent;
+                },
+                Closed(v) => {
+                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_wait.get_mut().lock);
+                    return Rejected(v);
+                },
+                Full(v) => {
+                    val = v;
+                },
+            }
+            if unlikely(runtime::tracing()) {
+                runtime::trace("channel: send blocks (full)", runtime::current_id());
+            }
+            let mut eff_dl = deadline;
+            let sd = runtime::current_deadline();
+            if sd != 0 && (eff_dl == 0 || sd < eff_dl) {
+                eff_dl = sd;
+            }
+            if eff_dl != 0 && time::remaining_ns(eff_dl) == 0 {
+                unsafe sync::raw_mutex_unlock(&mut (*self.inner).send_wait.get_mut().lock);
+                return Rejected(val);
+            }
+            let n_senders = (unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1)) as u64;
+            let n_receivers = (unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1)) as u64;
+            let r = unsafe inner.send_wait.get().cv.wait_raw_ex_unlock(
+                &mut (*self.inner).send_wait.get_mut().lock,
+                eff_dl,
+                true,
+                runtime::WK_CHANNEL_SEND,
+                0,
+                holder,
+                n_senders,
+                n_receivers,
+            );
+            if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
+                let _ = runtime::cancel_after_wait(true);
+                return Rejected(val);
+            }
+        }
+    }
+    @noinline
+    @cold
+    fn send_deadline_mutex(self: &Sender<T>, value: T, deadline: u64) SendResult<T> {
+        let inner = self.get();
         let mut g = inner.state.lock();
         if unlikely(runtime::deadlock_detect_on()) {
             note_chan_owner(&mut g.get_mut().sole_sender);
@@ -1157,7 +1220,7 @@ extend<T> Sender<T> {
                 n_receivers = rcv as u64;
                 holder = single_owner(s.sole_receiver, rcv);
             }
-            if runtime::tracing() {
+            if unlikely(runtime::tracing()) {
                 runtime::trace("channel: send blocks (full)", runtime::current_id());
             }
             let mut eff_dl = deadline;
@@ -1189,8 +1252,7 @@ extend<T> Sender<T> {
         let inner = self.get();
         if likely(inner.lf) {
             if unlikely(runtime::deadlock_detect_on()) {
-                let mut g = inner.state.lock();
-                note_chan_owner(&mut g.get_mut().sole_sender);
+                note_sender_owner(inner);
             }
             switch lf_try_push(self.inner, value) {
                 Pushed => {
@@ -1205,6 +1267,12 @@ extend<T> Sender<T> {
                 },
             }
         }
+        return self.try_send_mutex(value);
+    }
+    @noinline
+    @cold
+    fn try_send_mutex(self: &Sender<T>, value: T) SendResult<T> {
+        let inner = self.get();
         let mut g = inner.state.lock();
         if unlikely(runtime::deadlock_detect_on()) {
             note_chan_owner(&mut g.get_mut().sole_sender);
@@ -1301,7 +1369,7 @@ extend<T> Sender<T> {
                 open = false;
                 break;
             }
-            if runtime::tracing() {
+            if unlikely(runtime::tracing()) {
                 runtime::trace("channel: send_batch blocks (full)", runtime::current_id());
             }
             let sd = runtime::current_deadline();
@@ -1375,7 +1443,7 @@ extend<T> Sender<T> {
                 if ready || !open {
                     break;
                 }
-                if runtime::tracing() {
+                if unlikely(runtime::tracing()) {
                     runtime::trace("channel: send_batch blocks (full)", runtime::current_id());
                 }
                 let sd = runtime::current_deadline();
@@ -1444,17 +1512,8 @@ extend<T> Sender<T> {
 extend<T> Sender<T> as Free {
     pub fn free(self: &mut Sender<T>) {
         let p = self.inner;
-        if unsafe atomic::sub_i64(&mut (*p).a_senders, 1, 3) == 1 {
-            if unsafe (*p).lf {
-                atomic::fence(4);
-                unsafe sync::raw_mutex_lock(&mut (*p).recv_wait.get_mut().lock);
-                (unsafe (*p).recv_wait.get()).cv.notify_all();
-                unsafe sync::raw_mutex_unlock(&mut (*p).recv_wait.get_mut().lock);
-            } else {
-                let inner = self.get();
-                let _g = inner.state.lock();
-                inner.recv_wait.get().cv.notify_all();
-            }
+        if unlikely(unsafe atomic::sub_i64(&mut (*p).a_senders, 1, 3) == 1) {
+            unsafe wake_last_waiters(p, false);
         }
         unsafe release(p);
     }
@@ -1483,104 +1542,113 @@ extend<T> Receiver<T> {
     pub fn recv_deadline(self: &Receiver<T>, deadline: u64) Option<T> {
         let inner = self.get();
         if likely(inner.lf) {
-            // Lock-free Vyukov ring path: try pop, spin briefly while senders remain active, then park on
-            // `recv_wait` after a SeqCst fence + re-check; re-checks `lf_head != lf_tail` on close to drain in-flight writes.
             if unlikely(runtime::deadlock_detect_on()) {
-                let mut g = inner.state.lock();
-                note_chan_owner(&mut g.get_mut().sole_receiver);
+                note_receiver_owner(inner);
             }
-            loop {
-                switch lf_try_pop(self.inner) {
-                    Some(v) => {
-                        lf_wake_send(self.inner, 1);
-                        return Some(v);
-                    },
-                    None => {},
-                }
-                if !inner.recv_wait.get().cv.has_waiters() && runtime::worker_count() > 1 {
-                    let mut spins: i32 = 0;
-                    while spins < LF_WAIT_SPINS {
-                        if unlikely(
-                            unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0 || unsafe atomic::load_i64(
-                                &mut (*self.inner).a_senders,
-                                1,
-                            ) == 0,
-                        ) {
-                            break;
-                        }
-                        sc_runtime::sc_rt_cpu_relax();
-                        switch lf_try_pop(self.inner) {
-                            Some(v) => {
-                                lf_wake_send(self.inner, 1);
-                                return Some(v);
-                            },
-                            None => {},
-                        }
-                        if inner.recv_wait.get().cv.has_waiters() {
-                            break;
-                        }
-                        spins = spins + 1;
-                    }
-                }
-                let mut holder: u64 = 0;
-                if unlikely(runtime::deadlock_detect_on()) {
-                    let g = inner.state.lock();
-                    let n_snd = unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1);
-                    holder = single_owner(g.get().sole_sender, n_snd);
-                }
-                unsafe sync::raw_mutex_lock(&mut (*self.inner).recv_wait.get_mut().lock);
-                atomic::fence(4);
-                switch lf_try_pop(self.inner) {
-                    Some(v) => {
-                        unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_wait.get_mut().lock);
-                        lf_wake_send(self.inner, 1);
-                        return Some(v);
-                    },
-                    None => {},
-                }
-                let closed = unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0;
-                let snd = unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1);
-                if closed || snd == 0 {
-                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_wait.get_mut().lock);
-                    if unsafe atomic::load_usize((*self.inner).lf_head.as_mut_ptr(), 1) != unsafe atomic::load_usize(
-                        (*self.inner).lf_tail.as_mut_ptr(),
-                        1,
-                    ) {
-                        sc_runtime::sc_rt_cpu_relax();
-                        continue;
-                    }
-                    return None;
-                }
-                if runtime::tracing() {
-                    runtime::trace("channel: recv blocks (empty)", runtime::current_id());
-                }
-                let mut eff_dl = deadline;
-                let sd = runtime::current_deadline();
-                if sd != 0 && (eff_dl == 0 || sd < eff_dl) {
-                    eff_dl = sd;
-                }
-                if eff_dl != 0 && time::remaining_ns(eff_dl) == 0 {
-                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_wait.get_mut().lock);
-                    return None;
-                }
-                let n_receivers = (unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1)) as u64;
-                let r = unsafe inner.recv_wait.get().cv.wait_raw_ex_unlock(
-                    &mut (*self.inner).recv_wait.get_mut().lock,
-                    eff_dl,
-                    true,
-                    runtime::WK_CHANNEL_RECV,
-                    0,
-                    holder,
-                    snd as u64,
-                    n_receivers,
-                );
-                if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
-                    let _ = runtime::cancel_after_wait(true);
-                    return None;
-                }
+            switch lf_try_pop(self.inner) {
+                Some(v) => {
+                    lf_wake_send(self.inner, 1);
+                    return Some(v);
+                },
+                None => {
+                    return self.recv_deadline_lf_slow(deadline);
+                },
             }
         }
-        // Mutex-guarded path (unbounded or non-LF channels): wait on `recv_wait` while empty and open.
+        return self.recv_deadline_mutex(deadline);
+    }
+    @noinline
+    @cold
+    fn recv_deadline_lf_slow(self: &Receiver<T>, deadline: u64) Option<T> {
+        let inner = self.get();
+        loop {
+            if !inner.recv_wait.get().cv.has_waiters() && runtime::worker_count() > 1 {
+                let mut spins: i32 = 0;
+                while spins < LF_WAIT_SPINS {
+                    if unlikely(
+                        unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0 || unsafe atomic::load_i64(
+                            &mut (*self.inner).a_senders,
+                            1,
+                        ) == 0,
+                    ) {
+                        break;
+                    }
+                    sc_runtime::sc_rt_cpu_relax();
+                    switch lf_try_pop(self.inner) {
+                        Some(v) => {
+                            lf_wake_send(self.inner, 1);
+                            return Some(v);
+                        },
+                        None => {},
+                    }
+                    if inner.recv_wait.get().cv.has_waiters() {
+                        break;
+                    }
+                    spins = spins + 1;
+                }
+            }
+            let mut holder: u64 = 0;
+            if unlikely(runtime::deadlock_detect_on()) {
+                let g = inner.state.lock();
+                let n_snd = unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1);
+                holder = single_owner(g.get().sole_sender, n_snd);
+            }
+            unsafe sync::raw_mutex_lock(&mut (*self.inner).recv_wait.get_mut().lock);
+            atomic::fence(4);
+            switch lf_try_pop(self.inner) {
+                Some(v) => {
+                    unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_wait.get_mut().lock);
+                    lf_wake_send(self.inner, 1);
+                    return Some(v);
+                },
+                None => {},
+            }
+            let closed = unsafe atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0;
+            let snd = unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1);
+            if closed || snd == 0 {
+                unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_wait.get_mut().lock);
+                if unsafe atomic::load_usize((*self.inner).lf_head.as_mut_ptr(), 1) != unsafe atomic::load_usize(
+                    (*self.inner).lf_tail.as_mut_ptr(),
+                    1,
+                ) {
+                    sc_runtime::sc_rt_cpu_relax();
+                    continue;
+                }
+                return None;
+            }
+            if unlikely(runtime::tracing()) {
+                runtime::trace("channel: recv blocks (empty)", runtime::current_id());
+            }
+            let mut eff_dl = deadline;
+            let sd = runtime::current_deadline();
+            if sd != 0 && (eff_dl == 0 || sd < eff_dl) {
+                eff_dl = sd;
+            }
+            if eff_dl != 0 && time::remaining_ns(eff_dl) == 0 {
+                unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_wait.get_mut().lock);
+                return None;
+            }
+            let n_receivers = (unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1)) as u64;
+            let r = unsafe inner.recv_wait.get().cv.wait_raw_ex_unlock(
+                &mut (*self.inner).recv_wait.get_mut().lock,
+                eff_dl,
+                true,
+                runtime::WK_CHANNEL_RECV,
+                0,
+                holder,
+                snd as u64,
+                n_receivers,
+            );
+            if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
+                let _ = runtime::cancel_after_wait(true);
+                return None;
+            }
+        }
+    }
+    @noinline
+    @cold
+    fn recv_deadline_mutex(self: &Receiver<T>, deadline: u64) Option<T> {
+        let inner = self.get();
         let mut g = inner.state.lock();
         if unlikely(runtime::deadlock_detect_on()) {
             note_chan_owner(&mut g.get_mut().sole_receiver);
@@ -1605,7 +1673,7 @@ extend<T> Receiver<T> {
                 n_receivers = (unsafe atomic::load_i64(&mut (*self.inner).a_receivers, 1)) as u64;
                 holder = single_owner(sm.sole_sender, snd);
             }
-            if runtime::tracing() {
+            if unlikely(runtime::tracing()) {
                 runtime::trace("channel: recv blocks (empty)", runtime::current_id());
             }
             let mut eff_dl = deadline;
@@ -1637,8 +1705,7 @@ extend<T> Receiver<T> {
         let inner = self.get();
         if likely(inner.lf) {
             if unlikely(runtime::deadlock_detect_on()) {
-                let mut g = inner.state.lock();
-                note_chan_owner(&mut g.get_mut().sole_receiver);
+                note_receiver_owner(inner);
             }
             switch lf_try_pop(self.inner) {
                 Some(v) => {
@@ -1650,6 +1717,12 @@ extend<T> Receiver<T> {
                 },
             }
         }
+        return self.try_recv_mutex();
+    }
+    @noinline
+    @cold
+    fn try_recv_mutex(self: &Receiver<T>) Option<T> {
+        let inner = self.get();
         let mut g = inner.state.lock();
         if unlikely(runtime::deadlock_detect_on()) {
             note_chan_owner(&mut g.get_mut().sole_receiver);
@@ -1733,7 +1806,7 @@ extend<T> Receiver<T> {
                 }
                 return 0;
             }
-            if runtime::tracing() {
+            if unlikely(runtime::tracing()) {
                 runtime::trace("channel: recv_batch blocks (empty)", runtime::current_id());
             }
             let sd = runtime::current_deadline();
@@ -1800,7 +1873,7 @@ extend<T> Receiver<T> {
             if done {
                 return 0;
             }
-            if runtime::tracing() {
+            if unlikely(runtime::tracing()) {
                 runtime::trace("channel: recv_batch blocks (empty)", runtime::current_id());
             }
             let sd = runtime::current_deadline();
@@ -1845,17 +1918,8 @@ extend<T> Receiver<T> {
 extend<T> Receiver<T> as Free {
     pub fn free(self: &mut Receiver<T>) {
         let p = self.inner;
-        if unsafe atomic::sub_i64(&mut (*p).a_receivers, 1, 3) == 1 {
-            if unsafe (*p).lf {
-                atomic::fence(4);
-                unsafe sync::raw_mutex_lock(&mut (*p).send_wait.get_mut().lock);
-                (unsafe (*p).send_wait.get()).cv.notify_all();
-                unsafe sync::raw_mutex_unlock(&mut (*p).send_wait.get_mut().lock);
-            } else {
-                let inner = self.get();
-                let _g = inner.state.lock();
-                inner.send_wait.get().cv.notify_all();
-            }
+        if unlikely(unsafe atomic::sub_i64(&mut (*p).a_receivers, 1, 3) == 1) {
+            unsafe wake_last_waiters(p, true);
         }
         unsafe release(p);
     }
@@ -1893,7 +1957,7 @@ extend<T> Sender<T> as sync::Selectable {
                 };
                 let sl = slots + idx;
                 let seq = atomic::load_usize(&mut (*sl).seq, 1);
-                let dif = seq as isize - (pos << 1) as isize;
+                let dif = seq.wrapping_sub(pos << 1) as isize;
                 if dif == 0 {
                     return true;
                 }
@@ -1940,7 +2004,7 @@ extend<T> Receiver<T> as sync::Selectable {
                 };
                 let sl = slots + idx;
                 let seq = atomic::load_usize(&mut (*sl).seq, 1);
-                let dif = seq as isize - (pos << 1 | 1) as isize;
+                let dif = seq.wrapping_sub(pos << 1 | 1) as isize;
                 if dif == 0 {
                     return true;
                 }

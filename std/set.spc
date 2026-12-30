@@ -29,11 +29,13 @@ pub struct Present {}
 
 extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
     /// Create an empty set using explicit allocator `alloc` and hash builder `hasher`.
+    @always_inline
     pub const fn with_hasher_in(alloc: A, hasher: S) Set<T, A, S> {
         return Set::<T, A, S> { m: Map::<T, Present, A, S>::with_hasher_in(alloc, hasher) };
     }
 
     /// Return the number of elements in the set.
+    @always_inline
     pub const fn len(self: &Set<T, A, S>) usize
         ensures |r| r == self.m.len()
     {
@@ -41,11 +43,13 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
     }
 
     /// Return true if the set contains no elements.
+    @always_inline
     pub const fn is_empty(self: &Set<T, A, S>) bool {
         return self.m.is_empty();
     }
 
     /// Return the number of elements the set can hold before reallocating.
+    @always_inline
     pub const fn capacity(self: &Set<T, A, S>) usize {
         return self.m.capacity();
     }
@@ -53,6 +57,7 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
     /// Reserve capacity for at least `additional` more elements without reallocating.
     ///
     /// Panics: allocation fails or capacity overflows.
+    @always_inline
     pub fn reserve(self: &mut Set<T, A, S>, additional: usize) {
         self.m.reserve(additional);
     }
@@ -66,6 +71,7 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
     ///
     /// Panics: growth allocation fails.
     /// Complexity: amortized O(1).
+    @always_inline
     pub const fn insert(self: &mut Set<T, A, S>, value: T)
         panics if self.m.grow_fails()
         ensures self.view() == old(self.view()).insert(value, Present {})
@@ -76,6 +82,7 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
     /// Return true if the set contains an element equal to `value`.
     ///
     /// Complexity: O(1) expected.
+    @always_inline
     pub const fn contains(self: &Set<T, A, S>, value: &T) bool
         ensures |r| r == self.view().has(*value)
     {
@@ -83,6 +90,7 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
     }
 
     /// Borrow the stored element equal to `value`, or return `None`.
+    @always_inline
     pub const fn get(self: &Set<T, A, S>, value: &T) Option<&T> {
         return switch self.m.get_key_value(value) {
             Some(kv) => Some(kv._0),
@@ -91,6 +99,7 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
     }
 
     /// Remove and free the element equal to `value`, returning true if it was present.
+    @always_inline
     pub const fn remove(self: &mut Set<T, A, S>, value: &T) bool
         ensures self.view() == old(self.view()).remove(*value)
         ensures |r| r == old(self.view()).has(*value)
@@ -100,6 +109,7 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
     }
 
     /// Remove and return the stored element equal to `value`, or `None` if absent.
+    @always_inline
     pub fn take(self: &mut Set<T, A, S>, value: &T) Option<T> {
         return switch self.m.remove_entry(value) {
             Some((k, _)) => Some(k),
@@ -108,11 +118,13 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
     }
 
     /// Return true if an element matches borrowed key `value` via `Equivalent<T>`.
+    @always_inline
     pub const fn contains_by<Q: Hash + Equivalent<T>>(self: &Set<T, A, S>, value: &Q) bool {
         return self.m.contains_key_by(value);
     }
 
     /// Borrow the stored element matching borrowed key `value` via `Equivalent<T>`, or `None`.
+    @always_inline
     pub const fn get_by<Q: Hash + Equivalent<T>>(self: &Set<T, A, S>, value: &Q) Option<&T> {
         return switch self.m.get_key_value_by(value) {
             Some(kv) => Some(kv._0),
@@ -121,12 +133,14 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
     }
 
     /// Remove and free the element matching borrowed key `value` via `Equivalent<T>`, returning true if present.
+    @always_inline
     pub const fn remove_by<Q: Hash + Equivalent<T>>(self: &mut Set<T, A, S>, value: &Q) bool {
         let removed = self.m.remove_by(value);
         return removed.is_some();
     }
 
     /// Remove and return the stored element matching borrowed key `value` via `Equivalent<T>`, or `None`.
+    @always_inline
     pub fn take_by<Q: Hash + Equivalent<T>>(self: &mut Set<T, A, S>, value: &Q) Option<T> {
         return switch self.m.remove_entry_by(value) {
             Some((k, _)) => Some(k),
@@ -135,6 +149,7 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
     }
 
     /// Remove and free all elements while retaining allocated table capacity.
+    @always_inline
     pub fn clear(self: &mut Set<T, A, S>) {
         self.m.clear();
     }
@@ -147,6 +162,7 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
     }
 
     /// Return a borrowing iterator over elements in arbitrary slot order.
+    @always_inline
     pub const fn iter(self: &Set<T, A, S>) MapKeys<T>
         ensures |r| r.idx == 0
     {
@@ -209,6 +225,7 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
 
 extend<T: Hash + Eq, A: Allocator, S: BuildHasher + Default> Set<T, A, S> {
     /// Create an empty set using explicit allocator `alloc` and the default hash builder.
+    @always_inline
     pub const fn new_in(alloc: A) Set<T, A, S> {
         return Set::<T, A, S>::with_hasher_in(alloc, S::default());
     }
@@ -216,6 +233,7 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher + Default> Set<T, A, S> {
 
 extend<T: Hash + Eq, A: Allocator + Default, S: BuildHasher> Set<T, A, S> {
     /// Create an empty set using the default allocator and explicit hash builder `hasher`.
+    @always_inline
     pub const fn with_hasher(hasher: S) Set<T, A, S> {
         return Set::<T, A, S>::with_hasher_in(A::default(), hasher);
     }
@@ -223,6 +241,7 @@ extend<T: Hash + Eq, A: Allocator + Default, S: BuildHasher> Set<T, A, S> {
 
 extend<T: Hash + Eq, A: Allocator + Default, S: BuildHasher + Default> Set<T, A, S> {
     /// Create an empty set using the default allocator and hash builder.
+    @always_inline
     pub const fn new() Set<T, A, S> {
         return Set::<T, A, S>::with_hasher_in(A::default(), S::default());
     }
@@ -235,6 +254,7 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> as Free {
 }
 
 extend<T: Hash + Eq, A: Allocator + Default, S: BuildHasher + Default> Set<T, A, S> as Default {
+    @always_inline
     pub const fn default() Set<T, A, S> {
         return Set::<T, A, S>::new();
     }

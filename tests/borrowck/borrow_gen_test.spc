@@ -176,9 +176,17 @@ fn lifetimes() {
     let ret_local = "returning a pointer/reference to a local variable, which does not outlive the call";
     check_reject(
         "missing lifetime elision",
-        "fn f() &i32 { let x = 5; return &x; }\nfn main() i32 { return *f(); }\n",
+        "const G: i32 = 5;\nfn f() &i32 { return &G; }\nfn main() i32 { return *f(); }\n",
         "missing lifetime specifier",
     );
+    let dangling = h::compile(
+        "fn f() &i32 { let x = 5; return &x; }\nfn main() i32 { return *f(); }\n",
+        h::STAGE_TYPECHECK,
+    );
+    assert(!dangling.ok() && dangling.stage == h::STAGE_BORROWCK, "dangling local return rejected");
+    assert(dangling.errors == 1, "dangling local return suppresses elision error");
+    assert(dangling.msg_has(ret_local), "dangling local return reports local escape");
+    assert(!dangling.msg_has("missing lifetime specifier"), "dangling local return omits elision error");
     check_reject(
         "return &local",
         "fn f(_: &i32) &i32 { let x = 5; return &x; }\nfn main() i32 { let a = 1; return *f(&a); }\n",
@@ -1168,6 +1176,69 @@ fn closure_arguments_store_through_results_and_writable_parameters() {
         "fn fill<T, F: fn() T>(s: []mut T, f: F) {\n    s[0] = f();\n}\npub fn f(s: []mut &i64) {\n    let local: i64 = 1;\n    let r = &local;\n    fill(s, fn() &i64 {\n        return r;\n    });\n}\nfn main() i32 {\n    return 0;\n}\n",
         msg,
     );
+}
+
+@test
+fn moved_value_reports_previous_move_site() {
+    let straight = "pub fn main() i32 {\n    let a = String::from_str(\"Room 404\");\n    let b = a;\n    println(\"Old owner: {}\", a);\n    println(\"New owner: {}\", b);\n    return 0;\n}\n";
+    let c1 = h::compile(straight, h::STAGE_TYPECHECK);
+    let m1 = str::from_cbuf(c1.first);
+    assert(!c1.ok(), "straight-line move rejected");
+    assert(c1.msg_has("use of moved value"), "straight-line primary error");
+    assert(c1.msg_has("= note: value moved here"), "straight-line move note");
+    assert(m1.contains("3 |     let b = a;"), "straight-line move site line");
+
+    let branch = "pub fn main() i32 {\n    let a = String::from_str(\"hi\");\n    let flag = true;\n    if flag {\n        let b = a;\n        println(\"{}\", b);\n    }\n    println(\"{}\", a);\n    return 0;\n}\n";
+    let c2 = h::compile(branch, h::STAGE_TYPECHECK);
+    let m2 = str::from_cbuf(c2.first);
+    assert(!c2.ok(), "branch move rejected");
+    assert(c2.msg_has("use of moved value"), "branch primary error");
+    assert(c2.msg_has("= note: value moved here"), "branch move note");
+    assert(m2.contains("5 |         let b = a;"), "branch move site line");
+
+    let looped = "pub fn main() i32 {\n    let a = String::from_str(\"hi\");\n    for _ in 0..2 {\n        let b = a;\n        println(\"{}\", b);\n    }\n    return 0;\n}\n";
+    let c3 = h::compile(looped, h::STAGE_TYPECHECK);
+    assert(!c3.ok(), "loop move rejected");
+    assert(c3.msg_has("use of moved value"), "loop primary error");
+    assert(c3.msg_has("= note: value moved here, in previous iteration of loop"), "loop same-site move note");
+
+    let loop_later = "pub fn main() i32 {\n    let a = String::from_str(\"hi\");\n    for _ in 0..2 {\n        println(\"{}\", a);\n        let b = a;\n        println(\"{}\", b);\n    }\n    return 0;\n}\n";
+    let c3b = h::compile(loop_later, h::STAGE_TYPECHECK);
+    let m3b = str::from_cbuf(c3b.first);
+    assert(!c3b.ok(), "loop later move rejected");
+    assert(c3b.msg_has("use of moved value"), "loop later primary error");
+    assert(c3b.msg_has("= note: value moved here"), "loop later move note");
+    assert(m3b.contains("5 |         let b = a;"), "loop later move site line");
+
+    let partial = "struct Pair<'a> { pub a: &'a mut i32, pub b: i32 }\nfn take<'a>(p: Pair<'a>) Pair<'a> {\n    let x = p.a;\n    *x = 1;\n    return p;\n}\npub fn main() i32 { return 0; }\n";
+    let c4 = h::compile(partial, h::STAGE_TYPECHECK);
+    let m4 = str::from_cbuf(c4.first);
+    assert(!c4.ok(), "partial move rejected");
+    assert(c4.msg_has("use of partially moved value"), "partial primary error");
+    assert(c4.msg_has("= note: value partially moved here"), "partial move note");
+    assert(m4.contains("3 |     let x = p.a;"), "partial move site line");
+
+    let imm_conflict = "pub fn main() i32 {\n    let mut s = String::from_str(\"hello\");\n    let view = &s;\n    s.push_str(\" world\");\n    println(\"{}\", view);\n    return 0;\n}\n";
+    let c5 = h::compile(imm_conflict, h::STAGE_TYPECHECK);
+    let m5 = str::from_cbuf(c5.first);
+    assert(!c5.ok(), "mut borrow while immutably borrowed rejected");
+    assert(
+        c5.msg_has("cannot borrow this value as mutable while it is already borrowed as immutable"),
+        "imm conflict primary error",
+    );
+    assert(c5.msg_has("= note: immutable borrow occurs here"), "imm conflict borrow note");
+    assert(m5.contains("3 |     let view = &s;"), "imm conflict borrow site line");
+
+    let mut_conflict = "pub fn main() i32 {\n    let mut x: i32 = 1;\n    let r = &mut x;\n    let s = &x;\n    *r = 2;\n    println(\"{} {}\", *r, *s);\n    return 0;\n}\n";
+    let c6 = h::compile(mut_conflict, h::STAGE_TYPECHECK);
+    let m6 = str::from_cbuf(c6.first);
+    assert(!c6.ok(), "imm borrow while mutably borrowed rejected");
+    assert(
+        c6.msg_has("cannot borrow this value as immutable while it is already borrowed as mutable"),
+        "mut conflict primary error",
+    );
+    assert(c6.msg_has("= note: mutable borrow occurs here"), "mut conflict borrow note");
+    assert(m6.contains("3 |     let r = &mut x;"), "mut conflict borrow site line");
 }
 
 @test

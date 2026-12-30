@@ -5512,7 +5512,7 @@ extend Lowerer {
                 self.fail_at("question-variants", id);
                 return ir::IR_NONE;
             }
-            let start = self.t.oper_pool.len() as u32;
+            let mut start = self.t.oper_pool.len() as u32;
             let mut n: u32 = 0;
             if self.has_payload(evd) && self.has_payload(rev) {
                 let epl0 = self.place_project(
@@ -5535,6 +5535,7 @@ extend Lowerer {
                         return ir::IR_NONE;
                     }
                 }
+                start = self.t.oper_pool.len() as u32;
                 self.t.oper_pool.push(eop);
                 n = 1;
             }
@@ -6586,7 +6587,9 @@ extend Lowerer {
         let base = self.chk_base;
         self.chk_base = self.chk_nodes.len();
         self.chk_lbases.push(self.chk_lbase);
-        self.chk_lbase = self.t.locals.len() as u32;
+        if self.chk_lbases.len() == 1 {
+            self.chk_lbase = self.t.locals.len() as u32;
+        }
         if root == NODE_NONE || self.chk_mask != 0 || !self.chk_enabled() {
             return base;
         }

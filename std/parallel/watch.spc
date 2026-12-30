@@ -152,11 +152,7 @@ extend<T: Send + Clone> Receiver<T> {
             if eff_dl != 0 && time::remaining_ns(eff_dl) == 0 {
                 return false;
             }
-            let ok = if eff_dl == 0 {
-                self.inner.get().cv.wait(&g)
-            } else {
-                self.inner.get().cv.wait_until(&g, eff_dl)
-            };
+            let ok = self.inner.get().cv.wait_until(&g, eff_dl);
             if !ok {
                 return false;
             }

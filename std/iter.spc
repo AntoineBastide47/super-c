@@ -115,7 +115,7 @@ extend<I: Iterator<T>, T> EnumerateIter<I, T> as Iterator<(usize, T)> {
         switch self.it.next() {
             Some(x) => {
                 let i = self.idx;
-                self.idx = self.idx + 1;
+                self.idx = self.idx.wrapping_add(1);
                 return Some((i, x));
             },
             None => {},
@@ -125,6 +125,31 @@ extend<I: Iterator<T>, T> EnumerateIter<I, T> as Iterator<(usize, T)> {
 
     pub fn size_hint(self: &EnumerateIter<I, T>) (usize, Option<usize>) {
         return self.it.size_hint();
+    }
+
+    pub fn advance_by(self: &mut EnumerateIter<I, T>, n: usize) bool {
+        if n == 0 {
+            return true;
+        }
+        let (lo, hi) = self.it.size_hint();
+        if n <= lo || hi == Option::<usize>::Some(lo) {
+            if self.it.advance_by(n) {
+                self.idx = self.idx.wrapping_add(n);
+                return true;
+            }
+            if hi == Option::<usize>::Some(lo) {
+                self.idx = self.idx.wrapping_add(lo);
+            }
+            return false;
+        }
+        let mut k: usize = 0;
+        while k < n {
+            if self.next().is_none() {
+                return false;
+            }
+            k = k + 1;
+        }
+        return true;
     }
 }
 
@@ -183,6 +208,35 @@ extend<A: Iterator<TA>, B: Iterator<TB>, TA, TB> ZipIter<A, B, TA, TB> as Iterat
             None => bhi,
         };
         return (alo.min(blo), hi);
+    }
+
+    pub fn advance_by(self: &mut ZipIter<A, B, TA, TB>, n: usize) bool {
+        if n == 0 {
+            return true;
+        }
+        let (alo, ahi) = self.a.size_hint();
+        let (blo, bhi) = self.b.size_hint();
+        if n <= alo && n <= blo {
+            return self.a.advance_by(n) && self.b.advance_by(n);
+        }
+        if ahi == Option::<usize>::Some(alo) && bhi == Option::<usize>::Some(blo) {
+            if alo <= blo {
+                let _ = self.a.advance_by(alo);
+                let _ = self.b.advance_by(alo);
+            } else {
+                let _ = self.a.advance_by(blo + 1);
+                let _ = self.b.advance_by(blo);
+            }
+            return false;
+        }
+        let mut k: usize = 0;
+        while k < n {
+            if self.next().is_none() {
+                return false;
+            }
+            k = k + 1;
+        }
+        return true;
     }
 }
 
@@ -245,6 +299,21 @@ extend<I: Iterator<T>, T> TakeIter<I, T> as Iterator<T> {
         };
         return (lo.min(self.n), Option::<usize>::Some(top));
     }
+
+    pub fn advance_by(self: &mut TakeIter<I, T>, n: usize) bool {
+        if n <= self.n {
+            if self.it.advance_by(n) {
+                self.n = self.n - n;
+                return true;
+            }
+            self.n = 0;
+            return false;
+        }
+        let k = self.n;
+        self.n = 0;
+        let _ = self.it.advance_by(k);
+        return false;
+    }
 }
 
 extend<I: DoubleEndedIterator<T>, T> TakeIter<I, T> as DoubleEndedIterator<T> {
@@ -293,6 +362,21 @@ extend<I: Iterator<T>, T> SkipIter<I, T> as Iterator<T> {
             None => Option::<usize>::None,
         };
         return (lo.saturating_sub(self.n), top);
+    }
+
+    pub fn advance_by(self: &mut SkipIter<I, T>, n: usize) bool {
+        if n == 0 {
+            return true;
+        }
+        let k = self.n;
+        self.n = 0;
+        if k == 0 {
+            return self.it.advance_by(n);
+        }
+        if n <= usize::MAX - k {
+            return self.it.advance_by(k + n);
+        }
+        return self.it.advance_by(k) && self.it.advance_by(n);
     }
 }
 
@@ -902,6 +986,10 @@ extend<'a, I: Iterator<&'a T>, T: Copy> CopiedIter<I, T> as Iterator<T> {
     pub fn size_hint(self: &CopiedIter<I, T>) (usize, Option<usize>) {
         return self.it.size_hint();
     }
+
+    pub fn advance_by(self: &mut CopiedIter<I, T>, n: usize) bool {
+        return self.it.advance_by(n);
+    }
 }
 
 extend<'a, I: DoubleEndedIterator<&'a T>, T: Copy> CopiedIter<I, T> as DoubleEndedIterator<T> {
@@ -933,6 +1021,10 @@ extend<'a, I: Iterator<&'a T>, T: Clone> ClonedIter<I, T> as Iterator<T> {
 
     pub fn size_hint(self: &ClonedIter<I, T>) (usize, Option<usize>) {
         return self.it.size_hint();
+    }
+
+    pub fn advance_by(self: &mut ClonedIter<I, T>, n: usize) bool {
+        return self.it.advance_by(n);
     }
 }
 
@@ -1393,6 +1485,11 @@ pub fn max_by_key<I: Iterator<T>, T, K: Ord, F: fn(&T) K>(it: I, key: F) Option<
 pub fn eq<A: Iterator<T>, B: Iterator<T>, T: Eq>(a: A, b: B) bool {
     let mut x = a;
     let mut y = b;
+    let (lo_x, hi_x) = x.size_hint();
+    let (lo_y, hi_y) = y.size_hint();
+    if hi_x == Option::<usize>::Some(lo_x) && hi_y == Option::<usize>::Some(lo_y) && lo_x != lo_y {
+        return false;
+    }
     loop {
         switch x.next() {
             Some(p) => {

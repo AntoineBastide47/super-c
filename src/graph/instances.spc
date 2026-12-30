@@ -121,6 +121,20 @@ pub(package) struct LenFault {
     pub(package) site: tok::Span,
 }
 
+struct DynImpl {
+    pub(package) iface_ty: TypeId,
+    pub(package) sk: ArgKey,
+    pub(package) unit: u32,
+}
+
+pub(package) struct DynGCall {
+    pub(package) iface_ty: TypeId,
+    pub(package) method: DefId,
+    pub(package) inode: NodeId,
+    pub(package) targs: [ArgKey; 8],
+    pub(package) ntargs: u8,
+}
+
 /// Closed package instantiation graph deduplicated by `(kind, def, argument keys)`.
 /// Hot interning and walk fields are packed first; embedded scratch `Lowerer`s and cold fault buffers sit last.
 pub(package) struct InstGraph {
@@ -192,6 +206,9 @@ pub(package) struct InstGraph {
     chk_span: tok::Span,
     dm_static: Vector<DefId>,
     pub(package) reached: Set<u64>,
+    dyn_impls: Vector<DynImpl>,
+    pub(package) dyn_gcalls: Vector<DynGCall>,
+    dyn_pair_seen: Set<u64>,
     low: irl::Lowerer,
     clow: irl::Lowerer,
 }
@@ -1700,6 +1717,124 @@ extend InstGraph {
         }
     }
 
+    fn dyn_supers_g(self: &mut Self, dt: TypeId, out: &mut Vector<TypeId>) {
+        out.truncate(0);
+        if dt == TYPE_NONE {
+            return;
+        }
+        let d0 = *self.g().at(dt as usize);
+        if d0.kind != TypeKind::TYPE_DYN {
+            return;
+        }
+        let i0 = *self.g().instance(d0.as_data.inst as usize);
+        if i0.decl == NODE_NONE {
+            return;
+        }
+        let n0 = self.g().intern_dyn_g(
+            i0.module,
+            i0.decl,
+            i0.args[0..i0.n as usize],
+            TypeQualifier::TYPE_QUAL_NONE as u8,
+        );
+        out.push(n0);
+        let mut scan: usize = 0;
+        while scan < out.len() {
+            let ci = *self.g().instance(self.g().at(out[scan] as usize).as_data.inst as usize);
+            let da = self.p().module_ast_const(ci.module);
+            let idf = da.ext(ci.decl).interface_def;
+            let mut frame = self.take_frame();
+            let mut g: u32 = 0;
+            while g < idf.generics.len && g < ci.n as u32 {
+                let at = ci.args[g as usize];
+                let ry = *self.g().at(at as usize);
+                let rcv = ry.kind == TypeKind::TYPE_CONST;
+                let k = ArgKey {
+                    ty: at,
+                    val: pick(rcv, ry.as_data.value, 0),
+                    has_val: rcv,
+                    bt: pick(rcv, ry.cbt(), BuiltinType::BT_COUNT),
+                };
+                frame.push(Subst { pmod: ci.module, pdecl: da.list(idf.generics)[g as usize], key: k });
+                g += 1;
+            }
+            for b in 0..idf.bounds.len {
+                let bt = da.type_of(da.list(idf.bounds)[b as usize]);
+                if bt == TYPE_NONE || !self.concrete_subst(da, bt, &frame, 0) {
+                    continue;
+                }
+                let sg = self.subst_intern(da, bt, &frame, 0);
+                let sy = *self.g().at(sg as usize);
+                if sy.kind != TypeKind::TYPE_DYN {
+                    continue;
+                }
+                let sit = *self.g().instance(sy.as_data.inst as usize);
+                if sit.decl == NODE_NONE {
+                    continue;
+                }
+                let ng = self.g().intern_dyn_g(
+                    sit.module,
+                    sit.decl,
+                    sit.args[0..sit.n as usize],
+                    TypeQualifier::TYPE_QUAL_NONE as u8,
+                );
+                let mut seen = false;
+                for k in 0..out.len() {
+                    if out[k] == ng {
+                        seen = true;
+                        break;
+                    }
+                }
+                if !seen {
+                    out.push(ng);
+                }
+            }
+            self.give_frame(frame);
+            scan += 1;
+        }
+    }
+
+    fn note_dyn_gcall(self: &mut Self, rts: TypeId, callee: DefId, inode: NodeId, tk: &Vector<ArgKey>) {
+        if tk.len() == 0 || tk.len() > 8 {
+            return;
+        }
+        let mut sup = Vector::<TypeId>::new();
+        self.dyn_supers_g(rts, &mut sup);
+        let mut sit = TYPE_NONE;
+        for i in 0..sup.len() {
+            let si = *self.g().instance(self.g().at(sup[i] as usize).as_data.inst as usize);
+            if si.module == callee.module && si.decl == inode {
+                sit = sup[i];
+                break;
+            }
+        }
+        if sit == TYPE_NONE {
+            return;
+        }
+        for i in 0..self.dyn_gcalls.len() {
+            let gc = self.dyn_gcalls.at(i);
+            if gc.iface_ty != sit || gc.method.module != callee.module || gc.method.node != callee.node || gc.ntargs as usize != tk.len() {
+                continue;
+            }
+            let mut same = true;
+            for k in 0..tk.len() {
+                if gc.targs[k].ty != tk.at(k).ty || gc.targs[k].has_val != tk.at(k).has_val || gc.targs[k].val != tk.at(
+                    k,
+                ).val {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                return;
+            }
+        }
+        let mut gc = DynGCall { iface_ty: sit, method: callee, inode: inode, ntargs: tk.len() as u8 };
+        for k in 0..tk.len() {
+            gc.targs[k] = *tk.at(k);
+        }
+        self.dyn_gcalls.push(gc);
+    }
+
     fn note_dyn(self: &mut Self, a: &Ast, rv: &ir::Rvalue, b: &ir::CoreBody, frame: &Vector<Subst>) {
         let p = self.p();
         let mut st = b.operand(rv.a).ty;
@@ -1708,6 +1843,15 @@ extend InstGraph {
             let sy = *a.type_at(st);
             if sy.kind == TypeKind::TYPE_REFERENCE || sy.kind == TypeKind::TYPE_POINTER {
                 st = sy.as_data.elem;
+            } else if sy.kind == TypeKind::TYPE_INSTANCE {
+                let bi = *a.instance(sy.as_data.inst);
+                if bi.n >= 1 && p.modules.at(bi.module as usize).prelude {
+                    let ba = p.module_ast_const(bi.module);
+                    let bn = ba.at_const(ba.ext_name(bi.decl)).as_data.name.text;
+                    if p.modules.at(bi.module as usize).source.as_str().slice(bn.start as usize, bn.end as usize) == "Box" {
+                        st = bi.args[0];
+                    }
+                }
             }
             let dy = *a.type_at(dt);
             if dy.kind == TypeKind::TYPE_REFERENCE || dy.kind == TypeKind::TYPE_POINTER {
@@ -1725,52 +1869,71 @@ extend InstGraph {
             return;
         }
         let sk = self.argkey_subst(a, st, frame);
-        let want = self.subst_intern(a, dt, frame, 0);
-        let di = *a.instance(a.type_at(want).as_data.inst);
+        if a.type_at(sk.ty).kind == TypeKind::TYPE_DYN {
+            return;
+        }
+        let want0 = self.subst_intern(a, dt, frame, 0);
+        let mut sup = Vector::<TypeId>::new();
+        self.dyn_supers_g(want0, &mut sup);
         let mut keys = Vector::<ArgKey>::new();
         let d = self.target_def_keys(a, sk.ty, frame, &mut keys);
-        let mut r = pick(d.node == NODE_NONE, IG_NONE, self.ext_first(d));
-        let mut bk: usize = 0;
-        loop {
-            let ri = self.ext_step(&mut r, &mut bk);
-            if ri == IG_NONE {
-                break;
-            }
-            let row = *self.exts.at(ri as usize);
-            let ea = p.module_ast_const(row.emod);
-            let ir = self.ext_interface(ea, row.enode);
-            if ir.module != di.module || ir.node != di.decl {
-                continue;
-            }
-            if !self.shapes.at(ri as usize).keyed {
-                if ea.ext(row.enode).extend_def.generics.len == 0 {
-                    self.edge_vtable(ri, ir);
+        for si in 0..sup.len() {
+            let want = sup[si];
+            let mut dup_impl = false;
+            for k in 0..self.dyn_impls.len() {
+                let im = self.dyn_impls.at(k);
+                if im.iface_ty == want && im.sk.ty == sk.ty && im.unit == self.cur_unit {
+                    dup_impl = true;
+                    break;
                 }
-                continue;
             }
-            let mut ef = Vector::<Subst>::new();
-            if !self.conf_bind(ri, sk, &keys, want, &mut ef) {
-                continue;
+            if !dup_impl {
+                self.dyn_impls.push(DynImpl { iface_ty: want, sk: sk, unit: self.cur_unit });
             }
-            let ed = ea.ext_extend(row.enode);
-            for j in 0..ed.items.len {
-                let hid = ea.list(ed.items)[j as usize];
-                if ea.at_const(hid).kind != NodeKind::NODE_FUNCTION || ea.ext(hid).function.generics.len != 0 {
+            let di = *a.instance(a.type_at(want).as_data.inst);
+            let mut r = pick(d.node == NODE_NONE, IG_NONE, self.ext_first(d));
+            let mut bk: usize = 0;
+            loop {
+                let ri = self.ext_step(&mut r, &mut bk);
+                if ri == IG_NONE {
+                    break;
+                }
+                let row = *self.exts.at(ri as usize);
+                let ea = p.module_ast_const(row.emod);
+                let ir = self.ext_interface(ea, row.enode);
+                if ir.module != di.module || ir.node != di.decl {
                     continue;
                 }
-                self.argbuf.truncate(0);
-                for g in 0..ed.generics.len {
-                    let gid = ea.list(ed.generics)[g as usize];
-                    for f in 0..ef.len() {
-                        if ef.at(f).pmod == row.emod && ef.at(f).pdecl == gid {
-                            self.argbuf.push(ef.at(f).key);
+                if !self.shapes.at(ri as usize).keyed {
+                    if ea.ext(row.enode).extend_def.generics.len == 0 {
+                        self.edge_vtable(ri, ir);
+                    }
+                    continue;
+                }
+                let mut ef = Vector::<Subst>::new();
+                if !self.conf_bind(ri, sk, &keys, want, &mut ef) {
+                    continue;
+                }
+                let ed = ea.ext_extend(row.enode);
+                for j in 0..ed.items.len {
+                    let hid = ea.list(ed.items)[j as usize];
+                    if ea.at_const(hid).kind != NodeKind::NODE_FUNCTION || ea.ext(hid).function.generics.len != 0 {
+                        continue;
+                    }
+                    self.argbuf.truncate(0);
+                    for g in 0..ed.generics.len {
+                        let gid = ea.list(ed.generics)[g as usize];
+                        for f in 0..ef.len() {
+                            if ef.at(f).pmod == row.emod && ef.at(f).pdecl == gid {
+                                self.argbuf.push(ef.at(f).key);
+                            }
                         }
                     }
+                    let mut fresh = false;
+                    let _ = self.add(IG_METHOD, DefId { module: row.emod, node: hid }, &mut fresh);
                 }
-                let mut fresh = false;
-                let _ = self.add(IG_METHOD, DefId { module: row.emod, node: hid }, &mut fresh);
+                break;
             }
-            return;
         }
     }
 
@@ -1877,6 +2040,21 @@ extend InstGraph {
         if rt == TYPE_NONE || !self.concrete_subst(a, rt, frame, 0) {
             return true;
         }
+        let rts = self.subst_intern(a, rt, frame, 0);
+        if a.type_at(rts).kind == TypeKind::TYPE_DYN {
+            if fg.len != 0 {
+                let mut tk = Vector::<ArgKey>::new();
+                for i in t.targs_len - fg.len..t.targs_len {
+                    let ta = b.targ_pool[(t.targs_start + i) as usize];
+                    if !self.concrete_subst(a, ta, frame, 0) {
+                        return true;
+                    }
+                    tk.push(self.argkey_subst(a, ta, frame));
+                }
+                self.note_dyn_gcall(rts, t.callee, inode, &tk);
+            }
+            return true;
+        }
         let mut tk = Vector::<ArgKey>::new();
         for i in t.targs_len - fg.len..t.targs_len {
             let ta = b.targ_pool[(t.targs_start + i) as usize];
@@ -1886,12 +2064,29 @@ extend InstGraph {
             tk.push(self.argkey_subst(a, ta, frame));
         }
         let rk = self.argkey_subst(a, rt, frame);
+        let want = pick(t.iface != TYPE_NONE, self.subst_intern(a, t.iface, frame, 0), TYPE_NONE);
+        self.demand_iface_method(a, rk, want, t.callee, inode, &tk, frame);
+        return true;
+    }
+
+    fn demand_iface_method(
+        self: &mut Self,
+        a: &Ast,
+        rk: ArgKey,
+        want: TypeId,
+        callee: DefId,
+        inode: NodeId,
+        tk: &Vector<ArgKey>,
+        frame: &Vector<Subst>,
+    ) {
+        let p = self.p();
+        let ca = p.module_ast_const(callee.module);
+        let fg = ca.ext(callee.node).function.generics;
         let mut keys = Vector::<ArgKey>::new();
         let d = self.target_def_keys(a, rk.ty, frame, &mut keys);
-        let want = pick(t.iface != TYPE_NONE, self.subst_intern(a, t.iface, frame, 0), TYPE_NONE);
-        let mn = ca.at_const(ca.ext_name(t.callee.node)).as_data.name.text;
-        let mname = p.modules.at(t.callee.module as usize).source.as_str().slice(mn.start as usize, mn.end as usize);
-        let mut r = self.ext_first(d);
+        let mn = ca.at_const(ca.ext_name(callee.node)).as_data.name.text;
+        let mname = p.modules.at(callee.module as usize).source.as_str().slice(mn.start as usize, mn.end as usize);
+        let mut r = pick(d.node == NODE_NONE, IG_NONE, self.ext_first(d));
         let mut bk: usize = 0;
         loop {
             let ri = self.ext_step(&mut r, &mut bk);
@@ -1902,7 +2097,7 @@ extend InstGraph {
             let ea = p.module_ast_const(row.emod);
             let ed = ea.ext_extend(row.enode);
             let ir = self.ext_interface(ea, row.enode);
-            if ir.module != t.callee.module || ir.node != inode {
+            if ir.module != callee.module || ir.node != inode {
                 continue;
             }
             let mut ef = Vector::<Subst>::new();
@@ -1915,9 +2110,9 @@ extend InstGraph {
             }
             if fg.len == 0 && !self.shapes.at(ri as usize).keyed {
                 if ed.generics.len == 0 {
-                    self.edge_conf(ri, mname, t.callee.node);
+                    self.edge_conf(ri, mname, callee.node);
                 }
-                return true;
+                return;
             }
             let esrc = p.modules.at(row.emod as usize).source.as_str();
             for j in 0..ed.items.len {
@@ -1951,13 +2146,13 @@ extend InstGraph {
                 }
                 let mut fresh = false;
                 let _ = self.add(pick(generic, IG_METHOD, IG_FN), DefId { module: row.emod, node: hid }, &mut fresh);
-                return true;
+                return;
             }
-            if ca.ext(t.callee.node).function.body == NODE_NONE {
-                return true;
+            if ca.ext(callee.node).function.body == NODE_NONE {
+                return;
             }
             let base = ef.len();
-            ef.push(Subst { pmod: t.callee.module, pdecl: inode, key: rk });
+            ef.push(Subst { pmod: callee.module, pdecl: inode, key: rk });
             if dt != TYPE_NONE {
                 let di = *ea.instance(ea.type_at(dt).as_data.inst);
                 let igens = ca.ext(inode).interface_def.generics;
@@ -1965,10 +2160,10 @@ extend InstGraph {
                 while g < igens.len && g < di.n as u32 {
                     let at = di.args[g as usize];
                     if !self.concrete_subst(ea, at, &ef, 0) {
-                        return true;
+                        return;
                     }
                     let k0 = self.argkey_subst(ea, at, &ef);
-                    ef.push(Subst { pmod: t.callee.module, pdecl: ca.list(igens)[g as usize], key: k0 });
+                    ef.push(Subst { pmod: callee.module, pdecl: ca.list(igens)[g as usize], key: k0 });
                     g += 1;
                 }
             }
@@ -1980,10 +2175,43 @@ extend InstGraph {
                 self.argbuf.push(*tk.at(k));
             }
             let mut fresh = false;
-            let _ = self.add(IG_METHOD, t.callee, &mut fresh);
-            return true;
+            let _ = self.add(IG_METHOD, callee, &mut fresh);
+            return;
         }
-        return true;
+    }
+
+    fn pair_dyn_generic(self: &mut Self) {
+        if self.dyn_impls.len() == 0 || self.dyn_gcalls.len() == 0 {
+            return;
+        }
+        let empty = Vector::<Subst>::new();
+        let ni = self.dyn_impls.len();
+        let ng = self.dyn_gcalls.len();
+        for ii in 0..ni {
+            let im = *self.dyn_impls.at(ii);
+            for gi in 0..ng {
+                let gc = *self.dyn_gcalls.at(gi);
+                if im.iface_ty != gc.iface_ty {
+                    continue;
+                }
+                let pk = ii as u64 << 32 | gi as u64;
+                if self.dyn_pair_seen.contains(&pk) {
+                    continue;
+                }
+                self.dyn_pair_seen.insert(pk);
+                let mut tk = Vector::<ArgKey>::with_capacity(gc.ntargs as usize);
+                for k in 0..gc.ntargs {
+                    tk.push(gc.targs[k as usize]);
+                }
+                let di = *self.g().instance(self.g().at(gc.iface_ty as usize).as_data.inst as usize);
+                let want = pick(di.n != 0, gc.iface_ty, TYPE_NONE);
+                let u0 = self.cur_unit;
+                self.cur_unit = im.unit;
+                let ma = self.p().module_ast_const(gc.method.module);
+                self.demand_iface_method(ma, im.sk, want, gc.method, gc.inode, &tk, &empty);
+                self.cur_unit = u0;
+            }
+        }
     }
 
     fn note_call(
@@ -2030,6 +2258,7 @@ extend InstGraph {
         loop {
             self.rounds += 1;
             self.drain();
+            self.pair_dyn_generic();
             let before = self.recs.len();
             self.in_spec = true;
             self.cross_demand();
@@ -3254,7 +3483,7 @@ extend InstGraph {
         for j in 0..ims.len {
             let imid = ia.list(ims)[j as usize];
             let imf = ia.at_const(imid);
-            if imf.kind != NodeKind::NODE_FUNCTION {
+            if imf.kind != NodeKind::NODE_FUNCTION || ia.ext(imid).function.generics.len != 0 {
                 continue;
             }
             let isp = ia.at_const(ia.ext_name(imid)).as_data.name.text;

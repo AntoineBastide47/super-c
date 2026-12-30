@@ -1187,7 +1187,11 @@ extend Lower {
                         fa = self.load(T_PTR, fa, 0, false);
                     }
                 }
-                let slot = c.vt_slot(om, ot, t.callee);
+                let mut tsfx = String::new();
+                if !c.dyn_slot_targs_suffix(b, &t, &mut tsfx) {
+                    return self.fail("dyn-call");
+                }
+                let slot = c.vt_slot_gen(om, ot, t.callee, &tsfx);
                 if fa == VNONE || slot == NONE {
                     return self.fail("dyn-call");
                 }
@@ -1202,7 +1206,7 @@ extend Lower {
                 fv = self.load_tagged(T_PTR, vt, slot * pb, false, self.tag_of(T_PTR, false));
                 let mut th = String::new();
                 let mut tab = String::new();
-                if slot >= 2 && c.sole_slot(om, ot, t.callee, &mut tab, &mut th) {
+                if slot >= 2 && c.sole_slot_gen(om, ot, t.callee, &tsfx, &mut tab, &mut th) {
                     gvt = vt;
                     gtab = self.symaddr(&tab, SK_DATA);
                     gfn = self.symaddr(&th, SK_FUNC);

@@ -34,6 +34,7 @@ static mut G_EXT: usize = 0;
 static mut G_IDLE_NS: i64 = IDLE_NS_DEFAULT;
 static mut G_PUBLISH_DELAY_NS: i64 = 0;
 static mut G_AT_EXIT: bool = false;
+static mut G_SHUTDOWN_TRIED: i32 = 0;
 
 /// Intrusive job header enqueued onto the blocking pool; internal linkage struct.
 @no_const
@@ -233,7 +234,7 @@ fn ensure_pool() *mut Pool {
 
 @platform(!wasm)
 fn exit_release() {
-    if !on_pool_thread() {
+    if !on_pool_thread() && unsafe atomic::load_i32(&mut G_SHUTDOWN_TRIED, 1) == 0 && !runtime::shutdown_attempted() {
         let _ = try_shutdown(SHUTDOWN_GRACE_NS);
     }
 }
@@ -1209,6 +1210,7 @@ pub fn try_shutdown(grace_ns: u64) ShutdownReport {
     if on_pool_thread() {
         panic("blocking pool: try_shutdown from a pool thread would wait for itself");
     }
+    unsafe atomic::store_i32(&mut G_SHUTDOWN_TRIED, 1, 4);
     unsafe atomic::store_i32(sp, 3, 4);
     let p = unsafe G_POOL;
     let deadline = runtime::deadline_after(grace_ns);
@@ -1276,6 +1278,7 @@ pub fn try_shutdown(grace_ns: u64) ShutdownReport {
         unsafe g.dealloc(gone, sizeof(Pool), alignof(Pool));
     }
     unsafe atomic::store_i32(sp, 0, 4);
+    unsafe atomic::store_i32(&mut G_SHUTDOWN_TRIED, 0, 4);
     return r;
 }
 
@@ -1294,4 +1297,13 @@ pub fn shutdown() {
         r.threads,
     );
     stdlib::abort();
+}
+
+/// Tears down the blocking pool at process exit unless shutdown was already attempted.
+@export("__sc_parallel_blocking_auto_shutdown")
+pub fn auto_shutdown() {
+    if unsafe atomic::load_i32(&mut G_SHUTDOWN_TRIED, 1) != 0 || runtime::shutdown_attempted() {
+        return;
+    }
+    shutdown();
 }

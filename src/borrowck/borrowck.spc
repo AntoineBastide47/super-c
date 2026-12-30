@@ -91,10 +91,23 @@ extend tc::TypeChecker {
                         return;
                     }
                 }
-                let td = ctx.st.pr.start();
-                self.tc_check_elision(id);
-                ctx.st.pr.stop(bfi::BP_DECL, td);
+                let err_before = self.errors.errors.len();
                 self.bc_fn(id, ow, ctx, bodies);
+                let mut ret_local = false;
+                for ei in err_before..self.errors.errors.len() {
+                    let d = self.errors.errors.at(ei);
+                    if d.code == dc::RETURNING_POINTER_REFERENCE_WHICH_DOES_NOT || d.code == dc::ESCAPING_BORROW && d.msg.contains(
+                        "which does not outlive the call",
+                    ) {
+                        ret_local = true;
+                        break;
+                    }
+                }
+                if !ret_local {
+                    let td = ctx.st.pr.start();
+                    self.tc_check_elision(id);
+                    ctx.st.pr.stop(bfi::BP_DECL, td);
+                }
             },
             NODE_STRUCT | NODE_ENUM => {
                 let td = ctx.st.pr.start();

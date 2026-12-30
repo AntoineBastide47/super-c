@@ -34194,6 +34194,8 @@ extend Prover {
                 "fabs"
             } else if full == "mul_add" {
                 "fma"
+            } else if full == "round_ties_even" {
+                "nearbyint"
             } else {
                 full
             }
@@ -34205,7 +34207,7 @@ extend Prover {
             full
         };
         let n = t.args_len;
-        let one_arg = name == "sqrt" || name == "fabs" || name == "round" || name == "floor" || name == "ceil" || name == "trunc";
+        let one_arg = name == "sqrt" || name == "fabs" || name == "round" || name == "nearbyint" || name == "floor" || name == "ceil" || name == "trunc";
         let want: u32 = if one_arg || method && (name == "recip" || name == "fract" || class_of(name) != 0) {
             1
         } else if name == "copysign" {
@@ -34229,11 +34231,15 @@ extend Prover {
         let fd = host_fd(fw);
         return if name == "sqrt" {
             self.tm.fconv(T_FSQRT, xs[0], fw, false, fd)
-        } else if name == "round" || name == "floor" || name == "ceil" || name == "trunc" {
+        } else if name == "round" || name == "nearbyint" || name == "floor" || name == "ceil" || name == "trunc" {
             let md = pick(
                 name == "round",
                 FR_ROUND,
-                pick(name == "floor", FR_FLOOR, pick(name == "ceil", FR_CEIL, FR_TRUNC)),
+                pick(
+                    name == "nearbyint",
+                    FR_EVEN,
+                    pick(name == "floor", FR_FLOOR, pick(name == "ceil", FR_CEIL, FR_TRUNC)),
+                ),
             );
             self.tm.frint(xs[0], md, fw, fd)
         } else if name == "fabs" {
@@ -40529,7 +40535,7 @@ extend Prover {
             return false;
         }
         let n = self.text(d.module, a.at_const(a.ext_name(d.node)).span);
-        return n == "sqrt" || n == "abs" || n == "round" || n == "floor" || n == "ceil" || n == "trunc" || n == "copysign" || n == "mul_add" || n == "recip" || n == "fract" || n == "to_bits" || n == "from_bits" || n == "to_int_unchecked" || class_of(
+        return n == "sqrt" || n == "abs" || n == "round" || n == "round_ties_even" || n == "floor" || n == "ceil" || n == "trunc" || n == "copysign" || n == "mul_add" || n == "recip" || n == "fract" || n == "to_bits" || n == "from_bits" || n == "to_int_unchecked" || class_of(
             n,
         ) != 0;
     }

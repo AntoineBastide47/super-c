@@ -1642,10 +1642,26 @@ fn closures() {
         "fn apply<F: fn(i32) i32>(x: i32, f: F) i32 { return f(x); }\nfn main() i32 { return apply(1, |x: bool| x); }\n",
         "does not satisfy bound",
     );
-    h::expect_err_msg(
-        "capturing closure into a bare fn param",
+    let cap_ptr = h::compile(
         "fn apply(f: fn(i32) i32, x: i32) i32 { return f(x); }\nfn main() i32 { let b = 1; return apply(|x: i32| x + b, 1); }\n",
-        "a capturing closure cannot be passed as a bare 'fn' pointer",
+        h::STAGE_TYPECHECK,
+    );
+    assert(!cap_ptr.ok(), "capturing closure into a bare fn param rejected");
+    assert(
+        cap_ptr.msg_has("a capturing closure cannot be passed as a bare 'fn' pointer"),
+        "capturing closure into a bare fn param primary",
+    );
+    assert(
+        cap_ptr.msg_has(
+            "= note: this closure captures 'b', so it needs an environment; a bare 'fn(i32) i32' pointer holds only a code address",
+        ),
+        "capturing closure into a bare fn param why note",
+    );
+    assert(
+        cap_ptr.msg_has(
+            "= note: accept a generic '<F: fn(i32) i32>(f: F)' parameter for zero-cost static dispatch, or '&dyn fn(i32) i32' / 'Box<dyn fn(i32) i32>' for dynamic dispatch",
+        ),
+        "capturing closure into a bare fn param fix note",
     );
     h::expect_err_msg(
         "capturing closure into a bare fn let",
@@ -2347,14 +2363,14 @@ fn dyn_t() {
         "mismatched types: expected '&mut dyn Shape', found '&Circle'",
     );
     h::expect_err_msg(
-        "Self outside the receiver is not dyn-compatible",
-        "interface Cloney { fn duplicate(self: &Self) Self; }\nstruct S { pub v: i32 }\nextend S as Cloney { pub fn duplicate(self: &S) S { return S { v: self.v }; } }\nfn main() i32 { let s = S { v: 1 }; let d: &dyn Cloney = &s; return 0; }\n",
+        "Self in non-receiver parameter is not dyn-compatible",
+        "interface Eqy { fn same(self: &Self, other: &Self) bool; }\nstruct S { pub v: i32 }\nextend S as Eqy { pub fn same(self: &S, other: &S) bool { return self.v == other.v; } }\nfn main() i32 { let s = S { v: 1 }; let d: &dyn Eqy = &s; return 0; }\n",
         "not dyn-compatible",
     );
     h::expect_err_msg(
-        "by-value self is not dyn-compatible",
-        "interface Sink { fn consume(self: Self) i32; }\nstruct S { pub v: i32 }\nextend S as Sink { pub fn consume(self: S) i32 { return self.v; } }\nfn main() i32 { let s = S { v: 1 }; let d: &dyn Sink = &s; return 0; }\n",
-        "not dyn-compatible",
+        "by-value self cannot be called through &dyn",
+        "interface Sink { fn consume(self: Self) i32; }\nstruct S { pub v: i32 }\nextend S as Sink { pub fn consume(self: S) i32 { return self.v; } }\nfn main() i32 { let s = S { v: 1 }; let d: &dyn Sink = &s; return d.consume(); }\n",
+        "cannot call a by-value 'self' method",
     );
     h::expect_err_msg(
         "a generic dyn interface needs its type arguments",
@@ -7930,10 +7946,12 @@ fn generic_interface_method_calls() {
         format("{}fn f<T: Conv>(t: &T) i32 {{ return T::conv::<B, B>(t, 3).v; }}\n", HEAD).as_str(),
         "error: 'conv' takes 1 generic argument but 2 were supplied\n--> <harness>:7:48",
     );
-    h::expect_err_msg(
-        "a generic method is not dyn-compatible",
-        format("{}fn main() i32 {{ let c = C {{ k: 1 }}; let d: &dyn Conv = &c; return 0; }}\n", HEAD).as_str(),
-        "error: interface 'Conv' is not dyn-compatible: a method has its own generic parameters",
+    h::expect_ok(
+        "a generic method without Self in bounds is dyn-compatible",
+        format(
+            "{}fn main() i32 {{ let c = C {{ k: 1 }}; let d: &dyn Conv = &c; let b: B = d.conv::<B>(2); return b.v; }}\n",
+            HEAD,
+        ).as_str(),
     );
 }
 
@@ -8435,7 +8453,7 @@ fn map_iterators_borrow_the_map() {
     h::expect_err_msg(
         "a set iterator returned from its set's function",
         "fn mk() MapKeys<i32> { let mut s = Set::<i32>::new(); s.insert(5); return s.iter(); }\nfn main() i32 { return 0; }\n",
-        "missing lifetime specifier",
+        "returning a value borrowing from a local, which does not outlive the call",
     );
 }
 

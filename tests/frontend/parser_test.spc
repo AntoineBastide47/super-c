@@ -1353,6 +1353,16 @@ fn diagnostics_by_message() {
         "'const fn' is only allowed at item scope",
     );
     h::expect_err_msg(
+        "named fn in body",
+        "fn main() i32 { fn sign(x: i32) i32 { return x; } return 0; }\n",
+        "named 'fn' is only allowed at item scope; omit the name for an anonymous function",
+    );
+    h::expect_err_msg(
+        "malformed parameter name does not panic",
+        "fn bad(123: i32) {}\nfn main() i32 { return 0; }\n",
+        "expected identifier",
+    );
+    h::expect_err_msg(
         "two timeouts",
         "import std::parallel::channel as chan;\nimport std::time as time;\nfn main() i32 { let c = chan::Channel::<i32>::bounded(1); let rx = c.receiver(); let d = time::Duration::from_millis(1); select { v = rx.recv() => {} timeout(d) => {} timeout(d) => {} } return 0; }\n",
         "'select' allows at most one 'timeout' and one 'default' arm",

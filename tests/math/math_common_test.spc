@@ -267,9 +267,24 @@ fn round_even_halves_to_even() {
         assert(near(round_even(unsafe hs[i]), unsafe gs[i], eps));
         assert(near(round_even(-unsafe hs[i]), -unsafe gs[i], eps));
     }
-    // A half that rounds to zero gives the computed integral part: +0.0 for -0.5, not -0.0.
-    assert(same_bits32(round_even(-0.5f32), 0.0));
+    // IEEE 754 roundToIntegralTiesToEven preserves the sign of zero, handles NaN/Inf, and values >= 2^31.
+    assert(same_bits32(round_even(-0.5f32), -0.0f32));
+    assert(same_bits64(round_even(-0.5f64), -0.0f64));
+    assert(same_bits64(round_even(0.5f64), 0.0f64));
     assert_eq(round_even(dvec3::new(0.5, 1.5, -2.5)), dvec3::new(0.0, 2.0, -2.0));
+    assert_eq(round_even(2147483648.5f64), 2147483648.0f64);
+    assert_eq(round_even(2147483649.5f64), 2147483650.0f64);
+    assert_eq(round_even(-2147483648.5f64), -2147483648.0f64);
+    assert_eq(round_even(-2147483649.5f64), -2147483650.0f64);
+    assert_eq(round_even(1e12f64 + 0.5f64), 1e12f64);
+    assert_eq(round_even(1e12f64 + 1.5f64), 1e12f64 + 2.0f64);
+    assert_eq(round_even(3e9f32), 3e9f32);
+    let zero_d: f64 = 0.0;
+    assert(isnan(round_even(0.0 / zero_d)));
+    assert(isinf(round_even(1.0 / zero_d)) && round_even(1.0 / zero_d) > 0.0);
+    assert(isinf(round_even(-1.0 / zero_d)) && round_even(-1.0 / zero_d) < 0.0);
+    assert_eq(2.5f64.round_ties_even(), 2.0f64);
+    assert_eq(3.5f32.round_ties_even(), 4.0f32);
 }
 
 @test
@@ -700,6 +715,7 @@ const C_CLAMP: f64 = clamp(1.5f64, 0.0f64, 1.0f64);
 const C_MIX: dvec3 = mix(dvec3::splat(2.0), dvec3::splat(4.0), 0.25f64);
 const C_ABS: imat2 = abs(imat2::new(-1, 2, -3, 4));
 const C_ROUND_EVEN: f64 = round_even(2.5f64);
+const C_ROUND_EVEN_BIG: f64 = round_even(2147483649.5f64);
 const C_SIGN: ivec3 = sign(ivec3::new(-7, 0, 7));
 const C_ISNAN: bvec2 = isnan(vec2::new(0.0, 0.0 / 0.0));
 
@@ -711,6 +727,7 @@ fn constant_evaluation() {
     assert_eq(C_MIX, dvec3::splat(2.5));
     assert(C_ABS == imat2::new(1, 2, 3, 4));
     assert_eq(C_ROUND_EVEN, 2.0);
+    assert_eq(C_ROUND_EVEN_BIG, 2147483650.0);
     assert_eq(C_SIGN, ivec3::new(-1, 0, 1));
     assert_eq(C_ISNAN, bvec2::new(false, true));
 }

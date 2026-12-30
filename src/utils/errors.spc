@@ -75,6 +75,9 @@ pub(package) struct Note {
     pub(package) text: String,
     pub(package) next: u32, // next note in chain; `NOTE_NONE` at tail
     pub(package) help: bool, // true renders `= help:`, false renders `= note:`
+    pub(package) has_span: bool, // true attaches a secondary source location block
+    pub(package) start: u32,
+    pub(package) len: u32,
 }
 
 /// Per-module diagnostic sink collecting structured errors/warnings, pooled notes, pre-rendered lines, and lint fixes.
@@ -158,7 +161,14 @@ extend Errors {
         for k in 0..o.note_pool.len() {
             let n = o.note_pool.index_mut(k);
             self.note_pool.push(
-                Note { text: replace(&mut n.text, String::new()), next: note_rebase(n.next, nb), help: n.help },
+                Note {
+                    text: replace(&mut n.text, String::new()),
+                    next: note_rebase(n.next, nb),
+                    help: n.help,
+                    has_span: n.has_span,
+                    start: n.start,
+                    len: n.len,
+                },
             );
         }
         append_diags(&mut self.errors, &mut o.errors, nb);
@@ -260,6 +270,27 @@ extend Errors {
     }
 
     @cold
+    pub(package) fn note_span_at(self: &mut Self, index: usize, sp: tok::Span, msg: String) {
+        if index >= self.errors.len() {
+            return;
+        }
+        let id = self.note_pool.len() as u32;
+        let len = if sp.end > sp.start {
+            sp.end - sp.start
+        } else {
+            1
+        };
+        self.note_pool.push(Note { text: msg, next: NOTE_NONE, help: false, has_span: true, start: sp.start, len: len });
+        if self.errors[index].note_head == NOTE_NONE {
+            self.errors[index].note_head = id;
+        } else {
+            let t = self.errors[index].note_tail;
+            self.note_pool[t as usize].next = id;
+        }
+        self.errors[index].note_tail = id;
+    }
+
+    @cold
     pub(package) fn warn_help(self: &mut Self, msg: String) {
         let n = self.warns.len();
         if n == 0 {
@@ -293,11 +324,13 @@ extend Errors {
         let mut x = a.note_head;
         let mut y = b.note_head;
         while x != NOTE_NONE && y != NOTE_NONE {
-            if !self.note_pool[x as usize].text.equals(&self.note_pool[y as usize].text) {
+            let nx = self.note_pool.at(x as usize);
+            let ny = self.note_pool.at(y as usize);
+            if nx.has_span != ny.has_span || nx.start != ny.start || nx.len != ny.len || !nx.text.equals(&ny.text) {
                 return false;
             }
-            x = self.note_pool[x as usize].next;
-            y = self.note_pool[y as usize].next;
+            x = nx.next;
+            y = ny.next;
         }
         return x == NOTE_NONE && y == NOTE_NONE;
     }
@@ -547,15 +580,20 @@ fn render(d: &Diagnostic, source: str, line_starts: &Vector<u32>, file: str, poo
     push_loc_block(&mut out, source, line_starts, d.start, d.len, file);
     let mut n = d.note_head;
     while n != NOTE_NONE {
+        let nd = pool.at(n as usize);
         out.push_str(
-            if pool[n as usize].help {
+            if nd.help {
                 "\n  = help: "
             } else {
                 "\n  = note: "
             },
         );
-        out.push_string(&pool[n as usize].text);
-        n = pool[n as usize].next;
+        out.push_string(&nd.text);
+        if nd.has_span {
+            out.push_byte(10);
+            push_loc_block(&mut out, source, line_starts, nd.start, nd.len, file);
+        }
+        n = nd.next;
     }
     return out;
 }
@@ -629,6 +667,7 @@ fn render_json(d: &Diagnostic, source: str, line_starts: &Vector<u32>, file: str
     let mut n = d.note_head;
     let mut first = true;
     while n != NOTE_NONE {
+        let nd = pool.at(n as usize);
         if !first {
             out.push_byte(b',');
         }
@@ -636,16 +675,38 @@ fn render_json(d: &Diagnostic, source: str, line_starts: &Vector<u32>, file: str
         out.push_str("{\"kind\":");
         push_json_str(
             &mut out,
-            if pool[n as usize].help {
+            if nd.help {
                 "help"
             } else {
                 "note"
             },
         );
         out.push_str(",\"text\":");
-        push_json_str(&mut out, &pool[n as usize].text);
+        push_json_str(&mut out, &nd.text);
+        if nd.has_span {
+            let nstart = if nd.start > src_len {
+                src_len
+            } else {
+                nd.start
+            };
+            let nend = if nstart + nd.len > src_len {
+                src_len
+            } else {
+                nstart + nd.len
+            };
+            let nsl = line_index(line_starts, nstart);
+            let nel = line_index(line_starts, nend);
+            out.push_str(",\"line\":");
+            out.push_u64((nsl + 1) as u64);
+            out.push_str(",\"col\":");
+            out.push_u64((nstart - line_starts[nsl]) as u64 + 1);
+            out.push_str(",\"end_line\":");
+            out.push_u64((nel + 1) as u64);
+            out.push_str(",\"end_col\":");
+            out.push_u64((nend - line_starts[nel]) as u64 + 1);
+        }
         out.push_byte(b'}');
-        n = pool[n as usize].next;
+        n = nd.next;
     }
     out.push_str("]}");
     return out;

@@ -531,10 +531,10 @@ pub(package) struct DblRes {
 }
 
 const fn libm_exact(name: str) bool {
-    return name == "sqrt" || name == "fabs" || name == "floor" || name == "ceil" || name == "trunc" || name == "round" || name == "fmod" || name == "copysign" || name == "fmin" || name == "fmax" || name == "fma";
+    return name == "sqrt" || name == "fabs" || name == "floor" || name == "ceil" || name == "trunc" || name == "round" || name == "nearbyint" || name == "fmod" || name == "copysign" || name == "fmin" || name == "fmax" || name == "fma";
 }
 
-const LIBM1_NAMES: [str<'static>; 26] = [
+const LIBM1_NAMES: [str<'static>; 27] = [
     "sqrt",
     "cbrt",
     "exp",
@@ -560,6 +560,7 @@ const LIBM1_NAMES: [str<'static>; 26] = [
     "ceil",
     "round",
     "trunc",
+    "nearbyint",
     "fabs",
 ];
 
@@ -575,7 +576,7 @@ const fn libm_idx(names: []str<'static>, name: str) i32 {
 }
 
 pub(package) const fn libm1(name: str, x: f64) DblRes {
-    let k = libm_idx(LIBM1_NAMES[0..26], name);
+    let k = libm_idx(LIBM1_NAMES[0..27], name);
     if k < 0 {
         return DblRes { ok: false, v: 0.0 };
     }
@@ -605,6 +606,7 @@ pub(package) const fn libm1(name: str, x: f64) DblRes {
         22 => math::ceil(x),
         23 => math::round(x),
         24 => math::trunc(x),
+        25 => math::nearbyint(x),
         _ => math::fabs(x),
     };
     return DblRes { ok: true, v: v };
@@ -679,7 +681,7 @@ pub(package) const fn libm2(name: str, x: f64, y: f64) DblRes {
 
 // Evaluate single-precision libm directly (`sqrtf`, etc.) rather than narrowing `f64`, which can double-round.
 pub(package) const fn libm1f(name: str, x: f32) DblRes {
-    let k = libm_idx(LIBM1_NAMES[0..26], name);
+    let k = libm_idx(LIBM1_NAMES[0..27], name);
     if k < 0 {
         return DblRes { ok: false, v: 0.0 };
     }
@@ -709,6 +711,7 @@ pub(package) const fn libm1f(name: str, x: f32) DblRes {
         22 => math::ceilf(x),
         23 => math::roundf(x),
         24 => math::truncf(x),
+        25 => math::nearbyintf(x),
         _ => math::fabsf(x),
     };
     return DblRes { ok: true, v: v };
@@ -8730,7 +8733,7 @@ extend Interp {
         return !over && (!sg && lo <= lim || sg && (lo < lim || neg && lo == lim));
     }
 
-    fn lane_float(self: &Self, c: u8, a: f64, c2: f64, c3: f64, bt: BuiltinType, bit: &mut IVal) f64 {
+    const fn lane_float(self: &Self, c: u8, a: f64, c2: f64, c3: f64, bt: BuiltinType, bit: &mut IVal) f64 {
         let f32l = bt == BuiltinType::BT_F32;
         let mut minn: f64 = 2.2250738585072014e-308;
         let mut maxf: f64 = F64_MAX;

@@ -2122,13 +2122,14 @@ extend<K: Hash + Eq, V> Table<K, V> {
         return GROUP_WIDTH;
     }
 
-    const fn slot_h<S: BuildHasher>(self: &Table<K, V>, hasher: &S, key: &K, hash: u64, tag: u8) usize
+    const fn slot_h<S: BuildHasher>(self: &Table<K, V>, hasher: &S, key: &K, hash: u64, tag: u8) (bool, usize)
         requires self.well() && self.cap >= GROUP_WIDTH && self.tagged(hasher)
         requires hash == hasher.hashed(key.hash_chunks()) && tag == tag_of(hash)
         ensures block(self.vals) == old(block(self.vals))
-        ensures |r| r < self.cap && (block(self.used)[r as int] != 0 && K::equiv(&block(self.keys)[r as int], key) || block(
-            self.used,
-        )[r as int] == 0 && self.run_misses(hasher, key, r))
+        ensures |r| r.1 < self.cap && (r.0 ==> block(self.used)[r.1 as int] != 0 && K::equiv(
+            &block(self.keys)[r.1 as int],
+            key,
+        )) && (!r.0 ==> block(self.used)[r.1 as int] == 0 && self.run_misses(hasher, key, r.1))
     {
         let mask = self.cap - 1;
         pow2_mask_lt(hash as usize, self.cap);
@@ -2139,21 +2140,21 @@ extend<K: Hash + Eq, V> Table<K, V> {
         {
             let (found, res) = self.probe_tag_group(key, i, tag);
             if found {
-                return res;
+                return true, res;
             }
             if res < GROUP_WIDTH {
                 mirror_byte(block(self.used), self.cap, i, res);
                 misses_advance(block(self.used), block(self.keys), self.cap, hasher, key, i, res);
-                return i + res & mask;
+                return false, i + res & mask;
             }
             misses_advance(block(self.used), block(self.keys), self.cap, hasher, key, i, GROUP_WIDTH);
             i = i + GROUP_WIDTH & mask;
         }
     }
 
-    const fn slot_h_by<Q: Hash + Equivalent<K>>(self: &Table<K, V>, key: &Q, hash: u64, tag: u8) usize
-        requires self.well() && self.cap >= GROUP_WIDTH
-        ensures |r| r < self.cap
+    const fn slot_h_by<Q: Hash + Equivalent<K>>(self: &Table<K, V>, key: &Q, hash: u64, tag: u8) (bool, usize)
+        requires self.well() && self.cap >= GROUP_WIDTH && tag != 0
+        ensures |r| r.1 < self.cap && (r.0 ==> block(self.used)[r.1 as int] != 0) && (!r.0 ==> block(self.used)[r.1 as int] == 0)
     {
         let mask = self.cap - 1;
         pow2_mask_lt(hash as usize, self.cap);
@@ -2163,27 +2164,32 @@ extend<K: Hash + Eq, V> Table<K, V> {
         loop
             invariant i < self.cap
         {
+            assert i as int + GROUP_WIDTH as int <= block(self.used).len() by {};
             let grp = unsafe load_unaligned::<u8, 16>(up + i);
-            let mut m = grp.equal(tag_vec).to_bits();
+            let eq = grp.equal(tag_vec);
+            let eb0 = eq.to_bits();
+            bits16_eq_lanes(eb0, block(self.used), i, tag);
+            mask_init_empty(eb0);
+            let mut m = eb0;
             while m != 0
-                invariant m <= 0xFFFFu64
+                invariant (m & ~eb0) == 0u64 && m <= 0xFFFFu64
             {
                 let off = m.trailing_zeros();
-                ctz_u16_bound(m);
-                pow2_wrap(i, off, self.cap);
+                clear_lsb_step(eb0, m);
+                mirror_byte(block(self.used), self.cap, i, off);
                 let idx = i + off & mask;
                 if key.equivalent(&unsafe self.keys[idx]) {
-                    return idx;
+                    return true, idx;
                 }
-                lsb_clear_bound(m);
                 m = m & m - 1;
             }
             let zb = grp.equal(Simd::<u8, 16>::splat(0)).to_bits();
+            bits16_eq_lanes(zb, block(self.used), i, 0u8);
             if zb != 0 {
                 let off = zb.trailing_zeros();
                 ctz_u16_bound(zb);
-                pow2_wrap(i, off, self.cap);
-                return i + off & mask;
+                mirror_byte(block(self.used), self.cap, i, off);
+                return false, i + off & mask;
             }
             pow2_wrap(i, GROUP_WIDTH, self.cap);
             i = i + GROUP_WIDTH & mask;
@@ -2215,12 +2221,13 @@ extend<K: Hash + Eq, V> Table<K, V> {
     }
 
     @always_inline
-    const fn slot<S: BuildHasher>(self: &Table<K, V>, hasher: &S, key: &K) usize
+    const fn slot<S: BuildHasher>(self: &Table<K, V>, hasher: &S, key: &K) (bool, usize)
         requires self.well() && self.cap >= GROUP_WIDTH && self.tagged(hasher)
         ensures block(self.vals) == old(block(self.vals))
-        ensures |r| r < self.cap && (block(self.used)[r as int] != 0 && K::equiv(&block(self.keys)[r as int], key) || block(
-            self.used,
-        )[r as int] == 0 && self.run_misses(hasher, key, r))
+        ensures |r| r.1 < self.cap && (r.0 ==> block(self.used)[r.1 as int] != 0 && K::equiv(
+            &block(self.keys)[r.1 as int],
+            key,
+        )) && (!r.0 ==> block(self.used)[r.1 as int] == 0 && self.run_misses(hasher, key, r.1))
     {
         let hash = hasher.hash_one(key);
         return self.slot_h(hasher, key, hash, tag_of(hash));
@@ -2399,13 +2406,13 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     }
 
     @always_inline
-    const fn slot_h(self: &Map<K, V, A, S>, key: &K, hash: u64, tag: u8) usize
+    const fn slot_h(self: &Map<K, V, A, S>, key: &K, hash: u64, tag: u8) (bool, usize)
         requires self.tab.cap > 0 && hash == self.hasher.hashed(key.hash_chunks()) && tag == tag_of(hash)
         ensures block(self.tab.vals) == old(block(self.tab.vals))
-        ensures |r| r < self.tab.cap && (block(self.tab.used)[r as int] != 0 && K::equiv(
-            &block(self.tab.keys)[r as int],
+        ensures |r| r.1 < self.tab.cap && (r.0 ==> block(self.tab.used)[r.1 as int] != 0 && K::equiv(
+            &block(self.tab.keys)[r.1 as int],
             key,
-        ) || block(self.tab.used)[r as int] == 0 && self.tab.run_misses(&self.hasher, key, r))
+        )) && (!r.0 ==> block(self.tab.used)[r.1 as int] == 0 && self.tab.run_misses(&self.hasher, key, r.1))
     {
         return self.tab.slot_h(&self.hasher, key, hash, tag);
     }
@@ -2675,8 +2682,8 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         self.make_room();
         let hash = self.hasher.hash_one(&key);
         let tag = tag_of(hash);
-        let i = self.slot_h(&key, hash, tag);
-        if unsafe self.tab.used[i] != 0 {
+        let (found, i) = self.slot_h(&key, hash, tag);
+        if found {
             self.put_over(i, key, value);
         } else {
             self.put_new(i, tag, key, value);
@@ -2738,29 +2745,28 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     }
 
     @always_inline
-    const fn find(self: &Map<K, V, A, S>, key: &K) usize
+    const fn find(self: &Map<K, V, A, S>, key: &K) (bool, usize)
         ensures block(self.tab.vals) == old(block(self.tab.vals))
-        ensures |r| r <= self.tab.cap && r < self.tab.cap == self.view().has(*key)
-        ensures |r| r < self.tab.cap ==> block(self.tab.used)[r as int] != 0 && K::equiv(
-            &block(self.tab.keys)[r as int],
+        ensures |r| r.0 == self.view().has(*key)
+        ensures |r| r.0 ==> r.1 < self.tab.cap && block(self.tab.used)[r.1 as int] != 0 && K::equiv(
+            &block(self.tab.keys)[r.1 as int],
             key,
-        )
-        ensures |r| r < self.tab.cap ==> self.view().get(*key) == block(self.tab.vals)[r as int]
+        ) && self.view().get(*key) == block(self.tab.vals)[r.1 as int]
     {
         if unlikely(self.tab.cap == 0) {
             view_zero(block(self.tab.used), block(self.tab.keys), block(self.tab.vals));
             assert !Dict::<K, V>::empty().has(*key) by {};
-            return 0;
+            return false, 0;
         }
-        let i = self.tab.slot(&self.hasher, key);
-        if unsafe self.tab.used[i] == 0 {
+        let (found, i) = self.tab.slot(&self.hasher, key);
+        if !found {
             absent_of(block(self.tab.used), block(self.tab.keys), self.tab.cap, &self.hasher, key, i);
             view_absent(block(self.tab.used), block(self.tab.keys), block(self.tab.vals), self.tab.cap, *key);
-            return self.tab.cap;
+            return false, i;
         }
         view_at(block(self.tab.used), block(self.tab.keys), block(self.tab.vals), self.tab.cap, i);
         read_equiv(self.view(), block(self.tab.keys)[i as int], *key);
-        return i;
+        return true, i;
     }
 
     /// Borrows the value associated with `key`, or returns `None` if absent.
@@ -2768,8 +2774,8 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     pub const fn get(self: &Map<K, V, A, S>, key: &K) Option<&V>
         ensures |r| r.is_some() == self.view().has(*key)
     {
-        let i = self.find(key);
-        if i == self.tab.cap {
+        let (found, i) = self.find(key);
+        if !found {
             return None;
         }
         return Some(&unsafe self.tab.vals[i]);
@@ -2779,8 +2785,8 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     pub const fn get_key_value(self: &Map<K, V, A, S>, key: &K) Option<(&K, &V)>
         ensures |r| r.is_some() == self.view().has(*key)
     {
-        let i = self.find(key);
-        if i == self.tab.cap {
+        let (found, i) = self.find(key);
+        if !found {
             return None;
         }
         return Some((&unsafe self.tab.keys[i], &unsafe self.tab.vals[i]));
@@ -2791,8 +2797,8 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     pub const fn get_mut(self: &mut Map<K, V, A, S>, key: &K) Option<&mut V>
         ensures |r| r.is_some() == old(self.view()).has(*key)
     {
-        let i = self.find(key);
-        if i == self.tab.cap {
+        let (found, i) = self.find(key);
+        if !found {
             return None;
         }
         return Some(&mut unsafe self.tab.vals[i]);
@@ -2803,31 +2809,28 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     pub const fn contains_key(self: &Map<K, V, A, S>, key: &K) bool
         ensures |r| r == self.view().has(*key)
     {
-        return self.find(key) < self.tab.cap;
+        let (found, _) = self.find(key);
+        return found;
     }
 
     @always_inline
-    const fn find_by<Q: Hash + Equivalent<K>>(self: &Map<K, V, A, S>, key: &Q) usize
-        ensures |r| r <= self.tab.cap
-        ensures |r| r < self.tab.cap ==> block(self.tab.used)[r as int] != 0
+    const fn find_by<Q: Hash + Equivalent<K>>(self: &Map<K, V, A, S>, key: &Q) (bool, usize)
+        ensures |r| !r.0 || r.1 < self.tab.cap
+        ensures |r| r.0 ==> block(self.tab.used)[r.1 as int] != 0
     {
         if unlikely(self.tab.cap == 0) {
-            return 0;
+            return false, 0;
         }
         let hash = self.hasher.hash_one(key);
         let tag = tag_of(hash);
-        let i = self.tab.slot_h_by::<Q>(key, hash, tag);
-        if unsafe self.tab.used[i] == 0 {
-            return self.tab.cap;
-        }
-        return i;
+        return self.tab.slot_h_by::<Q>(key, hash, tag);
     }
 
     /// Borrows the value matching borrowed key `key` (`Q: Hash + Equivalent<K>`), or returns `None`.
     @always_inline
     pub const fn get_by<Q: Hash + Equivalent<K>>(self: &Map<K, V, A, S>, key: &Q) Option<&V> {
-        let i = self.find_by(key);
-        if i == self.tab.cap {
+        let (found, i) = self.find_by(key);
+        if !found {
             return None;
         }
         return Some(&unsafe self.tab.vals[i]);
@@ -2835,8 +2838,8 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
 
     /// Borrows the stored `(key, value)` pair matching borrowed key `key`, or returns `None`.
     pub const fn get_key_value_by<Q: Hash + Equivalent<K>>(self: &Map<K, V, A, S>, key: &Q) Option<(&K, &V)> {
-        let i = self.find_by(key);
-        if i == self.tab.cap {
+        let (found, i) = self.find_by(key);
+        if !found {
             return None;
         }
         return Some((&unsafe self.tab.keys[i], &unsafe self.tab.vals[i]));
@@ -2845,8 +2848,8 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     /// Mutably borrows the value matching borrowed key `key`, or returns `None`.
     @always_inline
     pub const fn get_mut_by<Q: Hash + Equivalent<K>>(self: &mut Map<K, V, A, S>, key: &Q) Option<&mut V> {
-        let i = self.find_by(key);
-        if i == self.tab.cap {
+        let (found, i) = self.find_by(key);
+        if !found {
             return None;
         }
         return Some(&mut unsafe self.tab.vals[i]);
@@ -2855,7 +2858,8 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     /// Returns `true` if an entry matches borrowed key `key`.
     @always_inline
     pub const fn contains_key_by<Q: Hash + Equivalent<K>>(self: &Map<K, V, A, S>, key: &Q) bool {
-        return self.find_by(key) < self.tab.cap;
+        let (found, _) = self.find_by(key);
+        return found;
     }
 
     /// Removes the entry matching borrowed key `key` and returns its value, freeing the stored key.
@@ -2868,8 +2872,8 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
 
     /// Removes the entry matching borrowed key `key` and returns `(key, value)`.
     pub const fn remove_entry_by<Q: Hash + Equivalent<K>>(self: &mut Map<K, V, A, S>, key: &Q) Option<(K, V)> {
-        let i = self.find_by(key);
-        if i == self.tab.cap {
+        let (found, i) = self.find_by(key);
+        if !found {
             return None;
         }
         let k = unsafe self.tab.keys[i];
@@ -3094,8 +3098,8 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
             None => true,
         }
     {
-        let i = self.find(key);
-        if i == self.tab.cap {
+        let (found, i) = self.find(key);
+        if !found {
             assert old(self.view()).remove(*key) == old(self.view()) by {};
             return None;
         }
@@ -3159,8 +3163,8 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         if likely(self.tab.cap != 0) {
             let hash = self.hasher.hash_one(&key);
             let tag = tag_of(hash);
-            let i = self.slot_h(&key, hash, tag);
-            if unsafe self.tab.used[i] != 0 {
+            let (found, i) = self.slot_h(&key, hash, tag);
+            if found {
                 return Occupied(OccupiedEntry::<K, V, A, S> { map: self, slot: i });
             }
             if likely(!self.needs_grow()) {
@@ -3183,7 +3187,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
         self.make_room();
         let hash = self.hasher.hash_one(&key);
         let tag = tag_of(hash);
-        let i = self.slot_h(&key, hash, tag);
+        let (_, i) = self.slot_h(&key, hash, tag);
         empty_at(block(self.tab.used), block(self.tab.keys), block(self.tab.vals), self.tab.cap, i, key);
         return Vacant(VacantEntry::<K, V, A, S> { map: self, key: key, slot: i, tag: tag });
     }
@@ -3370,8 +3374,8 @@ extend<K: Hash + Eq, V: Eq, A: Allocator, S: BuildHasher> Map<K, V, A, S> as Eq 
             }
         {
             if unsafe self.tab.used[i] != 0 {
-                let j = other.find(&unsafe self.tab.keys[i]);
-                if j == other.tab.cap || unsafe other.tab.vals[j] != unsafe self.tab.vals[i] {
+                let (found, j) = other.find(&unsafe self.tab.keys[i]);
+                if !found || unsafe other.tab.vals[j] != unsafe self.tab.vals[i] {
                     return false;
                 }
             }

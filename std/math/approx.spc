@@ -41,34 +41,22 @@ fn scalar_rsqrt_nr<T: SimdFloat + Float>(x: T) T {
 
 @always_inline
 fn scalar_min<T: SimdFloat + Float>(a: T, b: T) T {
-    if sizeof(T) == 4 {
-        return sa::min(Simd::<T, 4>::splat(a), Simd::<T, 4>::splat(b)).extract::<0>();
-    }
-    return sa::min(Simd::<T, 2>::splat(a), Simd::<T, 2>::splat(b)).extract::<0>();
+    return a.fmin(b);
 }
 
 @always_inline
 fn scalar_max<T: SimdFloat + Float>(a: T, b: T) T {
-    if sizeof(T) == 4 {
-        return sa::max(Simd::<T, 4>::splat(a), Simd::<T, 4>::splat(b)).extract::<0>();
-    }
-    return sa::max(Simd::<T, 2>::splat(a), Simd::<T, 2>::splat(b)).extract::<0>();
+    return a.fmax(b);
 }
 
 @always_inline
 fn scalar_mul_add<T: SimdFloat + Float>(a: T, b: T, c: T) T {
-    if sizeof(T) == 4 {
-        return sa::mul_add(Simd::<T, 4>::splat(a), Simd::<T, 4>::splat(b), Simd::<T, 4>::splat(c)).extract::<0>();
-    }
-    return sa::mul_add(Simd::<T, 2>::splat(a), Simd::<T, 2>::splat(b), Simd::<T, 2>::splat(c)).extract::<0>();
+    return a.fma(b, c);
 }
 
 @always_inline
 fn scalar_mul_sub<T: SimdFloat + Float>(a: T, b: T, c: T) T {
-    if sizeof(T) == 4 {
-        return sa::mul_sub(Simd::<T, 4>::splat(a), Simd::<T, 4>::splat(b), Simd::<T, 4>::splat(c)).extract::<0>();
-    }
-    return sa::mul_sub(Simd::<T, 2>::splat(a), Simd::<T, 2>::splat(b), Simd::<T, 2>::splat(c)).extract::<0>();
+    return a.fma(b, -c);
 }
 
 @always_inline

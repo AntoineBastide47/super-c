@@ -1388,7 +1388,7 @@ extend Parser {
     fn binder_name(self: &mut Self) NodeId {
         let is_mut = self.match(TokenType::Mut);
         let id = self.identifier();
-        if is_mut && id != NODE_NONE {
+        if is_mut && id != NODE_NONE && self.ast.at_const(id).kind == NodeKind::NODE_IDENTIFIER {
             self.ast.at(id).as_data.name.is_mutable = true;
         }
         return id;
@@ -1418,7 +1418,8 @@ extend Parser {
                 let name = self.ast.list(names)[i as usize];
                 let span_start = self.node_span(name).start;
                 let span_end = self.node_span(ty).end;
-                let is_mutable = self.ast.at_const(name).as_name().is_mutable;
+                let name_node = self.ast.at_const(name);
+                let is_mutable = name_node.kind == NodeKind::NODE_IDENTIFIER && name_node.as_name().is_mutable;
                 let param = self.mk(
                     NodeKind::NODE_PARAMETER,
                     Span::new(span_start, span_end),
@@ -3126,7 +3127,11 @@ extend Parser {
         if pn.kind != NodeKind::NODE_PATTERN_NAME || pn.as_data.pattern.children.len != 0 {
             return false;
         }
-        let nm = self.ast.at_const(pn.as_data.pattern.name).as_name();
+        let nm_node = self.ast.at_const(pn.as_data.pattern.name);
+        if nm_node.kind != NodeKind::NODE_IDENTIFIER {
+            return false;
+        }
+        let nm = nm_node.as_name();
         let first = self.source[nm.text.start as usize];
         if nm.is_mutable || first < b'A' || first > b'Z' {
             return false;
@@ -3253,7 +3258,8 @@ extend Parser {
                 return NODE_NONE;
             }
             if !self.check(TokenType::LeftParen) && !self.check(TokenType::LeftBrace) && !self.check(TokenType::At) {
-                if self.ast.at_const(name).as_name().is_mutable {
+                let nm_node = self.ast.at_const(name);
+                if nm_node.kind == NodeKind::NODE_IDENTIFIER && nm_node.as_name().is_mutable {
                     self.errors.emit(
                         dc::CONSTANT_PATTERN_CANNOT_MUT,
                         start,
@@ -3594,6 +3600,10 @@ extend Parser {
             return self.parse_array_literal();
         }
         if self.match(TokenType::Fn) {
+            if !self.check(TokenType::LeftParen) && Parser::is_identifier_token(self.peek_type()) {
+                self.error_here("named 'fn' is only allowed at item scope; omit the name for an anonymous function");
+                self.advance();
+            }
             let mut variadic = false;
             let params = self.parse_parameters(&mut variadic);
             if variadic {
@@ -4048,10 +4058,13 @@ extend Parser {
             return;
         }
         let pd = n.as_data.pattern;
-        if n.kind == NodeKind::NODE_PATTERN_NAME && pd.children.len == 0 && !self.ast.at_const(pd.name).as_name().is_mutable {
-            self.ast.at(b).kind = NODE_PATTERN_LITERAL;
-            self.ast.at(b).as_data = NodeAs { single: SingleData { value: pd.name } };
-            return;
+        if n.kind == NodeKind::NODE_PATTERN_NAME && pd.children.len == 0 {
+            let pnm = self.ast.at_const(pd.name);
+            if pnm.kind == NodeKind::NODE_IDENTIFIER && !pnm.as_name().is_mutable {
+                self.ast.at(b).kind = NODE_PATTERN_LITERAL;
+                self.ast.at(b).as_data = NodeAs { single: SingleData { value: pd.name } };
+                return;
+            }
         }
         self.errors.emit_span(dc::RANGE_BOUND_MUST_CONSTANT, n.span, format("a range bound must be a constant"));
     }

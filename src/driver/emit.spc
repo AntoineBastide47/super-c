@@ -4492,9 +4492,25 @@ fn cemit_seed_merge_range(cem: &mut cbe::CEmit, o: &mut SeedShard, a: &CapMark, 
         a.ext,
         b.ext,
     );
-    merge_str_seg(&mut cem.dyn_def_seen, &mut cem.dyn_defs, &sc.dyn_defs, &sc.sh_dyd_k, &sc.sh_dyd_e, a.dyd, b.dyd);
+    pe = cap_pe(&sc.sh_dyd_e, a.dyd);
+    let mut pe2 = cap_pe(&sc.sh_dyd_e2, a.dyd);
+    for i in a.dyd as usize..b.dyd as usize {
+        let k = sc.sh_dyd_k[i];
+        let e = sc.sh_dyd_e[i];
+        let e2 = sc.sh_dyd_e2[i];
+        if !cem.dyn_def_seen.contains(&k) {
+            cem.dyn_def_seen.insert(k);
+            cem.dyn_defs.push_str(sc.dyn_defs.as_str().slice(pe as usize, e as usize));
+            cem.dyn_pairs.push_str(sc.dyn_pairs.as_str().slice(pe2 as usize, e2 as usize));
+            cem.sh_dyd_k.push(k);
+            cem.sh_dyd_e.push(cem.dyn_defs.len() as u32);
+            cem.sh_dyd_e2.push(cem.dyn_pairs.len() as u32);
+        }
+        pe = e;
+        pe2 = e2;
+    }
     pe = cap_pe(&sc.sh_dyt_e, a.dyt);
-    let mut pe2 = cap_pe(&sc.sh_dyt_e2, a.dyt);
+    pe2 = cap_pe(&sc.sh_dyt_e2, a.dyt);
     for i in a.dyt as usize..b.dyt as usize {
         let k = sc.sh_dyt_k[i];
         let e = sc.sh_dyt_e[i];
@@ -4604,6 +4620,110 @@ fn cemit_seed_merge_range(cem: &mut cbe::CEmit, o: &mut SeedShard, a: &CapMark, 
 /// Emit the whole package into `o`: builds the instance graph, lowers/replays module seeds and
 /// demanded generic instances, generates test wrappers when `testing`, and records `.tu_cache`
 /// sections. `irkeep` (nullable) supplies borrowck's kept Core IR bodies.
+pub(package) fn finalize_dyn_gen(p: &mut loader::Package, g: &ig::InstGraph) {
+    p.dyn_gslots.clear();
+    p.dyn_gdigest = 0;
+    if g.dyn_gcalls.len() == 0 {
+        return;
+    }
+    let mut slots = Vector::<loader::DynGenSlot>::with_capacity(g.dyn_gcalls.len());
+    {
+        let mut mg = mbe::Mangler::new(p);
+        for i in 0..g.dyn_gcalls.len() {
+            let gc = *g.dyn_gcalls.at(i);
+            let mut stem = String::new();
+            let dy = *p.module_ast_const(gc.method.module).type_at(gc.iface_ty);
+            if !mg.dyn_stem(gc.method.module, &dy, &mut stem) {
+                continue;
+            }
+            let mut sfx = String::new();
+            let mut ok = true;
+            let mut ts: [TypeId; 8] = [[0] = TYPE_NONE];
+            for k in 0..gc.ntargs {
+                if k > 0 {
+                    sfx.push_str("__");
+                }
+                let mut t9 = gc.targs[k as usize].ty;
+                if gc.targs[k as usize].has_val && t9 == TYPE_NONE {
+                    // Safety: `module_ast_ptr` is valid for serial const-argument materialization.
+                    t9 = unsafe (*p.module_ast_ptr(gc.method.module)).const_value(
+                        gc.targs[k as usize].val,
+                        gc.targs[k as usize].bt,
+                    );
+                }
+                ts[k as usize] = t9;
+                if t9 == TYPE_NONE || !mg.type_m(gc.method.module, t9, &mut sfx) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            slots.push(
+                loader::DynGenSlot {
+                    iface_ty: gc.iface_ty,
+                    iface_stem: stem,
+                    method: gc.method,
+                    targs: ts,
+                    ntargs: gc.ntargs,
+                    suffix: sfx,
+                },
+            );
+        }
+    }
+    // Canonical deterministic sort: (iface_stem, method.module, method.node, suffix).
+    let n = slots.len();
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 {
+            let a = slots.at(j - 1);
+            let b = slots.at(j);
+            let gt = if a.iface_stem.as_str() != b.iface_stem.as_str() {
+                a.iface_stem.as_str() > b.iface_stem.as_str()
+            } else if a.method.module != b.method.module {
+                a.method.module > b.method.module
+            } else if a.method.node != b.method.node {
+                a.method.node > b.method.node
+            } else {
+                a.suffix.as_str() > b.suffix.as_str()
+            };
+            if !gt {
+                break;
+            }
+            slots.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    let mut h: u64 = FNV_BASIS;
+    for i in 0..n {
+        if i > 0 {
+            let prev = slots.at(i - 1);
+            let cur = slots.at(i);
+            if prev.iface_stem.as_str() == cur.iface_stem.as_str() && prev.method.module == cur.method.module && prev.method.node == cur.method.node && prev.suffix.as_str() == cur.suffix.as_str() {
+                continue;
+            }
+        }
+        let s = slots.at(i);
+        h = fnv_cont(h, &s.iface_stem);
+        h = (h ^ (s.method.module as u64 << 32 | s.method.node as u64)).wrapping_mul(0x100000001B3u64);
+        h = fnv_cont(h, &s.suffix);
+        p.dyn_gslots.push(
+            loader::DynGenSlot {
+                iface_ty: s.iface_ty,
+                iface_stem: s.iface_stem.clone(),
+                method: s.method,
+                targs: s.targs,
+                ntargs: s.ntargs,
+                suffix: s.suffix.clone(),
+            },
+        );
+    }
+    if p.dyn_gslots.len() != 0 {
+        p.dyn_gdigest = h;
+    }
+}
+
 pub(package) fn cemit_package(
     p: &mut loader::Package,
     testing: bool,
@@ -4660,6 +4780,7 @@ pub(package) fn cemit_package(
     if irkeep != null {
         *unsafe &mut *irkeep = irl::Keep::new();
     }
+    finalize_dyn_gen(p, &g);
     if g.faults.len() != 0 {
         report_len_faults(p, &g.faults);
         o.len_faults = true;
@@ -6076,8 +6197,9 @@ pub(package) fn cemit_package(
         }
     }
     let asm9 = prd.start();
+    let main_shut = parallel_shutdown_mask(p, live);
     if p.native {
-        native_assemble(p, &mut cem, &acc, &cdefs, &sdefs, &reg_names, testing, o);
+        native_assemble(p, &mut cem, &acc, &cdefs, &sdefs, &reg_names, testing, main_shut, o);
     } else {
         cemit_assemble(
             p,
@@ -6098,6 +6220,7 @@ pub(package) fn cemit_package(
             &reg_decls,
             vis9,
             testing,
+            main_shut,
             o,
         );
     }
@@ -8495,6 +8618,23 @@ fn cemit_free_glue_fields(
     return out_f.len() != 0;
 }
 
+fn parallel_shutdown_mask(p: &loader::Package, live: *const bool) u32 {
+    let mut mask: u32 = 0;
+    let mi = p.find("std::parallel::io");
+    if mi >= 0 && module_emits(p, live, mi as usize) {
+        mask |= 1;
+    }
+    let mb = p.find("std::parallel::blocking");
+    if mb >= 0 && module_emits(p, live, mb as usize) {
+        mask |= 2;
+    }
+    let mr = p.find("std::parallel::runtime");
+    if mr >= 0 && module_emits(p, live, mr as usize) {
+        mask |= 4;
+    }
+    return mask;
+}
+
 fn native_assemble(
     p: &loader::Package,
     cem: &mut cbe::CEmit,
@@ -8503,6 +8643,7 @@ fn native_assemble(
     sdefs: &Segs,
     reg_names: &Vector<String>,
     testing: bool,
+    main_shut: u32,
     o: &mut CemitOut,
 ) {
     let n = p.modules.len();
@@ -8555,7 +8696,7 @@ fn native_assemble(
             cem.mg.mark_used(v9.mid | 0x8000);
         }
         o.unit[mm] |= U_TU;
-        cem.lir_main_wrapper(mm as ModuleId, acc.main_argv);
+        cem.lir_main_wrapper(mm as ModuleId, acc.main_argv, main_shut);
         cem.lir_claim(mm as u32, "the C `main`", false);
     }
     let mut zi = cem.sent_seen.iter();
@@ -8595,6 +8736,7 @@ fn cemit_assemble(
     reg_decls: &Vector<String>,
     vis9: str,
     testing: bool,
+    main_shut: u32,
     o: &mut CemitOut,
 ) {
     let n = p.modules.len();
@@ -8891,6 +9033,7 @@ fn cemit_assemble(
             "#ifndef SC_CEMIT_FWD_H\n#define SC_CEMIT_FWD_H\n#include \"super_rt.h\"\n#include <math.h>\n#include <pthread.h>\ntypedef struct { const uint8_t *ptr; size_t len; } SCslice;\ninline void *__sc_wrap(const void *p) { return (void *)p; }\n#pragma GCC diagnostic ignored \"-Wunused-but-set-variable\"\n#pragma GCC diagnostic ignored \"-Wunused-variable\"\n#pragma GCC diagnostic ignored \"-Wunused-function\"\n#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n#pragma GCC diagnostic ignored \"-Wunused-label\"\n",
         );
         fh.push_string(ext_incs);
+        fh.push_string(&cem.dyn_pairs);
         deps.clear();
         fd.scan_def(ext_incs.as_str(), NO_HOME, 0, &mut incd, &mut deps);
         fd.scan_def(&rest, NO_HOME, 0, &mut incd, &mut deps);
@@ -9002,7 +9145,7 @@ fn cemit_assemble(
     inst_dv.resize_default(n);
     let mut tail9 = String::new();
     if acc.have_main && !testing {
-        cemit_main_wrapper(&mut tail9, acc.main_argv);
+        cemit_main_wrapper(&mut tail9, acc.main_argv, main_shut);
     }
     let mut rsel = Vector::<Vector<u32>>::new();
     xd_rows(
@@ -9131,8 +9274,8 @@ fn cemit_assemble(
             }
             let mut tail = String::new();
             if has_wrap {
-                cemit_main_wrapper(&mut tail, acc.main_argv);
-                cem.lir_main_wrapper(t as ModuleId, acc.main_argv);
+                cemit_main_wrapper(&mut tail, acc.main_argv, main_shut);
+                cem.lir_main_wrapper(t as ModuleId, acc.main_argv, main_shut);
                 cem.lir_claim(t as u32, "the C `main`", false);
             }
             let inc = unit_incs(
@@ -13950,14 +14093,44 @@ fn native_plan(
     return ok;
 }
 
-fn cemit_main_wrapper(out: &mut String, argv: bool) {
-    if !argv {
-        out.push_str("int main(int argc, char **argv) { (void)argc; (void)argv; return __sc_user_main(); }\n");
-        return;
+fn cemit_main_wrapper(out: &mut String, argv: bool, shut: u32) {
+    if (shut & 1) != 0 {
+        out.push_str("void __sc_parallel_io_auto_shutdown(void);\n");
     }
-    out.push_str(
-        "static Vector__str __sc_argv_to_vector(int argc, char **argv) {\n  Vector__str out = (Vector__str){0};\n  if (argc > 0) {\n    out.ptr = (str *)Global__alloc((Global *)&__sc_zst_1, sizeof(str) * (size_t)argc, _Alignof(str));\n    out.len = (size_t)argc;\n    out.cap = (size_t)argc;\n    for (int i = 0; i < argc; i++) { out.ptr[i] = str__from_cstr(argv[i]); }\n  }\n  return out;\n}\nint main(int argc, char **argv) { return __sc_user_main(__sc_argv_to_vector(argc, argv)); }\n",
-    );
+    if (shut & 2) != 0 {
+        out.push_str("void __sc_parallel_blocking_auto_shutdown(void);\n");
+    }
+    if (shut & 4) != 0 {
+        out.push_str("void __sc_parallel_runtime_auto_shutdown(void);\n");
+    }
+    if !argv {
+        if shut == 0 {
+            out.push_str("int main(int argc, char **argv) { (void)argc; (void)argv; return __sc_user_main(); }\n");
+            return;
+        }
+        out.push_str("int main(int argc, char **argv) { (void)argc; (void)argv; int __r = __sc_user_main(); ");
+    } else {
+        out.push_str(
+            "static Vector__str __sc_argv_to_vector(int argc, char **argv) {\n  Vector__str out = (Vector__str){0};\n  if (argc > 0) {\n    out.ptr = (str *)Global__alloc((Global *)&__sc_zst_1, sizeof(str) * (size_t)argc, _Alignof(str));\n    out.len = (size_t)argc;\n    out.cap = (size_t)argc;\n    for (int i = 0; i < argc; i++) { out.ptr[i] = str__from_cstr(argv[i]); }\n  }\n  return out;\n}\n",
+        );
+        if shut == 0 {
+            out.push_str(
+                "int main(int argc, char **argv) { return __sc_user_main(__sc_argv_to_vector(argc, argv)); }\n",
+            );
+            return;
+        }
+        out.push_str("int main(int argc, char **argv) { int __r = __sc_user_main(__sc_argv_to_vector(argc, argv)); ");
+    }
+    if (shut & 1) != 0 {
+        out.push_str("__sc_parallel_io_auto_shutdown(); ");
+    }
+    if (shut & 2) != 0 {
+        out.push_str("__sc_parallel_blocking_auto_shutdown(); ");
+    }
+    if (shut & 4) != 0 {
+        out.push_str("__sc_parallel_runtime_auto_shutdown(); ");
+    }
+    out.push_str("return __r; }\n");
 }
 
 // Contiguous slice `[lo, hi)` of declarations within module `m` scheduled as one borrowck/const-eval unit.
@@ -22608,11 +22781,7 @@ pub(package) fn run_package(
     co = CemitOut::new(0);
     syntax_stats_report(p, "emit");
     let mut rc: i32 = err as i32;
-    if out_bin.len() != 0 {
-        if !err {
-            rc = native_link_and_run(p, null, &nat_paths, out_bin, target, memp);
-        }
-    } else if testing && !err {
+    if testing && !err {
         if plan.cases.len() == 0 {
             unsafe stdio::fputs("super-c: no '@test' functions found\n".ptr() as *const char, stdio::stderr());
             rc = 1;
@@ -22630,11 +22799,15 @@ pub(package) fn run_package(
                 unsafe (*memp).objs.insert(op.clone(), bytes);
                 keep.push(op);
                 if sink == null {
-                    rc = native_link_and_run(p, topts, &nat_paths, "", target, memp);
+                    rc = native_link_and_run(p, topts, &nat_paths, out_bin, target, memp);
                 }
             } else {
                 rc = 1;
             }
+        }
+    } else if out_bin.len() != 0 {
+        if !err {
+            rc = native_link_and_run(p, null, &nat_paths, out_bin, target, memp);
         }
     }
     p.unit_files = 0;

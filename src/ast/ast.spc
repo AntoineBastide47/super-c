@@ -236,6 +236,27 @@ pub(package) const SUGAR_LAUNCH: u32 = 1;
 pub(package) const SUGAR_SELECT: u32 = 2;
 pub(package) const SUGAR_PARFOR: u32 = 4;
 
+/// Failure reason recorded by HIR lowering when a written buffer in `parallel for` cannot be
+/// proven disjoint across iterations.
+pub(package) const PF_FAIL_CONST: u8 = 1;
+pub(package) const PF_FAIL_OVERLAP: u8 = 2;
+pub(package) const PF_FAIL_TILE: u8 = 3;
+pub(package) const PF_FAIL_NONLINEAR: u8 = 4;
+pub(package) const PF_FAIL_MIXED: u8 = 5;
+
+/// Failed disjoint-write proof on one captured buffer inside a `parallel for` loop.
+/// Consumed by the typechecker when the lowered loop fails its `Sync` bound check.
+@derive(Persist)
+pub(package) struct ParforDisjointFail {
+    pub(package) kw_start: u32,
+    pub(package) kw_end: u32,
+    pub(package) site_start: u32,
+    pub(package) site_end: u32,
+    pub(package) name_start: u32,
+    pub(package) name_end: u32,
+    pub(package) reason: u8,
+}
+
 /// Call site targeting a `@caller_location` function; records the enclosing function and the
 /// `CallerLocation` struct type so lowering injects or forwards the implicit location argument.
 @derive(Persist)
@@ -3898,6 +3919,7 @@ pub(package) struct Ast {
     pub(package) feature_rows: Vector<FeatureRow>,
     pub(package) unsafe_lints: Vector<UnsafeLint>,
     pub(package) unsafe_e0507_used: Vector<u32>,
+    pub(package) parfor_disjoint_fails: Vector<ParforDisjointFail>,
     pub(package) has_c_value: bool,
     pub(package) has_member_pins: bool,
     pub(package) has_gen_syntax: bool,
@@ -4009,6 +4031,7 @@ extend Ast as Free {
         self.feature_calls.free();
         self.unsafe_lints.free();
         self.unsafe_e0507_used.free();
+        self.parfor_disjoint_fails.free();
         self.call_info.free();
         self.path_bindings.free();
         self.call_lts.free();
@@ -4303,6 +4326,7 @@ extend Ast {
         self.feature_rows = Vector::<FeatureRow>::new();
         self.unsafe_lints = Vector::<UnsafeLint>::new();
         self.unsafe_e0507_used = Vector::<u32>::new();
+        self.parfor_disjoint_fails = Vector::<ParforDisjointFail>::new();
         self.proj_obs = Vector::<ProjOb>::new();
         self.ob_seen = Map::<u32, u32>::new();
         self.frame_uses = Vector::<FrameUse>::new();
@@ -4658,6 +4682,7 @@ extend Ast {
         self.feature_rows = Vector::<FeatureRow>::new();
         self.unsafe_lints = Vector::<UnsafeLint>::new();
         self.unsafe_e0507_used = Vector::<u32>::new();
+        self.parfor_disjoint_fails = Vector::<ParforDisjointFail>::new();
         self.proj_obs = Vector::<ProjOb>::new();
         self.ob_seen = Map::<u32, u32>::new();
         self.frame_uses = Vector::<FrameUse>::new();

@@ -13777,6 +13777,20 @@ extend<'a, T> SliceIterMut<'a, T> as Iterator<&'a mut T> {
         let n = self.stop - self.idx;
         return (n, Option::<usize>::Some(n));
     }
+
+    pub const fn advance_by(self: &mut SliceIterMut<'a, T>, n: usize) bool
+        ensures |r| r == n <= old(self.stop) - old(self.idx)
+        ensures |r| r ==> self.idx == old(self.idx) + n && self.stop == old(self.stop)
+        ensures |r| !r ==> self.idx == old(self.stop) && self.stop == old(self.stop)
+    {
+        let rem = self.stop - self.idx;
+        if n <= rem {
+            self.idx += n;
+            return true;
+        }
+        self.idx = self.stop;
+        return false;
+    }
 }
 
 extend<'a, T> SliceIterMut<'a, T> as DoubleEndedIterator<&'a mut T> {

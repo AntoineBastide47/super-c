@@ -728,6 +728,7 @@ static mut G_SPAWNED_BASE: u64 = 0;
 static mut G_DONE_BASE: u64 = 0;
 static mut G_CANCELLED_BASE: u64 = 0;
 static mut G_CLOSED: i32 = 0;
+static mut G_SHUTDOWN_TRIED: i32 = 0;
 
 static mut G_TRACE: i32 = 0;
 static mut G_DEADLOCK_DETECT: i32 = 0;
@@ -822,20 +823,27 @@ pub unsafe fn wake_all_workers() {
     }
 }
 
+@noinline
+@cold
+fn tracing_init() bool {
+    let p = &mut unsafe G_TRACE;
+    let e = stdlib::getenv("SC_TASK_TRACE");
+    let t = if e != null && unsafe *e != 0 as char && unsafe *e != '0' {
+        2
+    } else {
+        1
+    };
+    unsafe atomic::store_i32(p, t, 0);
+    return t == 2;
+}
+
 /// Returns whether scheduler event tracing (`SC_TRACE`) is enabled.
 pub fn tracing() bool {
-    let p = &mut unsafe G_TRACE;
-    let mut t = unsafe atomic::load_i32(p, 0);
-    if t == 0 {
-        let e = stdlib::getenv("SC_TASK_TRACE");
-        t = if e != null && unsafe *e != 0 as char && unsafe *e != '0' {
-            2
-        } else {
-            1
-        };
-        unsafe atomic::store_i32(p, t, 0);
+    let t = unsafe atomic::load_i32(&mut G_TRACE, 0);
+    if likely(t != 0) {
+        return t == 2;
     }
-    return t == 2;
+    return tracing_init();
 }
 
 /// Enables or disables automatic runtime deadlock cycle abort detection.
@@ -851,6 +859,8 @@ pub fn set_deadlock_detect(on: bool) {
     );
 }
 
+@noinline
+@cold
 fn deadlock_detect_init() bool {
     let p = &mut unsafe G_DEADLOCK_DETECT;
     let e = stdlib::getenv("SC_DEADLOCK_DETECT");
@@ -873,6 +883,8 @@ pub fn deadlock_detect_on() bool {
 }
 
 /// Marks that a plain OS thread is entering a blocking synchronization wait for deadlock tracking.
+@noinline
+@cold
 pub fn ext_wait_enter() {
     if unlikely(deadlock_detect_on()) {
         let _ = unsafe atomic::add_i32(&mut G_EXT_WAITERS, 1, 4);
@@ -880,6 +892,8 @@ pub fn ext_wait_enter() {
 }
 
 /// Marks that a plain OS thread has left a blocking synchronization wait.
+@noinline
+@cold
 pub fn ext_wait_leave() {
     if unlikely(deadlock_detect_on()) {
         let _ = unsafe atomic::add_i32(&mut G_EXT_WAITERS, -1, 4);
@@ -965,6 +979,8 @@ fn det_next() u64 {
 }
 
 /// Emits one trace line recording `event` for task `id` when [`tracing`] is enabled.
+@noinline
+@cold
 pub fn trace(event: str, id: u64) {
     eprintln("[task {}] {}", id, event);
 }
@@ -2102,7 +2118,7 @@ fn steal_any(s: *mut Scheduler, me: usize, rn_victim: &mut i32, rn_tick: &mut u3
             if sched_stats_on() {
                 stat_bump(&mut unsafe (*w).st.steals, 1);
             }
-            if tracing() {
+            if unlikely(tracing()) {
                 trace("stolen", unsafe (*co).id);
             }
             return co;
@@ -2128,7 +2144,7 @@ fn steal_any(s: *mut Scheduler, me: usize, rn_victim: &mut i32, rn_tick: &mut u3
                     if sched_stats_on() {
                         stat_bump(&mut unsafe (*w).st.steals, 1);
                     }
-                    if tracing() {
+                    if unlikely(tracing()) {
                         trace("stolen", unsafe (*co).id);
                     }
                     return co;
@@ -2898,7 +2914,7 @@ fn worker_main(arg: *mut void) *mut void {
         unsafe sc_runtime::sc_rt_tls_set(null);
         // Post-switch handling: reclaim completed coroutine, requeue yielded coroutine, or run park commit + cancel re-check.
         if unsafe (*co).done != 0 {
-            if tracing() {
+            if unlikely(tracing()) {
                 trace("complete", unsafe (*co).run.id);
             }
             while unsafe atomic::load_i32(&mut (*co).handoff, 1) != 0 {
@@ -2915,7 +2931,7 @@ fn worker_main(arg: *mut void) *mut void {
             if unsafe atomic::load_i32(&mut (*co).cancel, 1) == CS_ACCEPTED {
                 unsafe atomic::store_i32(&mut (*co).cancel, CS_FINISHED, 2);
                 unsafe atomic::store_u64(&mut (*w).cancelled, (*w).cancelled + 1, 0);
-                if tracing() {
+                if unlikely(tracing()) {
                     trace("task reclaimed", unsafe (*co).run.id);
                 }
             }
@@ -2947,7 +2963,7 @@ fn worker_main(arg: *mut void) *mut void {
                     if unsafe atomic::load_i32(&mut (*co).park_cancellable, 1) != 0 {
                         let wr = unsafe atomic::load_u32(&mut (*co).cancel_wake, 1);
                         if claim(co, token, wr) {
-                            if tracing() {
+                            if unlikely(tracing()) {
                                 trace("cancel wake won", unsafe (*co).run.id);
                             }
                             enqueue_runnable(s, co);
@@ -3537,9 +3553,11 @@ pub unsafe fn park_begin(co: *mut Coroutine) u32 {
 ///
 /// Safety: `token` must come from [`park_begin`] on the current coroutine and `commit`/`arg` must
 /// be safe to execute on the worker thread after saving context.
+@noinline
+@cold
 pub unsafe fn park_timed(token: u32, deadline: u64, commit: fn(*mut void) void, arg: *mut void, cancellable: bool) u32 {
     let co = current();
-    if tracing() {
+    if unlikely(tracing()) {
         trace(
             if deadline != 0 {
                 "park (timed)"
@@ -3622,7 +3640,7 @@ pub unsafe fn wake_as(co: *mut Coroutine, token: u32, reason: u32) bool {
     if !claim(co, token, reason) {
         return false;
     }
-    if tracing() {
+    if unlikely(tracing()) {
         trace("wake", (*co).run.id);
     }
     enqueue_runnable(G_SCHED, co);
@@ -3645,7 +3663,7 @@ pub unsafe fn run_claimed(head: *mut Coroutine, tail: *mut Coroutine, n: i32) {
     let mut left = n;
     while left > 0 {
         atomic::store_i32(&mut (*co).tstate, TS_RUNNABLE, 0);
-        if tracing() {
+        if unlikely(tracing()) {
             trace("wake", (*co).run.id);
         }
         co = (*co).run.next as *mut Coroutine;
@@ -3708,7 +3726,7 @@ fn request_cancel_co(co: *mut Coroutine, reason: u32, wr: u32) {
     if !unsafe atomic::cas_i32(&mut (*co).cancel, CS_NONE, CS_REQUESTED, false, 4, 0) {
         return;
     }
-    if tracing() {
+    if unlikely(tracing()) {
         trace("cancel requested", unsafe (*co).run.id);
     }
     cancel_nudge(co);
@@ -3720,7 +3738,7 @@ fn cancel_nudge(co: *mut Coroutine) {
         looks = looks + 1;
         let ps = unsafe atomic::load_u32(&mut (*co).park_state, 4);
         if (ps & WR_MASK) != 0 {
-            if tracing() {
+            if unlikely(tracing()) {
                 trace("cancel wake lost to another waker", unsafe (*co).run.id);
             }
             return;
@@ -3732,7 +3750,7 @@ fn cancel_nudge(co: *mut Coroutine) {
             }
             let wr = unsafe atomic::load_u32(&mut (*co).cancel_wake, 1);
             if claim(co, ps, wr) {
-                if tracing() {
+                if unlikely(tracing()) {
                     trace("cancel wake won", unsafe (*co).run.id);
                 }
                 enqueue_runnable(unsafe G_SCHED, co);
@@ -3772,7 +3790,7 @@ pub fn cancel_accept() {
         return;
     }
     if unsafe atomic::cas_i32(&mut (*co).cancel, CS_REQUESTED, CS_ACCEPTED, false, 4, 0) {
-        if tracing() {
+        if unlikely(tracing()) {
             trace("cleanup begin", unsafe (*co).run.id);
         }
     }
@@ -3910,6 +3928,8 @@ pub fn current_task_id() u64 {
 }
 
 /// Records lock address `addr` as held by the current coroutine for deadlock cycle detection.
+@noinline
+@cold
 pub fn lock_note_acquire(addr: usize) {
     let co = current();
     if co == null || addr == 0 {
@@ -3923,6 +3943,8 @@ pub fn lock_note_acquire(addr: usize) {
 }
 
 /// Removes lock address `addr` from the current coroutine's held-lock diagnostic set.
+@noinline
+@cold
 pub fn lock_note_release(addr: usize) {
     let co = current();
     if co == null || addr == 0 {
@@ -4523,6 +4545,8 @@ pub fn deadlock_report() Option<String> {
     return find_deadlock_in(&mut tasks, no_timers);
 }
 
+@noinline
+@cold
 fn deadlock_check_and_abort(s: *mut Scheduler) {
     if unsafe atomic::load_i32(&mut (*s).timer_len, 1) != 0 {
         return;
@@ -4536,6 +4560,8 @@ fn deadlock_check_and_abort(s: *mut Scheduler) {
     }
 }
 
+@noinline
+@cold
 fn report_unresponsive(tasks: &mut Vector<TaskInfo>) {
     if let Some(msg) = find_deadlock_in(tasks, false) {
         eprint("{}", &msg);
@@ -4614,6 +4640,12 @@ fn destroy_pool(sp: *mut i32)
     sched_free(s);
     unsafe atomic::store_i32(sp, 0, 2);
     unsafe atomic::store_i32(&mut G_CLOSED, 0, 2);
+    unsafe atomic::store_i32(&mut G_SHUTDOWN_TRIED, 0, 2);
+}
+
+/// Returns whether a shutdown attempt is already recorded for the current runtime generation.
+pub fn shutdown_attempted() bool {
+    return unsafe atomic::load_i32(&mut G_SHUTDOWN_TRIED, 1) != 0;
 }
 
 /// Cancels remaining tasks, waits up to `opts.grace_ns`, and tears down the scheduler if quiescent.
@@ -4627,6 +4659,7 @@ pub fn try_shutdown(opts: ShutdownOptions) ShutdownResult {
         panic("try_shutdown must be called from outside the pool");
     }
     unsafe atomic::store_i32(&mut G_CLOSED, 1, 4);
+    unsafe atomic::store_i32(&mut G_SHUTDOWN_TRIED, 1, 4);
     let base_cancelled = cancelled_tasks();
     let mut snap = Vector::<TaskInfo>::new();
     task_snapshot(&mut snap);
@@ -4664,4 +4697,13 @@ pub fn shutdown() {
     let mut opts = ShutdownOptions::defaults();
     opts.abort_on_unresponsive = true;
     let _ = try_shutdown(opts);
+}
+
+/// Tears down the coroutine scheduler at process exit unless shutdown was already attempted.
+@export("__sc_parallel_runtime_auto_shutdown")
+pub fn auto_shutdown() {
+    if shutdown_attempted() {
+        return;
+    }
+    shutdown();
 }

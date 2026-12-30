@@ -43,10 +43,6 @@ pub struct Selector {
     cursor: usize,
 }
 
-const fn no_arm(_p: *const void) bool {
-    return false;
-}
-
 fn iface_ready<S: sync::Selectable>(p: *const void) bool {
     let s = p as *const S;
     return unsafe (*s).select_ready();
@@ -62,7 +58,7 @@ extend Selector {
     pub fn new() Selector {
         let empty = Arm {
             obj: null,
-            ready: no_arm,
+            ready: null,
             raw: null,
             cv: null,
             w: sync::Waiter { co: null, token: 0, arm: 0, next: null, claim: null, os: null },
@@ -71,9 +67,9 @@ extend Selector {
             arms: [empty; MAX_ARMS],
             order: [0usize; MAX_ARMS],
             n: 0,
-            woken: -1,
-            rng: platform::now_ns() ^ runtime::current_id() << 17 | 1,
-            winner: -1,
+            woken: 0,
+            rng: 0,
+            winner: 0,
             cursor: 0,
         };
     }
@@ -102,7 +98,7 @@ extend Selector {
     /// Remove all armed operations so the selector can be reused for a new set.
     pub fn clear(self: &mut Selector) {
         self.n = 0;
-        self.woken = -1;
+        self.woken = 0;
     }
     /// Wait indefinitely until an armed operation becomes ready, or until task cancellation.
     ///
@@ -140,8 +136,8 @@ extend Selector {
         return self.ready_now();
     }
     fn ready_now(self: &mut Selector) Selected {
-        let hint = self.woken;
-        self.woken = -1;
+        let hint = self.woken - 1;
+        self.woken = 0;
         if hint >= 0 && hint < self.n as i32 && self.arm_ready(hint as usize) {
             return Ready(hint as usize);
         }
@@ -156,11 +152,17 @@ extend Selector {
         if c == 0 {
             return TimedOut;
         }
+        if c == 1 {
+            return Ready(ready[0]);
+        }
         let pick = (self.next_rand() % c as u64) as usize;
         return Ready(ready[pick]);
     }
     fn arm_ready(self: &Selector, i: usize) bool {
         let f = self.arms[i].ready;
+        if f == null {
+            return false;
+        }
         let raw = self.arms[i].raw;
         unsafe sync::raw_mutex_lock(raw);
         let r = f(self.arms[i].obj);
@@ -179,7 +181,7 @@ extend Selector {
         self.lock_all();
         for i in 0..self.n {
             let f = self.arms[i].ready;
-            if f(self.arms[i].obj) {
+            if f != null && f(self.arms[i].obj) {
                 self.unlock_all();
                 return runtime::WR_NONE;
             }
@@ -190,14 +192,14 @@ extend Selector {
             // Must run after `lock_all`: a contended mutex park would invalidate an earlier token.
             token = unsafe runtime::park_begin(co);
         }
-        self.woken = -1;
+        self.woken = 0;
         let claim = &mut self.woken;
         let mut word: i32 = 0;
         for i in 0..self.n {
             self.arms[i].w = sync::Waiter {
                 co: co,
                 token: token,
-                arm: i as i32,
+                arm: (i + 1) as i32,
                 next: null,
                 claim: claim,
                 os: &mut word,
@@ -288,19 +290,22 @@ extend Selector {
     /// Record the winning arm from a `select` wait and reset the lowering cursor.
     pub fn settle(self: &mut Selector, hit: Selected) {
         self.winner = (switch hit {
-            Ready(i) => i as i64,
-            TimedOut => -1i64,
+            Ready(i) => (i + 1) as i64,
+            TimedOut => 0i64,
         });
         self.cursor = 0;
     }
     /// Return `true` if the next arm in registration order won the wait and advance the lowering cursor.
     pub fn take_turn(self: &mut Selector) bool {
-        let hit = self.cursor as i64 == self.winner;
+        let hit = (self.cursor + 1) as i64 == self.winner;
         self.cursor = self.cursor + 1;
         return hit;
     }
     fn next_rand(self: &mut Selector) u64 {
         let mut r = self.rng;
+        if r == 0 {
+            r = platform::now_ns() ^ runtime::current_id() << 17 | 1;
+        }
         r = r ^ r << 13;
         r = r ^ r >> 7;
         r = r ^ r << 17;

@@ -664,7 +664,7 @@ pub(package) fn native_link_and_run(
     if out_bin.len() != 0 {
         outp = bsys::exe_name(out_bin, target);
     } else {
-        outp.format_into("{}/__tests{}", root, tgt::os(unsafe shim::sc_host_platform()).exe_suffix);
+        outp.format_into("{}/__tests{}", root, tgt::os(target).exe_suffix);
     }
     let mut args = Vector::<String>::new();
     bsys::link_head(&mut args, &outp, objs, &p.sysroot, target, p.cg);
@@ -680,7 +680,7 @@ pub(package) fn native_link_and_run(
         return 1;
     }
     bsys::sweep(null, time::now(), false);
-    if out_bin.len() != 0 || unsafe (*topts).no_run {
+    if topts == null || unsafe (*topts).no_run {
         return 0;
     }
     return test_run_runner(topts, &outp);

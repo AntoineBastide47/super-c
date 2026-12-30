@@ -137,6 +137,8 @@ pub interface Float: Scalar {
     const fn trunc(self: Self) Self;
     /// Rounds `self` to the nearest integer, ties away from zero.
     fn round(self: Self) Self;
+    /// Rounds `self` to the nearest integer, ties to even.
+    fn round_ties_even(self: Self) Self;
     /// Returns the square root of `self`.
     fn sqrt(self: Self) Self;
     /// Returns `e^self`.
@@ -390,6 +392,9 @@ extend f32 as Float {
     }
     pub const fn round(self: f32) f32 {
         return self.round();
+    }
+    pub fn round_ties_even(self: f32) f32 {
+        return self.round_ties_even();
     }
     pub const fn sqrt(self: f32) f32 {
         return self.sqrt();
@@ -653,6 +658,9 @@ extend f64 as Float {
     }
     pub const fn round(self: f64) f64 {
         return self.round();
+    }
+    pub fn round_ties_even(self: f64) f64 {
+        return self.round_ties_even();
     }
     pub const fn sqrt(self: f64) f64 {
         return self.sqrt();
@@ -2559,6 +2567,9 @@ extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, 
     }
     pub fn round(self: sf::Float<E, F, FAM>) sf::Float<E, F, FAM> {
         return self.round();
+    }
+    pub fn round_ties_even(self: sf::Float<E, F, FAM>) sf::Float<E, F, FAM> {
+        return self.round_ties_even();
     }
     pub fn sqrt(self: sf::Float<E, F, FAM>) sf::Float<E, F, FAM> {
         return self.sqrt();

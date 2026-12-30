@@ -72,7 +72,11 @@ Full monomorphization is the only generic backend.
   `expand` and `assert_binds`), so the default is walked, its steps checked and its static_asserts
   decided as for any instance, also when only a bound reaches it; the emitter
   (`iface_target_sym`, `IfTargs`) spells the same instance (`C__conv__u8`) and demands it
-  (`demand_impl_targs`); the evaluator binds them in `call_in`. The demand's bindings of the method's
+  (`demand_impl_targs`); the evaluator binds them in `call_in`. For `dyn` calls to generic
+  methods, `InstGraph` collects observed `(dyn_iface, method, args...)` calls (`note_dyn_gcall`)
+  and `dyn` erasure pairs (`note_dyn`), pairing every concrete implementor with every observed
+  specialization (`pair_dyn_generic`); `finalize_dyn_gen` (`src/driver/emit.spc`) sorts and
+  deduplicates `Package::dyn_gslots` and computes `Package::dyn_gdigest` before TU emission. The demand's bindings of the method's
   own parameters read the call's arguments under the caller's env (`bind_targs`' `lim`), below the
   receiver's extend bindings: a method of `P<A, B>` calling another instance of `P` names the
   caller's `A`, which the callee's extend binds too.

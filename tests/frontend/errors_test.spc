@@ -3,6 +3,7 @@
 // windowing, file prefix, notes, offset-past-EOF). The two log-capture cases (plain vs pty-colored
 // stderr) test terminal I/O plumbing, not rendering logic, and are covered by the C suite.
 import utils::errors as diag;
+import lexer::token as tok;
 import string as cstring;
 import utils::diag_codes as dc;
 
@@ -62,6 +63,24 @@ fn notes() {
     let b = e.rendered_errors.at(0).clone();
     assert(b.contains("error: unknown name"), "error line");
     assert(b.contains("= note: did you mean 'x'?"), "note line");
+
+    let src2 = "let b = a;\nuse(a);\n";
+    let off2 = offset_of(src2, "let b = a;");
+    let mut e2 = diag::Errors::new();
+    e2.emit(dc::NONE, offset_of(src2, "use(a)"), 6, format("{}", "moved"));
+    e2.note_span_at(0, tok::Span::new(off2, off2 + 10), format("{}", "value moved here"));
+    e2.finalize(src2, "t.spc");
+    let b2 = e2.rendered_errors.at(0).clone();
+    assert(b2.contains("= note: value moved here\n--> t.spc:1:1"), "spanned note location");
+    assert(b2.contains("1 | let b = a;"), "spanned note source line");
+
+    diag::enable_json("");
+    let mut e3 = diag::Errors::new();
+    e3.emit(dc::NONE, offset_of(src2, "use(a)"), 6, format("{}", "moved"));
+    e3.note_span_at(0, tok::Span::new(off2, off2 + 10), format("{}", "value moved here"));
+    e3.finalize(src2, "t.spc");
+    let j3 = e3.rendered_errors.at(0).clone();
+    assert(j3.contains("\"line\":1,\"col\":1,\"end_line\":1,\"end_col\":11"), "spanned note json range");
 }
 
 @test

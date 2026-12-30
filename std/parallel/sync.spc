@@ -335,6 +335,8 @@ pub unsafe fn raw_mutex_lock_c(m: *mut RawMutex) bool
 // Spins briefly (capped by `MUTEX_LOSSES` CAS failures), sets the queued bit (`1 -> 3`), locks the
 // hashed parking-lot bucket, re-verifies `locked == 3`, and parks either the coroutine (with optional
 // cancellation removal from the bucket) or the calling OS thread until woken.
+@noinline
+@cold
 fn raw_mutex_lock_slow(m: *mut RawMutex, cancellable: bool) bool
     panics if true
     ensures |ok| !cancellable ==> ok
@@ -494,6 +496,8 @@ pub unsafe fn raw_mutex_unlock(m: *mut RawMutex)
     raw_mutex_unlock_slow(m);
 }
 
+@noinline
+@cold
 fn raw_mutex_unlock_slow(m: *mut RawMutex)
     panics if true
 {
@@ -806,6 +810,13 @@ extend<T> RwLock<T> {
         if likely(self.try_read_fast()) {
             return RwLockReadGuard::<T>::hold(self);
         }
+        return self.read_slow();
+    }
+    @noinline
+    @cold
+    fn read_slow(self: &RwLock<T>) RwLockReadGuard<T>
+        panics if true
+    {
         let mut g = self.state.lock();
         {
             let s = g.get_mut();
@@ -838,6 +849,13 @@ extend<T> RwLock<T> {
         if likely(self.try_read_fast()) {
             return Some(RwLockReadGuard::<T>::hold(self));
         }
+        return self.read_c_slow();
+    }
+    @noinline
+    @cold
+    fn read_c_slow(self: &RwLock<T>) Option<RwLockReadGuard<T>>
+        panics if true
+    {
         let mut g = self.state.lock();
         {
             let s = g.get_mut();
@@ -895,6 +913,13 @@ extend<T> RwLock<T> {
             }
             return RwLockWriteGuard::<T>::hold(self);
         }
+        return self.write_slow();
+    }
+    @noinline
+    @cold
+    fn write_slow(self: &RwLock<T>) RwLockWriteGuard<T>
+        panics if true
+    {
         let mut g = self.state.lock();
         {
             let s = g.get_mut();
@@ -935,6 +960,13 @@ extend<T> RwLock<T> {
             }
             return Some(RwLockWriteGuard::<T>::hold(self));
         }
+        return self.write_c_slow();
+    }
+    @noinline
+    @cold
+    fn write_c_slow(self: &RwLock<T>) Option<RwLockWriteGuard<T>>
+        panics if true
+    {
         let mut g = self.state.lock();
         {
             let s = g.get_mut();
@@ -1007,6 +1039,14 @@ extend<T> RwLock<T> {
     pub fn get_mut(self: &mut RwLock<T>) &mut T {
         return &mut unsafe self.data.get()[0];
     }
+    @noinline
+    @cold
+    fn unlock_wake(self: &RwLock<T>)
+        panics if true
+    {
+        let _g = self.state.lock();
+        self.cv.notify_all();
+    }
     fn unlock_read(self: &RwLock<T>)
         panics if true
     {
@@ -1015,8 +1055,7 @@ extend<T> RwLock<T> {
         if likely(readers > 1 || (prev & RW_WAIT_W) == 0) {
             return;
         }
-        let _g = self.state.lock();
-        self.cv.notify_all();
+        self.unlock_wake();
     }
     fn unlock_write(self: &RwLock<T>)
         panics if true
@@ -1028,8 +1067,7 @@ extend<T> RwLock<T> {
         if likely((prev & (RW_WAIT_W | RW_WAIT_R)) == 0) {
             return;
         }
-        let _g = self.state.lock();
-        self.cv.notify_all();
+        self.unlock_wake();
     }
     fn data_ref(self: &RwLock<T>) &T {
         return self.data.get_ref();
@@ -1148,6 +1186,8 @@ fn wake_waiter(wp: *mut Waiter) bool {
 /// Returns `WR_NOTIFY` when notified or `WR_TIMEOUT` when this call claimed `word` (`2`) first.
 ///
 /// Safety: `word` must remain valid until the call returns and any waiter node is unlinked.
+@noinline
+@cold
 pub unsafe fn os_wait(word: *mut i32, deadline: u64) u32 {
     while atomic::load_i32(word, 1) == 0 {
         let mut rel = -1i64;
@@ -1193,8 +1233,7 @@ extend Condvar {
     /// Returns `false` if the wait was cancelled (the mutex is still re-held so `guard` stays
     /// sound; the caller must unwind). Spurious wakeups may occur; always re-check the predicate.
     pub fn wait<T>(self: &Condvar, guard: &MutexGuard<T>) bool {
-        let reason = unsafe self.wait_raw(guard.lock_handle(), 0, true, runtime::WK_CONDVAR);
-        return reason == runtime::WR_NOTIFY || !wait_cancel_requested(reason) || !runtime::cancel_after_wait(true);
+        return self.wait_until(guard, 0);
     }
     /// Like [`Condvar::wait`], also returning `true` once monotonic `deadline` elapses.
     ///
@@ -1216,6 +1255,8 @@ extend Condvar {
     /// Like [`Condvar::wait_raw`] with explicit deadlock-diagnostic target, holder, and counters.
     ///
     /// Safety: Caller must hold `m` on entry; `m` is re-acquired before return.
+    @noinline
+    @cold
     pub unsafe fn wait_raw_ex(
         self: &Condvar,
         m: *mut RawMutex,
@@ -1284,6 +1325,8 @@ extend Condvar {
     /// avoid redundant re-locking after notification.
     ///
     /// Safety: Caller must hold `m` on entry and must not assume `m` is held on return.
+    @noinline
+    @cold
     pub unsafe fn wait_raw_ex_unlock(
         self: &Condvar,
         m: *mut RawMutex,
@@ -1432,6 +1475,11 @@ extend Condvar {
             }
             return;
         }
+        self.notify_one_slow();
+    }
+    @noinline
+    @cold
+    fn notify_one_slow(self: &Condvar) {
         loop {
             let wp = self.pop();
             if wp == null {
@@ -1455,12 +1503,14 @@ extend Condvar {
             return;
         }
         if n == 1 {
-            self.notify_one();
+            self.notify_one_slow();
             return;
         }
         self.wake_batch(n, false);
     }
 
+    @noinline
+    @cold
     fn wake_batch(self: &Condvar, limit: usize, all: bool) {
         let mut left = limit;
         let mut chead: *mut runtime::Coroutine = null;
@@ -1560,9 +1610,14 @@ extend Once {
     }
     /// Runs `f` once across all callers; subsequent callers return immediately via an Acquire load.
     pub fn call_once<F: fn move()>(self: &Once, f: F) {
-        if self.done.load(atomics::MemoryOrder::Acquire) == 1 {
+        if likely(self.done.load(atomics::MemoryOrder::Acquire) == 1) {
             return;
         }
+        self.call_once_slow(f);
+    }
+    @noinline
+    @cold
+    fn call_once_slow<F: fn move()>(self: &Once, f: F) {
         let _g = self.gate.lock();
         if self.done.load(atomics::MemoryOrder::Relaxed) == 0 {
             f();
@@ -1587,6 +1642,71 @@ struct WaitGroupInner {
     pub waiters: atomics::Atomic<i32>,
     pub gate: Mutex<i32>,
     pub cv: Condvar,
+}
+
+@noinline
+@cold
+fn wg_done_slow(inner: &WaitGroupInner, prev: i64)
+    panics if true
+{
+    if prev <= 0 {
+        panic("WaitGroup::done called more times than add");
+    }
+    atomic::fence(4);
+    if inner.waiters.load(atomics::MemoryOrder::Acquire) == 0 {
+        return;
+    }
+    let _g = inner.gate.lock();
+    inner.cv.notify_all();
+}
+
+@noinline
+@cold
+fn wg_wait_slow(inner: &WaitGroupInner, cancellable: bool) {
+    if runtime::current() == null {
+        let mut spins: i32 = 0;
+        while spins < WG_OS_SPINS {
+            if inner.count.load(atomics::MemoryOrder::Acquire) <= 0 {
+                return;
+            }
+            sc_runtime::sc_rt_cpu_relax();
+            spins = spins + 1;
+        }
+    }
+    let _ = inner.waiters.fetch_add(1, atomics::MemoryOrder::SeqCst);
+    defer {
+        let _ = inner.waiters.fetch_sub(1, atomics::MemoryOrder::Release);
+    }
+    let g = inner.gate.lock();
+    while inner.count.load(atomics::MemoryOrder::Acquire) > 0 {
+        let r = unsafe inner.cv.wait_raw(g.lock_handle(), 0, cancellable, runtime::WK_WAIT_GROUP);
+        if cancellable && (r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN) {
+            let _ = runtime::cancel_after_wait(true);
+            return;
+        }
+    }
+}
+
+@noinline
+@cold
+fn wg_wait_timeout_slow(inner: &WaitGroupInner, d: time::Duration) bool {
+    let deadline = time::deadline_in(d);
+    let _ = inner.waiters.fetch_add(1, atomics::MemoryOrder::SeqCst);
+    defer {
+        let _ = inner.waiters.fetch_sub(1, atomics::MemoryOrder::Release);
+    }
+    let g = inner.gate.lock();
+    while inner.count.load(atomics::MemoryOrder::Acquire) > 0 {
+        if time::remaining_ns(deadline) == 0 {
+            return false;
+        }
+        let r = unsafe inner.cv.wait_raw(g.lock_handle(), deadline, true, runtime::WK_WAIT_GROUP);
+        if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
+            let _ = runtime::cancel_after_wait(true);
+            return false;
+        }
+    }
+    return true;
 }
 
 /// Reference-counted task completion counter: `add` before launching, `done` on completion,
@@ -1630,93 +1750,31 @@ extend WaitGroup {
         if likely(prev > 1) {
             return;
         }
-        if prev <= 0 {
-            panic("WaitGroup::done called more times than add");
-        }
-        atomic::fence(4);
-        if inner.waiters.load(atomics::MemoryOrder::Acquire) == 0 {
-            return;
-        }
-        let _g = inner.gate.lock();
-        inner.cv.notify_all();
+        wg_done_slow(inner, prev);
     }
     /// Waits for the count to reach zero with cancellation masked for non-unwinding callers.
     pub fn wait_masked(self: &WaitGroup) {
         let inner = self.inner.get();
-        if inner.count.load(atomics::MemoryOrder::Acquire) <= 0 {
+        if likely(inner.count.load(atomics::MemoryOrder::Acquire) <= 0) {
             return;
         }
-        if runtime::current() == null {
-            let mut spins: i32 = 0;
-            while spins < WG_OS_SPINS {
-                if inner.count.load(atomics::MemoryOrder::Acquire) <= 0 {
-                    return;
-                }
-                sc_runtime::sc_rt_cpu_relax();
-                spins = spins + 1;
-            }
-        }
-        let _ = inner.waiters.fetch_add(1, atomics::MemoryOrder::SeqCst);
-        defer {
-            let _ = inner.waiters.fetch_sub(1, atomics::MemoryOrder::Release);
-        }
-        let g = inner.gate.lock();
-        while inner.count.load(atomics::MemoryOrder::Acquire) > 0 {
-            let _ = unsafe inner.cv.wait_raw(g.lock_handle(), 0, false, runtime::WK_WAIT_GROUP);
-        }
+        wg_wait_slow(inner, false);
     }
     /// Waits until the count reaches zero, returning early with the count unchanged if cancelled.
     pub fn wait(self: &WaitGroup) {
         let inner = self.inner.get();
-        if inner.count.load(atomics::MemoryOrder::Acquire) <= 0 {
+        if likely(inner.count.load(atomics::MemoryOrder::Acquire) <= 0) {
             return;
         }
-        if runtime::current() == null {
-            let mut spins: i32 = 0;
-            while spins < WG_OS_SPINS {
-                if inner.count.load(atomics::MemoryOrder::Acquire) <= 0 {
-                    return;
-                }
-                sc_runtime::sc_rt_cpu_relax();
-                spins = spins + 1;
-            }
-        }
-        let _ = inner.waiters.fetch_add(1, atomics::MemoryOrder::SeqCst);
-        defer {
-            let _ = inner.waiters.fetch_sub(1, atomics::MemoryOrder::Release);
-        }
-        let g = inner.gate.lock();
-        while inner.count.load(atomics::MemoryOrder::Acquire) > 0 {
-            let r = unsafe inner.cv.wait_raw(g.lock_handle(), 0, true, runtime::WK_WAIT_GROUP);
-            if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
-                let _ = runtime::cancel_after_wait(true);
-                return;
-            }
-        }
+        wg_wait_slow(inner, true);
     }
     /// Waits up to `d` for the count to reach zero, returning `false` on timeout or cancellation.
     pub fn wait_timeout(self: &WaitGroup, d: time::Duration) bool {
         let inner = self.inner.get();
-        if inner.count.load(atomics::MemoryOrder::Acquire) <= 0 {
+        if likely(inner.count.load(atomics::MemoryOrder::Acquire) <= 0) {
             return true;
         }
-        let deadline = time::deadline_in(d);
-        let _ = inner.waiters.fetch_add(1, atomics::MemoryOrder::SeqCst);
-        defer {
-            let _ = inner.waiters.fetch_sub(1, atomics::MemoryOrder::Release);
-        }
-        let g = inner.gate.lock();
-        while inner.count.load(atomics::MemoryOrder::Acquire) > 0 {
-            if time::remaining_ns(deadline) == 0 {
-                return false;
-            }
-            let r = unsafe inner.cv.wait_raw(g.lock_handle(), deadline, true, runtime::WK_WAIT_GROUP);
-            if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
-                let _ = runtime::cancel_after_wait(true);
-                return false;
-            }
-        }
-        return true;
+        return wg_wait_timeout_slow(inner, d);
     }
 }
 
@@ -1852,6 +1910,58 @@ fn sem_try_take(inner: &SemaphoreInner) bool {
     return false;
 }
 
+@noinline
+@cold
+fn sem_acquire_slow(inner: &SemaphoreInner, cancellable: bool)
+    panics if true
+{
+    let _ = inner.waiters.fetch_add(1, atomics::MemoryOrder::SeqCst);
+    defer {
+        let _ = inner.waiters.fetch_sub(1, atomics::MemoryOrder::Release);
+    }
+    let g = inner.gate.lock();
+    while !sem_try_take(inner) {
+        let r = unsafe inner.cv.wait_raw(g.lock_handle(), 0, cancellable, runtime::WK_SEMAPHORE);
+        if cancellable && (r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN) {
+            let _ = runtime::cancel_after_wait(true);
+            return;
+        }
+    }
+}
+
+@noinline
+@cold
+fn sem_acquire_timeout_slow(inner: &SemaphoreInner, d: time::Duration) bool
+    panics if true
+{
+    let deadline = time::deadline_in(d);
+    let _ = inner.waiters.fetch_add(1, atomics::MemoryOrder::SeqCst);
+    defer {
+        let _ = inner.waiters.fetch_sub(1, atomics::MemoryOrder::Release);
+    }
+    let g = inner.gate.lock();
+    while !sem_try_take(inner) {
+        if time::remaining_ns(deadline) == 0 {
+            return false;
+        }
+        let r = unsafe inner.cv.wait_raw(g.lock_handle(), deadline, true, runtime::WK_SEMAPHORE);
+        if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
+            let _ = runtime::cancel_after_wait(true);
+            return false;
+        }
+    }
+    return true;
+}
+
+@noinline
+@cold
+fn sem_release_slow(inner: &SemaphoreInner)
+    panics if true
+{
+    let _g = inner.gate.lock();
+    inner.cv.notify_one();
+}
+
 /// Reference-counted task-aware counting semaphore bounding concurrent access.
 @no_const
 pub struct Semaphore {
@@ -1893,14 +2003,7 @@ extend Semaphore {
         if likely(sem_try_take(inner)) {
             return;
         }
-        let _ = inner.waiters.fetch_add(1, atomics::MemoryOrder::SeqCst);
-        defer {
-            let _ = inner.waiters.fetch_sub(1, atomics::MemoryOrder::Release);
-        }
-        let g = inner.gate.lock();
-        while !sem_try_take(inner) {
-            let _ = unsafe inner.cv.wait_raw(g.lock_handle(), 0, false, runtime::WK_SEMAPHORE);
-        }
+        sem_acquire_slow(inner, false);
     }
     /// Acquires one permit, parking until available; returns without a permit if cancelled.
     pub fn acquire(self: &Semaphore)
@@ -1910,18 +2013,7 @@ extend Semaphore {
         if likely(sem_try_take(inner)) {
             return;
         }
-        let _ = inner.waiters.fetch_add(1, atomics::MemoryOrder::SeqCst);
-        defer {
-            let _ = inner.waiters.fetch_sub(1, atomics::MemoryOrder::Release);
-        }
-        let g = inner.gate.lock();
-        while !sem_try_take(inner) {
-            let r = unsafe inner.cv.wait_raw(g.lock_handle(), 0, true, runtime::WK_SEMAPHORE);
-            if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
-                let _ = runtime::cancel_after_wait(true);
-                return;
-            }
-        }
+        sem_acquire_slow(inner, true);
     }
     /// Attempts to acquire one permit within `d`, returning `false` on timeout or cancellation.
     pub fn acquire_timeout(self: &Semaphore, d: time::Duration) bool
@@ -1931,23 +2023,7 @@ extend Semaphore {
         if likely(sem_try_take(inner)) {
             return true;
         }
-        let deadline = time::deadline_in(d);
-        let _ = inner.waiters.fetch_add(1, atomics::MemoryOrder::SeqCst);
-        defer {
-            let _ = inner.waiters.fetch_sub(1, atomics::MemoryOrder::Release);
-        }
-        let g = inner.gate.lock();
-        while !sem_try_take(inner) {
-            if time::remaining_ns(deadline) == 0 {
-                return false;
-            }
-            let r = unsafe inner.cv.wait_raw(g.lock_handle(), deadline, true, runtime::WK_SEMAPHORE);
-            if r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN {
-                let _ = runtime::cancel_after_wait(true);
-                return false;
-            }
-        }
-        return true;
+        return sem_acquire_timeout_slow(inner, d);
     }
     /// Attempts to acquire one permit without waiting, returning `true` if one was taken.
     pub fn try_acquire(self: &Semaphore) bool {
@@ -1963,8 +2039,7 @@ extend Semaphore {
         if likely(inner.waiters.load(atomics::MemoryOrder::Acquire) == 0) {
             return;
         }
-        let _g = inner.gate.lock();
-        inner.cv.notify_one();
+        sem_release_slow(inner);
     }
 }
 

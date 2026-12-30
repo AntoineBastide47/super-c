@@ -1547,3 +1547,12 @@ pub fn shutdown() {
     unsafe atomic::store_i32(sp, 0, 4);
     let _ = unsafe atomic::cas_i32(&mut G_USERS_LINE.count, -1, 0, false, 4, 4);
 }
+
+/// Tears down the I/O reactor and proactor at process exit unless runtime shutdown was already attempted.
+@export("__sc_parallel_io_auto_shutdown")
+pub fn auto_shutdown() {
+    if runtime::shutdown_attempted() {
+        return;
+    }
+    shutdown();
+}

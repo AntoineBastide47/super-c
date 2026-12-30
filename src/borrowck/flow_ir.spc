@@ -234,8 +234,11 @@ extend BcStats {
 pub(package) struct FlowErr {
     pub(package) start: u32, // span start byte offset
     pub(package) len: u32, // span length in bytes
+    pub(package) note_start: u32, // optional secondary note span start
+    pub(package) note_len: u32, // 0 when no secondary note span
     pub(package) cat: u8, // `CAT_*` deduplication category
     pub(package) msg: String,
+    pub(package) note_msg: String,
 }
 
 /// Reusable nesting stacks for walk-tape replay; `pre` and `acc` are depth-indexed slots (never popped).
@@ -1626,6 +1629,19 @@ extend tc::TypeChecker {
         sp: tok::Span,
         msg: String,
     ) {
+        self.bc_ir_push_note(out, seen, cat, sp, tok::Span::new(0, 0), String::new(), msg);
+    }
+
+    fn bc_ir_push_note(
+        self: &mut Self,
+        out: &mut Vector<FlowErr>,
+        seen: &mut Vector<u64>,
+        cat: u8,
+        sp: tok::Span,
+        note_sp: tok::Span,
+        note_msg: String,
+        msg: String,
+    ) {
         let key = cat as u64 << 32 | sp.start as u64;
         for k in 0..seen.len() {
             if seen[k] == key {
@@ -1633,7 +1649,31 @@ extend tc::TypeChecker {
             }
         }
         seen.push(key);
-        out.push(FlowErr { start: sp.start, len: sp.end - sp.start, cat: cat, msg: msg });
+        let same = note_sp.end > note_sp.start && note_sp.start == sp.start && note_sp.end == sp.end;
+        let is_move = cat == CAT_MOVED || cat == CAT_MOVED_PARAM || cat == CAT_PARTIAL || cat == CAT_CAP_MOVED;
+        let nlen = if note_sp.end > note_sp.start && !same {
+            note_sp.end - note_sp.start
+        } else {
+            0
+        };
+        let nmsg = if nlen != 0 {
+            note_msg
+        } else if same && is_move && note_msg.len() != 0 {
+            format("{}, in previous iteration of loop", note_msg)
+        } else {
+            String::new()
+        };
+        out.push(
+            FlowErr {
+                start: sp.start,
+                len: sp.end - sp.start,
+                note_start: note_sp.start,
+                note_len: nlen,
+                cat: cat,
+                msg: msg,
+                note_msg: nmsg,
+            },
+        );
     }
 
     fn bc_ir_body(
@@ -1666,7 +1706,16 @@ extend tc::TypeChecker {
             if er.kind == bdf::ME_UNINIT {
                 self.bc_ir_push(out, seen, CAT_UNINIT, er.span, format("use of possibly uninitialized value"));
             } else if er.kind == bdf::ME_PARTIAL {
-                self.bc_ir_push(out, seen, CAT_PARTIAL, er.span, format("use of partially moved value"));
+                let msp = ctx.moves.find_move_span(&ctx.forest, &ctx.facts, &ctx.cfg, &er);
+                self.bc_ir_push_note(
+                    out,
+                    seen,
+                    CAT_PARTIAL,
+                    er.span,
+                    msp,
+                    format("value partially moved here"),
+                    format("use of partially moved value"),
+                );
             } else {
                 let mut freed = false;
                 let mut fp = er.path;
@@ -1687,11 +1736,14 @@ extend tc::TypeChecker {
                 if freed {
                     self.bc_ir_push(out, seen, CAT_FREED, er.span, format("use after free"));
                 } else if cap {
-                    self.bc_ir_push(
+                    let msp = ctx.moves.find_move_span(&ctx.forest, &ctx.facts, &ctx.cfg, &er);
+                    self.bc_ir_push_note(
                         out,
                         seen,
                         CAT_CAP_MOVED,
                         er.span,
+                        msp,
+                        format("value moved here"),
                         format("closure captures a moved value (use of moved value)"),
                     );
                 } else {
@@ -1701,7 +1753,16 @@ extend tc::TypeChecker {
                     } else {
                         CAT_MOVED
                     };
-                    self.bc_ir_push(out, seen, cat, er.span, format("use of moved value"));
+                    let msp = ctx.moves.find_move_span(&ctx.forest, &ctx.facts, &ctx.cfg, &er);
+                    self.bc_ir_push_note(
+                        out,
+                        seen,
+                        cat,
+                        er.span,
+                        msp,
+                        format("value moved here"),
+                        format("use of moved value"),
+                    );
                 }
             }
         }
@@ -2023,12 +2084,23 @@ extend tc::TypeChecker {
         seen: &mut Vector<u64>,
         out: &mut Vector<FlowErr>,
     ) {
+        let active_lo = f.loans.at(er.loan as usize);
+        let bsp = active_lo.span;
+        let bmsg = if active_lo.kind == bfx::LK_SHARED {
+            format("immutable borrow occurs here")
+        } else if active_lo.kind == bfx::LK_MUT {
+            format("mutable borrow occurs here")
+        } else {
+            format("borrow occurs here")
+        };
         if er.acc == bln::ACC_DEAD {
-            self.bc_ir_push(
+            self.bc_ir_push_note(
                 out,
                 seen,
                 CAT_DANGLE,
                 er.span,
+                bsp,
+                bmsg,
                 format(
                     "borrowed value does not live long enough: it is destroyed at the end of this block while a reference to it is still stored",
                 ),
@@ -2060,46 +2132,78 @@ extend tc::TypeChecker {
                 nk = f.loans.at(issue as usize).kind;
             }
             if nk == bfx::LK_CAP {
-                self.bc_ir_push(out, seen, CAT_C_CAP, er.span, format("cannot capture this value while it is borrowed"));
+                self.bc_ir_push_note(
+                    out,
+                    seen,
+                    CAT_C_CAP,
+                    er.span,
+                    bsp,
+                    bmsg,
+                    format("cannot capture this value while it is borrowed"),
+                );
                 return;
             }
             let k1 = ast::pick(nk == bfx::LK_SHARED, "immutable", "mutable");
-            let k2 = ast::pick(f.loans.at(er.loan as usize).kind == bfx::LK_SHARED, "immutable", "mutable");
-            self.bc_ir_push(
+            let k2 = ast::pick(active_lo.kind == bfx::LK_SHARED, "immutable", "mutable");
+            self.bc_ir_push_note(
                 out,
                 seen,
                 CAT_C_ISSUE,
                 er.span,
+                bsp,
+                bmsg,
                 format("cannot borrow this value as {} while it is already borrowed as {}", k1, k2),
             );
             return;
         }
         if er.acc == bfx::ACC_READ {
-            self.bc_ir_push(
+            self.bc_ir_push_note(
                 out,
                 seen,
                 CAT_C_READ,
                 er.span,
+                bsp,
+                bmsg,
                 format("cannot use this value while it is mutably borrowed"),
             );
         } else if er.acc == bfx::ACC_MOVE {
-            self.bc_ir_push(out, seen, CAT_C_MOVE, er.span, format("cannot move this value while it is borrowed"));
+            self.bc_ir_push_note(
+                out,
+                seen,
+                CAT_C_MOVE,
+                er.span,
+                bsp,
+                bmsg,
+                format("cannot move this value while it is borrowed"),
+            );
         } else if er.acc == bfx::ACC_FREE {
-            self.bc_ir_push(
+            self.bc_ir_push_note(
                 out,
                 seen,
                 CAT_C_FREE,
                 er.span,
+                bsp,
+                bmsg,
                 format("cannot free a borrowed value: its owning binding frees it again at scope exit"),
             );
         } else if er.acc == bfx::ACC_CAP {
-            self.bc_ir_push(out, seen, CAT_C_CAP, er.span, format("cannot capture this value while it is borrowed"));
+            self.bc_ir_push_note(
+                out,
+                seen,
+                CAT_C_CAP,
+                er.span,
+                bsp,
+                bmsg,
+                format("cannot capture this value while it is borrowed"),
+            );
         } else {
-            self.bc_ir_push(
+            self.bc_ir_push_note(
                 out,
                 seen,
                 CAT_C_ASSIGN,
                 er.span,
+                bsp,
+                bmsg,
                 format("cannot assign to this value while it is borrowed"),
             );
         }
@@ -3074,7 +3178,7 @@ extend tc::TypeChecker {
             return self.bc_uni_walk_fn(ow, u, m, tn, &y, ns, bf, depth);
         }
         if y.kind == TypeKind::TYPE_DYN {
-            if n.kind == NodeKind::NODE_TYPE_PATH && a.at_const(tn).as_data.type_path.args.len == 1 {
+            if n.kind == NodeKind::NODE_TYPE_PATH && a.at_const(tn).as_data.type_path.args.len >= 1 {
                 let bd = a.path_def(tn);
                 if bd.node == self.ph_box.node && bd.module == self.ph_box.mid {
                     return self.bc_uni_walk(
@@ -3087,6 +3191,25 @@ extend tc::TypeChecker {
                         bf,
                         depth + 1,
                     );
+                }
+            }
+            if n.is_ref_type() {
+                let itn = self.bc_uni_unself(m, ext, n.as_data.indirect_type.ty);
+                if itn != NODE_NONE && a.at_const(itn).kind == NodeKind::NODE_TYPE_PATH {
+                    let mut id = a.path_def(itn);
+                    if ext != NODE_NONE && a.at_const(ext).kind == NodeKind::NODE_INTERFACE && self.tc_path_is_self(
+                        m,
+                        itn,
+                    ) {
+                        id = DefId { module: m, node: ext };
+                    }
+                    if id.node != NODE_NONE && id.node == ext && id.module == m {
+                        for j in 0..ns {
+                            u.keys.push(UK_GEN | id.module as u64 << 32 | id.node as u64);
+                            u.keys.push(tn as u64 << 32 | bf | j as u64);
+                        }
+                        return true;
+                    }
                 }
             }
             if n.kind != NodeKind::NODE_DYN_TYPE {
@@ -5113,9 +5236,19 @@ extend tc::TypeChecker {
         for i in 0..res.len() {
             let start = res.at(i).start;
             let len = res.at(i).len;
+            let nstart = res.at(i).note_start;
+            let nlen = res.at(i).note_len;
             let cat = res.at(i).cat;
             let msg = replace(&mut res[i].msg, String::new());
+            let nmsg = replace(&mut res[i].note_msg, String::new());
             let di = self.errors.emit_ordered(cat_code(cat), self.err_wm, start, len, msg);
+            if nmsg.len() != 0 {
+                if nlen != 0 {
+                    self.errors.note_span_at(di, tok::Span::new(nstart, nstart + nlen), nmsg);
+                } else {
+                    self.errors.note_at(di, nmsg);
+                }
+            }
             if cat == CAT_F_CONST {
                 self.errors.note_at(
                     di,

@@ -137,6 +137,9 @@ fn header_hash(p: &loader::Package, target: i32) u64 {
         h = fnv_cont(h, p.modules[e.module as usize].source.as_str().slice(nm.start as usize, nm.end as usize));
     }
     h = fnv_mix(h, p.bootstrap as u64);
+    if p.dyn_gdigest != 0 {
+        h = fnv_mix(h, p.dyn_gdigest);
+    }
     h = fnv_mix(h, p.modules.len() as u64);
     for i in 0..p.modules.len() {
         h = fnv_cont(h, &p.modules[i].path);

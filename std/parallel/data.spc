@@ -13,6 +13,7 @@ import std::spec::arith;
 const CHUNKS_PER_WORKER: usize = 4;
 const MIN_UNITS_PER_CHUNK: usize = 16;
 const STACK_JOBS: usize = 64;
+const REDUCE_STACK_SLOTS: usize = 32;
 const LATCH_OS_SPINS: i32 = 128;
 
 const LATCH_ACTIVE: i32 = 0;
@@ -507,13 +508,10 @@ unsafe fn dispatch_multi(
     }
 }
 
-/// Partition `[0, total)` into chunks according to `opts`, run `entry` on each, and wait for all to complete; internal linkage helper.
-///
-/// Safety: `shared` must remain valid for concurrent reads by `entry` until `dispatch` returns.
-pub unsafe fn dispatch(total: usize, opts: Options, entry: fn(*mut void) void, shared: *mut void)
+unsafe fn dispatch_chunks(total: usize, nchunks: usize, opts: Options, entry: fn(*mut void) void, shared: *mut void)
+    requires total == 0 == (nchunks == 0) && nchunks <= total
     panics if true
 {
-    let nchunks = chunk_count(total, opts);
     if nchunks == 0 {
         return;
     }
@@ -543,6 +541,16 @@ pub unsafe fn dispatch(total: usize, opts: Options, entry: fn(*mut void) void, s
         return;
     }
     dispatch_multi(total, nchunks, mode, opts, entry, shared);
+}
+
+/// Partition `[0, total)` into chunks according to `opts`, run `entry` on each, and wait for all to complete; internal linkage helper.
+///
+/// Safety: `shared` must remain valid for concurrent reads by `entry` until `dispatch` returns.
+pub unsafe fn dispatch(total: usize, opts: Options, entry: fn(*mut void) void, shared: *mut void)
+    panics if true
+{
+    let nchunks = chunk_count(total, opts);
+    dispatch_chunks(total, nchunks, opts, entry, shared);
 }
 
 /// Shared payload for [`range`] trampolines; internal linkage struct.
@@ -813,6 +821,68 @@ pub fn reduce<T, A, MK: fn() A + Send + Sync, FOLD: fn(A, &T) A + Send + Sync, C
     return reduce_with::<T, A, MK, FOLD, COMB>(items, Options::default(), make, fold, combine);
 }
 
+@no_const
+struct ReduceBuf<A>
+    invariant self.heap == null || Global::owns(self.heap, self.heap_bytes, alignof(A))
+{
+    stack: Uninit<Array<A, REDUCE_STACK_SLOTS>>,
+    heap: *mut A,
+    heap_bytes: usize,
+    nslots: usize,
+    next: usize,
+    ready: bool,
+}
+
+extend<A> ReduceBuf<A> {
+    fn new(nslots: usize) ReduceBuf<A>
+        panics if true
+    {
+        let mut heap: *mut A = null;
+        let mut heap_bytes: usize = 0;
+        if unlikely(nslots > REDUCE_STACK_SLOTS) {
+            heap_bytes = array_bytes::<A>(nslots);
+            let mut g = Global {};
+            heap = (unsafe g.alloc(heap_bytes, alignof(A))) as *mut A;
+        }
+        return ReduceBuf::<A> {
+            stack: Uninit::<Array<A, REDUCE_STACK_SLOTS>> { none: 0 },
+            heap: heap,
+            heap_bytes: heap_bytes,
+            nslots: nslots,
+            next: 0,
+            ready: false,
+        };
+    }
+
+    fn ptr(self: &mut ReduceBuf<A>) *mut A {
+        if likely(self.heap == null) {
+            return (unsafe {
+                (&mut self.stack.value) as *mut Array<A, REDUCE_STACK_SLOTS>
+            }) as *mut A;
+        }
+        return self.heap;
+    }
+}
+
+extend<A> ReduceBuf<A> as Free {
+    pub fn free(self: &mut ReduceBuf<A>) {
+        if unlikely(self.ready && self.next < self.nslots) {
+            let p = self.ptr();
+            let mut k = self.next;
+            while k < self.nslots {
+                let vp = (&mut unsafe p[k]) as *mut A;
+                vp.free();
+                k = k + 1;
+            }
+        }
+        if unlikely(self.heap != null) {
+            let mut g = Global {};
+            unsafe g.dealloc(self.heap, self.heap_bytes, alignof(A));
+            self.heap = null;
+        }
+    }
+}
+
 /// Parallel reduction with explicit scheduling `opts`.
 pub fn reduce_with<T, A, MK: fn() A + Send + Sync, FOLD: fn(A, &T) A + Send + Sync, COMB: fn(A, A) A>(
     items: []T,
@@ -835,20 +905,22 @@ pub fn reduce_with<T, A, MK: fn() A + Send + Sync, FOLD: fn(A, &T) A + Send + Sy
         }
         return acc;
     }
-    let mut g = Global {};
-    let out = (unsafe g.alloc(array_bytes::<A>(nslots), alignof(A))) as *mut A;
+    let mut buf = ReduceBuf::<A>::new(nslots);
+    let out = buf.ptr();
     let mut sh = ReduceShared::<T, A, MK, FOLD> { make: make, fold: fold, items: items.as_ptr(), out: out };
-    unsafe dispatch(n, opts, reduce_chunk::<T, A, MK, FOLD>, &mut sh);
+    unsafe dispatch_chunks(n, nslots, opts, reduce_chunk::<T, A, MK, FOLD>, &mut sh);
+    buf.ready = true;
     let mut acc = unsafe {
         out[0]
     };
-    for k in 1..nslots {
+    buf.next = 1;
+    while buf.next < nslots {
         let part = unsafe {
-            out[k]
+            out[buf.next]
         };
+        buf.next = buf.next + 1;
         acc = combine(acc, part);
     }
-    unsafe g.dealloc(out, nslots * sizeof(A), alignof(A));
     return acc;
 }
 
@@ -941,20 +1013,22 @@ pub fn reduce_monoid_with<T, M: Monoid + Send, FOLD: fn(M, &T) M + Send + Sync>(
         }
         return acc;
     }
-    let mut g = Global {};
-    let out = (unsafe g.alloc(array_bytes::<M>(nslots), alignof(M))) as *mut M;
+    let mut buf = ReduceBuf::<M>::new(nslots);
+    let out = buf.ptr();
     let mut sh = MonoidFoldShared::<T, M, FOLD> { fold: fold, items: items.as_ptr(), out: out };
-    unsafe dispatch(n, ordered, monoid_fold_chunk::<T, M, FOLD>, &mut sh);
+    unsafe dispatch_chunks(n, nslots, ordered, monoid_fold_chunk::<T, M, FOLD>, &mut sh);
+    buf.ready = true;
     let mut acc = unsafe {
         out[0]
     };
-    for k in 1..nslots {
+    buf.next = 1;
+    while buf.next < nslots {
         let part = unsafe {
-            out[k]
+            out[buf.next]
         };
+        buf.next = buf.next + 1;
         acc = acc.combine(part);
     }
-    unsafe g.dealloc(out, nslots * sizeof(M), alignof(M));
     return acc;
 }
 
@@ -983,20 +1057,22 @@ pub fn map_reduce_monoid_with<T, M: Monoid + Send, MAP: fn(&T) M + Send + Sync>(
         }
         return acc;
     }
-    let mut g = Global {};
-    let out = (unsafe g.alloc(array_bytes::<M>(nslots), alignof(M))) as *mut M;
+    let mut buf = ReduceBuf::<M>::new(nslots);
+    let out = buf.ptr();
     let mut sh = MonoidMapShared::<T, M, MAP> { map: map, items: items.as_ptr(), out: out };
-    unsafe dispatch(n, ordered, monoid_map_chunk::<T, M, MAP>, &mut sh);
+    unsafe dispatch_chunks(n, nslots, ordered, monoid_map_chunk::<T, M, MAP>, &mut sh);
+    buf.ready = true;
     let mut acc = unsafe {
         out[0]
     };
-    for k in 1..nslots {
+    buf.next = 1;
+    while buf.next < nslots {
         let part = unsafe {
-            out[k]
+            out[buf.next]
         };
+        buf.next = buf.next + 1;
         acc = acc.combine(part);
     }
-    unsafe g.dealloc(out, nslots * sizeof(M), alignof(M));
     return acc;
 }
 

@@ -175,27 +175,11 @@ pub fn round<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// Rounds each component to the nearest integer, ties to even.
-///
-/// NaN yields `+0.0`; infinity or an `f64` half-integer outside `i32` range yields `+/- 2^31`.
+/// Rounds each component to the nearest integer, ties to even (IEEE 754).
 pub fn round_even<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
-        let v = x.at(i);
-        let integer = v.cast::<i32>();
-        let integer_part = integer.cast::<T>();
-        let fractional = fract_of(v);
-        let half = T::from_f64(0.5);
-        let rounded = if fractional.greater(half) || fractional.less(half) {
-            v.round()
-        } else if integer % 2 == 0 {
-            integer_part
-        } else if v.less_equal(T::zero()) {
-            integer_part - T::one()
-        } else {
-            integer_part + T::one()
-        };
-        r.put(i, rounded);
+        r.put(i, x.at(i).round_ties_even());
     }
     return r;
 }
@@ -1015,7 +999,7 @@ pub fn repeat<T: Float, G: Gen<T>>(x: G) G {
 pub fn mirror_clamp<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
-        r.put(i, fract_of(abs_of(x.at(i))));
+        r.put(i, fract_of(x.at(i).abs()));
     }
     return r;
 }
@@ -1027,7 +1011,7 @@ pub fn mirror_repeat<T: Float, G: Gen<T>>(x: G) G {
     let two = T::from_i64(2);
     let mut r = x;
     for i in 0..G::len() {
-        let a = abs_of(x.at(i));
+        let a = x.at(i).abs();
         let clamped = mod_of(a.floor(), two);
         let floored = a.floor();
         let rest = a - floored;

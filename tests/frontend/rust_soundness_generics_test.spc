@@ -232,31 +232,32 @@ fn main() i32 {
 fn rust_soundness_dyn_compatibility() {
     let mut fails = 0;
 
-    // 23. Method taking by-value self is not dyn-compatible.
+    // 23. Method taking by-value self is dyn-compatible, but uncallable through `&dyn`.
     h::check_tc_err(
         &mut fails,
-        "by-value self method is not dyn-compatible",
+        "by-value self method cannot be called through &dyn",
         M"(interface Consume { fn eat(self: Self) i32; }
-fn bad(d: &dyn Consume) i32 { return 0; }
+fn bad(d: &dyn Consume) i32 { return d.eat(); }
 fn main() i32 { return 0; })",
-        "dyn",
+        "cannot call",
     );
 
-    // 24. Generic method in interface is not dyn-compatible.
+    // 24. Generic method whose bound mentions Self is not dyn-compatible.
     h::check_tc_err(
         &mut fails,
-        "generic method is not dyn-compatible",
-        M"(interface GenM { fn id<T>(self: &Self, x: T) T; }
+        "generic method with Self in bound is not dyn-compatible",
+        M"(interface Peer<T> { fn link(self: &Self, x: &T) i32; }
+interface GenM { fn id<U: Peer<Self>>(self: &Self, x: U) i32; }
 fn bad(d: &dyn GenM) i32 { return 0; }
 fn main() i32 { return 0; })",
         "dyn",
     );
 
-    // 25. Method returning Self is not dyn-compatible.
+    // 25. Method returning non-erasable Self container (*const Self / Vector<Self>) is not dyn-compatible.
     h::check_tc_err(
         &mut fails,
-        "method returning Self is not dyn-compatible",
-        M"(interface Mk { fn dup(self: &Self) Self; }
+        "method returning *const Self is not dyn-compatible",
+        M"(interface Mk { fn raw(self: &Self) *const Self; }
 fn bad(d: &dyn Mk) i32 { return 0; }
 fn main() i32 { return 0; })",
         "dyn",

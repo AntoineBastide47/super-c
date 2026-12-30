@@ -219,6 +219,9 @@ extern "C" {
     /// Integral part, toward zero. (f32)
     @unsafe(safe)
     pub fn truncf(x: f32) f32;
+    /// Nearest integral value in the current rounding mode (to nearest, ties to even, unless changed). (f32)
+    @unsafe(safe)
+    pub fn nearbyintf(x: f32) f32;
     /// Absolute value. (f32)
     @unsafe(safe)
     pub fn fabsf(x: f32) f32;

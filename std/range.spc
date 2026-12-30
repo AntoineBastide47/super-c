@@ -16,6 +16,7 @@ interface Step: Copy + Ord {
     // Sign-extended to u64 so `hi.bits().wrapping_sub(lo.bits())` yields the exact unsigned distance.
     fn bits(self: Self) u64;
     fn plus(self: Self, n: usize) Self;
+    fn is_max(self: Self) bool;
 }
 
 fn step_count<T: Step>(lo: T, hi: T) Option<usize> {
@@ -34,7 +35,11 @@ extend<T: Step> Range<T> as Iterator<T> {
             return Some(v);
         }
         if self.inclusive && v == self.end {
-            self.inclusive = false;
+            if !self.end.is_max() {
+                self.start = v.up();
+            } else {
+                self.inclusive = false;
+            }
             return Some(v);
         }
         return None;
@@ -115,6 +120,10 @@ extend i8 as Step {
     fn plus(self: i8, n: usize) i8 {
         return self.bits().wrapping_add(n as u64) as i8;
     }
+    @always_inline
+    fn is_max(self: i8) bool {
+        return self == i8::MAX;
+    }
 }
 
 extend i16 as Step {
@@ -133,6 +142,10 @@ extend i16 as Step {
     @always_inline
     fn plus(self: i16, n: usize) i16 {
         return self.bits().wrapping_add(n as u64) as i16;
+    }
+    @always_inline
+    fn is_max(self: i16) bool {
+        return self == i16::MAX;
     }
 }
 
@@ -153,6 +166,10 @@ extend i32 as Step {
     fn plus(self: i32, n: usize) i32 {
         return self.bits().wrapping_add(n as u64) as i32;
     }
+    @always_inline
+    fn is_max(self: i32) bool {
+        return self == i32::MAX;
+    }
 }
 
 extend i64 as Step {
@@ -171,6 +188,10 @@ extend i64 as Step {
     @always_inline
     fn plus(self: i64, n: usize) i64 {
         return self.bits().wrapping_add(n as u64) as i64;
+    }
+    @always_inline
+    fn is_max(self: i64) bool {
+        return self == i64::MAX;
     }
 }
 
@@ -191,6 +212,10 @@ extend isize as Step {
     fn plus(self: isize, n: usize) isize {
         return self.bits().wrapping_add(n as u64) as isize;
     }
+    @always_inline
+    fn is_max(self: isize) bool {
+        return self == isize::MAX;
+    }
 }
 
 extend u8 as Step {
@@ -209,6 +234,10 @@ extend u8 as Step {
     @always_inline
     fn plus(self: u8, n: usize) u8 {
         return self.bits().wrapping_add(n as u64) as u8;
+    }
+    @always_inline
+    fn is_max(self: u8) bool {
+        return self == u8::MAX;
     }
 }
 
@@ -229,6 +258,10 @@ extend u16 as Step {
     fn plus(self: u16, n: usize) u16 {
         return self.bits().wrapping_add(n as u64) as u16;
     }
+    @always_inline
+    fn is_max(self: u16) bool {
+        return self == u16::MAX;
+    }
 }
 
 extend u32 as Step {
@@ -247,6 +280,10 @@ extend u32 as Step {
     @always_inline
     fn plus(self: u32, n: usize) u32 {
         return self.bits().wrapping_add(n as u64) as u32;
+    }
+    @always_inline
+    fn is_max(self: u32) bool {
+        return self == u32::MAX;
     }
 }
 
@@ -267,6 +304,10 @@ extend u64 as Step {
     fn plus(self: u64, n: usize) u64 {
         return self.wrapping_add(n as u64);
     }
+    @always_inline
+    fn is_max(self: u64) bool {
+        return self == u64::MAX;
+    }
 }
 
 extend usize as Step {
@@ -285,5 +326,9 @@ extend usize as Step {
     @always_inline
     fn plus(self: usize, n: usize) usize {
         return self.bits().wrapping_add(n as u64) as usize;
+    }
+    @always_inline
+    fn is_max(self: usize) bool {
+        return self == usize::MAX;
     }
 }

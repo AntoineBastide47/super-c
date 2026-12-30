@@ -1080,19 +1080,16 @@ extend str {
     ///
     /// Accepts optional sign, decimal mantissa and exponent, `inf`/`infinity`, and `nan` (case-insensitive); returns `None` otherwise.
     pub const fn parse_f64(self: &str) Option<f64> {
-        let mut dec = DecDigits { d: Array::<u8, 800>::new(), nd: 0, dp: 0, trunc: false };
+        let mut mant: u64 = 0;
+        let mut nd: usize = 0;
+        let mut dp: i64 = 0;
         let mut neg = false;
-        if !self.parse_decimal(&mut dec, &mut neg) {
+        let st = self.parse_decimal_fast(&mut mant, &mut nd, &mut dp, &mut neg);
+        if st == 0 {
             return None;
         }
-        let mut v: f64 = 0.0;
-        let mut exact = false;
-        if dec.nd <= 19 {
-            let mut mant: u64 = 0;
-            for k in 0..dec.nd {
-                mant = mant * 10 + dec.d[k] as u64;
-            }
-            let e10 = dec.dp - dec.nd as i64;
+        if st == 1 {
+            let e10 = dp - nd as i64;
             if mant <= 1u64 << 53 && e10 >= -22 && e10 <= 22 {
                 let mut p: f64 = 1.0;
                 let mut k: i64 = 0;
@@ -1100,40 +1097,44 @@ extend str {
                     p = p * 10.0;
                     k += 1;
                 }
-                v = if e10 < 0 {
+                let mut v = if e10 < 0 {
                     mant as f64 / p
                 } else {
                     mant as f64 * p
                 };
-                exact = true;
+                if neg {
+                    v = -v;
+                }
+                return Some(v);
             }
         }
-        if !exact {
-            v = StrF64Bits { u: dec.to_bits(52, 11) }.f;
-        }
-        if neg {
-            v = -v;
-        }
-        return Some(v);
+        let mut sneg = false;
+        return switch parse_float_slow(self, 52, 11, &mut sneg) {
+            Some(bits) => {
+                let mut v = StrF64Bits { u: bits }.f;
+                if sneg {
+                    v = -v;
+                }
+                Some(v)
+            },
+            None => Option::<f64>::None,
+        };
     }
 
     /// Parses the entire string as a correctly rounded IEEE 754 `f32`.
     ///
     /// Accepts optional sign, decimal mantissa and exponent, `inf`/`infinity`, and `nan` (case-insensitive); returns `None` otherwise.
     pub const fn parse_f32(self: &str) Option<f32> {
-        let mut dec = DecDigits { d: Array::<u8, 800>::new(), nd: 0, dp: 0, trunc: false };
+        let mut mant: u64 = 0;
+        let mut nd: usize = 0;
+        let mut dp: i64 = 0;
         let mut neg = false;
-        if !self.parse_decimal(&mut dec, &mut neg) {
+        let st = self.parse_decimal_fast(&mut mant, &mut nd, &mut dp, &mut neg);
+        if st == 0 {
             return None;
         }
-        let mut v: f32 = 0.0;
-        let mut exact = false;
-        if dec.nd <= 19 {
-            let mut mant: u64 = 0;
-            for k in 0..dec.nd {
-                mant = mant * 10 + dec.d[k] as u64;
-            }
-            let e10 = dec.dp - dec.nd as i64;
+        if st == 1 {
+            let e10 = dp - nd as i64;
             if mant <= 1u64 << 24 && e10 >= -10 && e10 <= 10 {
                 let mut p: f32 = 1.0;
                 let mut k: i64 = 0;
@@ -1141,21 +1142,132 @@ extend str {
                     p = p * 10.0;
                     k += 1;
                 }
-                v = if e10 < 0 {
+                let mut v = if e10 < 0 {
                     mant as f32 / p
                 } else {
                     mant as f32 * p
                 };
-                exact = true;
+                if neg {
+                    v = -v;
+                }
+                return Some(v);
             }
         }
-        if !exact {
-            v = StrF32Bits { u: dec.to_bits(23, 8) as u32 }.f;
+        let mut sneg = false;
+        return switch parse_float_slow(self, 23, 8, &mut sneg) {
+            Some(bits) => {
+                let mut v = StrF32Bits { u: bits as u32 }.f;
+                if sneg {
+                    v = -v;
+                }
+                Some(v)
+            },
+            None => Option::<f32>::None,
+        };
+    }
+
+    const fn parse_decimal_fast(
+        self: &str,
+        mant_out: &mut u64,
+        nd_out: &mut usize,
+        dp_out: &mut i64,
+        neg_out: &mut bool,
+    ) u8 {
+        let n = self.len;
+        if n == 0 {
+            return 0;
         }
-        if neg {
-            v = -v;
+        let mut i: usize = 0;
+        let b0 = self.byte_at(0);
+        let neg = b0 == b'-';
+        *neg_out = neg;
+        if neg || b0 == b'+' {
+            i = 1;
         }
-        return Some(v);
+        let mut any = false;
+        let mut seen_dot = false;
+        let mut mant: u64 = 0;
+        let mut nd: usize = 0;
+        let mut zero_run: usize = 0;
+        let mut dp: i64 = 0;
+        while i < n {
+            let b = self.byte_at(i);
+            if b == b'.' && !seen_dot {
+                seen_dot = true;
+                i += 1;
+                continue;
+            }
+            if b < b'0' || b > b'9' {
+                break;
+            }
+            any = true;
+            if b == b'0' && nd == 0 {
+                if seen_dot {
+                    dp -= 1;
+                }
+            } else {
+                if !seen_dot && dp < 1_000_000 {
+                    dp += 1;
+                }
+                if b == b'0' {
+                    zero_run += 1;
+                } else {
+                    let next_nd = nd + zero_run + 1;
+                    if next_nd > 19 {
+                        return 2;
+                    }
+                    while zero_run > 0 {
+                        mant = mant.wrapping_mul(10);
+                        zero_run -= 1;
+                    }
+                    mant = mant.wrapping_mul(10).wrapping_add(b - b'0');
+                    nd = next_nd;
+                }
+            }
+            i += 1;
+        }
+        if !any {
+            return 0;
+        }
+        if i < n && (self.byte_at(i) == b'e' || self.byte_at(i) == b'E') {
+            i += 1;
+            let mut eneg = false;
+            if i < n && (self.byte_at(i) == b'+' || self.byte_at(i) == b'-') {
+                eneg = self.byte_at(i) == b'-';
+                i += 1;
+            }
+            let mut e: i64 = 0;
+            let mut eany = false;
+            while i < n {
+                let b = self.byte_at(i);
+                if b < b'0' || b > b'9' {
+                    break;
+                }
+                eany = true;
+                if e < 10_000 {
+                    e = e * 10 + (b - b'0') as i64;
+                }
+                i += 1;
+            }
+            if !eany {
+                return 0;
+            }
+            if eneg {
+                dp -= e;
+            } else {
+                dp += e;
+            }
+        }
+        if i != n {
+            return 0;
+        }
+        if nd == 0 {
+            dp = 0;
+        }
+        *mant_out = mant;
+        *nd_out = nd;
+        *dp_out = dp;
+        return 1;
     }
 
     const fn parse_decimal(self: &str, dec: &mut DecDigits, neg: &mut bool) bool {
@@ -1453,14 +1565,70 @@ extend DecDigits {
     }
 }
 
-const fn __str_digits_u64(s: &str, radix: u32, start: usize) Option<u64> {
-    if radix < 2 || radix > 36 || start >= s.len() {
+@noinline
+@cold
+const fn parse_float_slow(s: &str, mbits: u64, ebits: u64, neg_out: &mut bool) Option<u64> {
+    let mut dec = DecDigits { d: Array::<u8, 800>::new(), nd: 0, dp: 0, trunc: false };
+    if !s.parse_decimal(&mut dec, neg_out) {
         return None;
     }
-    let r = radix as u64;
+    return Some(dec.to_bits(mbits, ebits));
+}
+
+const fn __str_digits_u64(s: &str, radix: u32, start: usize) Option<u64> {
+    let len = s.len();
+    if radix < 2 || radix > 36 || start >= len {
+        return None;
+    }
     let mut acc: u64 = 0;
     let mut i = start;
-    while i < s.len() {
+    if radix == 10 {
+        if len - start <= 19 {
+            while i < len {
+                let b = s.byte_at(i);
+                if b < b'0' || b > b'9' {
+                    return None;
+                }
+                acc = acc.wrapping_mul(10).wrapping_add(b - b'0');
+                i += 1;
+            }
+            return Some(acc);
+        }
+        while i < len {
+            let b = s.byte_at(i);
+            if b < b'0' || b > b'9' {
+                return None;
+            }
+            let dv = (b - b'0') as u64;
+            if acc > 1_844_674_407_370_955_161u64 || acc == 1_844_674_407_370_955_161u64 && dv > 5 {
+                return None;
+            }
+            acc = acc.wrapping_mul(10).wrapping_add(dv);
+            i += 1;
+        }
+        return Some(acc);
+    }
+    let r = radix as u64;
+    if radix < 10 {
+        while i < len {
+            let b = s.byte_at(i);
+            if b < b'0' || b > b'9' {
+                return None;
+            }
+            let d = (b - b'0') as u32;
+            if d >= radix {
+                return None;
+            }
+            let dv = d as u64;
+            if acc > (0xFFFF_FFFF_FFFF_FFFFu64 - dv) / r {
+                return None;
+            }
+            acc = acc.wrapping_mul(r).wrapping_add(dv);
+            i += 1;
+        }
+        return Some(acc);
+    }
+    while i < len {
         let b = s.byte_at(i);
         let mut d: u32 = 99;
         if b >= b'0' && b <= b'9' {
@@ -1477,7 +1645,7 @@ const fn __str_digits_u64(s: &str, radix: u32, start: usize) Option<u64> {
         if acc > (0xFFFF_FFFF_FFFF_FFFFu64 - dv) / r {
             return None;
         }
-        acc = acc * r + dv;
+        acc = acc.wrapping_mul(r).wrapping_add(dv);
         i += 1;
     }
     return Some(acc);

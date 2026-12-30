@@ -172,6 +172,17 @@ pub(package) struct ProofHint {
 /// Root compilation unit owning all loaded `Module`s, the shared `TypePool` (`tt`), target/profile
 /// settings, package symbol index (`index`), coroutine/cancellation reachability tables, item
 /// scheduler (`sched`), C-header metadata, and generative-struct expansion maps.
+/// One observed concrete specialization of a generic interface method dispatched through `dyn`.
+/// Collected whole-package in `InstGraph`, canonically sorted and frozen before TU cache check and emission.
+pub(package) struct DynGenSlot {
+    pub(package) iface_ty: TypeId,
+    pub(package) iface_stem: String,
+    pub(package) method: DefId,
+    pub(package) targs: [TypeId; 8],
+    pub(package) ntargs: u8,
+    pub(package) suffix: String,
+}
+
 /// `wl_*` and `UnsafeCell` fields coordinate concurrent worker reads/writes during parallel passes.
 pub(package) struct Package {
     pub(package) modules: Vector<Module>,
@@ -243,6 +254,8 @@ pub(package) struct Package {
     pub(package) cancel_fnv_mask: u64,
     pub(package) cancel_used: bool,
     pub(package) always_methods: Set<u64>,
+    pub(package) dyn_gslots: Vector<DynGenSlot>,
+    pub(package) dyn_gdigest: u64,
     pub(package) cir: *mut void,
     pub(package) wl_on: bool,
     pub(package) wl_eng: UnsafeCell<usize>,

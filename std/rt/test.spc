@@ -117,6 +117,7 @@ fn env_block() *mut *mut char {
     return unsafe *__p__environ();
 }
 
+@platform(!wasm)
 extern "C" "stdio.h" {
     fn setvbuf(f: *mut stdio::FILE, buf: *mut char, mode: i32, size: usize) i32;
     const _IOFBF: i32;
@@ -124,6 +125,14 @@ extern "C" "stdio.h" {
     const _IONBF: i32;
     const BUFSIZ: i32;
 }
+
+@platform(wasm)
+extern "C" {
+    fn setvbuf(f: *mut stdio::FILE, buf: *mut char, mode: i32, size: usize) i32;
+}
+
+@platform(wasm)
+const _IOLBF: i32 = 1;
 
 extern "C" "string.h" {
     fn strerror(code: i32) *mut char;
@@ -770,6 +779,18 @@ fn timed_out_why(limit: u32) String {
     return format("timed out after {} s", limit);
 }
 
+const fn cwd_same(a: &[u8; 4096], b: &[u8; 4096]) bool {
+    for i in 0..4096 {
+        if a[i] != b[i] {
+            return false;
+        }
+        if a[i] == 0 {
+            return true;
+        }
+    }
+    return true;
+}
+
 fn run_in_process(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: &mut Run) i32 {
     for k in 0..sel.len() {
         let i = sel[k];
@@ -780,18 +801,32 @@ fn run_in_process(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: 
             r.skipped += 1;
             continue;
         }
-        let env = env_snapshot();
+        let env = if PLATFORM == Platform::Wasm {
+            Vector::<String>::new()
+        } else {
+            env_snapshot()
+        };
         let mut cwd = [0u8; 4096];
-        if unsafe unistd::getcwd(((&mut cwd[0]) as *mut u8) as *mut char, 4096) == null {
+        let has_cwd = unsafe unistd::getcwd(((&mut cwd[0]) as *mut u8) as *mut char, 4096) != null;
+        if !has_cwd && PLATFORM != Platform::Wasm {
             unsafe stdio::perror("getcwd".ptr() as *const char);
             return BROKEN;
         }
         errno::set_errno(0);
         t.run(i, genv);
-        env_restore(&env);
-        if unsafe chdir_to(((&cwd[0]) as *const u8) as *const char) != 0 {
-            unsafe stdio::perror("chdir".ptr() as *const char);
-            return BROKEN;
+        if PLATFORM != Platform::Wasm {
+            env_restore(&env);
+        }
+        if has_cwd {
+            let mut cwd_after = [0u8; 4096];
+            let same = unsafe unistd::getcwd(((&mut cwd_after[0]) as *mut u8) as *mut char, 4096) != null && cwd_same(
+                &cwd,
+                &cwd_after,
+            );
+            if !same && unsafe chdir_to(((&cwd[0]) as *const u8) as *const char) != 0 && PLATFORM != Platform::Wasm {
+                unsafe stdio::perror("chdir".ptr() as *const char);
+                return BROKEN;
+            }
         }
         if !o.quiet {
             println("test {} ... ok", t.name(i));

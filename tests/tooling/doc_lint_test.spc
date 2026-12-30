@@ -212,6 +212,20 @@ fn doctest_wrap_variants() {
     assert(w3.as_str().starts_with("import std::math;\nfn main() i32 {\n"));
     assert(w3.as_str().contains("    let x = 2 + 2;\n    assert_eq(x, 4);\n    return 0;\n}\n"));
 
+    // 2b. Top-level declaration without `fn main` stays at module scope with stub `fn main() i32`.
+    let top_fn = "fn sign(x: i32) i32 {\n    return x;\n}\n";
+    let w4 = dt::wrap_doctest_source(top_fn, "");
+    assert(w4.as_str().starts_with("fn sign(x: i32) i32 {\n"));
+    assert(w4.as_str().ends_with("\nfn main() i32 {\n    return 0;\n}\n"));
+
+    // 2c. Statement-valid `unsafe` block and local `const` still wrap inside `fn main() i32`.
+    let local_const = "const N: i32 = 4;\nassert_eq(N, 4);\n";
+    let w5 = dt::wrap_doctest_source(local_const, "");
+    assert(w5.as_str().starts_with("fn main() i32 {\n    const N: i32 = 4;\n"));
+    let unsafe_blk = "unsafe {\n    let x = 1;\n}\n";
+    let w6 = dt::wrap_doctest_source(unsafe_blk, "");
+    assert(w6.as_str().starts_with("fn main() i32 {\n    unsafe {\n"));
+
     // 3. Hidden `# ` setup lines parsed via `doc::extract` are preserved in executable `code`.
     let md = "```superc\n# let hidden = 40;\nlet v = hidden + 2;\nassert_eq(v, 42);\n```\n";
     let cases = dt::extract_doctests("guide.md", md);

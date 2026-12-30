@@ -155,11 +155,7 @@ extend<T: Send + Clone> Sender<T> {
             if eff_dl != 0 && time::remaining_ns(eff_dl) == 0 {
                 return Rejected(value);
             }
-            let ok = if eff_dl == 0 {
-                self.inner.get().not_full.wait(&g)
-            } else {
-                self.inner.get().not_full.wait_until(&g, eff_dl)
-            };
+            let ok = self.inner.get().not_full.wait_until(&g, eff_dl);
             if !ok {
                 return Rejected(value);
             }
@@ -259,11 +255,7 @@ extend<T: Send + Clone> Receiver<T> {
             if eff_dl != 0 && time::remaining_ns(eff_dl) == 0 {
                 return None;
             }
-            let ok = if eff_dl == 0 {
-                self.inner.get().not_empty.wait(&g)
-            } else {
-                self.inner.get().not_empty.wait_until(&g, eff_dl)
-            };
+            let ok = self.inner.get().not_empty.wait_until(&g, eff_dl);
             if !ok {
                 return None;
             }

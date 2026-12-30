@@ -42,6 +42,7 @@ extern "C" {
     fn ceil(x: f64) f64;
     fn round(x: f64) f64;
     fn trunc(x: f64) f64;
+    fn nearbyint(x: f64) f64;
     fn fabs(x: f64) f64;
     fn fmod(x: f64, y: f64) f64;
     fn copysign(x: f64, y: f64) f64;
@@ -77,6 +78,7 @@ extern "C" {
     fn ceilf(x: f32) f32;
     fn roundf(x: f32) f32;
     fn truncf(x: f32) f32;
+    fn nearbyintf(x: f32) f32;
     fn fabsf(x: f32) f32;
     fn fmodf(x: f32, y: f32) f32;
     fn copysignf(x: f32, y: f32) f32;
@@ -10500,6 +10502,12 @@ extend f32 {
     pub const fn trunc(self: f32) f32 {
         return unsafe truncf(self);
     }
+    /// Rounds to the nearest integer, ties to even.
+    // Bootstrap: release v0.18.3 predates const-eval of nearbyintf.
+    @no_const
+    pub fn round_ties_even(self: f32) f32 {
+        return unsafe nearbyintf(self);
+    }
     /// Returns the fractional part `self - self.trunc()` preserving sign.
     pub const fn fract(self: f32) f32 {
         return self - unsafe truncf(self);
@@ -10904,6 +10912,12 @@ extend f64 {
     /// Rounds toward zero, discarding the fractional part.
     pub const fn trunc(self: f64) f64 {
         return unsafe trunc(self);
+    }
+    /// Rounds to the nearest integer, ties to even.
+    // Bootstrap: release v0.18.3 predates const-eval of nearbyint.
+    @no_const
+    pub fn round_ties_even(self: f64) f64 {
+        return unsafe nearbyint(self);
     }
     /// Returns the fractional part `self - self.trunc()` preserving sign.
     pub const fn fract(self: f64) f64 {

@@ -143,25 +143,23 @@ extend<T: SecretInt> Secret<T> {
     /// Rotates `self` left by `n` bits (modulo word bit width) in constant time.
     ///
     /// Note: `n` is a public shift count.
+    @always_inline
     @constant_time
     pub fn rotate_left(self: Secret<T>, n: u32) Secret<T>
         panics if false
     {
-        let b = T::word_bits();
-        let k = n % b;
-        let w = T::widen(self).v;
-        return T::narrow(Secret::<u64> { v: unsafe sc_wshl64(w, k) | unsafe sc_wshr64(w, (b - k) % b) });
+        return rotate_bits(self, n, false);
     }
 
     /// Rotates `self` right by `n` bits (modulo word bit width) in constant time.
     ///
     /// Note: `n` is a public shift count.
+    @always_inline
     @constant_time
     pub fn rotate_right(self: Secret<T>, n: u32) Secret<T>
         panics if false
     {
-        let b = T::word_bits();
-        return self.rotate_left((b - n % b) % b);
+        return rotate_bits(self, n, true);
     }
 
     /// Converts `self` to `Secret<U>` by zero-extending or truncating in constant time.
@@ -172,6 +170,60 @@ extend<T: SecretInt> Secret<T> {
         let w = T::widen(self);
         return U::narrow(w);
     }
+}
+
+@always_inline
+@constant_time
+fn rotate_bits<T: SecretInt>(x: Secret<T>, n: u32, right: bool) Secret<T>
+    panics if false
+{
+    let w = T::widen(x).v;
+    if sizeof(T) == 1 {
+        let v = w as u8;
+        let k = (n & 7) as u8;
+        let r = if right {
+            v >> k | v << (8 - k & 7)
+        } else {
+            v << k | v >> (8 - k & 7)
+        };
+        return T::narrow(Secret::<u64> { v: r });
+    }
+    if sizeof(T) == 2 {
+        let v = w as u16;
+        let k = (n & 15) as u16;
+        let r = if right {
+            v >> k | v << (16 - k & 15)
+        } else {
+            v << k | v >> (16 - k & 15)
+        };
+        return T::narrow(Secret::<u64> { v: r });
+    }
+    if sizeof(T) == 4 {
+        let v = w as u32;
+        let k = n & 31;
+        let r = if right {
+            v >> k | v << (32 - k & 31)
+        } else {
+            v << k | v >> (32 - k & 31)
+        };
+        return T::narrow(Secret::<u64> { v: r });
+    }
+    if sizeof(T) == 8 {
+        let k = n & 63;
+        let r = if right {
+            unsafe sc_wshr64(w, k) | unsafe sc_wshl64(w, 64 - k & 63)
+        } else {
+            unsafe sc_wshl64(w, k) | unsafe sc_wshr64(w, 64 - k & 63)
+        };
+        return T::narrow(Secret::<u64> { v: r });
+    }
+    let b = T::word_bits();
+    let k = if right {
+        (b - n % b) % b
+    } else {
+        n % b
+    };
+    return T::narrow(Secret::<u64> { v: unsafe sc_wshl64(w, k) | unsafe sc_wshr64(w, (b - k) % b) });
 }
 
 lemma xor_zero_iff_eq(a: u64, b: u64)

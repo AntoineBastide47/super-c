@@ -55,7 +55,10 @@ Each profile owns its tree, manifest, per-TU cache, and orphan pruning.
 - **Carriers, vectors, dyn:** multi-return uses tuple structs; array returns use shared
   `__sc_ret*` carriers. Vectors define `__sc_v<N>_<lane>` in their own header with `__sc_lane`
   helpers. Dyn vtables (`<stem>__vt`) hold `__free`, `tid`, interface + BFS superinterface
-  methods, and `__super_<stem>` pointers for upcasts.
+  methods (including one closed-world slot per observed generic-method specialization in
+  `Package::dyn_gslots`), and `__super_<stem>` pointers for upcasts. By-value `self: Self` slots
+  are null in non-owning vtables and use allocator-keyed move+dealloc thunks in owning vtables;
+  erasable `Self` returns convert through thunks (`cemit.spc` and `lir/lower/unit.spc`).
 - **Owner placement:** generic instances -> generic's module; free glue -> type's owner;
   constants -> declaring module; `Reflect::type_info` -> described type's owner (`core` for builtins);
   dyn tables -> receiver's owner (else interface's module).
@@ -67,7 +70,8 @@ Each profile owns its tree, manifest, per-TU cache, and orphan pruning.
 - `[shards]` and `[instance-shards]` in `build.toml` are part of the manifest schema; changing a
   count logs a migration on stderr and rewrites that module's shards.
 - **Per-TU cache (`.tu_cache`):** keys each module on source, CTFE reads/values, transitive item
-  shape hashes (`fin_edges`/`pre_edges`), proved bounds checks, and (under LIR opt) reachable
+  shape hashes (`fin_edges`/`pre_edges`), proved bounds checks, `Package::dyn_gdigest` (when
+  generic `dyn` slots exist), and (under LIR opt) reachable
   instance hashes. Replays chunks, header/type-need/symbol edges, wrappers, carriers, and held
   LIR records (`lir::hold`). Must stay byte-identical to `SC_NO_TU_CACHE=1`
   (`tests/cli/cli_test.spc`).

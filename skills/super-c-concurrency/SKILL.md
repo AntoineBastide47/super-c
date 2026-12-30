@@ -13,7 +13,9 @@ work-stealing pool, with compile-time `Send`/`Sync` checks (`fn move() + Send + 
 
 - Identify task, thread, and blocking-pool boundaries; use task-aware primitives inside coroutines.
 - Verify `Send`/`Sync` at every cross-thread boundary.
-- Call `runtime::shutdown()` before `main` returns (`import std::parallel::runtime as runtime;`).
+- Call `runtime::shutdown()` or `runtime::try_shutdown(opts)` explicitly only when you need
+  early teardown or custom shutdown options; otherwise the generated `main` wrapper runs
+  automatic teardown after `main` returns when parallel modules are linked.
 
 ## Reference files
 
