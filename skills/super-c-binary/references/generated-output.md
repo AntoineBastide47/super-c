@@ -85,6 +85,6 @@ holds the dialect and the feature macros of `push_c_env` (without them Darwin's
 `struct stat` lacks the fields std binds), `-funsigned-char` (the language's `char` is unsigned, and
 `super_rt.h` fails to compile without it), `-ffp-contract=off` (only an explicit `fma` fuses, so float
 results equal the constant evaluator's), `-Werror=incompatible-pointer-types`, `-fno-builtin-<f>` for
-the transcendental libm functions (`LIBM_AS_WRITTEN` in `src/driver/emit.spc`), the target and CPU
+the transcendental libm functions (`LIBM_AS_WRITTEN` in `src/driver/emit/entry.spc`), the target and CPU
 feature flags, the profile's `-O` level and `-g`, and `-DSC_ARITH_WRAP` when the profile wraps
 integer overflow.

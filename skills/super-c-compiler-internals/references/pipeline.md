@@ -3,7 +3,7 @@
 The compiler lowers Super-C through Core IR to LIR, optimizes LIR, emits native objects,
 and links them with its own linker. `--emit-c` selects readable C11 output instead.
 Stages operate on per-module data within a shared `Package`. The production pipeline
-is `run_package` in `src/driver/emit.spc`:
+is `run_package` in `src/driver/emit/entry.spc`:
 
 ```
 prelude_stage             -- the std prelude alone: load, filter, resolve, typecheck through the
@@ -110,7 +110,7 @@ Order facts that surprise people:
 
 - **HIR runs inside the resolve stage**, per module, immediately after that module's
   `resolve()`, not before resolution and not after typecheck (`resolve_module`,
-  `src/driver/emit.spc`).
+  `src/driver/emit/core.spc`).
 - There is **no `src/desugar/`**: `src/hir/lower.spc` is the pre-typecheck sugar desugar
   (`launch`, `select`, `parallel for`, `|>`, `matches`), and `src/typechecker/gen_struct.spc` is the post-typecheck
   generative-struct and `std::collections::soa` syntax desugar (skipped when no generative syntax
@@ -120,7 +120,7 @@ Order facts that surprise people:
   verification reruns, not production stages.
 - Core IR custom-attribute intrinsics (`IN_TYPE_ID`, `IN_CUSTOM_ATTR`, `IN_CUSTOM_ATTRS`,
   `IN_ANNOTATED`, `IN_ANNOTATED_FNS` in `src/ir/core.spc`) lower to static constant exports via
-  `Interp::eval_custom_attr_export` (`src/ir/interp.spc`) and `CEmit::ca_need` (`src/emit/cemit.spc`,
+  `Interp::eval_custom_attr_export` (`src/ir/interp/eval.spc`) and `CEmit::ca_need` (`src/emit/cemit/symbols.spc`,
   journaled as `RK_CA`). `InstGraph` (`src/graph/instances.spc`) seeds `IN_ANNOTATED` /
   `IN_ANNOTATED_FNS` targets as liveness roots in both `walk_body` and `WalkCache`,
   `lint_unused_items` exempts discovered items, and `tuc::ann_pkg_digest` (`src/driver/tuc.spc`)

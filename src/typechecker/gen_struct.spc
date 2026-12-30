@@ -942,7 +942,7 @@ extend GenCloner {
                     continue;
                 }
                 let caty = oa.type_of(ca.expr);
-                if caty != TYPE_NONE && tc::same_concrete_type(p, owner_mod, caty, self.dst_mod, aty) {
+                if caty != TYPE_NONE && rt::same_concrete_type(p, owner_mod, caty, self.dst_mod, aty) {
                     matches.push(ca.expr);
                 }
             }

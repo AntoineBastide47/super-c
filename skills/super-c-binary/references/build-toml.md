@@ -98,7 +98,7 @@ keys (last wins). Both key the emit stamp and native object keys. `-march=C` and
 | Flag | On at | Effect |
 |---|---|---|
 | `omit-frame-pointer` | 1,2,3,s,z | SP-relative frames (arm64: leaf functions only) |
-| `inline` / `inline-functions` | 1..z / 2,3,s | LIR inlining (`-fno-inline` disables; budgets in `src/driver/emit.spc`) |
+| `inline` / `inline-functions` | 1..z / 2,3,s | LIR inlining (`-fno-inline` disables; budgets in `src/driver/emit/`) |
 | `unroll-loops` / `unswitch-loops` | 2,3 / 3 | Known-trip unroll (150/300 insns) / invariant branch unswitch (50 insns) |
 | `version-loops-for-bounds` | 2,3 | Hoist bounds checks out of loops <= 200 insns (1 check at O2, any at O3) |
 | `vectorize` | 2,3,s | 16 B loop vectorization (4x interleave, 1x at Os) + SLP (`src/lir/slp.spc`; arm64/x86-64) |
@@ -150,7 +150,7 @@ keys (last wins). Both key the emit stamp and native object keys. `-march=C` and
   persists per-module signatures, cross-module inline/CTFE/prover read sets, held LIR definitions,
   and object content hashes so surgical edits re-check and re-emit only the modified modules while
   reusing unchanged objects byte-identically (`src/driver/ws_image.spc`, `try_fast_package` in
-  `src/driver/emit.spc`). Falls back to a full workspace build on signature/inline/prover/CTFE
+  `src/driver/emit/ws_fast.spc`). Falls back to a full workspace build on signature/inline/prover/CTFE
   changes or external `.o` tampering; disable with `SC_NO_CACHE=1`, `SC_NO_TU_CACHE=1`, or
   `SC_NO_EMIT_CACHE=1` and inspect decisions with `SC_WS_TRACE=1`.
 - **Comment-insensitive source hashing:** `loader::hash_token_stream` computes `tok_id` (comment-

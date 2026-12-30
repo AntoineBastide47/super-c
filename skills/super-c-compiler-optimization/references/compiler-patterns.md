@@ -12,7 +12,7 @@ Proven Super-C compiler patterns (fixpoint-verified) and measured rejected lever
   render directly into `dst` only when no side-effecting demand/sentinel/edge sits between. Use
   `sget`/`sput` scratch or `String::insert_str` at a mark to preserve observable order.
 - **Memo grain and soundness:** memoize only when probe < recompute. Document soundness at the
-  field (`src/typechecker/typechecker.spc`: must not alter type-pool interning, exclude
+  field (`src/typechecker/typechecker/`: must not alter type-pool interning, exclude
   generic-dependent answers, handle cycles).
 - **Hot-loop value caching:** hoist `.len()` and repeated field loads into locals (emitted C uses
   raw pointers); return updated loop indices instead of passing `&mut i` to helpers.

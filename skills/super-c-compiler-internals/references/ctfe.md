@@ -1,6 +1,6 @@
 # CTFE (Compile-Time Function Evaluation)
 
-`src/ir/interp.spc` is the Core IR interpreter, the only evaluator (the AST-based one
+`src/ir/interp/` is the Core IR interpreter, the only evaluator (the AST-based one
 was deleted). It serves typechecker folds (array lengths, const args, static_assert,
 `const`/`static mut` initializers, the constant-trap scan), `const`/`static` emission,
 `Reflect::type_info` rendering, the `fx` scanner (const-fn eligibility, always-panics), and lint probes.
@@ -116,7 +116,7 @@ only), and a static `SS_ENUM` stores the active variant's ordinal in slot 0.
 
 Looping monomorphic bodies execute through a lazy 64-opcode fixed-width `u64` register bytecode VM
 (`src/ir/ctfe_vm.spc`, compiled and driven from `Interp::run_bidx` / `bc_compile` / `bc_run` in
-`src/ir/interp.spc`):
+`src/ir/interp/`):
 
 - **Trigger and cache:** `run_bidx` compiles a cached body slot on first run when `bc_can_run`
   allows (skipped for top-level `lint_on` probes so `top_span`/`trap_span` stay exact, bodies with

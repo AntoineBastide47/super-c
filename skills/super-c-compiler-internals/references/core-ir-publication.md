@@ -6,7 +6,7 @@ remaining non-lazy modules before `checks`, and finalized after instance discove
 
 ## Publication Point
 
-`run_package` (`src/driver/emit.spc`) types all items, discharges cross-module obligations,
+`run_package` (`src/driver/emit/entry.spc`) types all items, discharges cross-module obligations,
 publishes provisional types (checkpoint 1), and runs `borrowck_all`. Per function, `bc_fn`
 (`src/borrowck/borrowck.spc`) lowers to Core IR (`bc_ir_lower`), replays the event tape, runs
 ownership analyses and drop elaboration, and deposits the body into `irl::Keep`.

@@ -1,7 +1,7 @@
 # Vector Backends and the Lowering Planner
 
 Source of truth: `src/ir/cpu_features.spc`, `src/emit/simd_plan.spc`, `std/simd/backend/`,
-`src/emit/cemit.spc`, and `src/lir/lower/`. Language contract: `super-c-language`
+`src/emit/cemit/`, and `src/lir/lower/`. Language contract: `super-c-language`
 ([simd.md](../../super-c-language/references/simd.md)).
 
 ## Feature Set (`src/ir/cpu_features.spc`)
@@ -20,7 +20,7 @@ Source of truth: `src/ir/cpu_features.spc`, `src/emit/simd_plan.spc`, `std/simd/
 
 ## Feature Checking, Clones, and Multiversioning
 
-- **Checking (`check_feature_calls`, `src/driver/emit.spc`):** calling a `@target_feature`
+- **Checking (`check_feature_calls`, `src/driver/emit/core.spc`):** calling a `@target_feature`
   function whose features the caller lacks requires `unsafe` (hard error even inside `unsafe`
   for wasm32, externs, and `@always_inline` callees). `@export`, `main`, tests, and benches
   cannot require non-baseline features. Feature functions cannot satisfy closure bounds, and Core
@@ -38,7 +38,7 @@ Source of truth: `src/ir/cpu_features.spc`, `src/emit/simd_plan.spc`, `std/simd/
   tier (e.g. v2) on older x86-64 CPUs instead of falling back to a scalar loop. Leave multi-tier
   SIMD dispatch intact; do not collapse tiers or treat its dispatch overhead as a backend defect.
   To keep generation fast and code size small without sacrificing portability:
-  - C emission (`src/emit/cemit.spc`) loads `__sc_simd_lvl()` once per dispatch prologue and uses
+  - C emission (`src/emit/cemit/`) loads `__sc_simd_lvl()` once per dispatch prologue and uses
     compile-time per-body tier pruning (`body_tier_mask`) so bodies whose SIMD ops have identical
     plans across adjacent tiers skip redundant `__fs*` clones and snap calls to the highest
     emitted tier `<= self.fs`.
@@ -60,7 +60,7 @@ Source of truth: `src/ir/cpu_features.spc`, `src/emit/simd_plan.spc`, `std/simd/
 - `build_simd_table` collects `@simd_impl` entries sorted by `(key, -feature_count, decl)` and
   rejects duplicate `(key, feature_set)` entries. Key encodes `(op, lane_ty, res_ty, lanes)`. On
   wasm32, `RelaxedSimd` on `@simd_impl` is permitted only for `SIMD_APPROX_*` ops
-  (`src/typechecker/typechecker.spc`).
+  (`src/typechecker/typechecker/`).
 
 ## Lowering Planner (`src/emit/simd_plan.spc`)
 
@@ -73,7 +73,7 @@ Source of truth: `src/ir/cpu_features.spc`, `src/emit/simd_plan.spc`, `std/simd/
 
 `SC_SIMD_SCALAR=1` disables planning; `SC_SIMD_TRACE` reports operations falling back to scalar.
 
-## Rendering Contracts (`src/emit/cemit.spc`, `src/lir/lower/`)
+## Rendering Contracts (`src/emit/cemit/`, `src/lir/lower/`)
 
 - **Language semantics over raw instructions:** backend entries must preserve language rules
   (float tree reduction order, quiet NaN behavior surviving C compiler folds, unsigned ops for

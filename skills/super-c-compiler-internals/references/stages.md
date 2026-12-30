@@ -1,7 +1,7 @@
 # Compiler Stages Reference
 
-Execution order of `run_package` (`src/driver/emit.spc`). On incremental native builds,
-`try_fast_package` (`src/driver/emit.spc`, `src/driver/ws_image.spc`) runs ahead of full
+Execution order of `run_package` (`src/driver/emit/`). On incremental native builds,
+`try_fast_package` (`src/driver/emit/`, `src/driver/ws_image.spc`) runs ahead of full
 workspace compilation to replay unchanged modules from `.ws_image` when its safety gates pass.
 Env-gated verification passes are no-ops in normal builds.
 
@@ -98,7 +98,7 @@ by emission. Per function (`bc_fn`):
   and call-queued generic `static_assert`s and constants before proofs ([ctfe.md](ctfe.md)).
 - `prove_cached` / `prv::check_kept` (`src/prove/`): hard error on builds with contracts or
   pattern types unless `-fno-prove`. Runs parallel per-body proof checking (deterministic merge)
-  using hash-consed terms (`terms.spc`), path e-graph/bounds and lazy memoized WHNF (`prove.spc`),
+  using hash-consed terms (`terms.spc`), path e-graph/bounds and lazy memoized WHNF (`prove/`),
   lazy DPLL(T) with congruence closure + `i64` difference-logic/simplex escalating to exact
   rational simplex + branch-and-bound + NLA/Gomory cuts (`solver.spc`), bit-blasting (`blast.spc`)
   + incremental CDCL SAT with LRAT proofs (`sat.spc`), kernel verification (`kernel.spc`), bounded

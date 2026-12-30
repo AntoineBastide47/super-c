@@ -35,7 +35,7 @@ super-c lint
 
 `missing-free` (error-level by default) flags non-generic unions with an owning field (excluding
 pointers, references, and bare type parameters) and no `Free` conformance
-(`tc_lint_missing_free` in `src/typechecker/typechecker.spc`). General runtime leaks are caught
+(`tc_lint_missing_free` in `src/typechecker/typechecker/decls.spc`). General runtime leaks are caught
 by `SC_LEAK_CHECK`; tests that intentionally leak call `forget(..)`.
 
 A lint test importing sibling fixture files must run from the fixture root

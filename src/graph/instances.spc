@@ -12,6 +12,7 @@ import ir::layout as lay;
 import lexer::token as tok;
 import lexer::token_type as tt;
 import typechecker::typechecker as tc;
+import typechecker::render as rnd;
 import ir::inline as inl;
 import std::simd;
 import atomic;
@@ -1290,8 +1291,8 @@ extend InstGraph {
         let src = self.p().modules.at(a.module as usize).source.as_str();
         self.fault_msg = format(
             "invalid cast from '{}' to '{}'",
-            tc::type_str_of(self.p(), a, src, s),
-            tc::type_str_of(self.p(), a, src, d),
+            rnd::type_str_of(self.p(), a, src, s),
+            rnd::type_str_of(self.p(), a, src, d),
         );
         self.take_fault(a.module, st.span);
     }

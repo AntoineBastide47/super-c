@@ -65,7 +65,7 @@ with every failure a `Result<T, IoError>`.
     portable fallbacks when kernel capabilities are absent.
 - Zero-coroutine batched filesystem I/O in `std/platform/batch_fs.spc` (`stat_exists`, `read_files`,
   `publish_files`, `write_files_atomic`): shares a dedicated `io_uring` ring on Linux for multi-file
-  compiler I/O (`src/link/ar.spc`, `src/driver/emit.spc`) with automatic single-file fallback on
+  compiler I/O (`src/link/ar.spc`, `src/driver/emit/`) with automatic single-file fallback on
   non-Linux targets or when `SC_BATCH_IO=0`, `SC_IO_BACKEND=epoll`, or `SC_IO_NO_URING=1`.
 
 **Proactor contract** (`std/parallel/proactor.spc`, `std/parallel/runtime.spc`). On Linux, each

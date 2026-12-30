@@ -1,6 +1,6 @@
 # Emission Buffers and Probes
 
-**Direct C (`--emit-c`):** `src/emit/cemit.spc` moves values by assignment, compound literal, or lane
+**Direct C (`--emit-c`):** `src/emit/cemit/` moves values by assignment, compound literal, or lane
 loop rather than `memcpy` into copy-only temporaries, coalescing copies, folding single-use pure
 expressions and addresses, and keeping temporaries only where intervening effects require them.
 `memcpy`/`memmove` stay only where C has no other legal spelling (array copy, bitcast, potentially

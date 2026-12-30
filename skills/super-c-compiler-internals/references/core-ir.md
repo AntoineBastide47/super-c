@@ -30,7 +30,7 @@ Contract skipping and fact extraction live in `src/ir/contracts.spc` (outside `s
   `ghost let`/`ghost x = e` use `CT_GHOST` (`LK_GHOST`, no storage deaths); `forall`/`exists`
   record `QuantSite` in `quants` (prover reads as one formula; `-fcontract-checks` executes the
   loop).
-- `src/prove/prove.spc` checks kept bodies before `skip_contracts` (`src/ir/contracts.spc`) empties
+- `src/prove/prove/` checks kept bodies before `skip_contracts` (`src/ir/contracts.spc`) empties
   chains to `TM_UNREACHABLE` (unless `-fcontract-checks` or `-fno-prove` for `CT_PATTERN`; ghost
   sites are always skipped). Proved contracts and facts bridge into Core IR and LIR: `entry_ranges`,
   `entry_rels`, `entry_nonnull`, `noalias_params`, cached struct-invariant `field_facts`,
@@ -132,7 +132,7 @@ operands (`RV_REF`, `OP_MOVE`).
 |---|---|
 | Borrow checker (`src/borrowck/`) | Replay tape + lowered bodies (loan analysis) |
 | Drop elaboration | Storage markers + move/init dataflow -> `TM_DROP` |
-| CTFE (`src/ir/interp.spc`) | Executes bodies directly |
+| CTFE (`src/ir/interp/`) | Executes bodies directly |
 | Instance graph | Walks kept bodies from concrete roots |
 | C emitter / LIR | Renders C or lowers to LIR |
 | Verifier (`src/ir/verify.spc`) | Sealed blocks, type agreement, intrinsic/SIMD tags |

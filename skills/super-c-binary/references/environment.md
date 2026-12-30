@@ -29,7 +29,7 @@
 | `SC_SAMPLE_MAX_DEPTH` | `-fsample-profile` binary: max stack-walk depth per sample (default `32`, range `1..32`) |
 | `SC_PROFILE_USE` | Optimizing native build: profile file guiding cold-function/unlikely-block placement (disables unit/opt caches) |
 | `SC_NATIVE_STATS` | Print trimmed dyn table words, per-module native/replay status, and object/optimizer reuse counts |
-| `SC_WS_TRACE` | Print `.ws_image` incremental fast-path hit, bail gate, and save diagnostics (`src/driver/emit.spc`) |
+| `SC_WS_TRACE` | Print `.ws_image` incremental fast-path hit, bail gate, and save diagnostics (`src/driver/emit/ws_fast.spc`) |
 | `SC_TYPE_STATS` | Print type-table interning, publication, and layout cache counters (`type-identity.md`) |
 | `SC_SYNTAX_STATS` | Print per-phase syntax node and retained-byte accounting (`syntax-ownership.md`) |
 

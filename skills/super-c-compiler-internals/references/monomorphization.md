@@ -28,7 +28,7 @@ Full monomorphization is the only generic backend.
   `free` and members a value's destruction runs (`ty_targets`). A constant initializer records only
   its function values (its calls run at compile time); a pairing of the cross product and the
   unconditional default walks record nothing (`UNIT_DEAD`). `InstGraph::reach` closes the
-  references from `reach_roots` (`src/driver/emit.spc`): the program entry, the runtime modules,
+  references from `reach_roots` (`src/driver/emit/cemit_workers.spc`): the program entry, the runtime modules,
   test items under `--test`, a `[lib]` build's exported functions, every project function of a
   build with no entry, `@export`/`@used`/link-section items, and the methods the emitter's fixed
   text calls (`Global::alloc`, `Global::dealloc`, `str::from_cstr`). The result predicts the seeds
@@ -75,7 +75,7 @@ Full monomorphization is the only generic backend.
   (`demand_impl_targs`); the evaluator binds them in `call_in`. For `dyn` calls to generic
   methods, `InstGraph` collects observed `(dyn_iface, method, args...)` calls (`note_dyn_gcall`)
   and `dyn` erasure pairs (`note_dyn`), pairing every concrete implementor with every observed
-  specialization (`pair_dyn_generic`); `finalize_dyn_gen` (`src/driver/emit.spc`) sorts and
+  specialization (`pair_dyn_generic`); `finalize_dyn_gen` (`src/driver/emit/cemit_pkg.spc`) sorts and
   deduplicates `Package::dyn_gslots` and computes `Package::dyn_gdigest` before TU emission. The demand's bindings of the method's
   own parameters read the call's arguments under the caller's env (`bind_targs`' `lim`), below the
   receiver's extend bindings: a method of `P<A, B>` calling another instance of `P` names the

@@ -8,7 +8,7 @@ allowed-tools: Bash Read
 
 ## Agent checklist
 
-- Read only the references needed for the task; confirm pipeline order in `src/driver/emit.spc`.
+- Read only the references needed for the task; confirm pipeline order in `src/driver/emit/`.
 - Before adding an analysis, traversal, table, or pass, read [analyses.md](references/analyses.md) and `super-c-task-discipline` ([duplicate-analysis.md](../super-c-task-discipline/references/duplicate-analysis.md)); keep `analyses.md` updated.
 - Treat Core IR ownership and freeze rules as hard contracts; verify the fixpoint (`super-c-self-hosting`).
 

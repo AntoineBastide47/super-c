@@ -1,6 +1,6 @@
 # Output Layout: Headers, Shards, and Ownership
 
-Source of truth: assembly/write-out in `src/driver/emit.spc`, definition chunks in
+Source of truth: assembly/write-out in `src/driver/emit/`, definition chunks in
 `src/emit/tu.spc`, and mangling/edges in `src/emit/mangle.spc`.
 
 ## Identifier Escaping
@@ -76,7 +76,7 @@ Each profile owns its tree, manifest, per-TU cache, and orphan pruning.
   LIR records (`lir::hold`). Must stay byte-identical to `SC_NO_TU_CACHE=1`
   (`tests/cli/cli_test.spc`).
 - **Workspace incremental image (`.ws_image`, `.ws_objs`, `.ws_dirty`):** `driver::ws_image`
-  (`src/driver/ws_image.spc`) and `try_fast_package` (`src/driver/emit.spc`) snapshot workspace
+  (`src/driver/ws_image.spc`) and `try_fast_package` (`src/driver/emit/ws_fast.spc`) snapshot workspace
   type/sig hashes, cross-module inline/prover/CTFE read sets, held LIR defs (including data
   alignment), and `.o` hashes so surgical native edits skip full workspace parsing/typecheck/emit
   while staying byte-identical to cold builds (`tests/cli/ws_image_test.spc`).

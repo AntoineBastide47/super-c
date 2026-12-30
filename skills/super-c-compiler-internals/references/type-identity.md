@@ -37,7 +37,7 @@ Key representations:
 
 ## Publication (`Package::publish_types`)
 
-`publish_checkpoint` (`src/driver/emit.spc`) runs at three points: the prelude gate in
+`publish_checkpoint` (`src/driver/emit/core.spc`) runs at three points: the prelude gate in
 typecheck, the start of `borrowck_all`, and the start of `cemit_package`. Each checkpoint:
 1. Collects all provisional records across modules (children before parents), deduplicating
    equal records.

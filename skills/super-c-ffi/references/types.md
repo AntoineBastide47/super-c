@@ -16,7 +16,7 @@
 ## Header Types (`struct` / `union` / `enum` in `extern "C" "h.h"`)
 
 Header defines the type; Super-C emits no definition and checks size, alignment, field offsets,
-field kinds/sizes, and enumerator values against the header (`check_agg` in `src/driver/emit.spc`;
+field kinds/sizes, and enumerator values against the header (`check_agg` in `src/driver/emit/`;
 inspect real target layouts with `clang -Xclang -fdump-record-layouts`).
 
 - **Spelling:** `struct X`/`union X`/`enum X` emit the C tag; add `@import("name")` for typedefs

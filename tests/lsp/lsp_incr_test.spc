@@ -16,6 +16,7 @@ import ast::ast as *;
 import tests::cli_harness as cli;
 import driver_shim as shim;
 import typechecker::typechecker as tc;
+import typechecker::render as rnd;
 import ir::recursion as recur;
 
 const A0: str = M"(import b;
@@ -1216,7 +1217,7 @@ fn state_lines(p: &loader::Package, m: usize, bodies: bool) Vector<String> {
         }
         let t = a.type_of(id);
         if t != TYPE_NONE {
-            let ts = tc::type_str_of(p, a, src, t);
+            let ts = rnd::type_str_of(p, a, src, t);
             line.push_str(" : ");
             line.push_string(&ts);
         }
