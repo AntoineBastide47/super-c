@@ -32,6 +32,7 @@ EXTERNAL_FLAGS = {"--rate", "--argv0", "--strip-all", "--in-process", "--show-sd
 SKILL_BY_PREFIX = {
     "src/build_system/": "super-c-binary",
     "src/main.spc": "super-c-binary",
+    "src/cli/": "super-c-binary",
     "src/lsp/": "super-c-binary",
     "src/api/": "super-c-binary",
     "src/driver/": "super-c-compiler-internals",
@@ -126,11 +127,14 @@ def skill_text(name: str) -> str:
 def check_claims(errors: list[str]) -> None:
     binary = skill_text("super-c-binary")
     source = source_text()
-    main_source = (ROOT / "src/main.spc").read_text(encoding="utf-8")
+    main_source = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in [ROOT / "src/main.spc", *sorted((ROOT / "src/cli").glob("*.spc"))]
+    )
 
     for flag in sorted(set(FLAG_RE.findall(binary))):
         if flag not in main_source and flag not in EXTERNAL_FLAGS:
-            errors.append(f"super-c-binary: documented flag is absent from src/main.spc: {flag}")
+            errors.append(f"super-c-binary: documented flag is absent from src/main.spc or src/cli/: {flag}")
 
     documented_env = set(ENV_RE.findall(binary))
     source_env = set(ENV_RE.findall(source))

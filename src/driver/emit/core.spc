@@ -1,5 +1,6 @@
 // Shared pipeline buffers (`TuBufs`, `SeedAcc`, `CemitOut`, `XHdr`, `EmitSink`), frontend stages
 // (liveness, resolve, typecheck, feature/layout/facts checks), and cross-stage helpers.
+import borrowck::borrowck as bck;
 import link::util as lku;
 import atomic;
 import stdlib;

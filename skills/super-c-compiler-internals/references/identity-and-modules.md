@@ -18,7 +18,7 @@ back on demand (`BodyArena.released`, `Interp.body_missing`); the model, the rel
 and the owned records the later passes read instead are in
 [syntax-ownership.md](syntax-ownership.md).
 
-A node's payload is the `NodeAs` union (`src/ast/ast.spc`), at most 20 bytes, so a node is 32
+A node's payload is the `NodeAs` union (`src/ast/ast/`), at most 20 bytes, so a node is 32
 bytes. The kinds with a larger payload (asm, function, struct and enum, interface, extend,
 generic parameter, the three `for` forms, closure: `ext_kind`) keep it in the `ext` table of
 the node's arena (`NodeExt`); the node holds its index and, for a declaration, a copy of its
@@ -46,7 +46,7 @@ rule and the measurements are in [item-index.md](item-index.md).
 
 ### DefId
 
-Cross-module identity (`src/ast/ast.spc:22`):
+Cross-module identity (`src/ast/ast/core.spc`):
 
 ```superc
 pub struct DefId { pub module: ModuleId, pub node: NodeId }
@@ -71,13 +71,13 @@ validation switches and the measurements are in
 ### ModuleId (`u16`)
 
 An index into `Package.modules`. Directory names are sorted at load so ids are
-deterministic regardless of readdir order (`src/module/loader.spc`).
+deterministic regardless of readdir order (`src/module/loader/`).
 
 ## Package and Module Architecture
 
 `Package` owns all modules. One `.spc` file = one module. The prelude (`std/*.spc`) is
 auto-loaded and its public decls resolve unqualified. Abridged from
-`src/module/loader.spc:25`:
+`src/module/loader/core.spc`:
 
 ```superc
 pub struct Module {

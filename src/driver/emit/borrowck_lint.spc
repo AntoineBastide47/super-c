@@ -1,5 +1,6 @@
 // Parallel borrow checking (`borrowck_all`, lazy std closure), unused-item/import/member and
 // concurrency/unsafe lint passes, recursion checking, always-panics, and `lint_package`.
+import borrowck::borrowck as bck;
 import driver::emit::core as *;
 import driver::emit::prove as *;
 import atomic;

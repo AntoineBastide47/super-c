@@ -5,7 +5,7 @@ Execution order of `run_package` (`src/driver/emit/`). On incremental native bui
 workspace compilation to replay unchanged modules from `.ws_image` when its safety gates pass.
 Env-gated verification passes are no-ops in normal builds.
 
-## 1. Load: Lex + Parse (`src/module/loader.spc`, `src/lexer/`, `src/ast/parser.spc`)
+## 1. Load: Lex + Parse (`src/module/loader/`, `src/lexer/`, `src/ast/parser/`)
 
 - Discovers modules from the root file's imports (`project root` -> manifest `src/` -> `std/` ->
   `ffi/`). Sorts directory entries for deterministic `ModuleId`s. Parallel under `--jobs`
@@ -13,7 +13,7 @@ Env-gated verification passes are no-ops in normal builds.
 - **Lexer:** byte-driven over NUL-padded `String` (`SOURCE_PAD`); emits packed `u64` token spans
   (`keep_trivia` includes comments for `fmt`). Keywords <= 8 B use a compile-time hash table
   (`SHORT_KEYWORDS`, `static_assert` checks `KW_MUL`).
-- **Parser (`src/ast/parser.spc`):** LL(1) structural cover grammar with zero backtracking and
+- **Parser (`src/ast/parser/`):** LL(1) structural cover grammar with zero backtracking and
   k=1 lookahead (share prefixes via `_after` helpers). Emits two arenas per module (`Ast.nodes`,
   releasable `Ast.b` with `NODE_BODY`; [syntax-ownership.md](syntax-ownership.md)), sugar markers
   (`launch`, `select`, `parallel for`), `@derive` items, and build-constant sites (`Ast.bc_sites`).
@@ -25,7 +25,7 @@ Env-gated verification passes are no-ops in normal builds.
 
 ## 2. Platform Filter (`platform_filter`)
 
-`Package::platform_filter` (`src/module/loader.spc`) compacts out `@platform`/`@arch`/`@when`
+`Package::platform_filter` (`src/module/loader/`) compacts out `@platform`/`@arch`/`@when`
 items in parallel across `--jobs` workers over `root_module..n` before resolution (at most one of
 each per item; `--target`, `--arch`, `--bootstrap-tags` feed the mask). Also runs
 `prune_build_sites` (rewrites compile-time decided `if`/`switch` on build constants in place and
@@ -49,7 +49,7 @@ in place by move. Downstream stages never see sugar nodes.
   coercions, captures, integer pattern values, format/compound-assign/string-switch lowerings,
   and constant attribute args. Rejected nodes carry `TYPE_ERROR` (suppressed downstream;
   `assert_no_error_type` rejects any surviving `TYPE_ERROR`).
-- `gen_struct::desugar_package` (`src/typechecker/gen_struct.spc`) runs right after typecheck
+- `gen_struct::desugar_package` (`src/typechecker/gen_struct/`) runs right after typecheck
   (instant no-op when `!Package::has_generative_structs()`): discovers generative instances
   transitively across `mono`, `call_info`, and `Free::free`, expands concrete generative structs
   and struct-literal `inline for` blocks to plain concrete structs and methods in deterministic

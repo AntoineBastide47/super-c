@@ -1596,9 +1596,7 @@ extend CEmit {
     fn entry_name(self: &mut Self, e: u32, out: &mut String) {
         let en = *self.p().simd_table.at(e as usize);
         let st = out.len();
-        out.push_str("__sc_si_");
-        let tg = self.mg.method_target(en.module, en.node);
-        let _ = self.mg.fn_sym(en.module, en.node, tg, out);
+        let _ = self.mg.simd_entry_sym(en.module, en.node, out);
         self.mg.need_name(fnv(out.as_str().slice(st, out.len())), true);
     }
 
@@ -1734,9 +1732,7 @@ extend CEmit {
 
     fn lir_entry_sym(self: &mut Self, e: u32, out: &mut String) bool {
         let en = *self.p().simd_table.at(e as usize);
-        out.push_str("__sc_si_");
-        let tg = self.mg.method_target(en.module, en.node);
-        return self.mg.fn_sym(en.module, en.node, tg, out);
+        return self.mg.simd_entry_sym(en.module, en.node, out);
     }
 
     const fn chunk_halves(self: &Self, hb: u64, fused: bool) bool {

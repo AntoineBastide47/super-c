@@ -1,5 +1,6 @@
 // Core symbolic prover state (`Prover`, `Shared`, `Eval`, `Path`, `FactSets`, `ProverScratch`),
 // constants, lifecycle/reset, scratch pools, budget/diagnostic helpers, and leaf IR queries.
+import prove::terms::core as *;
 import prove::terms as *;
 import prove::path_facts as *;
 import prove::solver as *;

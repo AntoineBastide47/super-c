@@ -100,7 +100,7 @@ An invariant may read memory through a raw pointer inside a block it holds:
   holds one field per class, and a `switch` on the class picks the field. Keep the list in its own file:
   the file that holds the list's fields proves its invariant, and every other file assumes it.
 - **A block whose size a flag selects: one clause over the flag.** A BTree link (`Edge` in
-  `std/collections/btree.spc`) holds a node's address plus 1 for a leaf, and its invariant states either
+  `std/collections/btree/`) holds a node's address plus 1 for a leaf, and its invariant states either
   block with one `owns`: a spec function of the bits gives the size, and both kinds take one alignment. A
   Hive block (`std/collections/hive.spc`) stores the next block's slot count beside its pointer
   (`next_cap`), so its invariant states that block's size.

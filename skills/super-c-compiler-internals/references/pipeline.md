@@ -23,7 +23,7 @@ typecheck, per item       -- type inference, obligations, instance recording; it
   |                          (item-index.md); the prelude gate job publishes the prelude's
   |                          types (type-identity.md); the serial path runs the same jobs
   |                          in order
-gen_struct::desugar       -- post-typecheck fixpoint AST desugar (`src/typechecker/gen_struct.spc`;
+gen_struct::desugar       -- post-typecheck fixpoint AST desugar (`src/typechecker/gen_struct/`;
   |                          no-op unless `Package::has_generative_structs()`): synthesizes plain
   |                          concrete structs and unrolled generative `extend` methods (on both
   |                          generative and plain structs), lowers first-class
@@ -112,9 +112,9 @@ Order facts that surprise people:
   `resolve()`, not before resolution and not after typecheck (`resolve_module`,
   `src/driver/emit/core.spc`).
 - There is **no `src/desugar/`**: `src/hir/lower.spc` is the pre-typecheck sugar desugar
-  (`launch`, `select`, `parallel for`, `|>`, `matches`), and `src/typechecker/gen_struct.spc` is the post-typecheck
+  (`launch`, `select`, `parallel for`, `|>`, `matches`), and `src/typechecker/gen_struct/` is the post-typecheck
   generative-struct and `std::collections::soa` syntax desugar (skipped when no generative syntax
-  exists). The parser is `src/ast/parser.spc` (no `src/parser/` either).
+  exists). The parser is `src/ast/parser/` (no `src/parser/` either).
 - Core IR lowering happens **inside borrowck** (and again on demand during emission for
   instances); `core_ir_pass`, `layout_pass`, `cemit_pass` in the driver are env-gated
   verification reruns, not production stages.

@@ -302,9 +302,9 @@ fn c_build_files(p: &loader::Package, root: str, members: &Vector<String>, keep:
         ms.insert(members.at(i).clone());
     }
     let mut stems = Vector::<String>::new();
-    for m in [p.rt_libc, p.rt_libc_threads, p.rt_libm] {
-        if m >= 0 {
-            stems.push(build_out_path(root, &p.modules.at(m as usize).path, ""));
+    for m in 0..p.modules.len() {
+        if p.is_libc(m as i32) {
+            stems.push(build_out_path(root, &p.modules.at(m).path, ""));
         }
     }
     let mut units = String::new();
@@ -1303,9 +1303,11 @@ const fn is_codegen_module(path: str) bool {
 const fn is_prelude_module(path: str) bool {
     return path.starts_with("ast::") || path.starts_with("lexer::") || path.starts_with("resolver::") || path.starts_with(
         "typechecker::",
-    ) || path.starts_with("pattern::") || path.starts_with("hir::") || path == "module::loader" || path == "graph::items" || path == "ir::core" || path == "ir::cpu_features" || path == "ir::interp" || path.starts_with(
+    ) || path.starts_with("pattern::") || path.starts_with("hir::") || path == "module::loader" || path.starts_with(
+        "module::loader::",
+    ) || path == "graph::items" || path == "ir::core" || path == "ir::cpu_features" || path == "ir::interp" || path.starts_with(
         "ir::interp::",
-    ) || path == "ir::ctfe_vm" || path == "ir::layout" || path == "ir::lower" || path == "ir::recursion" || path == "ir::contracts" || path == "ir::facts" || path == "ir::capture" || path == "ir::inline" || path == "ir::tailcall" || path == "driver::prelude_image" || path == "driver::util" || path == "target::table" || path == "build_system::manifest" || path == "build_system::objcache" || path == "utils::persist" || path == "utils::bits" || path == "utils::names" || path == "utils::diag_codes" || path == "utils::errors";
+    ) || path == "ir::ctfe_vm" || path == "ir::layout" || path == "ir::lower" || path.starts_with("ir::lower::") || path == "ir::recursion" || path == "ir::contracts" || path == "ir::facts" || path == "ir::capture" || path == "ir::inline" || path == "ir::tailcall" || path == "driver::prelude_image" || path == "driver::util" || path == "target::table" || path == "build_system::manifest" || path == "build_system::objcache" || path == "utils::persist" || path == "utils::bits" || path == "utils::names" || path == "utils::diag_codes" || path == "utils::errors";
 }
 
 fn hash_matching_modules(p: &loader::Package, seed: u64, pred: fn(str) bool) u64 {

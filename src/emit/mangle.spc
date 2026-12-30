@@ -10,6 +10,7 @@ import module::loader as loader;
 import graph::items as gitems;
 import ir::interp as iri;
 import ir::cpu_features as cf;
+import target::table as tgt;
 import stdlib;
 import std::parallel::arc;
 
@@ -2553,6 +2554,24 @@ extend Mangler {
             self.fn_seen.insert(k);
             self.fn_dem.push(d);
         }
+    }
+
+    /// Spell a `@simd_impl` backend entry symbol (`__sc_si_<isa>__<fn>`), keeping the ISA prefix
+    /// stable regardless of which `std/simd/backend/<isa>*.spc` shard defines the entry.
+    pub(package) fn simd_entry_sym(self: &mut Self, fm: ModuleId, fnode: NodeId, out: &mut String) bool {
+        out.push_str("__sc_si_");
+        let bn = tgt::isa(self.p().arch).simd_backend;
+        if bn.len() != 0 && self.p().modules.at(fm as usize).backend {
+            let a = self.p().module_ast_const(fm);
+            let fname = a.at_const(a.ext_name(fnode)).as_data.name.text;
+            self.fn_ref(fm, fnode);
+            out.push_str(bn);
+            out.push_str("__");
+            self.c_ident(fm, fname, out);
+            return true;
+        }
+        let tg = self.method_target(fm, fnode);
+        return self.fn_sym(fm, fnode, tg, out);
     }
 
     pub(package) fn fn_sym(self: &mut Self, fm: ModuleId, fnode: NodeId, target: DefId, out: &mut String) bool {

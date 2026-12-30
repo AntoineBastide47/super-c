@@ -1,6 +1,6 @@
 # Syntax Ownership: Module and Body Arenas
 
-Every module keeps two syntax arenas (`src/ast/ast.spc`):
+Every module keeps two syntax arenas (`src/ast/ast/`):
 - **Module arena (`Ast.nodes`, `Ast.children`)**: declarations, signatures, constant
   initializers, and pinned bodies (generic functions, `const fn`, interface members, generic
   `extend` members).

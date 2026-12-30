@@ -100,7 +100,7 @@ caller that reads it (`item_unseen`) writes to the persistent memos or `ce_vals`
 `~` bails on an untyped integer literal rather than assuming 64-bit width, and generic float
 comparisons (`ir::generic_cmp`) compare by `total_key`. A constant-expression
 attribute argument (`Attr.expr`: the attribute table `ATTR_EXPR_KINDS` / `attr_expr_type` in
-`src/ast/ast.spc` names the attributes and each argument's type) is checked and folded by its
+`src/ast/ast/` names the attributes and each argument's type) is checked and folded by its
 owner's `check_item` (`tc_attr_exprs`); a failure, a refusal included, is an error at the
 argument, and the value goes to `Ast.attr_vals` (`Ast::attr_value`). The layout service reads
 `@align` from there: before the owner's check it answers not-ok and caches nothing

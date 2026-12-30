@@ -99,7 +99,7 @@ Full monomorphization is the only generic backend.
   `i32 as Count<W<T>>`) are told apart by the bounds of their parameters: the checker tries
   every argument-matching conformance (`tc_conform_ext_args`' `skip`) for the one whose bounds
   hold, and the backend decides the same with `Package::conf_holds` and `ext_bounds_concrete`
-  (`src/module/loader.spc`; true for the marker interfaces, a type parameter and a nesting past
+  (`src/module/loader/`; true for the marker interfaces, a type parameter and a nesting past
   its depth bound), in `assoc_norm` (by-target conformances before generic ones), the emitter's
   keyed choice (`keyed_bounds_hold`), `Mangler::conform_ext`, the instance graph's `conf_bind`
   (`frame_bounds_hold`) and the evaluator's `keyed_conf` and `conf_by_args`

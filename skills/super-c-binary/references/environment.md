@@ -40,7 +40,7 @@
 | `SC_FACTS_CHECK` | Verify semantic tables stay frozen after typecheck and release at their checkpoints |
 | `SC_CORE_IR` | Re-verify inlined Core IR bodies and re-prove bounds-check eliminations |
 | `SC_LAYOUT` | Validate pool types against C layout invariants |
-| `SC_BORROW_STATS` | Print borrow-check region timings, skip tallies, and retained scratch (`src/borrowck/flow_ir.spc`) |
+| `SC_BORROW_STATS` | Print borrow-check region timings, skip tallies, and retained scratch (`src/borrowck/flow_ir/`) |
 | `SC_BC_VALIDATE` | Run skipped borrow stages, compare dense/sparse solvers, and verify elaborated drops (`ownership-analysis.md`) |
 | `SC_TYPE_VALIDATE` | Exit 1 if any provisional `TypeId` survives a publication checkpoint |
 | `SC_TYPE_COLLIDE` | Force all type/instance hashes into one bucket to detect hash-order dependence |

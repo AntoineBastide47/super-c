@@ -42,7 +42,7 @@ Proven Super-C compiler patterns (fixpoint-verified) and measured rejected lever
 - **Loop safepoints:** gate loop-level instrumentation behind coroutine reachability
   (`Package::co_on`), never emit unconditionally in compiler loops.
 - **Hash packed keys:** packed integer keys (`m << 32 | id`) cluster in low bits; custom tables
-  must mix through `skey_mix` (`src/ast/ast.spc`).
+  must mix through `skey_mix` (`src/ast/ast/`).
 - **Shared quadratics & function size:** profile all callers of shared routines (e.g., CSR
   bucketing helped drop elaboration far more than borrowck). Split huge stages into their own
   functions to keep typecheck cost super-linear growth down.

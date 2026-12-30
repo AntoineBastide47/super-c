@@ -9,24 +9,32 @@ import driver_shim as shim;
 
 // The backend file the differential builds use: the wasm one in the conformance lane, the host's own
 // elsewhere.
-fn backend() str<'static> {
+fn backend_text() String {
     if h::simd_lane() {
-        return "std/simd/backend/wasm.spc";
+        return cli::read_text("std/simd/backend/wasm.spc");
     }
     if unsafe shim::sc_host_arch() == 1 {
-        return "std/simd/backend/aarch64.spc";
+        let mut s = cli::read_text("std/simd/backend/aarch64.spc");
+        s.push_byte(b'\n');
+        let extra = cli::read_text("std/simd/backend/aarch64_64.spc");
+        s.push_str(&extra);
+        return s;
     }
     if unsafe shim::sc_host_arch() == 0 {
-        return "std/simd/backend/x86_64.spc";
+        let mut s = cli::read_text("std/simd/backend/x86_64.spc");
+        s.push_byte(b'\n');
+        let extra = cli::read_text("std/simd/backend/x86_64_avx512.spc");
+        s.push_str(&extra);
+        return s;
     }
-    return "";
+    return String::new();
 }
 
 fn part(k: usize) {
-    if backend().len() == 0 {
+    let text = backend_text();
+    if text.len() == 0 {
         return;
     }
-    let text = cli::read_text(backend());
     assert(se::entries(&text).len() > 200, "the backend file parses");
     let r = se::check(&text, k, 2, 2);
     if r.len() != 0 {
@@ -48,10 +56,10 @@ fn entries_part_01() {
 
 @test(timeout = 300)
 fn entries_c_calls() {
-    if backend().len() == 0 {
+    let text = backend_text();
+    if text.len() == 0 {
         return;
     }
-    let text = cli::read_text(backend());
     assert(se::entries(&text).len() > 200, "the backend file parses");
     let r = se::check_c_calls(&text);
     if r.len() != 0 {
@@ -62,10 +70,11 @@ fn entries_c_calls() {
 
 @test
 fn memory_and_mask_test_entries() {
-    if backend().len() == 0 {
+    let text = backend_text();
+    if text.len() == 0 {
         return;
     }
-    let r = se::check_memory(cli::read_text(backend()).as_str());
+    let r = se::check_memory(&text);
     if r.len() != 0 {
         eprintln("{}", r.as_str());
     }

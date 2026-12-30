@@ -71,7 +71,7 @@ layout stays the 4-byte C enum the service models. The parser rejects a header t
 (`tc_header_field`) and rejects a `Free` conformance on every type of an extern block
 (`tc_extern_type`), so none has drop glue.
 
-**One lowering per body:** `irl::Keep` (`src/ir/lower.spc`) is a cache of `KeptBody`
+**One lowering per body:** `irl::Keep` (`src/ir/lower/`) is a cache of `KeptBody`
 records (the elaborated body and its closures) keyed by body. Borrowck's lowerings are recycled into it, and emission's
 `InstGraph` walks those kept bodies instead of re-lowering. Bodies with `has_reflect` or
 `has_zst_cond` are the exception: instances must re-lower those under their demand env.

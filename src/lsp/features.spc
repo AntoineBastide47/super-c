@@ -2734,6 +2734,7 @@ fn scan_import_tree(dir: str, prefix: str, parent_seg: str, skip_top: bool, dept
         names.push(String::from_str(e.name));
     }
     names.sort();
+    let mut has_spc = false;
     for i in 0..names.len() {
         let nm = names.at(i).as_str();
         let mut child = String::with_capacity(dir.len() + 1 + nm.len());
@@ -2760,14 +2761,15 @@ fn scan_import_tree(dir: str, prefix: str, parent_seg: str, skip_top: bool, dept
             if stem == "main" && prefix.len() == 0 {
                 continue;
             }
+            has_spc = true;
             let mut full = String::with_capacity(prefix.len() + stem.len());
             full.push_str(prefix);
             full.push_str(stem);
             out.push(full);
-            if parent_seg.len() != 0 && stem == parent_seg && prefix.len() > 2 && prefix.ends_with("::") {
-                out.push(String::from_str(prefix.slice(0, prefix.len() - 2)));
-            }
         }
+    }
+    if has_spc && parent_seg.len() != 0 && prefix.len() > 2 && prefix.ends_with("::") {
+        out.push(String::from_str(prefix.slice(0, prefix.len() - 2)));
     }
 }
 

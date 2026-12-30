@@ -1,6 +1,6 @@
 # Type Identity: The Package Type Table
 
-One `TypePool` per package (`Package.tt`, `src/ast/ast.spc`) interns every type, instance, and
+One `TypePool` per package (`Package.tt`, `src/ast/ast/`) interns every type, instance, and
 const-expression form. Structurally equal types share one `TypeId` across all modules, making
 cross-module identity an integer compare.
 

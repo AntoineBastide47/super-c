@@ -40,7 +40,7 @@ it is spelled `_<id>`.
 `type_satisfies`); an explicit `extend X as Copy {}` is checked against the derivation
 (`check_copy_conformance`).
 
-Production consumer: the borrow pass (`flow_ir::bc_elaborate`, `src/borrowck/flow_ir.spc`)
+Production consumer: the borrow pass (`flow_ir::bc_elaborate`, `src/borrowck/flow_ir/`)
 elaborates each kept body once right after its analyses (see
 [ownership-analysis.md](ownership-analysis.md)). Emission's `DropCtx::apply_drops` elaborates
 only bodies lowered during emission (per-instance re-lowerings, macro wrappers) before the

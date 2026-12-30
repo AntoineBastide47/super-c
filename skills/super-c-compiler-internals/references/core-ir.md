@@ -85,13 +85,13 @@ over an added entry block (failing calls record `TailMiss` with `TR_*` reasons):
 - No new argument may hold a borrow of frame storage (`TR_BORROW` / `TR_ADDRESS`).
 - Bodies with contract sites skip contracts first in emission before tail-call conversion.
 - Indirect `@tail_call` and sibling tail-call eligibility consult `Package.cancel_fnv_mask` (a 64-bit
-  per-signature bitmask keyed by arity and void/non-void return in `src/module/loader.spc`, folded
-  into `header_hash` and `reach_fold` in `src/driver/tuc.spc` and checked in `src/ir/lower.spc`):
+  per-signature bitmask keyed by arity and void/non-void return in `src/module/loader/`, folded
+  into `header_hash` and `reach_fold` in `src/driver/tuc.spc` and checked in `src/ir/lower/`):
   indirect calls whose signature has no cancelling function values omit `SI_CANCEL_PROBE`. When a
   `SI_CANCEL_PROBE` blocks a returning `@tail_call`, `path_after_ex` follows the `probe == 0` branch
   so `check_tail_calls` reports `TR_CANCEL` rather than missing the return-slot write.
 
-## Effects, Facts, and BCE (`src/ir/facts.spc`, `src/ir/bce.spc`, `src/ir/capture.spc`)
+## Effects, Facts, and BCE (`src/ir/facts.spc`, `src/ir/bce/`, `src/ir/capture.spc`)
 
 - **Effects (`stmt_effect`/`term_effect`):** pure queries returning `EF_WRITE`, `EF_PTR`,
   `EF_SYNC`, `EF_CALL`, `EF_DROP`, `EF_ASM`, or `EF_NONE`.
@@ -100,7 +100,7 @@ over an added entry block (failing calls record `TailMiss` with `TR_*` reasons):
   escape analysis plus interprocedural `CaptureStore` (`src/ir/capture.spc`), loop induction
   variable bounds, and on-demand integer interval/stride/bit solver. All internal tables are
   strictly bounded (exceeding a bound falls back to unknown / `BR_RESOURCE_LIMIT`).
-- **BCE (`src/ir/bce.spc`):** eliminates raw bounds checks and panic-only guards (`doomed_panic`),
+- **BCE (`src/ir/bce/`):** eliminates raw bounds checks and panic-only guards (`doomed_panic`),
   folds proven checks, widens consecutive root+offset guards into `IN_GROUP_FITS` (`__sc_fits`)
   while preserving overflow/panic order, and proves stdlib bounds-checked calls
   (`Vector`/`Slice`/`str`/`Array` via per-worker cached `SBK_*` classification) to stamp
@@ -114,7 +114,7 @@ Recorded by the Lowerer at AST sites (synthetic/desugared lowering never records
 plus `TP_CONST_MOVE` for moves erased by CTFE folding; actual borrows and moves are ordinary IR
 operands (`RV_REF`, `OP_MOVE`).
 
-## Lowering Contract (`src/ir/lower.spc`)
+## Lowering Contract (`src/ir/lower/`)
 
 - Consumes only typed facts (`ast::facts`) plus syntax/spans; never re-derives semantic decisions.
 - **Evaluation order:** receiver before args, args left to right (pinning reads into temps when a
@@ -136,7 +136,7 @@ operands (`RV_REF`, `OP_MOVE`).
 | Instance graph | Walks kept bodies from concrete roots |
 | C emitter / LIR | Renders C or lowers to LIR |
 | Verifier (`src/ir/verify.spc`) | Sealed blocks, type agreement, intrinsic/SIMD tags |
-| Fact service / BCE (`src/ir/facts.spc`, `src/ir/bce.spc`) | Effects, versions, integer facts, check proofs |
+| Fact service / BCE (`src/ir/facts.spc`, `src/ir/bce/`) | Effects, versions, integer facts, check proofs |
 | Printer (`src/ir/print.spc`) | IR expected-output tests |
 
 For consumer field inventory and publication/release points, see

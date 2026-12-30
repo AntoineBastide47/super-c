@@ -2811,8 +2811,7 @@ fn cemit_simd_entries(
             continue;
         }
         let mut lw = irl::Lowerer::new(p, en.module, en.node);
-        let mut nm = String::from_str("__sc_si_");
-        let tg = sc.mg.method_target(en.module, en.node);
+        let mut nm = String::new();
         sc.out.clear();
         sc.fn_attrs.clear();
         sc.fn_attrs.push_str("static inline __attribute__((always_inline");
@@ -2822,10 +2821,9 @@ fn cemit_simd_entries(
             sc.fn_attrs.format_into(", {}", ta.as_str());
         }
         sc.fn_attrs.push_str(")) ");
-        let mut ok = cemit_take_body(g, p, en.module, en.node, false, &mut lw, &mut dow.pr) && sc.mg.fn_sym(
+        let mut ok = cemit_take_body(g, p, en.module, en.node, false, &mut lw, &mut dow.pr) && sc.mg.simd_entry_sym(
             en.module,
             en.node,
-            tg,
             &mut nm,
         );
         if ok {

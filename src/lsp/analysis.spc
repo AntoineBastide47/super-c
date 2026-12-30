@@ -2,6 +2,7 @@
 // typechecks each module once its own import closure resolves, and harvests `DiagRec` records.
 // One broken module does not block semantic diagnostics in unrelated modules; borrowck and proofs
 // run in a separate cancelable round (`borrowck_pending`) so edits preempt background verification.
+import borrowck::borrowck as bck;
 import driver_shim as shim;
 import std::platform::fs;
 import std::platform::path;

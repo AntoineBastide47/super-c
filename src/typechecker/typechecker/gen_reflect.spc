@@ -21,7 +21,7 @@ import ir::core as ir;
 import ir::layout as lay;
 import utils::errors as diag;
 import ir::cpu_features as cf;
-import ast::parser as par;
+import target::table as tgt;
 import typechecker::render as *;
 import utils::diag_codes as dc;
 
@@ -2521,7 +2521,7 @@ extend TypeChecker {
         }
         for i in 0..cf::FEATURE_COUNT {
             if cf::has(fs, i) && (mask >> cf::row(i).arch as u32 & 1) == 0 {
-                let an = par::axis_names(true)[cf::row(i).arch as usize];
+                let an = tgt::axis_names(true)[cf::row(i).arch as usize];
                 self.errors.emit_span(
                     dc::FEATURE_BELONGS_FUNCTION_NEEDS_ARCH,
                     sp,
