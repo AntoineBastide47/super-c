@@ -679,7 +679,9 @@ pub(package) const fn keeps_vop(cpu: Cpu, b: &Body, _i: u32, t: Inst) bool {
 }
 
 fn reloc_rip(cr: &mut place::Core, c: &x::Code, kind: u8, sym: u32, addend: i64) {
-    cr.rels.push(place::CRel { at: c.len() - 4, kind: kind, sym: sym, addend: addend - 4 });
+    let at = c.rip_at;
+    let end = c.len();
+    cr.rels.push(place::CRel { at: at, kind: kind, sym: sym, addend: addend - (end - at) as i64 });
 }
 
 fn copy_vec(c: &mut x::Code, nb: u32, rd: u8, rs: u8) {

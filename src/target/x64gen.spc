@@ -3444,7 +3444,26 @@ extend Gen {
                         let prev_e9 = self.c.jumps.len() != 0 && self.c.jumps[self.c.jumps.len() - 1] + 4 <= cand_at && cand_at >= 5 && self.c.b[cand_at as usize - 5] == 0xE9 && self.c.jumps.binary_search(
                             &(cand_at - 4),
                         ).is_ok();
-                        let prev_term = self.stop == cand_at || self.c.b[cand_at as usize - 1] == 0xC3 || prev_e9;
+                        let mut prev_mir_term = false;
+                        let mut pb = fnr;
+                        while pb > 0 {
+                            pb -= 1;
+                            let mut last_op = xmir::MI_NOP;
+                            let mut last_noret = false;
+                            for ii in mf.blocks[pb].lo as usize..mf.blocks[pb].hi as usize {
+                                let ins = mf.insts[ii];
+                                if (ins.fl & xmir::MIF_DEAD) != 0 {
+                                    continue;
+                                }
+                                last_op = ins.op;
+                                last_noret = ins.op == xmir::MI_CALL && ins.imm_idx as usize < mf.calls.len() && mf.calls[ins.imm_idx as usize].is_noret;
+                            }
+                            if last_op != xmir::MI_NOP {
+                                prev_mir_term = last_op == xmir::MI_RET || last_op == xmir::MI_JMP || last_op == xmir::MI_TAILCALL || last_op == xmir::MI_TRAP || last_op == xmir::MI_JTBL || last_noret;
+                                break;
+                            }
+                        }
+                        let prev_term = prev_mir_term && (self.stop == cand_at || self.c.b[cand_at as usize - 1] == 0xC3 || prev_e9);
                         if !prev_term {
                             valid_nr = false;
                         }
@@ -3636,7 +3655,7 @@ extend Gen {
         let epi_end = self.c.len();
         f.tpl.extend_from_slice(self.c.b[body_n as usize..epi_end as usize]);
         let en = epi_end - body_n;
-        if !(falls || ends || self.cr.canary >= 0 || self.epi_reached(sw, ra, body_n, en <= 5, &mut f.thru)) {
+        if !(falls || ends || self.cr.canary >= 0 || self.epi_reached(sw, ra, old_body_n, en <= 5, &mut f.thru)) {
             self.cut(body_n as usize);
             if self.win && self.stop == body_n {
                 self.c.byte(0xCC);
@@ -3763,10 +3782,10 @@ extend Gen {
             }
         }
         for q in 0..self.cr.epi.len() {
-            f.thru.insert(self.cr.epi[q] - 1, body_n);
+            f.thru.insert(self.cr.epi[q] - 1, old_body_n);
         }
         for q in 0..wepi.len() {
-            f.thru.insert(wepi[q] - 1, body_n);
+            f.thru.insert(wepi[q] - 1, old_body_n);
         }
         let tails_end = self.c.len();
         let wstub_start = tails_end;
@@ -3814,7 +3833,7 @@ extend Gen {
                             },
                         }
                     }
-                    if to >= body_n {
+                    if to >= old_body_n {
                         need_wret = true;
                         break;
                     }

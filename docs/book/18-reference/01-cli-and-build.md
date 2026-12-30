@@ -245,7 +245,7 @@ super-c doc [<path>...] [-o DIR|--out-dir=DIR] [--name=TITLE] [--include=PATH] [
             [--inventory|--excuses|--strip] [--write] [--keep-triple] [--keep-header] [--jobs=N]
 ```
 
-Generates a static documentation website (`index.html` landing page, `code.html` module reference,
+Generates a static documentation website (`index.html` landing page and module index,
 `guides/*.html` chapters with previous/next navigation, `search.html` plus `Cmd+K`/`/` command
 palette backed by `search-index.js` for zero-server `file://` search, `play.html` client-side
 WebAssembly playground, `search-index.json`, and `llms.txt` by default) and prints

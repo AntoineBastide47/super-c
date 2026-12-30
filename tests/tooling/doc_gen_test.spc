@@ -434,7 +434,6 @@ fn html_markdown_llms_escaping_and_determinism() {
     // Verify all core static site files exist and are byte-identical across runs.
     let rels = [
         "index.html",
-        "code.html",
         "search.html",
         "play.html",
         "play.js",
@@ -450,7 +449,7 @@ fn html_markdown_llms_escaping_and_determinism() {
         "mod/shapes.md",
         "llms.txt",
     ];
-    for k in 0..16usize {
+    for k in 0..15usize {
         let p1 = format("{}/{}", out1.as_str(), rels[k]);
         let p2 = format("{}/{}", out2.as_str(), rels[k]);
         let b1 = cli::read_text(&p1);
@@ -458,6 +457,7 @@ fn html_markdown_llms_escaping_and_determinism() {
         assert(b1.len() != 0, "generated file is non-empty");
         assert(b1.as_str() == b2.as_str(), "output must be byte-identical across runs and jobs");
     }
+    assert(read_rel(&out1, "code.html").len() == 0, "code.html is not generated");
     let sjs = read_rel(&out1, "search-index.js");
     assert(sjs.as_str().starts_with("window.__SC_SEARCH_INDEX__="), "search-index.js prefix");
 
@@ -465,17 +465,14 @@ fn html_markdown_llms_escaping_and_determinism() {
     let idx = read_rel(&out1, "index.html");
     assert(idx.as_str().contains("GeoLib &lt;v1&gt;"), "site name HTML-escaped");
     assert(idx.as_str().contains("<header class=\"mast\">"), "shared masthead present");
-    assert(idx.as_str().contains("href=\"code.html\""), "index links to code reference");
+    assert(!idx.as_str().contains("href=\"code.html\""), "index does not link to deleted code.html");
+    assert(idx.as_str().contains("href=\"#modules\""), "index hero links to modules section");
     assert(idx.as_str().contains("href=\"play.html\""), "index links to playground");
     assert(idx.as_str().contains("href=\"search.html\""), "index links to search page");
     assert(idx.as_str().contains("mod/math.html"), "index links to math module");
     assert(idx.as_str().contains("mod/shapes.html"), "index links to shapes module");
+    assert(idx.as_str().contains("definitions"), "index shows definition counts");
     assert(idx.as_str().contains("search.js"), "index loads search.js");
-
-    let code_html = read_rel(&out1, "code.html");
-    assert(code_html.as_str().contains("Code Reference"), "code.html header");
-    assert(code_html.as_str().contains("mod/math.html"), "code.html links to math");
-    assert(code_html.as_str().contains("definitions"), "code.html shows definition counts");
 
     let search_html = read_rel(&out1, "search.html");
     assert(search_html.as_str().contains("page-search-input"), "search.html input present");
@@ -907,19 +904,20 @@ fn module_tree_ui_hierarchy_auto_expand_and_controls() {
         "unrelated alpha branch stays collapsed",
     );
 
-    // code.html splits Standard Library (std root open) and Project Modules as collapsible trees.
-    let code = read_rel(&out, "code.html");
-    assert(code.as_str().contains("Standard Library"), "code.html has Standard Library group");
-    assert(code.as_str().contains("Project Modules"), "code.html has Project Modules group");
+    // Sidebar splits Standard Library and Project Modules as separate collapsible trees when both exist.
+    assert(read_rel(&out, "code.html").len() == 0, "code.html is not generated");
+    assert(idx.as_str().contains("<h4>Standard Library</h4>"), "sidebar has Standard Library group");
+    assert(idx.as_str().contains("<h4>Project Modules</h4>"), "sidebar has Project Modules group");
+    assert(idx.as_str().contains("data-tree-target=\".mod-tree-std\""), "sidebar has std expand/collapse controls");
+    assert(idx.as_str().contains("data-tree-target=\".mod-tree-proj\""), "sidebar has project expand/collapse controls");
     assert(
-        code.as_str().contains("<details class=\"code-tree-dir\" data-mod=\"std\" data-default-open=\"1\" open>"),
-        "std root opens by default in Standard Library tree",
-    );
-    assert(
-        code.as_str().contains("<details class=\"code-tree-dir\" data-mod=\"net\" data-default-open=\"0\">"),
+        idx.as_str().contains("<details class=\"code-tree-dir\" data-mod=\"net\" data-default-open=\"0\">"),
         "project namespace starts collapsed in large tree",
     );
-    assert(code.as_str().contains("data-tree-target=\".code-trees\""), "code.html has expand/collapse controls");
+    assert(
+        client.as_str().contains("<a href=\"../index.html#modules\">Modules</a>"),
+        "module breadcrumb links to index modules section",
+    );
 
     // Cache-busting asset hashes prevent stale CSS/JS across root and nested pages.
     assert(idx.as_str().contains("href=\"style.css?v="), "index.html versioned style.css link");

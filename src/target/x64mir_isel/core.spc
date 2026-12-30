@@ -1600,7 +1600,9 @@ extend Isel {
                     if sc == 1 && (raw_idx & (VPARAM | VFLAG)) == 0 && b.insts[raw_idx as usize].op == O_SHL {
                         let sh = b.insts[raw_idx as usize];
                         let mut k: u64 = 0;
-                        if lv::const_of(b, sh.b, &mut k) && k <= 3 && type_bytes(b.type_of(sh.a), 8) == 8 {
+                        if lv::const_of(b, sh.b, &mut k) && k <= 3 && type_bytes(b.type_of(sh.a), 8) == 8 && self.use_vreg(
+                            sh.a,
+                        ) != m::NO_REG {
                             raw_idx = sh.a;
                             shift_sc = k as u8;
                         }
@@ -1622,12 +1624,15 @@ extend Isel {
                                     };
                                     let sum2 = sum + delta;
                                     if sum2 >= -2147483648 && sum2 <= 2147483647 {
-                                        raw_idx = if kb {
+                                        let cand = if kb {
                                             rt.a
                                         } else {
                                             rt.b
                                         };
-                                        sum = sum2;
+                                        if self.use_vreg(cand) != m::NO_REG {
+                                            raw_idx = cand;
+                                            sum = sum2;
+                                        }
                                     }
                                 }
                             }
@@ -1655,7 +1660,7 @@ extend Isel {
                                         } else {
                                             (at.aux & ARITH_NUW) != 0
                                         };
-                                        if no_wrap {
+                                        if no_wrap && self.use_vreg(inner_i) != m::NO_REG {
                                             let delta = if at.op == O_ADD {
                                                 k32 as i64 * eff_sc
                                             } else {
@@ -1677,7 +1682,7 @@ extend Isel {
                                     }
                                 }
                             }
-                            if idx_reg == m::NO_REG && is_val_zext32(b, self, zx.a) {
+                            if idx_reg == m::NO_REG && is_val_zext32(b, self, zx.a) && self.use_vreg(zx.a) != m::NO_REG {
                                 idx_reg = self.use_vreg(zx.a);
                             }
                         }
@@ -1685,18 +1690,20 @@ extend Isel {
                     if idx_reg == m::NO_REG {
                         idx_reg = self.use_vreg(raw_idx);
                     }
-                    let mut base_reg = m::NO_REG;
-                    if (base_v & (VPARAM | VFLAG)) == 0 && b.insts[base_v as usize].op == O_SLOTADDR {
-                        let s2 = self.slot_off[b.insts[base_v as usize].a as usize] as i64 + sum;
-                        if s2 >= -2147483648 && s2 <= 2147483647 {
-                            base_reg = m::MEM_RSP;
-                            sum = s2;
+                    if idx_reg != m::NO_REG {
+                        let mut base_reg = m::NO_REG;
+                        if (base_v & (VPARAM | VFLAG)) == 0 && b.insts[base_v as usize].op == O_SLOTADDR {
+                            let s2 = self.slot_off[b.insts[base_v as usize].a as usize] as i64 + sum;
+                            if s2 >= -2147483648 && s2 <= 2147483647 {
+                                base_reg = m::MEM_RSP;
+                                sum = s2;
+                            }
                         }
+                        if base_reg == m::NO_REG {
+                            base_reg = self.use_vreg(base_v);
+                        }
+                        return MemOp { base: base_reg, idx: idx_reg, scale: shift_sc, disp: sum as i32 };
                     }
-                    if base_reg == m::NO_REG {
-                        base_reg = self.use_vreg(base_v);
-                    }
-                    return MemOp { base: base_reg, idx: idx_reg, scale: shift_sc, disp: sum as i32 };
                 }
             }
         }

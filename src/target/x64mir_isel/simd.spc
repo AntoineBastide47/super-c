@@ -261,11 +261,19 @@ extend Isel {
         }
         self.sinsts[pos as usize] = zi;
         self.sblks.index_mut(target_sb as usize).insts_hi += 1;
-        for b_i in target_sb as usize + 1..cur_sb as usize {
-            self.sblks.index_mut(b_i).insts_lo += 1;
-            self.sblks.index_mut(b_i).insts_hi += 1;
+        // Shift every already-emitted staging block at or after `pos` (including
+        // synthetic edge-copy blocks allocated at indices above `cur_sb`).
+        for b_i in 0..self.sblks.len() {
+            if b_i == target_sb as usize {
+                continue;
+            }
+            if b_i == cur_sb as usize {
+                self.sblks.index_mut(b_i).insts_lo += 1;
+            } else if self.sblks[b_i].insts_hi > self.sblks[b_i].insts_lo && self.sblks[b_i].insts_lo >= pos {
+                self.sblks.index_mut(b_i).insts_lo += 1;
+                self.sblks.index_mut(b_i).insts_hi += 1;
+            }
         }
-        self.sblks.index_mut(cur_sb as usize).insts_lo += 1;
         return zv;
     }
 

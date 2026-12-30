@@ -1499,6 +1499,55 @@ pub(package) fn emit(
         mf.spill_base + mf.spill_bytes
     };
     out.max_slot_align = mf.max_slot_align;
+    if cfg.verify {
+        let fb_i64 = out.frame_bytes as i64;
+        for b in 0..nblk {
+            let bk = mf.blocks[b];
+            for i in bk.lo as usize..bk.hi as usize {
+                let ins = mf.insts[i];
+                if (ins.fl & m::MIF_DEAD) != 0 {
+                    continue;
+                }
+                if ins.base == m::MEM_RSP && ins.idx == m::NO_REG && ins.op != m::MI_LEA {
+                    let msz: i64 = if ins.op == m::MI_MOVZX_M || ins.op == m::MI_MOVSX_M {
+                        ins.sub
+                    } else if ins.sz > 0 {
+                        ins.sz
+                    } else {
+                        1i64
+                    };
+                    if ins.disp < 0 || ins.disp as i64 + msz > fb_i64 {
+                        cr.err.format_into(
+                            "x64mir verify: MEM_RSP access [{}..{}) exceeds frame_bytes {}",
+                            ins.disp,
+                            ins.disp as i64 + msz,
+                            fb_i64,
+                        );
+                        return false;
+                    }
+                }
+                if (ins.op == m::MI_SPILL_ST || ins.op == m::MI_SPILL_LD || ins.base == m::MEM_SPILL) && ins.disp >= 0 && ins.disp as usize < mf.slot_off.len() {
+                    let off = mf.spill_base as i64 + mf.slot_off[ins.disp as usize] as i64;
+                    let msz: i64 = if ins.op == m::MI_MOVZX_M || ins.op == m::MI_MOVSX_M {
+                        ins.sub
+                    } else if ins.sz > 0 {
+                        ins.sz
+                    } else {
+                        1i64
+                    };
+                    if off + msz > fb_i64 {
+                        cr.err.format_into(
+                            "x64mir verify: MEM_SPILL access [{}..{}) exceeds frame_bytes {}",
+                            off,
+                            off + msz,
+                            fb_i64,
+                        );
+                        return false;
+                    }
+                }
+            }
+        }
+    }
 
     let mut flags_live = Vector::<bool>::new();
     let mut cf_live = Vector::<bool>::new();

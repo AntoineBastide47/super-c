@@ -288,24 +288,24 @@ extend Isel {
                                             self.sinsts.index_mut(mi).disp = ins.disp + delta;
                                         }
                                     }
-                                    // Reclaim `s` from `cr.spill_base` when `s` is the topmost allocated slot.
-                                    let mut max_other: u32 = cfg.out_size;
-                                    for s2 in 0..self.slot_off.len() {
-                                        if s2 != s && self.slot_off[s2] != NONE {
-                                            let end2 = self.slot_off[s2] + b.slots[s2].size.max(1);
-                                            if end2 > max_other {
-                                                max_other = end2;
+                                    // Reclaim `s` from `cr.spill_base` when `s` is the topmost allocated slot
+                                    // and no scratch, canary, or varargs slots exist above `cr.spill_base`.
+                                    if cr.spill_top == 0 && cr.free_slots.len() == 0 && cr.canary < 0 && mf.va_save_off < 0 && self.ret_agg_buf_off == NONE {
+                                        let mut max_other: u32 = cfg.out_size;
+                                        for s2 in 0..self.slot_off.len() {
+                                            if s2 != s && self.slot_off[s2] != NONE {
+                                                let end2 = self.slot_off[s2] + b.slots[s2].size.max(1);
+                                                if end2 > max_other {
+                                                    max_other = end2;
+                                                }
                                             }
                                         }
-                                    }
-                                    if self.ret_agg_buf_off != NONE && self.ret_agg_buf_off >= max_other {
-                                        max_other = cr.spill_base;
-                                    }
-                                    let new_base = max_other + 15 & ~15u32;
-                                    if new_base < cr.spill_base && self.slot_off[s] >= new_base {
-                                        cr.spill_base = new_base;
-                                        mf.spill_base = new_base;
-                                        self.slot_off[s] = NONE;
+                                        let new_base = max_other + 15 & ~15u32;
+                                        if new_base < cr.spill_base && self.slot_off[s] >= new_base {
+                                            cr.spill_base = new_base;
+                                            mf.spill_base = new_base;
+                                            self.slot_off[s] = NONE;
+                                        }
                                     }
                                     elided_copy = true;
                                 }

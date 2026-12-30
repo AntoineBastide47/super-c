@@ -665,7 +665,7 @@ fn abi_sroa_inspect_targets() {
     let p = cli::proj_new();
     p.mkfile("main.spc", SUITE_SRC);
 
-    let r_mac = cli::superc_in(p.dir(), "inspect -O3 --asm --target=macos main.spc");
+    let r_mac = cli::superc_in(p.dir(), "inspect -O3 --asm --target=macos --arch=aarch64 main.spc");
     assert(r_mac.ok(), r_mac.text());
     check_arm64_invariants(r_mac.text());
 

@@ -1427,7 +1427,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                             };
                             MemOp { base: cx.use_vreg(base_v), idx: cx.use_vreg(idx_v), scale: sc, disp: disp }
                         }
-                    } else if (st.op == O_ADD || st.op == O_SUB) && cx.add_lea_shl[sv as usize] != NONE {
+                    } else if st.op == O_ADD && cx.add_lea_shl[sv as usize] != NONE {
                         let sh_v = cx.add_lea_shl[sv as usize];
                         let base_v = if sh_v == st.b {
                             st.a

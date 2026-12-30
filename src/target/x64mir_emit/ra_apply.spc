@@ -1182,8 +1182,13 @@ pub(module) const fn inst_produces_z32(mf: &m::MirFn, ins: &m::MInst, prev_z32: 
         m::MI_MOVI => imm_of(mf, ins) as u64 <= 0xFFFFFFFFu64,
         m::MI_LEA => ins.sz <= 4,
         m::MI_COPY => ins.sz <= 4 || is_gp(ins.src0) && (prev_z32 & 1u32 << ins.src0) != 0,
-        m::MI_LOAD => ins.sz <= 4,
-        m::MI_MOVZX | m::MI_MOVZX_M => true,
+        m::MI_LOAD => ins.sz >= 1 && ins.sz <= 4,
+        m::MI_MOVZX => ins.sub < 8,
+        m::MI_MOVZX_M => if ins.sub == 0 {
+            ins.sz
+        } else {
+            ins.sub
+        } <= 4,
         m::MI_SETCC => ins.sz != 0,
         m::MI_SPILL_LD => (ins.fl & m::MIF_FP) == 0 && ins.sz >= 1 && ins.sz <= 4,
         m::MI_ALU_RI => ins.sub != x::CMP as u8 && (ins.sz == 4 || ins.sub == x::AND as u8 && ins.sz == 8 && {
@@ -2365,7 +2370,17 @@ pub(module) fn try_fold_mulx(
     let p_is_rax_cp = has_p && mf.insts[p_idx].op == m::MI_COPY && mf.insts[p_idx].dst == x::RAX as u32 && mf.insts[p_idx].sz >= 8 && is_gp(
         mf.insts[p_idx].src0,
     );
+    let ins_reads_rdx = ins.src0 == x::RDX as u32 || ins.base == x::RDX as u32 || ins.idx == x::RDX as u32;
     if p_is_rax_cp && mf.insts[p_idx].src0 == x::RDX as u32 {
+        if ins.src0 == x::RAX as u32 {
+            ins.src0 = x::RDX;
+        }
+        if ins.base == x::RAX as u32 {
+            ins.base = x::RDX;
+        }
+        if ins.idx == x::RAX as u32 {
+            ins.idx = x::RDX;
+        }
         mf.insts.index_mut(p_idx).fl |= m::MIF_DEAD;
     } else if ins.base == m::NO_REG && ins.src0 == x::RDX as u32 {
         if p_is_rax_cp {
@@ -2374,7 +2389,16 @@ pub(module) fn try_fold_mulx(
         } else {
             ins.src0 = x::RAX;
         }
-    } else if p_is_rax_cp && ins.src0 != x::RDX as u32 && ins.base != x::RDX as u32 && ins.idx != x::RDX as u32 {
+    } else if p_is_rax_cp && !ins_reads_rdx {
+        if ins.src0 == x::RAX as u32 {
+            ins.src0 = x::RDX;
+        }
+        if ins.base == x::RAX as u32 {
+            ins.base = x::RDX;
+        }
+        if ins.idx == x::RAX as u32 {
+            ins.idx = x::RDX;
+        }
         mf.insts.index_mut(p_idx).dst = x::RDX;
     } else {
         return false;
@@ -2857,21 +2881,28 @@ pub(module) const fn transfer_gp_aliases(
 
 const fn z32_prop_edge(
     mf: &m::MirFn,
+    src_after: bool,
     tgt: usize,
     z: u32,
     in_z32: &mut Vector<u32>,
     seen: &mut Vector<bool>,
     changed: &mut bool,
 ) {
-    if tgt == 0 || tgt >= mf.blocks.len() || (mf.blocks[tgt].flags & m::MBF_AFTER) != 0 {
+    if tgt == 0 || tgt >= mf.blocks.len() {
         return;
     }
+    let tgt_after = (mf.blocks[tgt].flags & m::MBF_AFTER) != 0;
+    let ez = if src_after != tgt_after {
+        0u32
+    } else {
+        z
+    };
     if !seen[tgt] {
         seen[tgt] = true;
-        in_z32[tgt] = z;
+        in_z32[tgt] = ez;
         *changed = true;
-    } else if (in_z32[tgt] & z) != in_z32[tgt] {
-        in_z32[tgt] &= z;
+    } else if (in_z32[tgt] & ez) != in_z32[tgt] {
+        in_z32[tgt] &= ez;
         *changed = true;
     }
 }
@@ -2896,6 +2927,7 @@ pub(module) fn compute_blk_in_z32(mf: &m::MirFn) Vector<u32> {
                 continue;
             }
             let blk = mf.blocks[b];
+            let src_after = (blk.flags & m::MBF_AFTER) != 0;
             let lo = blk.lo as usize;
             let hi = blk.hi as usize;
             if lo > hi || hi > mf.insts.len() {
@@ -2912,7 +2944,7 @@ pub(module) fn compute_blk_in_z32(mf: &m::MirFn) Vector<u32> {
                 last_op = ins.op;
                 noret_call = ins.op == m::MI_CALL && ins.imm_idx as usize < mf.calls.len() && mf.calls[ins.imm_idx as usize].is_noret;
                 if ins.op == m::MI_JCC && ins.disp >= 0 && ins.disp as usize < nblk {
-                    z32_prop_edge(mf, ins.disp as usize, z, &mut in_z32, &mut seen, &mut changed);
+                    z32_prop_edge(mf, src_after, ins.disp as usize, z, &mut in_z32, &mut seen, &mut changed);
                 }
                 let prev_z = z;
                 let wr_z = inst_writes_mask(mf, &ins);
@@ -2923,23 +2955,31 @@ pub(module) fn compute_blk_in_z32(mf: &m::MirFn) Vector<u32> {
                     z |= 1u32 << ins.dst;
                 }
                 if ins.op == m::MI_JMP && ins.disp >= 0 && ins.disp as usize < nblk {
-                    z32_prop_edge(mf, ins.disp as usize, z, &mut in_z32, &mut seen, &mut changed);
+                    z32_prop_edge(mf, src_after, ins.disp as usize, z, &mut in_z32, &mut seen, &mut changed);
                 } else if ins.op == m::MI_JTBL && ins.imm_idx as usize < mf.jtbls.len() {
                     let jtbl = mf.jtbls[ins.imm_idx as usize];
                     if jtbl.def_blk != m::NONE_BLK {
-                        z32_prop_edge(mf, jtbl.def_blk as usize, z, &mut in_z32, &mut seen, &mut changed);
+                        z32_prop_edge(mf, src_after, jtbl.def_blk as usize, z, &mut in_z32, &mut seen, &mut changed);
                     }
                     let lo_t = jtbl.tgt_lo as usize;
                     let hi_t = lo_t + jtbl.tgt_len as usize;
                     if hi_t <= mf.jt_targets.len() {
                         for q in lo_t..hi_t {
-                            z32_prop_edge(mf, mf.jt_targets[q] as usize, z, &mut in_z32, &mut seen, &mut changed);
+                            z32_prop_edge(
+                                mf,
+                                src_after,
+                                mf.jt_targets[q] as usize,
+                                z,
+                                &mut in_z32,
+                                &mut seen,
+                                &mut changed,
+                            );
                         }
                     }
                 }
             }
             if b + 1 < nblk && last_op != m::MI_JMP && last_op != m::MI_RET && last_op != m::MI_TRAP && last_op != m::MI_TAILCALL && last_op != m::MI_JTBL && !noret_call {
-                z32_prop_edge(mf, b + 1, z, &mut in_z32, &mut seen, &mut changed);
+                z32_prop_edge(mf, src_after, b + 1, z, &mut in_z32, &mut seen, &mut changed);
             }
         }
     }

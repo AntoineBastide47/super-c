@@ -162,7 +162,7 @@ fn forward_fp_rsp_leaf(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                         break;
                     }
                 }
-                if sr_live_after || last_ins.dst == sr {
+                if sr_live_after || last_ins.dst == sr || last_ins.src0 == sr {
                     need_tmp_hi[si] = true;
                 }
             }
@@ -270,15 +270,24 @@ fn forward_fp_rsp_leaf(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     break;
                 }
                 if ins.op == m::MI_FP_ALU_RM {
+                    let s0 = if cfg.avx && is_fp(ins.src0) {
+                        ins.src0
+                    } else {
+                        ins.dst
+                    };
                     if ins.disp == st_off[si] {
                         let mut rr = ins;
                         rr.op = m::MI_FP_ALU_RR;
-                        rr.src0 = ins.dst;
+                        rr.src0 = s0;
                         rr.src1 = h;
                         rr.base = m::NO_REG;
                         rr.idx = m::NO_REG;
                         rr.disp = 0;
-                        rr.fl |= m::MIF_FP | m::MIF_TIED;
+                        if cfg.avx {
+                            rr.fl = rr.fl & ~m::MIF_TIED | m::MIF_FP;
+                        } else {
+                            rr.fl |= m::MIF_FP | m::MIF_TIED;
+                        }
                         out_insts.push(rr);
                     } else {
                         let t_reg = if i == last_read[si] && !need_tmp_hi[si] {
@@ -295,12 +304,16 @@ fn forward_fp_rsp_leaf(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                         out_insts.push(sh);
                         let mut rr = ins;
                         rr.op = m::MI_FP_ALU_RR;
-                        rr.src0 = ins.dst;
+                        rr.src0 = s0;
                         rr.src1 = t_reg;
                         rr.base = m::NO_REG;
                         rr.idx = m::NO_REG;
                         rr.disp = 0;
-                        rr.fl |= m::MIF_FP | m::MIF_TIED;
+                        if cfg.avx {
+                            rr.fl = rr.fl & ~m::MIF_TIED | m::MIF_FP;
+                        } else {
+                            rr.fl |= m::MIF_FP | m::MIF_TIED;
+                        }
                         out_insts.push(rr);
                     }
                     handled = true;
@@ -379,9 +392,10 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     for b in 0..nb {
         let s0 = mf.blocks[b].succ0;
         let s1 = mf.blocks[b].succ1;
+        let bf = mf.blocks[b].flags & m::MBF_AFTER;
         if s0 != m::NONE_BLK && s0 as usize < nb {
             let su = s0 as usize;
-            if b >= su || pred_cnt[su] >= 4 {
+            if b >= su || pred_cnt[su] >= 4 || (mf.blocks[su].flags & m::MBF_AFTER) != bf {
                 pred_bad[su] = true;
             } else {
                 pred_list[su * 4 + pred_cnt[su] as usize] = b as u32;
@@ -390,7 +404,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
         if s1 != m::NONE_BLK && s1 as usize < nb && s1 != s0 {
             let su = s1 as usize;
-            if b >= su || pred_cnt[su] >= 4 {
+            if b >= su || pred_cnt[su] >= 4 || (mf.blocks[su].flags & m::MBF_AFTER) != bf {
                 pred_bad[su] = true;
             } else {
                 pred_list[su * 4 + pred_cnt[su] as usize] = b as u32;
@@ -938,12 +952,18 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                             mf.insts[i] = ins;
                         } else if ins.op == m::MI_FP_ALU_RM && is_fp(ins.dst) && ins.sub <= m::FP_DIV && (ins.sz == 4 || ins.sz == 8) && rsz >= ins.sz {
                             ins.op = m::MI_FP_ALU_RR;
-                            ins.src0 = ins.dst;
+                            if !cfg.avx || !is_fp(ins.src0) {
+                                ins.src0 = ins.dst;
+                            }
                             ins.src1 = rr;
                             ins.base = m::NO_REG;
                             ins.idx = m::NO_REG;
                             ins.disp = 0;
-                            ins.fl |= m::MIF_FP | m::MIF_TIED;
+                            if cfg.avx {
+                                ins.fl = ins.fl & ~m::MIF_TIED | m::MIF_FP;
+                            } else {
+                                ins.fl |= m::MIF_FP | m::MIF_TIED;
+                            }
                             mf.insts[i] = ins;
                         } else if ins.op == m::MI_LOAD && is_gp(ins.dst) && ins.sz == 8 && rsz >= 8 {
                             ins.op = m::MI_FP_CVT;
@@ -2511,6 +2531,11 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 continue;
             }
             if try_fold_mulx(mf, cfg, lo, hi, idx, flags_dead, &mut overwritten, &cp_idx, &cp_dst, &cp_sz) {
+                let mi = mf.insts[idx];
+                if (mi.fl & m::MIF_DEAD) == 0 {
+                    wide_live &= ~(rbit(mi.dst) | rbit(mi.imm_idx));
+                    wide_live |= inst_reads_mask(mf, &mi, cfg) & 0xFFFFu64;
+                }
                 next_idx = hi;
                 ov_after_next = overwritten;
                 wl_after_next = wide_live;

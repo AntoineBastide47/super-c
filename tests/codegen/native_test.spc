@@ -35847,3 +35847,507 @@ b2:
     let t0_x64 = unsafe str::from_raw(obj_o0_x64.as_ptr(), obj_o0_x64.len());
     assert(!t0_x64.contains("__sc_ct."), "x64 -O0 must not emit __sc_ct. thunk");
 }
+
+// Shrink-wrapped x86-64 function with an extracted warm-only pure `noreturn` panic block
+// (`noret_at == body_n < old_body_n`) and a framed loop whose exit threads through an epilogue
+// jump in `f.thru`. `f.thru` must record `old_body_n` so normal framed returns do not collide
+// with `nr_lo[0] == noret_at` and jump into the panic stub.
+@test
+fn x64_shrink_wrap_noret_epilogue_thru_not_misrouted() {
+    if !cli::has_cc() {
+        return;
+    }
+    let lir = M"(lir ptr 8
+sym @die fn global ext
+sym @step fn global ext
+sym @cancel fn global ext
+sym @run_loop fn global
+fn @run_loop
+  sig (i64, i64, i64, i64) -> void
+b0(v0: i64, v1: i64, v2: i64, v3: i64):
+  v4 = iconst.i64 63
+  v5, v6 = addo.u.i64 v0, v4
+  br v6, b7, b1
+b1:
+  v7 = iconst.i64 6
+  v8 = lshr.i64 v5, v7
+  v9 = iconst.i64 0
+  v10 = icmp.eq v1, v9
+  br v10, b2, b3(v9)
+b2:
+  ret
+b3(v11: i64):
+  v12 = call.i64 @step(v11, v8, v2, v3) : (i64, i64, i64, i64) -> i64
+  v13 = iconst.i64 0
+  v14 = icmp.ne v12, v13
+  br v14, b5, b4
+b4:
+  v15 = iconst.i64 1
+  v16 = add.i64 v11, v15
+  v17 = icmp.ult v16, v1
+  br v17, b3(v16), b6
+b5:
+  call @cancel(v2, v3) : (i64, i64) -> void
+  jmp b6
+b6:
+  ret
+b7: cold
+  call @die() : () -> void
+  unreachable
+)";
+    let drv = M"(#include <stdint.h>
+#include <stdlib.h>
+static int64_t g_sum = 0;
+static int g_canceled = 0;
+void die(void) { exit(99); }
+int64_t step(int64_t i, int64_t w, int64_t a, int64_t b) {
+  g_sum += (i + 1) * w + a + b;
+  return i == 5 ? 1 : 0;
+}
+void cancel(int64_t a, int64_t b) { g_canceled += (int)(a + b); }
+void run_loop(int64_t n, int64_t cnt, int64_t a, int64_t b);
+int main(void) {
+  run_loop(128, 0, 1, 2);
+  if (g_sum != 0 || g_canceled != 0) return 1;
+  run_loop(128, 3, 1, 2);
+  // w = (128 + 63) >> 6 = 2; sum = (1+2+3)*2 + 3*3 = 21
+  if (g_sum != 21 || g_canceled != 0) return 2;
+  run_loop(128, 10, 1, 2);
+  // runs i=0..5 -> adds (1+2+3+4+5+6)*2 + 6*3 = 60, then cancels (+3)
+  if (g_sum != 81 || g_canceled != 3) return 3;
+  return 0;
+}
+)";
+    assert_eq(run_native_with(lir, drv, OMIT_FP | TAIL), 0);
+    assert_eq(run_native_with(lir, drv, 0), 0);
+}
+
+// `compute_blk_in_z32` must visit `MBF_AFTER` blocks and clear `z32` across `MBF_AFTER`
+// boundaries so a 64-bit value initialized to 0 in a warm entry block and updated to a
+// >32-bit value inside a call-containing loop is not truncated by a 32-bit `movl` copy
+// after rejoining a call-free merge block.
+@test
+fn x64_z32_not_stale_across_mbf_after_call_loop() {
+    if !cli::has_cc() {
+        return;
+    }
+    let lir = M"(lir ptr 8
+sym @fetch_byte fn global ext
+sym @read_le64 fn global
+fn @read_le64
+  sig (ptr, i32, i32) -> i64
+b0(v0: ptr, v1: i32, v2: i32):
+  v3 = iconst.i64 0
+  v4 = iconst.i32 0
+  v5 = icmp.eq v1, v4
+  br v5, b2(v3), b1(v4, v3)
+b1(v6: i32, v7: i64):
+  v8 = call.i64 @fetch_byte(v0, v6) : (ptr, i32) -> i64
+  v9 = iconst.i32 3
+  v10 = shl.i32 v6, v9
+  v11 = zext.i64 v10
+  v12 = shl.i64 v8, v11
+  v13 = or.i64 v7, v12
+  v14 = iconst.i32 1
+  v15 = add.i32 v6, v14
+  v16 = icmp.ult v15, v1
+  br v16, b1(v15, v13), b2(v13)
+b2(v17: i64):
+  v18 = iconst.i32 0
+  v19 = icmp.eq v2, v18
+  br v19, b3, b4
+b3:
+  ret v17
+b4:
+  v20 = iconst.i64 1
+  v21 = add.i64 v17, v20
+  ret v21
+)";
+    let drv = M"(#include <stdint.h>
+int64_t fetch_byte(const uint8_t *p, uint32_t i) { return (int64_t)p[i]; }
+int64_t read_le64(const uint8_t *p, uint32_t n, uint32_t add1);
+int main(void) {
+  static const uint8_t b[8] = {0x9a, 0x78, 0x56, 0x34, 0x12, 0xab, 0xcd, 0x01};
+  int64_t got = read_le64(b, 8, 0);
+  int64_t want = (int64_t)0x01cdab123456789aULL;
+  if (got != want) return 1;
+  if (read_le64(b, 8, 1) != want + 1) return 2;
+  if (read_le64(b, 0, 0) != 0) return 3;
+  return 0;
+}
+)";
+    assert_eq(run_native_with(lir, drv, OMIT_FP | TAIL), 0);
+    assert_eq(run_native_with(lir, drv, 0), 0);
+}
+
+// `try_fold_mulx` must rewrite `RAX` operands to `RDX` when deleting `mov rax, rdx` or
+// retargeting `mov rax, X` to `mov rdx, X` (for example wide unsigned squaring `a * a`).
+@test
+fn x64_mulx_fold_preserves_rax_aliasing() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(
+@noinline
+pub fn sq_hi_lo(a: u64) (u64, u64) {
+    let w = (a as u128) * (a as u128);
+    return ((w >> 64) as u64, w as u64);
+}
+pub fn main() i32 {
+    let (hi, lo) = sq_hi_lo(0x123456789ABCDEF0u64);
+    if hi != 0x014B66DC33F6ACDCu64 || lo != 0xA5E20890F2A52100u64 {
+        return 1;
+    }
+    return 0;
+}
+)",
+    );
+    let r = cli::superc_in(
+        p.dir(),
+        "inspect -O3 --asm --target=windows --arch=x86_64 --target-cpu=x86-64-v3 --fn=sq_hi_lo main.spc",
+    );
+    assert(r.ok(), r.text());
+    let txt = r.text();
+    // If `mulx` was folded from `mov rax, rdi; mul rax`, it must use `%rdx` or `%rdi`, never stale `%rax`.
+    assert(!txt.contains("mulxq %rax,"), format("mulx read stale rax:\n{}", txt).as_str());
+    let b = p.native_build("--profile=release", "main.spc");
+    assert(b.ok(), b.text());
+    assert_eq(p.run_bin(), 0);
+}
+
+// `reloc_rip` in `x64mir_simd` must use `c.rip_at` and `-(c.len() - c.rip_at)` instead of
+// `c.len() - 4` / `-4` so RIP-relative vector comparisons that append a trailing `imm8`
+// (AVX-512 `vpcmp*` and AVX/SSE `vcmpps`/`vcmppd`) relocate the `disp32` field instead of
+// shifting one byte into `imm8`.
+@test
+fn x64_simd_reloc_rip_accounts_for_trailing_imm8() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(import std::simd as simd;
+
+@noinline
+pub fn choose_i16x32(m: u64, a: [i16; 32], b: [i16; 32]) [i16; 32] {
+    let x = Simd::<i16, 32>::from_array(a);
+    let y = Simd::<i16, 32>::from_array(b);
+    return simd::choose(Mask::<32>::from_bits_truncate(m), x, y).to_array();
+}
+
+pub fn main() i32 {
+    let a = [7i16; 32];
+    let b = [11i16; 32];
+    let c = choose_i16x32(0xAAAAAAAAu64, a, b);
+    if c[0] != 11 || c[1] != 7 || c[30] != 11 || c[31] != 7 {
+        return 1;
+    }
+    return 0;
+}
+)",
+    );
+    let r = cli::superc_in(p.dir(), "inspect -O3 --asm --target=windows --arch=x86_64 --target-cpu=x86-64-v4 main.spc");
+    assert(r.ok(), r.text());
+    let txt = r.text();
+    assert(txt.contains("vpcmpd"), format("expected AVX-512 vpcmpd in:\n{}", txt).as_str());
+    for line in txt.lines() {
+        if line.contains("vpcmpd") && line.contains("(%rip)") {
+            assert(line.contains("-5"), format("bad trailing-imm8 RIP addend:\n{}", line).as_str());
+        }
+    }
+    let b = p.native_build("--profile=release", "main.spc");
+    assert(b.ok(), b.text());
+    assert_eq(p.run_bin(), 0);
+}
+
+// `forward_fp_rsp_leaf` and local RSP forwarding must preserve `ins.src0` and omit `MIF_TIED`
+// on 3-operand AVX `MI_FP_ALU_RM` instructions (`vmulss [rsp], xmm_a, xmm_b`) instead of
+// overwriting `src0` with `dst` and clobbering/dropping the first operand.
+@test
+fn x64_avx_fp_rsp_forwarding_preserves_src0() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(import std::simd as simd;
+
+@noinline
+pub fn reduce_mul_f32x2(a: [f32; 2]) f32 {
+    let v = Simd::<f32, 2>::from_array(a);
+    return simd::reduce_mul_tree(v);
+}
+
+pub fn main() i32 {
+    let r = reduce_mul_f32x2([3.0f32, 5.0f32]);
+    if r != 15.0f32 {
+        return 1;
+    }
+    return 0;
+}
+)",
+    );
+    let r = cli::superc_in(p.dir(), "inspect -O3 --asm --target=windows --arch=x86_64 --target-cpu=x86-64-v3 main.spc");
+    assert(r.ok(), r.text());
+    let txt = r.text();
+    // Must not multiply an uninitialized `%xmm0` against `%xmm0` or drop the lane-1 shuffle.
+    assert(txt.contains("vpshufd"), format("expected lane-1 shuffle in:\n{}", txt).as_str());
+    assert(!txt.contains("vmulss %xmm0, %xmm0, %xmm0"), format("corrupted AVX src0:\n{}", txt).as_str());
+    let b = p.native_build("--profile=release", "main.spc");
+    assert(b.ok(), b.text());
+    assert_eq(p.run_bin(), 0);
+}
+
+// `resolve_addr` must not peel an `O_ADD`/`O_SUB` index expression onto an inner operand that
+// `add_lea_shl` marked `skip_inst = true` (leaving `use_vreg(inner) == NO_REG` and silently
+// dropping the index register from `[base + (j + n - k) * 8]`).
+@test
+fn x64_resolve_addr_does_not_drop_skipped_add_lea_index() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(@noinline
+pub fn read_window(un: &[u64; 5], j: usize, n: usize) u64
+    requires 2 <= n && n <= 4 && j <= 4 - n
+{
+    let u2 = un[j + n];
+    let u1 = un[j + n - 1];
+    let u0 = un[j + n - 2];
+    return u2 ^ u1.wrapping_mul(3) ^ u0.wrapping_mul(7);
+}
+
+pub fn main() i32 {
+    let arr: [u64; 5] = [11, 23, 37, 53, 71];
+    let got = read_window(&arr, 2, 2);
+    let want = 71u64 ^ (53u64 * 3) ^ (37u64 * 7);
+    if got != want {
+        return 1;
+    }
+    return 0;
+}
+)",
+    );
+    let r = cli::superc_in(p.dir(), "inspect -O0 --asm --target=windows --arch=x86_64 --fn=read_window main.spc");
+    assert(r.ok(), r.text());
+    let txt = r.text();
+    assert(!txt.contains("-8(%rcx)"), format("dropped index register on un[j + n - 1]:\n{}", txt).as_str());
+    assert(!txt.contains("-16(%rcx)"), format("dropped index register on un[j + n - 2]:\n{}", txt).as_str());
+    let b = p.native_build("--profile=debug", "main.spc");
+    assert(b.ok(), b.text());
+    assert_eq(p.run_bin(), 0);
+}
+
+// `hoist_zero_vec` inserts a hoisted zero vector into an earlier staging block and shifts
+// `Isel::sinsts`; it must also shift every already-emitted synthetic edge-copy block whose
+// staging index is greater than `cur_sb` so loop backedge `MI_JMP` blocks keep their target.
+@test
+fn x64_hoist_zero_vec_shifts_edge_copy_blocks() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(@noinline
+pub fn count_eq(xs: []u8, key: u8) usize {
+    let mut n: usize = 0;
+    for i in 0..xs.len() {
+        n += (xs[i] == key) as usize;
+    }
+    return n;
+}
+
+pub fn main() i32 {
+    let mut buf: [u8; 256] = [0; 256];
+    for i in 0..256 {
+        buf[i] = (i & 3) as u8;
+    }
+    if count_eq(buf[0..256], 2) != 64 {
+        return 1;
+    }
+    return 0;
+}
+)",
+    );
+    let r3 = cli::superc_in(
+        p.dir(),
+        "inspect -O3 --asm --target=windows --arch=x86_64 --target-cpu=x86-64-v3 --fn=count_eq main.spc",
+    );
+    assert(r3.ok(), r3.text());
+    let t3 = r3.text();
+    assert(
+        t3.contains("addq $64,") && t3.contains("jb .-"),
+        format("missing inner loop backedge on v3:\n{}", t3).as_str(),
+    );
+    let r4 = cli::superc_in(
+        p.dir(),
+        "inspect -O3 --asm --target=windows --arch=x86_64 --target-cpu=x86-64-v4 --fn=count_eq main.spc",
+    );
+    assert(r4.ok(), r4.text());
+    let t4 = r4.text();
+    assert(
+        t4.contains("addq $128,") && t4.contains("jb .-"),
+        format("missing inner loop backedge on v4:\n{}", t4).as_str(),
+    );
+    let b = p.native_build("--profile=release", "main.spc");
+    assert(b.ok(), b.text());
+    assert_eq(p.run_bin(), 0);
+}
+
+// Reclaiming a single-use `L_STACK` aggregate slot in `abi_calls` must not lower `cr.spill_base`
+// once scratch slots (`cr.spill_top != 0`, e.g. SysV `L_REG` aggregate parameter homes or Win64
+// `L_REF_STACK` copies) have already been allocated at `>= cr.spill_base`; otherwise those
+// `MEM_RSP` offsets stick past `subq $frame, %rsp` and overwrite saved registers and the return address.
+@test
+fn x64_l_stack_elision_preserves_frame_for_scratch_slots() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(struct Mat2 {
+    a00: u64,
+    a01: u64,
+    a10: u64,
+    a11: u64,
+}
+
+extend Mat2 {
+    @noinline
+    fn combine(self: Mat2, other: Mat2) Mat2 {
+        return Mat2 {
+            a00: self.a00.wrapping_mul(other.a00).wrapping_add(self.a01.wrapping_mul(other.a10)),
+            a01: self.a00.wrapping_mul(other.a01).wrapping_add(self.a01.wrapping_mul(other.a11)),
+            a10: self.a10.wrapping_mul(other.a00).wrapping_add(self.a11.wrapping_mul(other.a10)),
+            a11: self.a10.wrapping_mul(other.a01).wrapping_add(self.a11.wrapping_mul(other.a11)),
+        };
+    }
+}
+
+@noinline
+fn mat_from_seed(x: &u64) Mat2 {
+    let v = *x;
+    return Mat2 {
+        a00: v.wrapping_mul(3).wrapping_add(1),
+        a01: v.wrapping_mul(7).wrapping_add(2),
+        a10: v.wrapping_mul(5).wrapping_add(3),
+        a11: v.wrapping_mul(11).wrapping_add(5),
+    };
+}
+
+@noinline
+fn apply_fold<F: fn(Mat2, &u64) Mat2>(a: Mat2, x: &u64, f: F) Mat2 {
+    return f(a, x);
+}
+
+struct Pair {
+    lo: u64,
+    hi: u64,
+}
+
+@noinline
+fn win_callee(a: u64, b: u64, c: u64, d: u64, p: Pair, xs: []u64, out: Option<&mut u64>) u64 {
+    let s = a + b + c + d + p.lo + p.hi + xs[0];
+    switch out {
+        Some(ptr) => {
+            *ptr = s;
+        },
+        None => {},
+    }
+    return s;
+}
+
+@noinline
+fn win_forward(a: u64, b: u64, c: u64, d: u64, p: Pair, xs: &Vector<u64>, out: &mut u64) u64 {
+    return win_callee(a, b, c, d, p, xs.as_slice(), Some(out));
+}
+
+pub fn main() i32 {
+    let x: u64 = 7;
+    let id = Mat2 { a00: 1, a01: 0, a10: 0, a11: 1 };
+    let r = apply_fold(id, &x, |acc: Mat2, s: &u64| acc.combine(mat_from_seed(s)));
+    if r.a00 != 22 || r.a01 != 51 || r.a10 != 38 || r.a11 != 82 {
+        return 1;
+    }
+    let mut v = Vector::<u64>::new();
+    v.push(100);
+    let mut dst: u64 = 0;
+    let s = win_forward(1, 2, 3, 4, Pair { lo: 10, hi: 20 }, &v, &mut dst);
+    if s != 140 || dst != 140 {
+        return 2;
+    }
+    return 0;
+}
+)",
+    );
+    let r_lin = cli::superc_in(p.dir(), "inspect -O1 --asm --target=linux --arch=x86_64 main.spc");
+    assert(r_lin.ok(), r_lin.text());
+    let t_lin = r_lin.text();
+    // On SysV x86-64, the closure stores `acc` fields into `64(%rsp)` and `80(%rsp)`; the frame must be >= 96.
+    assert(
+        !t_lin.contains("subq $64, %rsp\n  0008:  movq %rdi, 64(%rsp)"),
+        format("SysV closure stores past frame:\n{}", t_lin).as_str(),
+    );
+    let r_win = cli::superc_in(p.dir(), "inspect -O1 --asm --target=windows --arch=x86_64 --fn=win_forward main.spc");
+    assert(r_win.ok(), r_win.text());
+    let t_win = r_win.text();
+    // On Win64, `win_forward` copies `p` and `xs.as_slice()` into `L_REF_STACK` scratch slots; frame must exceed 128B.
+    assert(
+        !t_win.contains("subq $128, %rsp") || !t_win.contains(", 128(%rsp)"),
+        format("Win64 win_forward stores past frame:\n{}", t_win).as_str(),
+    );
+    let b = p.native_build("--profile=test", "main.spc");
+    assert(b.ok(), b.text());
+    assert_eq(p.run_bin(), 0);
+}
+
+// Folding `add(add(sub(x, c1), y), c2)` or `sub(add(sub(x, c1), y), c2)` in `x64mir_isel` must
+// check that the inner `add_lea_shl` operand is `O_SHL`/`O_MUL`, not `op != O_ADD`; otherwise an
+// inner `O_SUB` displacement is fed to `lea_scaled_parts`, dropping `c1` and scaling `x` by 2.
+@test
+fn x64_add_lea_does_not_misclassify_inner_sub_as_scaled() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(const LINE_BASE: i32 = -5;
+const LINE_RANGE: u32 = 14;
+const OPCODE_BASE: u32 = 13;
+
+@noinline
+pub fn row_op_add(off: u32, r_line: u32, at: &mut u32, line: &mut u32) u64 {
+    let ad = off - *at;
+    let ld = r_line as i64 - (*line) as i64;
+    *at = off;
+    *line = r_line;
+    if ld >= LINE_BASE as i64 && ld < LINE_BASE as i64 + LINE_RANGE as i64 {
+        let op = (ld - LINE_BASE as i64) as u64 + LINE_RANGE as u64 * ad as u64 + OPCODE_BASE as u64;
+        if op <= 255 {
+            return op;
+        }
+    }
+    return 0;
+}
+
+@noinline
+pub fn row_op_sub(x: i64, y: i64) i64 {
+    let a = x - (-5);
+    let b = a + y;
+    return b - 13;
+}
+
+pub fn main() i32 {
+    let mut at: u32 = 0;
+    let mut line: u32 = 20;
+    if row_op_add(13, 20, &mut at, &mut line) != 200 {
+        return 1;
+    }
+    if row_op_sub(10, 100) != 102 {
+        return 2;
+    }
+    return 0;
+}
+)",
+    );
+    let ra = cli::superc_in(p.dir(), "inspect -O1 --asm --target=linux --arch=x86_64 --fn=row_op_add main.spc");
+    assert(ra.ok(), ra.text());
+    let ta = ra.text();
+    assert(!ta.contains(",2),"), format("row_op_add miscompiled inner sub as scale-2 lea:\n{}", ta).as_str());
+    let rs = cli::superc_in(p.dir(), "inspect -O1 --asm --target=linux --arch=x86_64 --fn=row_op_sub main.spc");
+    assert(rs.ok(), rs.text());
+    let ts = rs.text();
+    assert(!ts.contains(",2),"), format("row_op_sub miscompiled inner sub as scale-2 lea:\n{}", ts).as_str());
+    let b = p.native_build("--profile=test", "main.spc");
+    assert(b.ok(), b.text());
+    assert_eq(p.run_bin(), 0);
+}

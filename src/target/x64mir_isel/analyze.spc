@@ -823,17 +823,18 @@ extend Isel {
                             if (st.op == O_ADD || st.op == O_SUB) && st.ty == t.ty {
                                 let mut imm: i32 = 0;
                                 if st.op == O_ADD && imm32_of(b, ov, abits, &mut imm) {
-                                    if self.add_lea_shl[sv as usize] != NONE && self.add_lea_extra[sv as usize] == NONE && b.insts[self.add_lea_shl[sv as usize] as usize].op != O_ADD {
+                                    let sh_v = self.add_lea_shl[sv as usize];
+                                    if sh_v != NONE && self.add_lea_extra[sv as usize] == NONE && (b.insts[sh_v as usize].op == O_SHL || b.insts[sh_v as usize].op == O_MUL) {
                                         self.add_lea_shl[i as usize] = sv;
                                         self.skip_inst[sv as usize] = true;
                                         break;
                                     }
-                                    if self.lea_reg_ok(b, st.a) && self.lea_reg_ok(b, st.b) {
+                                    if sh_v == NONE && self.lea_reg_ok(b, st.a) && self.lea_reg_ok(b, st.b) {
                                         self.add_lea_shl[i as usize] = sv;
                                         self.skip_inst[sv as usize] = true;
                                         break;
                                     }
-                                } else {
+                                } else if self.add_lea_shl[sv as usize] == NONE {
                                     let ib = imm32_of(b, st.b, abits, &mut imm) && (st.op == O_ADD || imm != -2147483648);
                                     let ia = !ib && st.op == O_ADD && imm32_of(b, st.a, abits, &mut imm);
                                     if ib || ia {
@@ -874,11 +875,12 @@ extend Isel {
                         &mut imm,
                     ) && imm != -2147483648 {
                         let st = b.insts[sv as usize];
-                        let is_scaled = self.add_lea_shl[sv as usize] != NONE && self.add_lea_extra[sv as usize] == NONE && b.insts[self.add_lea_shl[sv as usize] as usize].op != O_ADD;
-                        let is_sum = st.op == O_ADD && st.ty == t.ty && self.add_lea_shl[sv as usize] == NONE && self.lea_reg_ok(
+                        let sh_v = self.add_lea_shl[sv as usize];
+                        let is_scaled = st.op == O_ADD && st.ty == t.ty && sh_v != NONE && self.add_lea_extra[sv as usize] == NONE && (b.insts[sh_v as usize].op == O_SHL || b.insts[sh_v as usize].op == O_MUL);
+                        let is_sum = st.op == O_ADD && st.ty == t.ty && sh_v == NONE && self.lea_reg_ok(b, st.a) && self.lea_reg_ok(
                             b,
-                            st.a,
-                        ) && self.lea_reg_ok(b, st.b);
+                            st.b,
+                        );
                         if is_scaled || is_sum {
                             self.add_lea_shl[i as usize] = sv;
                             self.skip_inst[sv as usize] = true;
