@@ -1480,7 +1480,26 @@ extend Opt {
         for _pass in 0..3 {
             self.tables(pk, b, K_NEST);
             if self.lbs.len() == 0 {
-                break;
+                let mut has_br = false;
+                for oi in 0..self.order.len() {
+                    let h = self.order[oi];
+                    let hb = b.blocks[h as usize];
+                    if hb.len < 2 {
+                        continue;
+                    }
+                    let t = term(b, h);
+                    if t.op == O_BR && !same_edge(b, t.b, t.c) {
+                        let x = b.edge_target(t.b);
+                        let y = b.edge_target(t.c);
+                        if (b.blocks[x as usize].flags & BLOCK_RARE) == 0 && (b.blocks[y as usize].flags & BLOCK_RARE) == 0 {
+                            has_br = true;
+                            break;
+                        }
+                    }
+                }
+                if !has_br {
+                    break;
+                }
             }
             self.tables(pk, b, K_MEM);
             let nb = b.blocks.len();
@@ -1563,7 +1582,19 @@ extend Opt {
                     }
                     let s = b.insts[i as usize];
                     let op = s.op;
-                    let load_ok = !is_hdr && !mem_written && op == O_LOAD && (s.aux & MEM_VOLATILE) == 0;
+                    let mut agg_param_load = false;
+                    if h == 0 && op == O_LOAD && (s.a & VPARAM) != 0 && b.sig != NONE {
+                        let p0 = b.blocks[0].param_start;
+                        let pid = s.a & ~VPARAM;
+                        if pid >= p0 {
+                            let q = pid - p0;
+                            let np = b.pool[b.sig as usize];
+                            if q < np && (b.pool[(b.sig + 3 + q) as usize] & AGG) != 0 {
+                                agg_param_load = true;
+                            }
+                        }
+                    }
+                    let load_ok = !is_hdr && !mem_written && !agg_param_load && op == O_LOAD && (s.aux & MEM_VOLATILE) == 0;
                     let pure_ok = op == O_ICONST || op == O_FCONST || op >= O_ADD && op <= O_INTTOPTR && !(op >= O_SDIV && op <= O_UREM) && !(op >= O_ADDO && op <= O_MULO) || op == O_PTRADD || op == O_SELECT;
                     let r = self.sb[i as usize];
                     let mut dest = NONE;

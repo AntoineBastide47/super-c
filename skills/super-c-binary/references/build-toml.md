@@ -126,7 +126,7 @@ keys (last wins). Both key the emit stamp and native object keys. `-march=C` and
   `super-c clean`); `super-c clean --full` deletes out-dir and emitted trees below root without
   removing the shared cache.
 - **Prelude image (`<base>/.prelude/<key><prelude_id>.img`):** caches checked std prelude keyed by
-  std dir, target/arch/features/profile/flags/budgets, stamped `PRELUDE_SOURCE_HASH` (`prelude_id()`),
+  std dir, target/arch/features/profile/flags/budgets, stamped `prelude_source_hash()` (`prelude_id()`),
   and std file hashes + dir listings. Omits disk-backed `std` sources and rebuildable hash tables,
   LZ4-compresses on-disk payloads, and sweeps stale entries plus idle/LRU entries past a 128 MiB cap
   (retaining at least 5 newest live images). Disable with `SC_NO_CACHE=1`.
@@ -142,10 +142,23 @@ keys (last wins). Both key the emit stamp and native object keys. `-march=C` and
 - **Shared native object cache (`<base>/.obj/<codegen_id>_<key>.o`):** reuses compiled native objects
   (`SCO2` envelope with IPRA clobber masks, byte hash, and optional LZ4 compression) across cold
   builds and worktrees for both `std` and user packages when target, profile, stamped
-  `CODEGEN_SOURCE_HASH` (`codegen_id()`), and inputs match. Debug builds mix `comp_dir` only for
+  `codegen_source_hash()` (`codegen_id()`), and inputs match. Debug builds mix `comp_dir` only for
   pieces with relative file paths, so `std` debug objects share across worktrees. Sweeps evict
   stale-`codegen_id` `.o` files first and enforce idle retention plus a 512 MiB LRU cap
   (`sweep_objs_cap`). Disable with `SC_NO_CACHE=1` or `SC_NO_EMIT_CACHE=1`.
+- **Workspace incremental image (`raw/.ws_image`, `.ws_objs`, `.ws_dirty`):** for native builds,
+  persists per-module signatures, cross-module inline/CTFE/prover read sets, held LIR definitions,
+  and object content hashes so surgical edits re-check and re-emit only the modified modules while
+  reusing unchanged objects byte-identically (`src/driver/ws_image.spc`, `try_fast_package` in
+  `src/driver/emit.spc`). Falls back to a full workspace build on signature/inline/prover/CTFE
+  changes or external `.o` tampering; disable with `SC_NO_CACHE=1`, `SC_NO_TU_CACHE=1`, or
+  `SC_NO_EMIT_CACHE=1` and inspect decisions with `SC_WS_TRACE=1`.
+- **Comment-insensitive source hashing:** `loader::hash_token_stream` computes `tok_id` (comment-
+  and whitespace-invariant, used by `hash_matching_modules` for the four stamped compiler hashes
+  and by `std` proof keys) and `loc_tok_id` (comment-invariant while preserving each token's
+  `(line, col)`, used by `.tu_cache` and `.emit_stamp` `in_t` entries). Position-preserving comment
+  edits skip transpilation via `.emit_stamp`; line-shifting comment edits re-emit only the edited
+  module without busting compiler hashes or proof records.
 - **Unity & pack C units (`--emit-c`):** small trees (< 2 MiB) compile via `__sc_unity.c`; larger
   trees pack small units (< 64 KiB) into ~256 KiB `__sc_pack<k>.c` files.
 - **Wasm C library (`--target=wasm`):** links `std::rt::libc`, `std::rt::libm`, and

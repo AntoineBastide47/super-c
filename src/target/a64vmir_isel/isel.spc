@@ -341,6 +341,12 @@ pub(module) struct Isel {
     pub(module) live_cmp_cc: u32,
     pub(module) live_cmp_at: u32,
     pub(module) live_cmp_mblk: u32,
+    pub(module) rem_q_op: Vector<u8>,
+    pub(module) rem_q_ty: Vector<u8>,
+    pub(module) rem_q_a: Vector<Value>,
+    pub(module) rem_q_b: Vector<Value>,
+    pub(module) rem_q_blk: Vector<u32>,
+    pub(module) rem_q_reg: Vector<u32>,
     pub(module) ni: u32,
 }
 
@@ -390,6 +396,12 @@ extend Isel {
             live_cmp_cc: 0,
             live_cmp_at: 0,
             live_cmp_mblk: m::NONE_BLK,
+            rem_q_op: Vector::<u8>::new(),
+            rem_q_ty: Vector::<u8>::new(),
+            rem_q_a: Vector::<Value>::new(),
+            rem_q_b: Vector::<Value>::new(),
+            rem_q_blk: Vector::<u32>::new(),
+            rem_q_reg: Vector::<u32>::new(),
             ni: ni,
         };
         fill(&mut s.vmap, nv, m::NO_REG);
@@ -1049,39 +1061,78 @@ extend Isel {
             } else {
                 0u32
             };
-            if allow_ix && t.op == O_PTRADD && t.b != VNONE && off + (t.c as i32) as i64 == 0 && (sc == 1 || sc == acc_bytes) {
-                let scaled = sc != 1 && acc_bytes > 1;
-                let mut ix_v = t.b;
-                let mut opt_sub: u8 = if scaled {
-                    1u8
-                } else {
-                    0u8
-                };
-                if (ix_v & (VPARAM | VFLAG)) == 0 {
-                    let it = b.insts[ix_v as usize];
-                    if it.op == O_ZEXT && cr.vt(it.a) == T_I32 {
-                        ix_v = it.a;
-                        opt_sub = if scaled {
-                            3u8
-                        } else {
-                            2u8
-                        };
-                    } else if it.op == O_SEXT && cr.vt(it.a) == T_I32 {
-                        ix_v = it.a;
-                        opt_sub = if scaled {
-                            5u8
-                        } else {
-                            4u8
-                        };
+            let total_off = off + (t.c as i32) as i64;
+            if allow_ix && t.op == O_PTRADD && t.b != VNONE && (sc == 1 || sc == acc_bytes) {
+                let mut can_ix = total_off == 0;
+                let mut hoist_off = false;
+                if !can_ix && total_off >= -0xFFF000 && total_off <= 0xFFF000 && mf.blocks[self.cur_mblk as usize].loop_depth > 0 {
+                    let cur_d = mf.blocks[self.cur_mblk as usize].loop_depth;
+                    let ax = self.vx(t.a) as usize;
+                    let bx = self.vx(t.b) as usize;
+                    let a_blk = if ax < cr.lv.def_blk.len() {
+                        cr.lv.def_blk[ax]
+                    } else {
+                        NONE
+                    };
+                    let b_blk = if bx < cr.lv.def_blk.len() {
+                        cr.lv.def_blk[bx]
+                    } else {
+                        NONE
+                    };
+                    let a_d = if a_blk != NONE && a_blk as usize < self.blk_to_mir.len() {
+                        mf.blocks[self.blk_to_mir[a_blk as usize] as usize].loop_depth
+                    } else {
+                        cur_d
+                    };
+                    let b_d = if b_blk != NONE && b_blk as usize < self.blk_to_mir.len() {
+                        mf.blocks[self.blk_to_mir[b_blk as usize] as usize].loop_depth
+                    } else {
+                        0u16
+                    };
+                    if a_d < cur_d && b_d >= cur_d {
+                        can_ix = true;
+                        hoist_off = true;
                     }
                 }
-                let br = if (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_SLOTADDR && cr.slot_off[b.insts[t.a as usize].a as usize] == 0 {
-                    m::MEM_SP_SLOT
-                } else {
-                    self.val_reg(cr, cfg, mf, t.a)
-                };
-                let ir = self.val_reg(cr, cfg, mf, ix_v);
-                return Addr { kind: 1, base: br, idx: ir, disp: 0, sub: opt_sub };
+                if can_ix {
+                    let scaled = sc != 1 && acc_bytes > 1;
+                    let mut ix_v = t.b;
+                    let mut opt_sub: u8 = if scaled {
+                        1u8
+                    } else {
+                        0u8
+                    };
+                    if (ix_v & (VPARAM | VFLAG)) == 0 {
+                        let it = b.insts[ix_v as usize];
+                        if it.op == O_ZEXT && cr.vt(it.a) == T_I32 {
+                            ix_v = it.a;
+                            opt_sub = if scaled {
+                                3u8
+                            } else {
+                                2u8
+                            };
+                        } else if it.op == O_SEXT && cr.vt(it.a) == T_I32 {
+                            ix_v = it.a;
+                            opt_sub = if scaled {
+                                5u8
+                            } else {
+                                4u8
+                            };
+                        }
+                    }
+                    let mut br = if (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_SLOTADDR && cr.slot_off[b.insts[t.a as usize].a as usize] == 0 {
+                        m::MEM_SP_SLOT
+                    } else {
+                        self.val_reg(cr, cfg, mf, t.a)
+                    };
+                    if hoist_off {
+                        let br2 = mf.new_vreg(false, 8);
+                        self.emit_adroff(mf, br2, br, total_off as i32, false);
+                        br = br2;
+                    }
+                    let ir = self.val_reg(cr, cfg, mf, ix_v);
+                    return Addr { kind: 1, base: br, idx: ir, disp: 0, sub: opt_sub };
+                }
             }
         }
         let br = self.val_reg(cr, cfg, mf, cur);
@@ -1912,11 +1963,14 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             depth += 1;
             lh = cr.lv.parent[lh as usize];
         }
-        let fl: u16 = if cr.shrink && lb as usize < cr.lv.after.len() && cr.lv.after[lb as usize] {
+        let mut fl: u16 = if cr.shrink && lb as usize < cr.lv.after.len() && cr.lv.after[lb as usize] {
             m::MBF_AFTER
         } else {
             0u16
         };
+        if lb as usize < cr.lv.rare.len() && cr.lv.rare[lb as usize] {
+            fl |= m::MBF_COLD;
+        }
         mf.blocks.push(
             m::MBlock {
                 lo: 0,
@@ -2732,7 +2786,7 @@ fn partition_shrink_blocks(mf: &mut m::MirFn) {
 
 fn split_shrink_warm_after(mf: &mut m::MirFn) {
     let mut nb = mf.blocks.len();
-    let nv = mf.nvregs as usize;
+    let mut nv = mf.nvregs as usize;
     if nb < 2 || nv == 0 {
         return;
     }
@@ -2750,13 +2804,26 @@ fn split_shrink_warm_after(mf: &mut m::MirFn) {
     let mut has_after_pred = Vector::<bool>::new();
     fill(&mut is_entry, nb, false);
     fill(&mut has_after_pred, nb, false);
-    // Clone small pure warm exit blocks (e.g. tail-call or return blocks targeted from `after`) into `after`
-    // so `after` never jumps back into warm code (keeping the warm path 100% frame-free and CSR-free).
+    // Clone small straight-line warm exit blocks (e.g. tail-call, return, or fast-push exit blocks
+    // targeted from `after`) into `after` with fresh local vregs so `after` never jumps back into
+    // warm code (keeping the warm path 100% frame-free and CSR-free while `after` uses CSRs).
+    // When every `after` block is `MBF_COLD` (rare-only calls), keep the tighter no-vreg-def/8-inst
+    // rule so rare calls use minimal caller-saved stack saves instead of duplicating exit blocks.
+    let mut after_has_hot = false;
+    for b in first_after..nb {
+        if (mf.blocks[b].flags & m::MBF_COLD) == 0 {
+            after_has_hot = true;
+            break;
+        }
+    }
     let mut clone_of = Vector::<u32>::new();
     fill(&mut clone_of, first_after, m::NONE_BLK);
-    for b in first_after..nb {
+    let orig_nb = nb;
+    let mut clone_abort = false;
+    for b in first_after..orig_nb {
         if (mf.blocks[b].flags & m::MBF_AFTER) == 0 {
-            return;
+            clone_abort = true;
+            break;
         }
         let s0 = mf.blocks[b].succ0;
         let s1 = mf.blocks[b].succ1;
@@ -2768,31 +2835,140 @@ fn split_shrink_warm_after(mf: &mut m::MirFn) {
             }
             if clone_of[t as usize] == m::NONE_BLK {
                 let tbk = mf.blocks[t as usize];
-                if tbk.succ0 != m::NONE_BLK || tbk.succ1 != m::NONE_BLK || tbk.hi < tbk.lo || tbk.hi - tbk.lo > 8 {
-                    return;
+                let max_clone: u32 = if after_has_hot {
+                    24
+                } else {
+                    8
+                };
+                if tbk.succ0 != m::NONE_BLK || tbk.succ1 != m::NONE_BLK || tbk.hi < tbk.lo {
+                    clone_abort = true;
+                    break;
                 }
                 let mut can_clone = false;
-                let mut has_vreg_def = false;
+                let mut pure_exit = true;
+                let mut live_n: u32 = 0;
                 for ci in tbk.lo as usize..tbk.hi as usize {
                     let cins = mf.insts[ci];
                     if (cins.fl & m::AIF_DEAD) != 0 {
                         continue;
                     }
-                    if m::is_vreg(cins.dst) && !(cins.op == m::AI_RAW && (cins.sub & m::RAW_NO_WR) != 0) || m::is_vreg(
+                    live_n += 1;
+                    if live_n > max_clone {
+                        pure_exit = false;
+                        break;
+                    }
+                    if !after_has_hot && (m::is_vreg(cins.dst) && !(cins.op == m::AI_RAW && (cins.sub & m::RAW_NO_WR) != 0) || m::is_vreg(
                         cins.dst2,
-                    ) {
-                        has_vreg_def = true;
+                    )) {
+                        pure_exit = false;
+                        break;
                     }
-                    if cins.op == m::AI_RET || cins.op == m::AI_TAILCALL {
+                    if cins.op == m::AI_RET || cins.op == m::AI_TAILCALL || cins.op == m::AI_TRAP {
                         can_clone = true;
+                    } else if cins.op == m::AI_CALL || cins.op == m::AI_ASM || cins.op == m::AI_JTBL || cins.op == m::AI_JMP || cins.op == m::AI_BCC || cins.op == m::AI_CBZ || cins.op == m::AI_TBZ || cins.op >= m::AI_ATOMIC && cins.op <= m::AI_LD3 {
+                        pure_exit = false;
+                        break;
                     }
                 }
-                if !can_clone || has_vreg_def {
-                    return;
+                if !can_clone || !pure_exit {
+                    clone_abort = true;
+                    break;
                 }
+                let mut loc_from = Vector::<u32>::new();
+                let mut loc_to = Vector::<u32>::new();
                 let clo = mf.insts.len() as u32;
                 for ci in tbk.lo as usize..tbk.hi as usize {
-                    mf.insts.push(mf.insts[ci]);
+                    let mut cins = mf.insts[ci];
+                    if (cins.fl & m::AIF_DEAD) == 0 {
+                        let dst_is_read = cins.op == m::AI_RAW && (cins.sub & m::RAW_NO_WR) != 0;
+                        let dst_is_rmw = (cins.fl & m::AIF_TIED) != 0 || cins.op == m::AI_RAW && (cins.sub & m::RAW_RD_TIED) != 0;
+                        for li in 0..loc_from.len() {
+                            let f = loc_from[li];
+                            let r = loc_to[li];
+                            if cins.src0 == f {
+                                cins.src0 = r;
+                            }
+                            if cins.src1 == f {
+                                cins.src1 = r;
+                            }
+                            if cins.src2 == f {
+                                cins.src2 = r;
+                            }
+                            if cins.base == f {
+                                cins.base = r;
+                            }
+                            if cins.idx == f {
+                                cins.idx = r;
+                            }
+                            if dst_is_read && cins.dst == f {
+                                cins.dst = r;
+                            }
+                        }
+                        if !dst_is_read && m::is_vreg(cins.dst) {
+                            let old_v = cins.dst;
+                            let mut mapped = m::NO_REG;
+                            if dst_is_rmw {
+                                for li in 0..loc_from.len() {
+                                    if loc_from[li] == old_v {
+                                        mapped = loc_to[li];
+                                        break;
+                                    }
+                                }
+                            }
+                            if mapped == m::NO_REG {
+                                if dst_is_rmw {
+                                    // RMW of a live-in warm vreg: leave uncloned so boundary split stays exact.
+                                    clone_abort = true;
+                                    break;
+                                }
+                                let ov = (old_v - m::VREG_BASE) as usize;
+                                let nv_r = mf.new_vreg(mf.vreg_fp[ov], mf.vreg_size[ov]);
+                                if mf.vreg_remat[ov] {
+                                    mf.vreg_remat[(nv_r - m::VREG_BASE) as usize] = true;
+                                }
+                                let mut upd = false;
+                                for li in 0..loc_from.len() {
+                                    if loc_from[li] == old_v {
+                                        loc_to[li] = nv_r;
+                                        upd = true;
+                                        break;
+                                    }
+                                }
+                                if !upd {
+                                    loc_from.push(old_v);
+                                    loc_to.push(nv_r);
+                                }
+                                mapped = nv_r;
+                            }
+                            cins.dst = mapped;
+                        }
+                        if m::is_vreg(cins.dst2) {
+                            let old_v = cins.dst2;
+                            let ov = (old_v - m::VREG_BASE) as usize;
+                            let nv_r = mf.new_vreg(mf.vreg_fp[ov], mf.vreg_size[ov]);
+                            if mf.vreg_remat[ov] {
+                                mf.vreg_remat[(nv_r - m::VREG_BASE) as usize] = true;
+                            }
+                            let mut upd = false;
+                            for li in 0..loc_from.len() {
+                                if loc_from[li] == old_v {
+                                    loc_to[li] = nv_r;
+                                    upd = true;
+                                    break;
+                                }
+                            }
+                            if !upd {
+                                loc_from.push(old_v);
+                                loc_to.push(nv_r);
+                            }
+                            cins.dst2 = nv_r;
+                        }
+                    }
+                    mf.insts.push(cins);
+                }
+                if clone_abort {
+                    mf.insts.truncate(clo as usize);
+                    break;
                 }
                 let chi = mf.insts.len() as u32;
                 let cidx = mf.blocks.len() as u32;
@@ -2804,7 +2980,7 @@ fn split_shrink_warm_after(mf: &mut m::MirFn) {
                         succ1: m::NONE_BLK,
                         freq: mf.blocks[b].freq,
                         loop_depth: 0,
-                        flags: m::MBF_AFTER,
+                        flags: m::MBF_AFTER | mf.blocks[b].flags & m::MBF_COLD,
                         lir_blk: m::NONE_BLK,
                     },
                 );
@@ -2827,8 +3003,18 @@ fn split_shrink_warm_after(mf: &mut m::MirFn) {
                 }
             }
         }
+        if clone_abort {
+            break;
+        }
     }
+    nv = mf.nvregs as usize;
     nb = mf.blocks.len();
+    if nb != orig_nb {
+        rebuild_vreg_defs(mf);
+    }
+    if clone_abort {
+        return;
+    }
     for b in first_after..nb {
         if (mf.blocks[b].flags & m::MBF_AFTER) == 0 {
             return;
@@ -3264,7 +3450,7 @@ fn split_shrink_warm_after(mf: &mut m::MirFn) {
                         lir_blk: m::NONE_BLK,
                         freq: mf.blocks[b].freq,
                         loop_depth: 0,
-                        flags: m::MBF_AFTER,
+                        flags: m::MBF_AFTER | mf.blocks[b].flags & m::MBF_COLD,
                     },
                 );
                 place_mask.push(in_mask[b]);
@@ -3419,7 +3605,11 @@ fn split_shrink_warm_after(mf: &mut m::MirFn) {
 const LICM_MAX_GP_LIVE: u32 = 16;
 const LICM_MAX_FP_LIVE: u32 = 16;
 
-const fn is_licm_candidate(mf: &m::MirFn, idx: u32, ins: m::MInst, defs: []u32) (bool, bool, bool) {
+const fn is_licm_candidate(mf: &m::MirFn, idx: u32, ins: m::MInst, defs: []u32, vreg_def_blk: []u32, in_loop: []bool) (
+    bool,
+    bool,
+    bool
+) {
     if (ins.fl & (m::AIF_DEAD | m::AIF_WFLAGS | m::AIF_RFLAGS | m::AIF_VOLATILE | m::AIF_NO_COALESCE)) != 0 {
         return (false, false, false);
     }
@@ -3436,7 +3626,15 @@ const fn is_licm_candidate(mf: &m::MirFn, idx: u32, ins: m::MInst, defs: []u32) 
         return (ok, is_fp, ok);
     }
     if ins.op == m::AI_ADROFF {
-        return (ins.base >= m::MEM_OUT, is_fp, false);
+        if ins.base >= m::MEM_OUT {
+            return (true, is_fp, false);
+        }
+        if m::is_vreg(ins.base) {
+            let bv = (ins.base - m::VREG_BASE) as usize;
+            let inv = bv < defs.len() && defs[bv] == 1 && vreg_def_blk[bv] != NONE && !in_loop[vreg_def_blk[bv] as usize];
+            return (inv, is_fp, inv);
+        }
+        return (false, is_fp, false);
     }
     if ins.op == m::AI_MOVI && ins.imm_idx as usize < mf.imm_pool.len() {
         let v = mf.imm_pool[ins.imm_idx as usize] as u64;
@@ -3465,17 +3663,26 @@ fn pre_ra_licm(mf: &mut m::MirFn) {
         return;
     }
     let mut defs = Vector::<u32>::new();
+    let mut vreg_def_blk = Vector::<u32>::new();
     defs.resize_default(nv);
-    for i in 0..mf.insts.len() {
-        let ins = mf.insts[i];
-        if (ins.fl & m::AIF_DEAD) != 0 {
-            continue;
-        }
-        if m::is_vreg(ins.dst) && !(ins.op == m::AI_RAW && (ins.sub & m::RAW_NO_WR) != 0) {
-            defs[(ins.dst - m::VREG_BASE) as usize] += 1;
-        }
-        if m::is_vreg(ins.dst2) {
-            defs[(ins.dst2 - m::VREG_BASE) as usize] += 1;
+    fill(&mut vreg_def_blk, nv, NONE);
+    for b in 0..nb {
+        let bk = mf.blocks[b];
+        for i in bk.lo as usize..bk.hi as usize {
+            let ins = mf.insts[i];
+            if (ins.fl & m::AIF_DEAD) != 0 {
+                continue;
+            }
+            if m::is_vreg(ins.dst) && !(ins.op == m::AI_RAW && (ins.sub & m::RAW_NO_WR) != 0) {
+                let dv = (ins.dst - m::VREG_BASE) as usize;
+                defs[dv] += 1;
+                vreg_def_blk[dv] = b as u32;
+            }
+            if m::is_vreg(ins.dst2) {
+                let dv = (ins.dst2 - m::VREG_BASE) as usize;
+                defs[dv] += 1;
+                vreg_def_blk[dv] = b as u32;
+            }
         }
     }
     let mut succ_off = Vector::<u32>::with_capacity(nb + 1);
@@ -3694,7 +3901,7 @@ fn pre_ra_licm(mf: &mut m::MirFn) {
                     continue;
                 }
                 let ins = mf.insts[idx as usize];
-                let (ok, is_fp, heavy) = is_licm_candidate(mf, idx, ins, &defs);
+                let (ok, is_fp, heavy) = is_licm_candidate(mf, idx, ins, &defs, &vreg_def_blk, &in_loop);
                 if !ok {
                     continue;
                 }
@@ -3705,6 +3912,7 @@ fn pre_ra_licm(mf: &mut m::MirFn) {
                 };
                 if under_cap {
                     moved[idx as usize] = true;
+                    vreg_def_blk[(ins.dst - m::VREG_BASE) as usize] = pre;
                     hoist_blk.push(pre);
                     hoist_inst.push(ins);
                     if is_fp {
@@ -3714,6 +3922,7 @@ fn pre_ra_licm(mf: &mut m::MirFn) {
                     }
                 } else if heavy && heavy_hoisted < 4 {
                     moved[idx as usize] = true;
+                    vreg_def_blk[(ins.dst - m::VREG_BASE) as usize] = pre;
                     hoist_blk.push(pre);
                     hoist_inst.push(ins);
                     heavy_hoisted += 1;
@@ -3912,6 +4121,7 @@ pub(package) fn pre_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
     if nv == 0 || mf.insts.len() == 0 {
         return;
     }
+    pre_ra_cse(mf);
     pre_ra_licm(mf);
     pre_ra_cse(mf);
     // Count defs and uses of each vreg.
@@ -4046,6 +4256,130 @@ pub(package) fn pre_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
             }
             if m::is_vreg(ins.idx) && uses[(ins.idx - m::VREG_BASE) as usize] > 0 {
                 uses[(ins.idx - m::VREG_BASE) as usize] -= 1;
+            }
+        }
+    }
+    // Suppress `AI_LDP` / post-RA `ldp` across hot unpaired scalar stores to the same SSA base
+    // register (e.g. `vec.len` updated by 64-bit `str [v, #8]` while `vec.cap` at `[v, #16]` is
+    // read-only) to avoid ~15-cycle partial store-to-load forwarding stalls across iterations/calls.
+    let mut st4_v = Vector::<u64>::new();
+    let mut st8_v = Vector::<u64>::new();
+    let mut st4_sp: u64 = 0;
+    let mut st8_sp: u64 = 0;
+    let mut any_unpaired_st = false;
+    for b in 0..mf.blocks.len() {
+        if (mf.blocks[b].flags & m::MBF_COLD) != 0 {
+            continue;
+        }
+        let lo = mf.blocks[b].lo as usize;
+        let hi = mf.blocks[b].hi as usize;
+        for i in lo..hi {
+            let ins = mf.insts[i];
+            if (ins.fl & m::AIF_DEAD) != 0 || ins.op != m::AI_STORE || ins.disp < 0 || ins.sz != 4 && ins.sz != 8 {
+                continue;
+            }
+            let is_vr = m::is_vreg(ins.base);
+            if !is_vr && ins.base != m::MEM_SP_SLOT {
+                continue;
+            }
+            let sz_i = ins.sz as i32;
+            let mut has_sib = false;
+            let mut step: u32 = 0;
+            let mut k = i;
+            while k > lo && step < 4 {
+                k -= 1;
+                let pk = mf.insts[k];
+                if (pk.fl & m::AIF_DEAD) != 0 {
+                    continue;
+                }
+                step += 1;
+                if pk.op == m::AI_STORE && pk.base == ins.base && pk.sz == ins.sz && (pk.disp == ins.disp + sz_i || pk.disp == ins.disp - sz_i) {
+                    has_sib = true;
+                    break;
+                }
+                if pk.op == m::AI_CALL || pk.op == m::AI_TAILCALL || pk.op == m::AI_ASM || pk.op == m::AI_JMP || pk.op == m::AI_BCC || pk.op == m::AI_CBZ || pk.op == m::AI_TBZ {
+                    break;
+                }
+            }
+            if !has_sib {
+                step = 0;
+                k = i + 1;
+                while k < hi && step < 4 {
+                    let pk = mf.insts[k];
+                    k += 1;
+                    if (pk.fl & m::AIF_DEAD) != 0 {
+                        continue;
+                    }
+                    step += 1;
+                    if pk.op == m::AI_STORE && pk.base == ins.base && pk.sz == ins.sz && (pk.disp == ins.disp + sz_i || pk.disp == ins.disp - sz_i) {
+                        has_sib = true;
+                        break;
+                    }
+                    if pk.op == m::AI_CALL || pk.op == m::AI_TAILCALL || pk.op == m::AI_ASM || pk.op == m::AI_JMP || pk.op == m::AI_BCC || pk.op == m::AI_CBZ || pk.op == m::AI_TBZ {
+                        break;
+                    }
+                }
+            }
+            if has_sib {
+                continue;
+            }
+            if ins.sz == 8 && ins.disp < 512 && (ins.disp & 7) == 0 {
+                let bit = 1u64 << (ins.disp >> 3) as u64;
+                if is_vr {
+                    if st8_v.len() == 0 {
+                        fill(&mut st8_v, nv, 0u64);
+                    }
+                    st8_v[(ins.base - m::VREG_BASE) as usize] |= bit;
+                } else {
+                    st8_sp |= bit;
+                }
+                any_unpaired_st = true;
+            } else if ins.sz == 4 && ins.disp < 256 && (ins.disp & 3) == 0 {
+                let bit = 1u64 << (ins.disp >> 2) as u64;
+                if is_vr {
+                    if st4_v.len() == 0 {
+                        fill(&mut st4_v, nv, 0u64);
+                    }
+                    st4_v[(ins.base - m::VREG_BASE) as usize] |= bit;
+                } else {
+                    st4_sp |= bit;
+                }
+                any_unpaired_st = true;
+            }
+        }
+    }
+    if any_unpaired_st {
+        for i in 0..mf.insts.len() {
+            let ins = mf.insts[i];
+            if (ins.fl & (m::AIF_DEAD | m::AIF_NO_LDP)) != 0 || ins.op != m::AI_LOAD || ins.disp < 0 || ins.sz != 4 && ins.sz != 8 {
+                continue;
+            }
+            let (m4, m8) = if m::is_vreg(ins.base) {
+                let bv = (ins.base - m::VREG_BASE) as usize;
+                (
+                    if bv < st4_v.len() {
+                        st4_v[bv]
+                    } else {
+                        0u64
+                    },
+                    if bv < st8_v.len() {
+                        st8_v[bv]
+                    } else {
+                        0u64
+                    }
+                )
+            } else if ins.base == m::MEM_SP_SLOT {
+                (st4_sp, st8_sp)
+            } else {
+                continue;
+            };
+            let hit = if ins.sz == 8 {
+                (ins.disp & 7) == 0 && ins.disp < 512 && (m8 >> (ins.disp >> 3) as u64 & 1) != 0 || (ins.disp & 3) == 0 && ins.disp + 4 < 256 && (m4 >> (ins.disp >> 2) as u64 & 3) != 0
+            } else {
+                (ins.disp & 3) == 0 && ins.disp < 256 && (m4 >> (ins.disp >> 2) as u64 & 1) != 0
+            };
+            if hit {
+                mf.insts.index_mut(i).fl |= m::AIF_NO_LDP;
             }
         }
     }

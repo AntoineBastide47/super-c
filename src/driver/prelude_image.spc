@@ -13,7 +13,7 @@ import driver::util as *;
 import utils::persist as *;
 
 // Format version; bump whenever any persisted struct layout or wire format changes.
-const IMAGE_VER: u64 = 15;
+const IMAGE_VER: u64 = 16;
 const IMAGE_LZ4: u64 = 1;
 
 // Minimum mtime age (2 s, covering FAT timestamp granularity) before load to trust mtime without rehashing.
@@ -218,6 +218,8 @@ fn save_module(m: &loader::Module, w: &mut Writer) {
         m.source.save(w);
     }
     m.src_id.save(w);
+    m.tok_id.save(w);
+    m.loc_tok_id.save(w);
     m.mtime.save(w);
     m.ast.save(w);
     m.has_ast.save(w);
@@ -263,6 +265,8 @@ fn load_module(r: &mut Reader) loader::Module {
         r.ok = false;
     }
     m.src_id.load(r);
+    m.tok_id.load(r);
+    m.loc_tok_id.load(r);
     m.mtime.load(r);
     m.ast.load(r);
     m.has_ast.load(r);

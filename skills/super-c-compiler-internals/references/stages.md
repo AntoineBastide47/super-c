@@ -1,7 +1,9 @@
 # Compiler Stages Reference
 
-Execution order of `run_package` (`src/driver/emit.spc`). Env-gated verification passes are
-no-ops in normal builds.
+Execution order of `run_package` (`src/driver/emit.spc`). On incremental native builds,
+`try_fast_package` (`src/driver/emit.spc`, `src/driver/ws_image.spc`) runs ahead of full
+workspace compilation to replay unchanged modules from `.ws_image` when its safety gates pass.
+Env-gated verification passes are no-ops in normal builds.
 
 ## 1. Load: Lex + Parse (`src/module/loader.spc`, `src/lexer/`, `src/ast/parser.spc`)
 

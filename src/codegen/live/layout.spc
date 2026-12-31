@@ -195,8 +195,8 @@ extend Live {
         return self.after_edges(b, true, false);
     }
 
-    pub(package) fn after_out_for(self: &mut Self, b: &Body, width: u32) u64 {
-        return self.after_edges(b, true, width == 1);
+    pub(package) fn after_out_for(self: &mut Self, b: &Body) u64 {
+        return self.after_edges(b, true, true);
     }
 
     fn after_edges(self: &mut Self, b: &Body, leave: bool, skip_pure_exit: bool) u64 {
@@ -219,10 +219,20 @@ extend Live {
                 }
                 if skip_pure_exit {
                     let tbk = b.blocks[t as usize];
-                    if tbk.len >= 1 && tbk.len <= 8 {
+                    if tbk.len >= 1 && tbk.len <= 18 {
                         let ttm = b.insts[(tbk.start + tbk.len - 1) as usize];
                         if ttm.op == O_RET || ttm.op == O_UNREACHABLE {
-                            continue;
+                            let mut pure_t = true;
+                            for ti in tbk.start..tbk.start + tbk.len - 1 {
+                                let top = b.insts[ti as usize].op;
+                                if top == O_CALL || top == O_ASM {
+                                    pure_t = false;
+                                    break;
+                                }
+                            }
+                            if pure_t {
+                                continue;
+                            }
                         }
                     }
                 }
@@ -251,8 +261,8 @@ extend Live {
         return 2 * into + out <= FREQ_ENTRY;
     }
 
-    pub(package) const fn frame_half_for(self: &Self, into: u64, out: u64, width: u32) bool {
-        return 2 * into + out <= FREQ_ENTRY || width == 1 && out == 0 && 10 * into <= 9 * FREQ_ENTRY;
+    pub(package) const fn frame_half_for(self: &Self, into: u64, out: u64) bool {
+        return 2 * into + out <= FREQ_ENTRY || out == 0 && 10 * into <= 9 * FREQ_ENTRY;
     }
 
     pub(package) fn reads_after(self: &mut Self, b: &Body, k: u32, i: u32, v: Value) bool {

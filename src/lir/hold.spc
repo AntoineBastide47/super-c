@@ -791,6 +791,12 @@ pub(package) fn defs(pk: &Package, want: &Vector<bool>, outs: &mut Vector<String
         o.push_byte(
             y.used as u8 | y.ext as u8 << 1 | y.pkg_internal as u8 << 3 | y.cold as u8 << 4 | y.no_retain as u8 << 5,
         );
+        let al: u8 = if y.kind == SK_DATA && y.def != NONE && y.def as usize < pk.data.len() {
+            pk.data[y.def as usize].align_log2
+        } else {
+            0
+        };
+        o.push_byte(al);
         def_str(o, pk.spell(y.name));
         if y.sect == NONE {
             def_u32(o, NONE);
@@ -810,13 +816,13 @@ pub(package) fn defs(pk: &Package, want: &Vector<bool>, outs: &mut Vector<String
 }
 
 pub(package) fn defs_ok(img: str) bool {
-    return def_walk(img, |_k: u8, _l: u8, _f: u8, _n: str, _s: str| {});
+    return def_walk(img, |_k: u8, _l: u8, _f: u8, _a: u8, _n: str, _s: str| {});
 }
 
 pub(package) fn add_defs(pk: &mut Package, unit: u32, img: str) {
     let ok = def_walk(
         img,
-        |kind: u8, linkage: u8, fl: u8, name: str, sect: str| {
+        |kind: u8, linkage: u8, fl: u8, al: u8, name: str, sect: str| {
             let s = pk.find_symbol(name);
             if s == NONE || pk.syms[s as usize].kind != kind {
                 return;
@@ -832,25 +838,29 @@ pub(package) fn add_defs(pk: &mut Package, unit: u32, img: str) {
             y.pkg_internal = (fl & 8) != 0;
             y.cold = y.cold || (fl & 16) != 0;
             y.no_retain = (fl & 32) != 0;
+            if kind == SK_DATA {
+                pk.held.dalign.insert(s, al);
+            }
         },
     );
     assert(ok, "lir: a definitions record `defs_ok` read does not read");
 }
 
-fn def_walk<F: fn(u8, u8, u8, str, str)>(img: str, f: F) bool {
+fn def_walk<F: fn(u8, u8, u8, u8, str, str)>(img: str, f: F) bool {
     let mut at: usize = 0;
     let n = def_r32(img, &mut at);
     if n == NONE {
         return false;
     }
     for _ in 0..n {
-        if at + 3 > img.len() {
+        if at + 4 > img.len() {
             return false;
         }
         let kind = img.byte_at(at);
         let linkage = img.byte_at(at + 1);
         let fl = img.byte_at(at + 2) & 59;
-        at += 3;
+        let al = img.byte_at(at + 3);
+        at += 4;
         let nl = def_r32(img, &mut at);
         if nl == NONE || at + nl as usize > img.len() {
             return false;
@@ -859,13 +869,13 @@ fn def_walk<F: fn(u8, u8, u8, str, str)>(img: str, f: F) bool {
         at += nl as usize;
         let sl = def_r32(img, &mut at);
         if sl == NONE {
-            f(kind, linkage, fl, name, "");
+            f(kind, linkage, fl, al, name, "");
             continue;
         }
         if at + sl as usize > img.len() {
             return false;
         }
-        f(kind, linkage, fl | 4, name, img.slice(at, at + sl as usize));
+        f(kind, linkage, fl | 4, al, name, img.slice(at, at + sl as usize));
         at += sl as usize;
     }
     return at == img.len();

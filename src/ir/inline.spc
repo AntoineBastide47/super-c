@@ -13,6 +13,7 @@ import ir::facts as fx;
 import ir::lower as irl;
 import ir::cpu_features as cf;
 import utils::par as par;
+import utils::persist as *;
 import atomic;
 import stdlib;
 
@@ -226,6 +227,9 @@ pub(package) struct InlineStore {
     pub(package) vec_bodies: Vector<ir::CoreBody>,
     pub(package) lir_small: Set<u64>,
 }
+
+extend CalleeInfo as Persist {}
+extend InlineStore as Persist {}
 
 /// Per-worker inliner state: shared `InlineStore` pointer, cached type-translation tables (`xm_*`),
 /// re-lowered generic-list callees (`rl_*`), and reusable splice scratch. Decisions never depend on cache state.
@@ -1600,6 +1604,28 @@ fn vet_body_ro(
         },
     );
     return 0;
+}
+
+/// Return true if `lw` would be accepted into `InlineStore::kept` or `vec_bodies`.
+pub(package) fn would_keep(p: &loader::Package, lw: &irl::KeptBody) bool {
+    let d = lw.body.owner;
+    if Ast::in_body(d.node) {
+        return false;
+    }
+    let vec_prog = p.names_vectors();
+    if vec_prog && lw.closures.len() == 0 && holds_vector(&lw.body, p) {
+        return true;
+    }
+    if !lw.body.inline_size_ok && !param_switch(p, &lw.body) && !always_inline(p, d) {
+        return false;
+    }
+    let mut ext = NODE_NONE;
+    let mut demand = false;
+    if vet_decl(p, d, &mut ext, &mut demand) != 0 {
+        return false;
+    }
+    let mut info = Option::<CalleeInfo>::None;
+    return vet_body_ro(p, d, ext, &lw.body, lw.closures.len(), demand, vec_prog, &mut info) == 0;
 }
 
 pub(package) fn stats_line(st: &InlineStats, out: &mut String) {

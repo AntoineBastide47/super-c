@@ -26,7 +26,7 @@ extend Opt {
             self.cl_places = self.ep;
             return false;
         }
-        if !self.placeable(b, allow_cold) {
+        if !self.placeable(pk, b, allow_cold) {
             if allow_cold {
                 self.cl_places = self.ep;
             }
@@ -138,7 +138,7 @@ extend Opt {
                 let x = self.lbs[q as usize] as usize;
                 self.touched[x] = true;
                 let bk = b.blocks[x];
-                let x_cold = has_cold && x as u32 != h && (bk.flags & BLOCK_RARE) != 0;
+                let x_cold = has_cold && self.is_cold_sync(pk, b, h, x as u32);
                 if !x_cold {
                     for i in bk.start..bk.start + bk.len {
                         let t = b.insts[i as usize];
@@ -161,7 +161,7 @@ extend Opt {
                     let e = self.edges[eq];
                     let to = b.edge_target(e);
                     let in_h = self.in_loop(h, to);
-                    let to_cold = in_h && has_cold && to != h && (b.blocks[to as usize].flags & BLOCK_RARE) != 0;
+                    let to_cold = in_h && has_cold && self.is_cold_sync(pk, b, h, to);
                     let do_wb = (!in_h || to_cold) && !x_cold && any_written;
                     let do_rl = in_h && x_cold && !to_cold;
                     if !do_wb && !do_rl {
@@ -1060,7 +1060,7 @@ extend Opt {
         any_off: bool,
         has_cold: bool,
     ) bool {
-        if !self.in_loop(h, start) || has_cold && start != h && (b.blocks[start as usize].flags & BLOCK_RARE) != 0 {
+        if !self.in_loop(h, start) || has_cold && self.is_cold_sync(pk, b, h, start) {
             return false;
         }
         let mut queued = StaticVector::<u32, 8>::new();
@@ -1103,7 +1103,7 @@ extend Opt {
             for eq in 0..ns {
                 let e = ast::pick(te.op == O_JMP, te.a, ast::pick(eq == 0, te.b, te.c));
                 let s = b.edge_target(e);
-                if !self.in_loop(h, s) || has_cold && s != h && (b.blocks[s as usize].flags & BLOCK_RARE) != 0 {
+                if !self.in_loop(h, s) || has_cold && self.is_cold_sync(pk, b, h, s) {
                     return false;
                 }
                 if self.rpo[s as usize] <= self.rpo[cur as usize] {
@@ -1162,6 +1162,58 @@ extend Opt {
         );
     }
 
+    const fn is_cold_sync(self: &Self, pk: &Package, b: &Body, h: u32, x: u32) bool {
+        if x == h || (b.blocks[x as usize].flags & BLOCK_RARE) == 0 {
+            return false;
+        }
+        let bk = b.blocks[x as usize];
+        for i in bk.start..bk.start + bk.len {
+            let t = b.insts[i as usize];
+            if t.op == O_CALLIND || t.op == O_CALL && (self.call_fx(pk, b, t) & (FX_WRITE | FX_ARG | FX_READ | FX_PREEMPT)) != 0 {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const fn call_place_apart(
+        self: &Self,
+        pk: &Package,
+        b: &Body,
+        j: u32,
+        t: Inst,
+        s: Inst,
+        lo: i64,
+        hi: i64,
+        cls: u8,
+        ro_hot: bool,
+        stat: bool,
+    ) bool {
+        if stat || cls < CL_NOALIAS || cls >= CL_FROZEN || (class_bit(cls) & self.sbits) != 0 {
+            return false;
+        }
+        let cbit = class_bit(cls);
+        if (self.owned_args(pk, b, t) & cbit) != 0 {
+            return false;
+        }
+        let sy = pk.syms[b.syms[t.a as usize] as usize];
+        let (base, off) = address_of(b, s.a);
+        let writes = self.writes_inst(pk, b, t);
+        for aq in 0..t.aux as u32 {
+            let av = b.pool[(t.c + aq) as usize];
+            if (self.under_bits(self.acc(b, j, av)) & cbit) == 0 {
+                continue;
+            }
+            if ro_hot && !writes {
+                continue;
+            }
+            if !Opt::arg_span_apart(pk, b, sy, base, off, lo, hi, aq, av) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Collects up to `MAX_PROM_PLACES` loop-invariant scalar memory locations (noalias pointer or
     // static global) inside loop `h` that are free of volatile/aliasing conflicts on hot paths,
     // returning the loop preheader block id or `NONE` if the loop shape is ineligible.
@@ -1184,22 +1236,22 @@ extend Opt {
             return NONE;
         }
         let r = self.lb_at[h as usize];
-        let (shape_ok, has_cold) = self.check_place_shape(b, h, allow_cold, true);
+        let (shape_ok, has_cold) = self.check_place_shape(pk, b, h, allow_cold, true);
         if !shape_ok {
             return NONE;
         }
         let mut cold_w: u64 = 0;
         if has_cold {
             for q in (r >> 32) as u32..r as u32 {
-                let x = self.lbs[q as usize] as usize;
-                let bk = b.blocks[x];
-                if x as u32 == h || (bk.flags & BLOCK_RARE) == 0 {
+                let x = self.lbs[q as usize];
+                if !self.is_cold_sync(pk, b, h, x) {
                     continue;
                 }
+                let bk = b.blocks[x as usize];
                 for i in bk.start..bk.start + bk.len {
                     let t = b.insts[i as usize];
-                    if t.op == O_STORE || (t.op == O_CALL || t.op == O_CALLIND) && self.writes_inst(pk, b, t) {
-                        cold_w |= self.write_bits(pk, b, i);
+                    if (op_flags(t.op) & OF_MEM_WRITE) != 0 && self.writes_inst(pk, b, t) {
+                        cold_w |= self.read_bits(pk, b, i, t);
                     }
                 }
             }
@@ -1209,13 +1261,13 @@ extend Opt {
                 if !self.in_loop(h, u) || !self.dominates(h, u) {
                     continue;
                 }
-                if u != h && (b.blocks[u as usize].flags & BLOCK_RARE) != 0 {
+                if self.is_cold_sync(pk, b, h, u) {
                     continue;
                 }
                 let mut dom_by_cold = false;
                 for q in (r >> 32) as u32..r as u32 {
                     let x = self.lbs[q as usize];
-                    if x != h && (b.blocks[x as usize].flags & BLOCK_RARE) != 0 && self.dominates(x, u) {
+                    if self.is_cold_sync(pk, b, h, x) && self.dominates(x, u) {
                         dom_by_cold = true;
                         break;
                     }
@@ -1231,19 +1283,20 @@ extend Opt {
         }
         let pt = term(b, pre);
         let passes: u32 = ast::pick(has_cold, 2, 1);
+        let mut checked_cands: u32 = 0;
         for pass in 0..passes {
             for q in (r >> 32) as u32..r as u32 {
-                if out.len() == MAX_PROM_PLACES {
+                if out.len() == MAX_PROM_PLACES || checked_cands >= 64 {
                     break;
                 }
                 let x = self.lbs[q as usize];
-                let x_cold = has_cold && x != h && (b.blocks[x as usize].flags & BLOCK_RARE) != 0;
+                let x_cold = has_cold && self.is_cold_sync(pk, b, h, x);
                 if x_cold {
                     continue;
                 }
                 let bk = b.blocks[x as usize];
                 for i in bk.start..bk.start + bk.len {
-                    if out.len() == MAX_PROM_PLACES {
+                    if out.len() == MAX_PROM_PLACES || checked_cands >= 64 {
                         break;
                     }
                     let s = b.insts[i as usize];
@@ -1281,19 +1334,38 @@ extend Opt {
                     if !(is_int(ty) && ty != T_I128 || ty == T_PTR || ty == T_F32 || ty == T_F64) {
                         continue;
                     }
+                    checked_cands += 1;
                     let n = type_bytes(ty, pk.ptr_bytes) as i64;
                     let lo = (s.c as i32) as i64;
                     let mut read = pass == 1;
                     let mut ok = true;
                     for q2 in (r >> 32) as u32..r as u32 {
                         let x2 = self.lbs[q2 as usize];
-                        if has_cold && x2 != h && (b.blocks[x2 as usize].flags & BLOCK_RARE) != 0 {
+                        if has_cold && self.is_cold_sync(pk, b, h, x2) {
                             continue;
                         }
                         let bk2 = b.blocks[x2 as usize];
                         for j in bk2.start..bk2.start + bk2.len {
                             let t = b.insts[j as usize];
                             if t.op != O_LOAD && t.op != O_STORE {
+                                if t.op == O_CALL {
+                                    if !self.call_place_apart(pk, b, j, t, s, lo, lo + n, cls, pass == 1, stat) {
+                                        ok = false;
+                                        break;
+                                    }
+                                } else if t.op == O_MEMCPY || t.op == O_MEMSET {
+                                    if stat || (t.aux & MEM_VOLATILE) != 0 || cls < CL_NOALIAS || cls >= CL_FROZEN || (class_bit(
+                                        cls,
+                                    ) & self.sbits) != 0 || (self.under_bits(self.acc(b, j, t.a)) & class_bit(cls)) != 0 || t.op == O_MEMCPY && (self.under_bits(
+                                        self.acc(b, j, t.b),
+                                    ) & class_bit(cls)) != 0 {
+                                        ok = false;
+                                        break;
+                                    }
+                                } else if writes_memory(t) || t.op == O_VAARG {
+                                    ok = false;
+                                    break;
+                                }
                                 continue;
                             }
                             let tt = if t.op == O_LOAD {
@@ -1346,18 +1418,18 @@ extend Opt {
                         let mut rl_ok = true;
                         for q2 in (r >> 32) as u32..r as u32 {
                             let x2 = self.lbs[q2 as usize];
-                            if x2 == h || (b.blocks[x2 as usize].flags & BLOCK_RARE) == 0 {
+                            if !self.is_cold_sync(pk, b, h, x2) {
                                 continue;
                             }
                             if Opt::accessed_in_pre(pk, b, x2, s.a, s.c, n as u32, true) {
                                 continue;
                             }
                             let te2 = term(b, x2);
-                            let ns2: u32 = ast::pick(te2.op == O_JMP, 1, 2);
+                            let ns2 = edge_count(te2);
                             for eq in 0..ns2 {
-                                let e2 = ast::pick(te2.op == O_JMP, te2.a, ast::pick(eq == 0, te2.b, te2.c));
+                                let e2 = edge_of(b, te2, eq);
                                 let to2 = b.edge_target(e2);
-                                if self.in_loop(h, to2) && (to2 == h || (b.blocks[to2 as usize].flags & BLOCK_RARE) == 0) {
+                                if self.in_loop(h, to2) && !self.is_cold_sync(pk, b, h, to2) {
                                     if !self.must_access(pk, b, h, to2, s.a, s.c, n as u32, true, true) {
                                         rl_ok = false;
                                         break;
@@ -1433,7 +1505,10 @@ extend Opt {
         return n != VNONE && n == sa.b;
     }
 
-    const fn check_place_shape(self: &Self, b: &Body, h: u32, allow_cold: bool, check_touched: bool) (bool, bool) {
+    const fn check_place_shape(self: &Self, pk: &Package, b: &Body, h: u32, allow_cold: bool, check_touched: bool) (
+        bool,
+        bool
+    ) {
         let r = self.lb_at[h as usize];
         let mut has_cold = false;
         let mut nested = false;
@@ -1459,7 +1534,7 @@ extend Opt {
             if te != O_JMP && te != O_BR && te != O_SWITCH {
                 return (false, false);
             }
-            let x_cold = x as u32 != h && (bk.flags & BLOCK_RARE) != 0;
+            let x_cold = allow_cold && self.is_cold_sync(pk, b, h, x as u32);
             if x_cold {
                 cold_blks += 1;
             } else {
@@ -1470,7 +1545,7 @@ extend Opt {
                 let to = b.edge_target(edge_of(b, term_t, ei));
                 if !self.in_loop(h, to) {
                     exit_edges += 1;
-                } else if !x_cold && to != h && (b.blocks[to as usize].flags & BLOCK_RARE) != 0 {
+                } else if !x_cold && allow_cold && self.is_cold_sync(pk, b, h, to) {
                     cold_edges += 1;
                 }
             }
@@ -1482,19 +1557,21 @@ extend Opt {
                 if writes_memory(t) || t.op == O_VAARG {
                     if allow_cold && x_cold && (t.op == O_CALL || t.op == O_CALLIND) {
                         has_cold = true;
+                    } else if allow_cold && !x_cold && (t.op == O_CALL || (t.op == O_MEMCPY || t.op == O_MEMSET) && (t.aux & MEM_VOLATILE) == 0) {
+                        // Verified per candidate place in `collect_places` via `call_place_apart`/class check.
                     } else {
                         return (false, false);
                     }
                 }
             }
         }
-        if (has_cold || nested) && (hot_blks > 16 || hot_insts > 160 || cold_blks > 8 || cold_edges > 12 || exit_edges > 12) {
+        if (has_cold || nested) && (hot_blks > 192 || hot_insts > 1200 || cold_blks > 32 || cold_edges > 48 || exit_edges > 32) {
             return (false, false);
         }
         return (true, has_cold);
     }
 
-    const fn placeable(self: &Self, b: &Body, allow_cold: bool) bool {
+    const fn placeable(self: &Self, pk: &Package, b: &Body, allow_cold: bool) bool {
         for h in 0..b.blocks.len() as u32 {
             if self.inner[h as usize] != h || (b.blocks[h as usize].flags & BLOCK_RARE) != 0 || self.place_preheader(
                 b,
@@ -1503,13 +1580,13 @@ extend Opt {
                 continue;
             }
             let r = self.lb_at[h as usize];
-            let (ok, has_cold) = self.check_place_shape(b, h, allow_cold, false);
+            let (ok, has_cold) = self.check_place_shape(pk, b, h, allow_cold, false);
             if !ok {
                 continue;
             }
             for q in (r >> 32) as u32..r as u32 {
                 let x = self.lbs[q as usize];
-                if has_cold && x != h && (b.blocks[x as usize].flags & BLOCK_RARE) != 0 {
+                if has_cold && self.is_cold_sync(pk, b, h, x) {
                     continue;
                 }
                 let bk = b.blocks[x as usize];
@@ -1523,7 +1600,7 @@ extend Opt {
                     }
                     for q2 in (r >> 32) as u32..r as u32 {
                         let x2 = self.lbs[q2 as usize];
-                        if has_cold && x2 != h && (b.blocks[x2 as usize].flags & BLOCK_RARE) != 0 {
+                        if has_cold && self.is_cold_sync(pk, b, h, x2) {
                             continue;
                         }
                         let lk = b.blocks[x2 as usize];

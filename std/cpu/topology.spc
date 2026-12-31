@@ -1,5 +1,5 @@
 // Allocation-free CPU cache hierarchy and core topology queries (`CpuTopology`, `CacheLevel`).
-// Reports L1i/L1d/L2/L3 cache capacities, cache-line size, physical vs logical (SMT) core
+// Reports L1i/L1d/L2/L3 cache capacities, cache-line size, physical/performance/logical (SMT) core
 // counts, and shared last-level-cache sibling groups via sysctlbyname (macOS/iOS), sysfs
 // (Linux/Android), GetLogicalProcessorInformationEx (Windows), or single-core fallback (WASI).
 import sc_runtime;
@@ -73,6 +73,7 @@ extend SiblingGroup as Eq {
 pub struct CpuTopology {
     pub logical_cores: usize, /// online logical CPUs (SMT threads), always `>= 1`
     pub physical_cores: usize, /// physical CPU cores, always in `1..=logical_cores`
+    pub performance_cores: usize, /// performance CPU cores (P-cores on hybrid CPUs, else `physical_cores`), always in `1..=logical_cores`
     pub cache_line_size: usize, /// L1 data cache line size in bytes (128 on Apple Silicon, 64 on x86-64/Linux arm64)
     pub l1i: CacheLevel, /// L1 instruction cache (performance cluster on asymmetric CPUs)
     pub l1d: CacheLevel, /// L1 data cache (performance cluster on asymmetric CPUs)
@@ -267,6 +268,7 @@ const fn empty_topology() CpuTopology {
     return CpuTopology {
         logical_cores: 1,
         physical_cores: 1,
+        performance_cores: 1,
         cache_line_size: default_line_size(),
         l1i: z,
         l1d: z,
@@ -347,7 +349,15 @@ fn query_topology() CpuTopology {
     };
     let l3 = sysctl_u64("hw.l3cachesize");
 
+    let p0_phys = sysctl_u64("hw.perflevel0.physicalcpu");
     let p0_cpus = sysctl_u64("hw.perflevel0.logicalcpu");
+    t.performance_cores = if p0_phys > 0 && p0_phys <= t.logical_cores {
+        p0_phys
+    } else if p0_cpus > 0 && p0_cpus <= t.logical_cores {
+        p0_cpus
+    } else {
+        t.physical_cores
+    };
     let p0_per_l2 = sysctl_u64("hw.perflevel0.cpusperl2");
     let p1_cpus = sysctl_u64("hw.perflevel1.logicalcpu");
     let p1_per_l2 = sysctl_u64("hw.perflevel1.cpusperl2");
@@ -602,6 +612,7 @@ fn query_topology() CpuTopology {
     } else {
         t.logical_cores
     };
+    t.performance_cores = t.physical_cores;
     if t.llc_group_count == 0 {
         t.llc_groups[0] = make_range_group(0, t.logical_cores);
         t.llc_group_count = 1;
@@ -676,6 +687,7 @@ fn query_topology() CpuTopology {
     } else {
         t.physical_cores = t.logical_cores;
     }
+    t.performance_cores = t.physical_cores;
 
     // 2. Parse `RelationCache` (2) records for L1/L2/L3 metadata, then collect deduplicated LLC groups.
     let mut clen: u32 = 16384;
@@ -789,6 +801,11 @@ pub fn logical_cores() usize {
 /// Return the number of physical CPU cores (excluding SMT siblings), always `>= 1`.
 pub fn physical_cores() usize {
     return query_topology().physical_cores;
+}
+
+/// Return the number of performance CPU cores (P-cores on hybrid CPUs, else `physical_cores`), always `>= 1`.
+pub fn performance_cores() usize {
+    return query_topology().performance_cores;
 }
 
 /// Return the host L1 data cache line size in bytes.

@@ -1056,11 +1056,27 @@ extend LoopOpt {
                 sa = ast::pick(self.down_of(b, bc.a, q), 0u8, 0xFFu8);
                 sb = ast::pick(self.down_of(b, bc.b, q), 0u8, 0xFFu8);
             } else if cond == C_ULT {
-                if sa == 0xFF && self.mirrored(b, bc.a, q, n) {
-                    sa = 0;
+                if sa == 0xFF {
+                    if self.mirrored(b, bc.a, q, n) {
+                        sa = 0;
+                    } else {
+                        let (ok_w, bw) = self.bounded_base_add(b, ptr, bc.a, q, n);
+                        if ok_w {
+                            sa = 0;
+                            ba = bw;
+                        }
+                    }
                 }
-                if sb == 0xFF && self.mirrored(b, bc.b, q, n) {
-                    sb = 0;
+                if sb == 0xFF {
+                    if self.mirrored(b, bc.b, q, n) {
+                        sb = 0;
+                    } else {
+                        let (ok_w, bw) = self.bounded_base_add(b, ptr, bc.b, q, n);
+                        if ok_w {
+                            sb = 0;
+                            bb = bw;
+                        }
+                    }
                 }
             }
             let ok = rsh != 0xFF || sa != 0xFF && (bc.aux == C_ULT && cold_c || bc.aux == C_UGE && cold_b) || sb != 0xFF && (bc.aux == C_UGT && cold_c || bc.aux == C_ULE && cold_b);
@@ -1223,6 +1239,46 @@ extend LoopOpt {
                 self.gsub[at] = ksub;
             }
         }
+        // Fold unsigned `addo.u(inv_base, q / wrapped_iv)` overflow branches whose `n <= len - inv_base`
+        // guard is already present (since `len <= uN::MAX` implies `inv_base + y < inv_base + n <= len`).
+        if cond == C_ULT && !self.grev && self.hn.len() == 0 && self.gx.len() != 0 {
+            for j in 0..self.lblocks.len() {
+                let k = self.lblocks[j];
+                if (k == h || k == cmp_b) && !rot {
+                    continue;
+                }
+                let bt = term(b, k);
+                if bt.op != O_BR || (bt.a & VFLAG) == 0 {
+                    continue;
+                }
+                let cold_b = cold(b, b.edge_target(bt.b));
+                let cold_c = cold(b, b.edge_target(bt.c));
+                if !cold_b || cold_c {
+                    continue;
+                }
+                let ai = bt.a & ~VFLAG;
+                let at = b.insts[ai as usize];
+                if at.op != O_ADDO || (at.aux & OV_SIGNED) != 0 {
+                    continue;
+                }
+                let (ok_w, bw) = self.bounded_base_add(b, ptr, ai, q, n);
+                if !ok_w || bw == VNONE {
+                    continue;
+                }
+                let mut guarded_base = false;
+                for g in 0..self.gx.len() {
+                    if self.gx[g] == n && self.gbase[g] == bw && self.gsh[g] == 0 && self.gsub[g] == 0 && self.gsubv[g] == VNONE && self.gmul[g] == VNONE && self.gy[g] != VNONE {
+                        guarded_base = true;
+                        break;
+                    }
+                }
+                if guarded_base {
+                    self.fixes.push(k);
+                    self.fside.push(1u8);
+                    self.gplain = false;
+                }
+            }
+        }
         self.gchecks = self.cap_len.len() as u32;
         for g in 0..self.gx.len() {
             if self.gy[g] == VNONE || self.gx[g] != VNONE && self.gx[g] == self.gy[g] && self.gsh[g] == 0 && self.goff[g] <= self.gred[g] && self.gbase[g] == VNONE && self.gsub[g] == 0 && self.gsubv[g] == VNONE && self.gmul[g] == VNONE {
@@ -1287,6 +1343,84 @@ extend LoopOpt {
         }
         let c = b.insts[t.a as usize];
         return c.op == O_SUB && c.a == n && is_const(b, c.b) && raw_const(b, c.b) == 1;
+    }
+
+    const fn wrapped_iv(self: &Self, b: &Body, ptr: u32, x: Value, q: Value, n: Value) bool {
+        if x == VNONE || (x & (VPARAM | VFLAG)) != 0 || !self.defined_in(x) {
+            return false;
+        }
+        let s = b.insts[x as usize];
+        if s.op != O_SELECT || s.a == VNONE || (s.a & (VPARAM | VFLAG)) != 0 {
+            return false;
+        }
+        let c = b.insts[s.a as usize];
+        if c.op != O_ICMP || c.aux != C_EQ && c.aux != C_NE {
+            return false;
+        }
+        let bits = type_bits(s.ty, ptr);
+        if bits != type_bits(b.type_of(q), ptr) || bits != type_bits(b.type_of(n), ptr) {
+            return false;
+        }
+        let mask = mask_of(bits);
+        let (tv, fv) = if c.aux == C_EQ {
+            (s.b, s.c)
+        } else {
+            (s.c, s.b)
+        };
+        let is_k = |v: Value, k: u64| is_const(b, v) && (raw_const(b, v) & mask) == k;
+        let is_sub1 = |v: Value, base: Value| {
+            if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+                return false;
+            }
+            let it = b.insts[v as usize];
+            return (it.op == O_SUB || it.op == O_SUBO && (it.aux & OV_SIGNED) == 0) && it.ty == s.ty && it.a == base && is_k(
+                it.b,
+                1,
+            );
+        };
+        let is_add1 = |v: Value, base: Value| {
+            if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+                return false;
+            }
+            let it = b.insts[v as usize];
+            return (it.op == O_ADD || it.op == O_ADDO && (it.aux & OV_SIGNED) == 0) && it.ty == s.ty && (it.a == base && is_k(
+                it.b,
+                1,
+            ) || it.b == base && is_k(it.a, 1));
+        };
+        if (c.a == q && is_k(c.b, 0) || c.b == q && is_k(c.a, 0)) && is_sub1(tv, n) && is_sub1(fv, q) {
+            return true;
+        }
+        if (c.a == n && is_add1(c.b, q) && fv == c.b || c.b == n && is_add1(c.a, q) && fv == c.a) && is_k(tv, 0) {
+            return true;
+        }
+        return false;
+    }
+
+    fn bounded_base_add(self: &Self, b: &Body, ptr: u32, x: Value, q: Value, n: Value) (bool, Value) {
+        if self.wrapped_iv(b, ptr, x, q, n) {
+            return (true, VNONE);
+        }
+        if x == VNONE || (x & (VPARAM | VFLAG)) != 0 || !self.defined_in(x) {
+            return (false, VNONE);
+        }
+        let t = b.insts[x as usize];
+        if t.op != O_ADD && (t.op != O_ADDO || (t.aux & OV_SIGNED) != 0) {
+            return (false, VNONE);
+        }
+        if type_bits(t.ty, ptr) != type_bits(b.type_of(q), ptr) {
+            return (false, VNONE);
+        }
+        for side in 0..2u32 {
+            let (y, base) = ast::pick(side == 0, (t.a, t.b), (t.b, t.a));
+            if base == VNONE || is_const(b, base) || !self.inv_expr(b, base, INV_DEPTH) {
+                continue;
+            }
+            if y == q || self.wrapped_iv(b, ptr, y, q, n) {
+                return (true, base);
+            }
+        }
+        return (false, VNONE);
     }
 
     fn group_check(self: &Self, b: &Body, ptr: u32, bt: Inst, cold_b: bool, q: Value) (u8, u64, Value) {
@@ -2412,9 +2546,48 @@ extend LoopOpt {
         for j in 0..self.fixes.len() {
             let k = self.fixes[j];
             let side = self.fside[j];
+            let tk = term(b, k);
             fix_branch(b, self.bmap[k as usize], side);
             if g != VNONE {
                 fix_branch(b, k, 1 - side);
+            } else if side == 1 && tk.op == O_BR && (tk.a & VFLAG) != 0 {
+                let ai = tk.a & ~VFLAG;
+                if self.inl[self.owner[ai as usize] as usize] {
+                    let cai = self.imap[ai as usize];
+                    if cai != VNONE && b.insts[cai as usize].op == O_ADDO && (b.insts[cai as usize].aux & OV_SIGNED) == 0 {
+                        let fv = VFLAG | cai;
+                        let mut flag_used = false;
+                        for bi in first..first + nl {
+                            let bb = b.blocks[bi as usize];
+                            for ii in bb.start..bb.start + bb.len {
+                                self.outside_uses(b, b.insts[ii as usize]);
+                                for q in 0..self.uses.len() {
+                                    if self.uses[q] == fv {
+                                        flag_used = true;
+                                        break;
+                                    }
+                                }
+                                if flag_used {
+                                    break;
+                                }
+                            }
+                            if flag_used {
+                                break;
+                            }
+                        }
+                        if !flag_used {
+                            let tc = b.insts[cai as usize];
+                            b.insts[cai as usize] = Inst {
+                                op: O_ADD,
+                                ty: tc.ty,
+                                aux: ARITH_NUW,
+                                a: tc.a,
+                                b: tc.b,
+                                c: 0,
+                            };
+                        }
+                    }
+                }
             }
         }
         if g == VNONE && self.gclip {

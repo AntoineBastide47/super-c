@@ -524,6 +524,7 @@ pub(package) const fn build_ra_config(mf: &MirFn, cfg: &MirCfg) gra::RaConfig {
         fp_callee: fp_callee,
         fp_base: FP_BASE as u8,
         csr_cost: csr_cost,
+        csr_pair_free: true,
         allow_split: true,
         allow_remat: true,
         allow_fold: false,

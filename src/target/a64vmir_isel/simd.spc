@@ -452,6 +452,43 @@ extend Isel {
         self.emit_raw2(mf, a::v3op(true, a::V3_ADD, 3, 0, 0, 0), dst, p0, sh, m::AIF_FP);
     }
 
+    fn emit_vcmp_eq(
+        self: &mut Self,
+        cr: &mut place::Core,
+        cfg: &m::MirCfg,
+        mf: &mut m::MirFn,
+        dst: u32,
+        va: Value,
+        vb: Value,
+        lt: u8,
+        eb: u32,
+        q: bool,
+    ) {
+        if !is_float(lt) && !(eb == 8 && !q) {
+            if zero_vec(cr.b(), vb) {
+                let rx = self.val_reg(cr, cfg, mf, va);
+                self.emit_raw1(mf, a::v2op(q, a::V2_CMEQ0, vsize(eb), 0, 0), dst, rx, m::AIF_FP);
+                return;
+            }
+            if zero_vec(cr.b(), va) {
+                let ry = self.val_reg(cr, cfg, mf, vb);
+                self.emit_raw1(mf, a::v2op(q, a::V2_CMEQ0, vsize(eb), 0, 0), dst, ry, m::AIF_FP);
+                return;
+            }
+        }
+        let (w, _) = neon_cmp(
+            if is_float(lt) {
+                C_OEQ
+            } else {
+                C_EQ
+            },
+            lt,
+        );
+        let rx = self.val_reg(cr, cfg, mf, va);
+        let ry = self.val_reg(cr, cfg, mf, vb);
+        self.emit_raw2(mf, w | a::on(q, 1u32 << 30), dst, rx, ry, m::AIF_FP);
+    }
+
     pub(module) fn lower_vec_arith(
         self: &mut Self,
         cr: &mut place::Core,
@@ -494,7 +531,28 @@ extend Isel {
             return;
         }
 
-        // `O_LSHR` / `O_ASHR` on vectors -> negate shift count + `ushl`/`sshl` (or `ushr`/`sshr` imm).
+        // `O_SHL` / `O_LSHR` / `O_ASHR` on vectors -> immediate shift when RHS is a uniform constant.
+        if (op == O_SHL || op == O_LSHR || op == O_ASHR) && in_vreg(ty) && !(eb == 8 && !q) {
+            let k = lv::vec_shift_amount(cr.b(), t);
+            if k != NONE {
+                let bits = eb * 8;
+                let dst = self.ensure_vreg(mf, i, ty);
+                let rx = self.val_reg(cr, cfg, mf, t.a);
+                if k == 0 {
+                    self.emit_copy(mf, dst, rx, true, nb as u8);
+                } else if op == O_SHL {
+                    let immhb = bits + k << 16;
+                    self.emit_raw1(mf, 0x0F005400u32 | a::on(q, 1u32 << 30) | immhb, dst, rx, m::AIF_FP);
+                } else {
+                    let immhb = 2 * bits - k << 16;
+                    let u_bit = a::on(op == O_LSHR, 1u32 << 29);
+                    self.emit_raw1(mf, 0x0F000400u32 | a::on(q, 1u32 << 30) | u_bit | immhb, dst, rx, m::AIF_FP);
+                }
+                return;
+            }
+        }
+
+        // `O_LSHR` / `O_ASHR` on vectors -> negate shift count + `ushl`/`sshl`.
         if op == O_LSHR || op == O_ASHR {
             let sg = op == O_ASHR;
             let s = vsize(eb);
@@ -510,6 +568,87 @@ extend Isel {
             }
             self.lower_vec_scalar_lanes(cr, cfg, mf, i, t);
             return;
+        }
+
+        // `O_AND` with `O_NOT(y)` or single-use `O_VCMP(ne/une)` -> `bic` (and `cmeq` without `mvn`).
+        if op == O_AND && in_vreg(ty) {
+            let b = cr.b();
+            let cur_blk = cr.lv.def_blk[i as usize];
+            for side in 0..2u32 {
+                let (val_v, mask_v) = if side == 0 {
+                    (t.a, t.b)
+                } else {
+                    (t.b, t.a)
+                };
+                if (mask_v & (VPARAM | VFLAG)) != 0 || mask_v == VNONE {
+                    continue;
+                }
+                let mt = b.insts[mask_v as usize];
+                if mt.op == O_NOT && cr.lv.def_blk[mask_v as usize] == cur_blk {
+                    let dst = self.ensure_vreg(mf, i, ty);
+                    let rx = self.val_reg(cr, cfg, mf, val_v);
+                    let ry = self.val_reg(cr, cfg, mf, mt.a);
+                    self.emit_raw2(mf, a::v3op(q, a::V3_AND, 1, 0, 0, 0), dst, rx, ry, m::AIF_FP);
+                    return;
+                }
+                if mt.op == O_VCMP && (mt.aux == C_NE || mt.aux == C_UNE) && cr.lv.count[mask_v as usize] == 1 && cr.lv.def_blk[mask_v as usize] == cur_blk {
+                    let cvt = cr.vt(mt.a);
+                    if in_vreg(cvt) && type_bytes(cvt, 8) == nb {
+                        let clt = lane_type(cvt);
+                        let ceb = type_bytes(clt, 8);
+                        let dst = self.ensure_vreg(mf, i, ty);
+                        let rx = self.val_reg(cr, cfg, mf, val_v);
+                        let eq_v = mf.new_vreg(true, nb as u8);
+                        self.emit_vcmp_eq(cr, cfg, mf, eq_v, mt.a, mt.b, clt, ceb, q);
+                        self.emit_raw2(mf, a::v3op(q, a::V3_AND, 1, 0, 0, 0), dst, rx, eq_v, m::AIF_FP);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // `O_ADD` / `O_SUB` of single-use `O_MUL` -> NEON `mla` / `mls` (eb <= 4).
+        if (op == O_ADD || op == O_SUB) && in_vreg(ty) && !is_float(lt) && eb <= 4 {
+            let b = cr.b();
+            let cur_blk = cr.lv.def_blk[i as usize];
+            let sides: u32 = if op == O_ADD {
+                2
+            } else {
+                1
+            };
+            for side in 0..sides {
+                let (mul_v, acc_v) = if side == 0 {
+                    (t.b, t.a)
+                } else {
+                    (t.a, t.b)
+                };
+                if (mul_v & (VPARAM | VFLAG)) != 0 || mul_v == VNONE {
+                    continue;
+                }
+                let mt = b.insts[mul_v as usize];
+                if mt.op == O_MUL && mt.ty == ty && cr.lv.count[mul_v as usize] == 1 && cr.lv.def_blk[mul_v as usize] == cur_blk {
+                    let dst = self.ensure_vreg(mf, i, ty);
+                    let ra = self.val_reg(cr, cfg, mf, acc_v);
+                    let rx = self.val_reg(cr, cfg, mf, mt.a);
+                    let ry = self.val_reg(cr, cfg, mf, mt.b);
+                    let vop = if op == O_ADD {
+                        a::V3_MLA
+                    } else {
+                        a::V3_MLS
+                    };
+                    self.emit_raw_tied(
+                        mf,
+                        a::v3op(q, vop, vsize(eb), 0, 0, 0),
+                        m::RAW_RN | m::RAW_RM,
+                        dst,
+                        ra,
+                        rx,
+                        ry,
+                        m::AIF_FP,
+                    );
+                    return;
+                }
+            }
         }
 
         // Indexed `fmul` by lane/scalar (`O_FMUL` with folded `O_SPLAT`).
@@ -762,6 +901,17 @@ extend Isel {
         let neg = t.aux == C_NE || t.aux == C_UNE;
         if in_vreg(vt) {
             let dst = self.ensure_vreg(mf, i, t.ty);
+            if t.aux == C_EQ || t.aux == C_NE {
+                let eb = type_bytes(lt, 8);
+                if neg {
+                    let tmp = mf.new_vreg(true, nb as u8);
+                    self.emit_vcmp_eq(cr, cfg, mf, tmp, t.a, t.b, lt, eb, q);
+                    self.emit_raw1(mf, a::v2op(q, a::V2_NOT, 0, 0, 0), dst, tmp, m::AIF_FP);
+                } else {
+                    self.emit_vcmp_eq(cr, cfg, mf, dst, t.a, t.b, lt, eb, q);
+                }
+                return;
+            }
             let rx = self.val_reg(
                 cr,
                 cfg,

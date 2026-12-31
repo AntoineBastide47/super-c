@@ -9623,7 +9623,7 @@ fn an_incremental_build_leaves_the_full_builds_key_record() {
     let full = loader::read_file(&rec).unwrap_or(String::new());
     p.mkfile(
         "src/main.spc",
-        "import a;\n\nfn main() i32 {\n    let mut x = Vector::<u32>::new();\n    x.push(3);\n    return a::f(&mut x) as i32 - 3;\n}\n// an edit\n",
+        "import a;\n\nfn main() i32 {\n    let mut x = Vector::<u32>::new();\n    x.push(0x3);\n    return a::f(&mut x) as i32 - 3;\n}\n",
     );
     let r = cli::superc_env_in(root, "SC_NATIVE_STATS", "1", "build --profile=release -o bin");
     assert(

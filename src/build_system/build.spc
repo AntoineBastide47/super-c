@@ -7,6 +7,7 @@ import stdlib;
 import target::table as tgt;
 import time;
 import driver_shim as shim;
+import std::platform::clock;
 import std::platform::cpu;
 import std::platform::env;
 import std::platform::fs;
@@ -19,6 +20,7 @@ import ir::inline as inl;
 import ir::interp as iri;
 import driver::emit as *;
 import driver::prelude_image as pimg;
+import driver::ws_image as wsim;
 import driver::util as *;
 import build_system::manifest as mf;
 import build_system::objcache as *;
@@ -471,7 +473,7 @@ pub(package) const fn resolve_profile<'a>(m: &'a mf::Manifest<'a>, cli: str<'a>)
     return m.default_profile.as_str();
 }
 
-const STAMP_HEAD: str<'static> = "sc-emit-stamp v4";
+const STAMP_HEAD: str<'static> = "sc-emit-stamp v5";
 
 const fn stamp_field(line: str, idx: usize) str {
     return field_of(line, b'\t', idx);
@@ -514,6 +516,18 @@ fn stamp_line(out: &mut String, kind: str, mt: u64, h: u64, path: str) {
     out.push_u64(mt);
     out.push_str("\t");
     out.push_u64(h);
+    out.push_str("\t");
+    out.push_str(path);
+    out.push_str("\n");
+}
+
+fn stamp_tok_line(out: &mut String, mt: u64, h: u64, lt: u64, path: str) {
+    out.push_str("in_t\t");
+    out.push_u64(mt);
+    out.push_str("\t");
+    out.push_u64(h);
+    out.push_str("\t");
+    out.push_u64(lt);
     out.push_str("\t");
     out.push_str(path);
     out.push_str("\n");
@@ -657,7 +671,11 @@ fn stamp_write(
     for i in 0..p.modules.len() {
         let md = p.modules.at(i);
         if md.file.len() != 0 && !md.implicit_index {
-            stamp_line(&mut out, "in\t", md.mtime as u64, md.src_id, &md.file);
+            if md.loc_tok_id != 0 && md.path.as_str() != "__std::tuple" && md.path.as_str() != "__std::target" {
+                stamp_tok_line(&mut out, md.mtime as u64, md.src_id, md.loc_tok_id, &md.file);
+            } else {
+                stamp_line(&mut out, "in\t", md.mtime as u64, md.src_id, &md.file);
+            }
         }
     }
     for i in 0..p.header_files.len() {
@@ -798,6 +816,39 @@ fn stamp_fresh(
                 drift = true;
             }
             stamp_line(&mut rewritten, "in\t", mt as u64, h, fp);
+        } else if kind == "in_t" {
+            let mt0 = stamp_u64(line, 1) as i64;
+            let h0 = stamp_u64(line, 2);
+            let lt0 = stamp_u64(line, 3);
+            let fp = stamp_field(line, 4);
+            let mt = file_mtime(fp);
+            if mt == 0 {
+                return false;
+            }
+            if mt == mt0 && mt0 < recent {
+                rewritten.push_str(line);
+                rewritten.push_str("\n");
+                continue;
+            }
+            let mut h = file_id(fp);
+            if h == 0 {
+                return false;
+            }
+            if h != h0 {
+                if lt0 == 0 {
+                    fresh = false;
+                    break;
+                }
+                let lt = loader::file_loc_tok_id(fp, &mut h);
+                if h == 0 || lt != lt0 {
+                    fresh = false;
+                    break;
+                }
+                drift = true;
+            } else if mt != mt0 {
+                drift = true;
+            }
+            stamp_tok_line(&mut rewritten, mt as u64, h, lt0, fp);
         } else if kind == "dir" {
             let mt0 = stamp_u64(line, 1) as i64;
             let dp = stamp_field(line, 3);
@@ -954,6 +1005,97 @@ fn emit_closure(
     p.profile = String::from_str(prof_name);
     p.profiles = profile_names(m);
     p.bootstrap = cx.bootstrap_tags;
+    p.std_internals = m.std_internals;
+    p.prove_steps = m.prove_steps;
+    p.lib_build = m.lib_name.len() != 0 && root == m.lib_root.as_str();
+    p.lib_exports_c = p.lib_build && m.lib_exports_c;
+    p.opt_report = String::from_str(cx.opt_report);
+    p.layout_report = String::from_str(cx.layout_report);
+    p.dts_out = String::from_str(cx.emit_dts);
+    for k in 0..m.no_trusted_code.len() {
+        p.no_trusted_code.push(m.no_trusted_code.at(k).clone());
+    }
+    for k in 0..m.forbid_capabilities.len() {
+        p.forbid_capabilities.push(m.forbid_capabilities.at(k).clone());
+    }
+    p.prove_dir = prove_dir();
+    p.obj_dir = obj_dir();
+    p.gen_root = String::from_str(srcgen);
+    for i in 0..m.shards.len() {
+        p.shard_rules.push(
+            loader::ShardRule {
+                module: m.shards.at(i).module.clone(),
+                tus: m.shards.at(i).tus,
+                insts: m.shards.at(i).insts,
+            },
+        );
+    }
+    p.jobs = jobs;
+    let so_env = stdlib::get_env("SC_LIR_OPT");
+    let eff_lir_opt = if so_env.is_some() {
+        so_env.unwrap().as_str() == "1"
+    } else {
+        p.opt > 0
+    };
+    let ws_on = sink != null && !p.test_build && cid != 0 && !p.lib_exports_c && p.opt_report.len() == 0 && p.layout_report.len() == 0 && p.dts_out.len() == 0 && ext::hooks() == null && !eff_lir_opt && stdlib::getenv(
+        "SC_NO_CACHE",
+    ) == null && stdlib::getenv("SC_NO_TU_CACHE") == null && stdlib::getenv("SC_NO_EMIT_CACHE") == null && stdlib::getenv(
+        "SC_LIR_EVAL",
+    ) == null && stdlib::getenv("SC_BC_VALIDATE") == null && stdlib::getenv("SC_FACTS_CHECK") == null;
+    if ws_on {
+        let fast_rc = try_fast_package(&mut p, cx.std_dir, root, cx.target, cx.lint, cx.ce_steps, cx.ce_mem, sink);
+        if fast_rc >= 0 {
+            loader::set_load_jobs(1);
+            if fast_rc != 0 {
+                return fast_rc;
+            }
+            let mut rc = 0;
+            if p.lib_build && !write_exports(&p, srcgen) {
+                rc = 1;
+            }
+            if rc == 0 && cid != 0 {
+                stamp_write(
+                    stamp,
+                    &p,
+                    m,
+                    prof_name,
+                    cx.std_dir,
+                    root_dir,
+                    cx.target,
+                    cx.bootstrap_tags,
+                    cx.lint,
+                    p.unit_files,
+                    cid,
+                    &sl,
+                );
+            }
+            bst::mark(bst::B_PUBLISH);
+            return rc;
+        }
+    }
+    let mut ws_cfg = WsSaveCfg {
+        key: 0,
+        nonce: 0,
+        taken: 0,
+        std_dir: String::from_str(cx.std_dir),
+        std_id: 0,
+        bt_mt: m.mtime,
+        bt_id: m.src_id,
+        prove_blob: String::new(),
+    };
+    if ws_on {
+        p.cg = mf::cg_effective(p.opt, p.cg_on, p.cg_off);
+        p.ce_steps = cx.ce_steps;
+        p.ce_mem = cx.ce_mem;
+        ws_cfg.key = wsim::ws_key(&p, cx.std_dir, root, cx.target, cx.lint);
+        ws_cfg.taken = clock::wall_ns();
+        ws_cfg.nonce = skey_mix(ws_cfg.key, ws_cfg.taken as u64) | 1;
+        ws_cfg.std_id = if cx.std_dir.len() != 0 {
+            pimg::dir_id(cx.std_dir)
+        } else {
+            0
+        };
+    }
     let pkg = (&mut p) as *mut loader::Package;
     let mut cirv = iri::interp_master(pkg, cx.ce_steps, cx.ce_mem);
     let cdir = prelude_dir();
@@ -967,9 +1109,11 @@ fn emit_closure(
     p.opt_report = String::from_str(cx.opt_report);
     p.layout_report = String::from_str(cx.layout_report);
     p.dts_out = String::from_str(cx.emit_dts);
+    p.no_trusted_code.clear();
     for k in 0..m.no_trusted_code.len() {
         p.no_trusted_code.push(m.no_trusted_code.at(k).clone());
     }
+    p.forbid_capabilities.clear();
     for k in 0..m.forbid_capabilities.len() {
         p.forbid_capabilities.push(m.forbid_capabilities.at(k).clone());
     }
@@ -987,6 +1131,7 @@ fn emit_closure(
         return 1;
     }
     p.gen_root = String::from_str(srcgen);
+    p.shard_rules.clear();
     for i in 0..m.shards.len() {
         p.shard_rules.push(
             loader::ShardRule {
@@ -998,7 +1143,19 @@ fn emit_closure(
     }
     p.jobs = jobs;
     p.cir = &mut cirv;
-    let mut rc = run_package(&mut p, topts, "", cx.target, cx.lint, sink);
+    let mut rc = run_package_ws(
+        &mut p,
+        topts,
+        "",
+        cx.target,
+        cx.lint,
+        sink,
+        if ws_on {
+            &mut ws_cfg
+        } else {
+            null
+        },
+    );
     if rc == 0 && p.lib_build && !write_exports(&p, srcgen) {
         rc = 1;
     }

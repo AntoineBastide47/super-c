@@ -107,6 +107,7 @@ pass returning `false` leaves the body unchanged and stamps its `cl_*` epoch):
 |---|---|---|---|
 | Object bytes in memory | `nat::object` | `NatObj.bytes` -> `lu::Mem` | link finishes |
 | Per-TU cache image and optimizer cache | `driver::tuc`, `lir::ocache` | `.tu_cache`, `.opt_cache/` | next emitting/optimizing build |
+| Workspace incremental image | `driver::ws_image` (`src/driver/ws_image.spc`) | `.ws_image`, `.ws_objs`, `.ws_dirty` | next incremental native build (validated by Gates 1 to 3) |
 | Parsed objects, split sections, live/address-taken parts, ICF classes | linker `parse_object`, `split_sections`, `mark_live`/`collect`, `fold_code` | linker state (`ISec.fold`, `IFunc.fold`) | end of link |
 
 ## Known Recomputations

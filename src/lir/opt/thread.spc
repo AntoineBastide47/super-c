@@ -1270,6 +1270,33 @@ extend Opt {
             if d == VNONE {
                 continue;
             }
+            if (d & (VPARAM | VFLAG)) == 0 && b.insts[d as usize].op == O_ZEXT && (d as usize >= self.icount.len() || self.icount[d as usize] <= 1) {
+                let inner = b.insts[d as usize].a;
+                let it = b.type_of(inner);
+                let is_flag = (inner & VFLAG) != 0 || (inner & VPARAM) == 0 && inner != VNONE && (b.insts[inner as usize].op == O_ICMP || b.insts[inner as usize].op == O_FCMP);
+                if !is_flag && is_int(it) && it != T_PTR && type_bits(it, 8) >= 8 && type_bits(it, 8) < type_bits(
+                    t.ty,
+                    8,
+                ) {
+                    let nz = self.constant(b, it, 0);
+                    let nsel = self.before(
+                        b,
+                        k,
+                        i,
+                        Inst {
+                            op: O_SELECT,
+                            ty: it,
+                            aux: 0,
+                            a: t.a,
+                            b: ast::pick(side == 0, inner, nz),
+                            c: ast::pick(side == 0, nz, inner),
+                        },
+                    );
+                    let z = self.before(b, k, i, Inst { op: O_ZEXT, ty: t.ty, aux: 0, a: nsel, b: VNONE, c: VNONE });
+                    b.insts[i as usize] = Inst { op: o.op, ty: t.ty, aux: 0, a: a, b: z, c: VNONE };
+                    return true;
+                }
+            }
             let z = self.constant(b, t.ty, 0);
             let s = self.before(
                 b,

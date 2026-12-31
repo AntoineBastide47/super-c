@@ -16,8 +16,8 @@ Default `<root>/build/<profile>/raw` (or `<out-dir>/<target-dir>/raw` for manife
 Each profile owns its tree, manifest, per-TU cache, and orphan pruning.
 
 - **Native (default) build:** `<mod>.o`, `<mod>__inst.o`, `__sc_registry_n.o`, `__sc_native`,
-  `__sc_native_keys`, `__sc_hfacts`, `__ldflags`, `.tu_cache`, `.opt_cache/`, minimal
-  `__sc_manifest`. Writes no C.
+  `__sc_native_keys`, `__sc_hfacts`, `__ldflags`, `.tu_cache`, `.ws_image`, `.ws_objs`,
+  `.ws_dirty`, `.opt_cache/`, minimal `__sc_manifest`. Writes no C.
 - **`--emit-c` build:** relative `#include` paths (no `-I` flag); definition headers in stem
   order, then prototype headers in module order:
 
@@ -75,6 +75,11 @@ Each profile owns its tree, manifest, per-TU cache, and orphan pruning.
   instance hashes. Replays chunks, header/type-need/symbol edges, wrappers, carriers, and held
   LIR records (`lir::hold`). Must stay byte-identical to `SC_NO_TU_CACHE=1`
   (`tests/cli/cli_test.spc`).
+- **Workspace incremental image (`.ws_image`, `.ws_objs`, `.ws_dirty`):** `driver::ws_image`
+  (`src/driver/ws_image.spc`) and `try_fast_package` (`src/driver/emit.spc`) snapshot workspace
+  type/sig hashes, cross-module inline/prover/CTFE read sets, held LIR defs (including data
+  alignment), and `.o` hashes so surgical native edits skip full workspace parsing/typecheck/emit
+  while staying byte-identical to cold builds (`tests/cli/ws_image_test.spc`).
 - **LIR optimizer cache (`.opt_cache/`):** caches per-job LIR optimization results keyed by body,
   referenced symbols/rodata, inlined callees, and `ocache::Reads` ([lir.md](lir.md)). Verify
   with `SC_OPT_CACHE_VERIFY=1` and `sh ci/gate.sh`.

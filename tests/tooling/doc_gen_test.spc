@@ -957,7 +957,7 @@ fn book_tree_ui_chapters_auto_expand_and_pager() {
     let idx = read_rel(&out, "index.html");
     assert(idx.as_str().contains(">Book</a>"), "masthead has Book link");
     assert(idx.as_str().contains(">Guides</a>"), "masthead has Guides link");
-    assert(idx.as_str().contains("Read the Book &rarr;"), "hero CTA points to Book");
+    assert(idx.as_str().contains("Table of contents &rarr;"), "Book section links to table of contents");
     assert(idx.as_str().contains("<nav class=\"book-tree\">"), "sidebar renders book tree");
     assert(idx.as_str().contains("data-tree-target=\".book-tree\""), "book tree has expand/collapse controls");
     assert(idx.as_str().contains("01. Getting Started"), "formatted chapter label in book tree");
@@ -1052,14 +1052,27 @@ fn book_tree_ui_chapters_auto_expand_and_pager() {
     assert(js.as_str().contains("decodeSemTokens"), "search.js decodes LSP semantic tokens for snippet coloring");
     assert(js.as_str().contains("wantTokens: true"), "search.js requests semantic tokens from worker LSP");
     assert(js.as_str().contains("wantHints: false"), "search.js leaves out inlay hints and diagnostics on snippets");
+    assert(js.as_str().contains("function softNavigate("), "search.js implements same-origin soft navigation");
+    assert(js.as_str().contains("history.pushState"), "search.js updates browser history on soft navigation");
+    assert(js.as_str().contains("acquireWorker"), "search.js shares a persistent worker across soft navigations");
+    assert(idx.as_str().contains("<script defer src=\"search.js?v="), "index.html defers search.js");
     let play_html = read_rel(&out, "play.html");
     assert(play_html.as_str().contains("id=\"btn-test\""), "play.html has Test button");
     assert(play_html.as_str().contains("id=\"btn-bench\""), "play.html has Bench button");
+    assert(play_html.as_str().contains("<script defer src=\"play.js?v="), "play.html defers play.js");
     let play_js = read_rel(&out, "play.js");
     assert(play_js.as_str().contains("SC_CODE.renderCodeLines"), "play.js reuses shared renderCodeLines");
+    assert(
+        play_js.as_str().contains("__scMountPlay") && play_js.as_str().contains("__scUnmountPlay"),
+        "play.js supports mount/unmount across soft navigation",
+    );
     assert(play_js.as_str().contains("syncTestBenchButtons"), "play.js toggles Test and Bench buttons");
     assert(!play_js.as_str().contains("function lexLineSpans"), "play.js does not duplicate lexLineSpans");
     let worker_js = read_rel(&out, "play-worker.js");
+    assert(
+        worker_js.as_str().contains("__sc_bundle_url__"),
+        "play-worker.js skips refetching cache-bundle.json when already seeded in IndexedDB",
+    );
     assert(worker_js.as_str().contains("if (mode === 'test')"), "play-worker.js supports test mode");
     assert(worker_js.as_str().contains("if (mode === 'bench')"), "play-worker.js supports bench mode");
     assert(
@@ -1084,4 +1097,122 @@ fn book_tree_ui_chapters_auto_expand_and_pager() {
         "style.css makes snippet header sticky below masthead",
     );
     assert(css.as_str().contains(".code-tool-copy"), "style.css styles copy icon button");
+}
+
+@test
+fn superc_site_pages_seo_sitemap_and_footer() {
+    let p = cli::proj_new();
+    let root = p.dir();
+    p.mkfile("src/lib.spc", "// Core demo module.\n\n/// Demo entry.\npub fn demo() i32 { return 1; }\n");
+    p.mkfile("docs/book/SUMMARY.md", "# The Super-C Book\n\nComplete systems programming guide.\n");
+
+    let mut files = Vector::<String>::new();
+    files.push(format("{}/src/lib.spc", root));
+    let out = format("{}/site", root);
+    let mut opts = ddrv::default_opts();
+    opts.out_dir = out.clone();
+    opts.site_name = String::from_str("Super-C");
+    opts.guide_paths.push(format("{}/docs", root));
+    opts.jobs = 1;
+    assert(ddrv::run_doc_files(&files, root, "", &opts) == 0, "Super-C site builds");
+
+    let idx = read_rel(&out, "index.html");
+    assert(idx.as_str().contains("rel=\"icon\" type=\"image/svg+xml\""), "inline SVG favicon emitted");
+    assert(idx.as_str().contains("rel=\"canonical\""), "canonical link emitted on Super-C home");
+    assert(idx.as_str().contains("property=\"og:title\""), "Open Graph title emitted");
+    assert(idx.as_str().contains("name=\"twitter:card\""), "Twitter card meta emitted");
+    assert(idx.as_str().contains("application/ld+json"), "JSON-LD structured data emitted");
+    assert(idx.as_str().contains(">Home</a>"), "masthead includes explicit Home link");
+    assert(idx.as_str().contains("href=\"compare.html\""), "masthead links to Compare");
+    assert(idx.as_str().contains("href=\"benchmarks.html\""), "masthead links to Benchmarks");
+    assert(idx.as_str().contains("href=\"install.html\""), "masthead links to Install");
+    assert(idx.as_str().contains("href=\"status.html\""), "masthead links to Status");
+    assert(idx.as_str().contains("<footer class=\"site-footer\">"), "site footer emitted");
+    assert(idx.as_str().contains("id=\"sc-hero-install\""), "home hero includes host-aware Install button");
+    assert(idx.as_str().contains("STAGE 01 / 05"), "home pipeline starts on Stage 01");
+    assert(idx.as_str().contains("pub fn clamp_percent"), "home pipeline pre-renders Stage 01 HTML for crawlers");
+
+    let cmp = read_rel(&out, "compare.html");
+    assert(cmp.as_str().contains("Super-C vs C, C++, Rust, Zig, Go, and Odin"), "compare.html heading present");
+    assert(cmp.as_str().contains("site-page-wide"), "compare.html uses wide page container for 8-column matrix");
+    assert(cmp.as_str().contains("cmp-matrix"), "compare.html applies fixed-layout matrix class");
+    assert(!cmp.as_str().contains("cmp-col-sc"), "compare.html keeps Super-C column visually neutral");
+    assert(cmp.as_str().contains("data-cmp-focus=\"rust\""), "compare.html Rust focus filter present");
+    assert(cmp.as_str().contains("data-cmp-focus=\"go\""), "compare.html Go focus filter present");
+    assert(cmp.as_str().contains("data-cmp-focus=\"odin\""), "compare.html Odin focus filter present");
+
+    let inst = read_rel(&out, "install.html");
+    assert(inst.as_str().contains("super-c-macos-arm64.tar.gz"), "install.html links macOS release asset");
+    assert(inst.as_str().contains("super-c-windows-x86_64.zip"), "install.html links Windows release asset");
+    assert(inst.as_str().contains("id=\"inst-detected-pill\""), "install.html exposes host-detection badge hook");
+    assert(inst.as_str().contains("data-target-id=\"macos-arm64\""), "install.html tags archive rows by host target");
+    assert(
+        inst.as_str().contains("export PATH=\"$HOME/.super-c/bin:$PATH\""),
+        "install.html exports PATH in quickstart",
+    );
+    assert(
+        inst.as_str().contains("https://antoinebastide47.github.io/super-c/install.sh"),
+        "install.html uses hosted install.sh URL",
+    );
+
+    let bench = read_rel(&out, "benchmarks.html");
+    assert(bench.as_str().contains("0.82&times;"), "benchmarks.html includes measured geomean");
+    assert(bench.as_str().contains("Clang 23.1.7"), "benchmarks.html cites Clang 23.1.7 baseline");
+    assert(bench.as_str().contains("-flto=full"), "benchmarks.html cites full LTO baseline");
+    assert(bench.as_str().contains("11 / 13 kernels"), "benchmarks.html includes updated win tally");
+    assert(bench.as_str().contains("5,883"), "benchmarks.html includes std::json On-Demand throughput");
+    assert(bench.as_str().contains("On-Demand (1T"), "benchmarks.html lists On-Demand layer");
+    assert(bench.as_str().contains("Typed / SoA (1T)"), "benchmarks.html lists Typed / SoA layer");
+    assert(bench.as_str().contains("Tape DOM (1T, read-only)"), "benchmarks.html lists read-only Tape DOM layer");
+    assert(bench.as_str().contains("Arena DOM (1T, mutable)"), "benchmarks.html lists mutable Arena DOM layer");
+    assert(bench.as_str().contains("Serialize (1T)"), "benchmarks.html lists Serialize layer");
+    assert(bench.as_str().contains("Parallel NDJSON (MT)"), "benchmarks.html lists Parallel NDJSON layer");
+    assert(bench.as_str().contains("Parallel Array (MT)"), "benchmarks.html lists Parallel Array layer");
+    assert(bench.as_str().contains("Peak RSS (MB)"), "benchmarks.html includes Peak RSS column");
+    assert(bench.as_str().contains("simdjson 4.6.4"), "benchmarks.html compares std::json against pinned simdjson");
+    assert(bench.as_str().contains("Glaze 9.1.0"), "benchmarks.html compares std::json against pinned Glaze");
+    assert(bench.as_str().contains("yyjson 0.13.0"), "benchmarks.html compares std::json against pinned yyjson");
+    assert(bench.as_str().contains("sonic-rs 0.5.13"), "benchmarks.html compares std::json against pinned sonic-rs");
+    assert(bench.as_str().contains("orjson 3.13.0"), "benchmarks.html compares std::json against pinned orjson");
+    assert(!bench.as_str().contains("bench-notes"), "benchmarks.html omits prose bullet block under JSON table");
+    assert(bench.as_str().contains("0.43 s"), "benchmarks.html includes sub-second incremental edit time");
+    assert(bench.as_str().contains("bench/compare/json/run.sh"), "benchmarks.html includes JSON reproduction command");
+    assert(bench.as_str().contains("bench/native_suite/run.py"), "benchmarks.html includes reproduction command");
+    let native_pos = bench.as_str().find("id=\"bench-native-h\"");
+    let compile_pos = bench.as_str().find("id=\"bench-compile-h\"");
+    let json_pos = bench.as_str().find("id=\"bench-json-h\"");
+    assert(
+        native_pos >= 0 && compile_pos > native_pos && json_pos > compile_pos,
+        "benchmarks.html orders Native, Compiler, then JSON",
+    );
+
+    let stat = read_rel(&out, "status.html");
+    assert(!stat.as_str().contains("FAQPage"), "status.html omits removed FAQPage JSON-LD");
+    assert(!stat.as_str().contains("Frequently Asked Questions"), "status.html omits removed FAQ section");
+    assert(stat.as_str().contains("class=\"rm-timeline\""), "status.html renders visual timeline roadmap");
+    assert(stat.as_str().contains("CompCert-style"), "status.html describes CompCert-style formal verification");
+    assert(stat.as_str().contains("Clang, Rust, Odin"), "status.html lists external compiler backend targets");
+    assert(
+        stat.as_str().contains("Fully self-contained standard library"),
+        "status.html includes self-contained std milestone",
+    );
+    assert(stat.as_str().contains("arm64-apple-macos11.0"), "status.html lists target table triples");
+
+    let search = read_rel(&out, "search.html");
+    assert(search.as_str().contains("content=\"noindex, follow\""), "search.html sets noindex for crawlers");
+
+    let sm = read_rel(&out, "sitemap.xml");
+    assert(sm.as_str().contains("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">"), "sitemap.xml header");
+    assert(sm.as_str().contains("compare.html</loc>"), "sitemap.xml indexes compare.html");
+    assert(!sm.as_str().contains("search.html</loc>"), "sitemap.xml omits noindex search.html");
+
+    let rb = read_rel(&out, "robots.txt");
+    assert(rb.as_str().contains("Disallow: /play/"), "robots.txt skips large Wasm bundle directory");
+    assert(rb.as_str().contains("Sitemap: https://"), "robots.txt points to sitemap.xml");
+
+    let sidx = read_rel(&out, "search-index.json");
+    assert(sidx.as_str().contains("\"compare.html\""), "search index includes compare.html");
+    assert(sidx.as_str().contains("\"install.html\""), "search index includes install.html");
+    assert(sidx.as_str().contains("\"benchmarks.html\""), "search index includes benchmarks.html");
+    assert(sidx.as_str().contains("\"status.html\""), "search index includes status.html");
 }

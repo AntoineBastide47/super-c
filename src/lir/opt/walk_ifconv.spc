@@ -2577,6 +2577,24 @@ extend Opt {
         return hi.is_some() && hi.unwrap() < type_bits(t.ty, pk.ptr_bytes) as u64;
     }
 
+    const fn has_rem_in(self: &Self, b: &Body, k: u32, t: Inst) bool {
+        if t.op != O_UDIV && t.op != O_SDIV || is_vec(t.ty) || t.ty == T_I128 {
+            return false;
+        }
+        let want = ast::pick(t.op == O_UDIV, O_UREM, O_SREM);
+        let kb = b.blocks[k as usize];
+        for i in kb.start..kb.start + kb.len - 1 {
+            if self.moved[i as usize] {
+                continue;
+            }
+            let u = b.insts[i as usize];
+            if u.op == want && u.ty == t.ty && self.val(u.a) == t.a && self.val(u.b) == t.b {
+                return true;
+            }
+        }
+        return false;
+    }
+
     fn speculated(self: &Self, pk: &Package, b: &Body, k: u32, a: u32) u32 {
         if a == k {
             return 0;
@@ -2596,14 +2614,21 @@ extend Opt {
             if lv::operand_b(f) {
                 t.b = self.val(t.b);
             }
+            let mut paired_div = false;
             let ok = if t.op == O_LOAD {
                 has_load = true;
                 (t.aux & MEM_VOLATILE) == 0 && !is_vec(t.ty) && self.safe_load(pk, b, t)
+            } else if !has_load && self.has_rem_in(b, k, t) {
+                paired_div = true;
+                true
             } else {
                 pure_op(t.op) && (speculable(pk, b, t) || !has_load && self.safe_shift(pk, b, t))
             };
             if !ok {
                 return SPEC_LOOP + 1;
+            }
+            if paired_div {
+                continue;
             }
             n += if t.op == O_FDIV || t.op == O_FSQRT || t.ty == T_I128 {
                 SPEC_LOOP + 1

@@ -1,4 +1,7 @@
 // End-to-end tests for std::wire reflection-derived JSON and binary wire codecs.
+import std::collections::btree as btree;
+import std::collections::small_map as smap;
+import std::json::value as jval;
 import std::wire as wire;
 import std::wire as *;
 
@@ -204,4 +207,109 @@ fn wire_error_paths_are_leak_free() {
     let bad_utf8: [u8; 10] = [2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFEu8];
     let bad_s = wire::from_bytes::<String>(bad_utf8[0..]);
     assert_eq(bad_s.unwrap_err().kind, InvalidUtf8);
+}
+
+@test
+fn wire_dragonbox_strict_numbers_collections_and_pretty() {
+    // Dragonbox exact shortest round-trip for f64 and f32
+    let f64_v: f64 = 0.1;
+    let f64_s = wire::to_json(&f64_v);
+    assert_eq(f64_s.as_str(), "0.1");
+    assert_eq(wire::from_json::<f64>(&f64_s).unwrap().to_bits(), f64_v.to_bits());
+
+    let f32_v: f32 = 0.1f32;
+    let f32_s = wire::to_json(&f32_v);
+    assert_eq(f32_s.as_str(), "0.1");
+    assert_eq(wire::from_json::<f32>(&f32_s).unwrap().to_bits(), f32_v.to_bits());
+
+    // Strict RFC 8259 leading-zero rejection
+    assert_eq(wire::from_json::<i64>("01").unwrap_err().kind, InvalidNumber);
+    assert_eq(wire::from_json::<i64>("-01").unwrap_err().kind, InvalidNumber);
+    assert_eq(wire::from_json::<f64>("01.5").unwrap_err().kind, InvalidNumber);
+
+    // Unit
+    let u = Unit {};
+    assert_eq(wire::to_json(&u).as_str(), "null");
+    assert(wire::from_json::<Unit>("null").is_ok());
+    assert(wire::from_bytes::<Unit>(wire::to_bytes(&u).as_slice()).is_ok());
+
+    // SmallMap (inline <= 8 and spilled > 8)
+    let mut sm = smap::SmallMap::<String, i32, 8>::new();
+    sm.insert(String::from_str("alpha"), 1);
+    sm.insert(String::from_str("beta"), 2);
+    assert(sm.is_inline());
+    let sm_js = wire::to_json(&sm);
+    let sm2 = wire::from_json::<smap::SmallMap<String, i32, 8>>(&sm_js).unwrap();
+    assert(sm2.is_inline());
+    assert_eq(*sm2.get_by(&"alpha").unwrap(), 1);
+    assert_eq(*sm2.get_by(&"beta").unwrap(), 2);
+    let sm_bin = wire::to_bytes(&sm);
+    let sm3 = wire::from_bytes::<smap::SmallMap<String, i32, 8>>(&sm_bin).unwrap();
+    assert_eq(*sm3.get_by(&"beta").unwrap(), 2);
+
+    let mut sm_big = smap::SmallMap::<String, i32, 8>::new();
+    for i in 0..16 {
+        let mut k = String::from_str("k");
+        if i < 10 {
+            k.push_byte((b'0' as i32 + i) as u8);
+        } else {
+            k.push_byte(b'1');
+            k.push_byte((b'0' as i32 + (i - 10)) as u8);
+        }
+        sm_big.insert(k, i);
+    }
+    assert(!sm_big.is_inline());
+    let sm_big_back = wire::from_json::<smap::SmallMap<String, i32, 8>>(wire::to_json(&sm_big).as_str()).unwrap();
+    assert_eq(sm_big_back.len(), 16usize);
+    assert_eq(*sm_big_back.get_by(&"k15").unwrap(), 15);
+
+    // Map & BTreeMap
+    let mut m = Map::<String, i32>::new();
+    m.insert(String::from_str("x"), 10);
+    m.insert(String::from_str("y"), 20);
+    let m2 = wire::from_json::<Map<String, i32>>(wire::to_json(&m).as_str()).unwrap();
+    assert_eq(*m2.get_by(&"x").unwrap(), 10);
+    assert_eq(*m2.get_by(&"y").unwrap(), 20);
+
+    let mut bm = btree::BTreeMap::<String, i32>::new();
+    let _ = bm.insert(String::from_str("b"), 2);
+    let _ = bm.insert(String::from_str("a"), 1);
+    let bm_js = wire::to_json(&bm);
+    assert_eq(bm_js.as_str(), "{\"a\":1,\"b\":2}");
+    let bm2 = wire::from_json::<btree::BTreeMap<String, i32>>(&bm_js).unwrap();
+    let ka = String::from_str("a");
+    let kb = String::from_str("b");
+    assert_eq(*bm2.get(&ka).unwrap(), 1);
+    assert_eq(*bm2.get(&kb).unwrap(), 2);
+
+    // Set & BTreeSet
+    let mut bs = btree::BTreeSet::<i32>::new();
+    let _ = bs.insert(3);
+    let _ = bs.insert(1);
+    let _ = bs.insert(2);
+    assert_eq(wire::to_json(&bs).as_str(), "[1,2,3]");
+    let bs2 = wire::from_json::<btree::BTreeSet<i32>>("[1,2,3]").unwrap();
+    assert_eq(bs2.len(), 3usize);
+    assert(bs2.contains(&2));
+
+    let mut hs = Set::<i32>::new();
+    hs.insert(7);
+    hs.insert(9);
+    let hs2 = wire::from_json::<Set<i32>>(wire::to_json(&hs).as_str()).unwrap();
+    assert_eq(hs2.len(), 2usize);
+    assert(hs2.contains(&7) && hs2.contains(&9));
+
+    // Dynamic Value via std::wire (both JSON and binary!)
+    let v = wire::from_json::<jval::Value>("{\"a\":[1,true,\"hi\"],\"b\":3.5}").unwrap();
+    assert_eq(v.get("b").unwrap().as_f64().unwrap(), 3.5);
+    let v_bin = wire::to_bytes(&v);
+    let v2 = wire::from_bytes::<jval::Value>(&v_bin).unwrap();
+    assert_eq(v2.get("b").unwrap().as_f64().unwrap(), 3.5);
+
+    // Pretty printing round-trip
+    let t = Tag { id: 7, label: String::from_str("hello \"world\"") };
+    let pretty = wire::to_json_pretty(&t, 2);
+    assert(pretty.as_str().contains("\n  \"id\": 7,\n"));
+    let t2 = wire::from_json::<Tag>(&pretty).unwrap();
+    assert_eq(t2, t);
 }

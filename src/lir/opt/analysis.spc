@@ -1890,24 +1890,26 @@ extend Opt {
             } else {
                 self.frz.truncate(0);
             }
-            // Unescaped entry `noalias` parameters that no instruction in the body writes to are
-            // read-only for the entire call (`CL_FROZEN`), even when not annotated `readonly`
-            // (e.g. `&mut Vec` whose header `{ptr, len}` is read while only the heap buffer is written).
-            let mut ro_noalias: u64 = 0;
+            // Unescaped entry `noalias` parameters (or their unmodified byte slices within the
+            // first 64 bytes) that no instruction in the body writes to are read-only for the
+            // entire call (`CL_FROZEN`), even when not annotated `readonly` (e.g. `&mut Vec` or
+            // `&mut Cursor` whose header `{p, n}` is read while only `pos` or the heap buffer is written).
+            let mut cand_na: u64 = 0;
+            let mut dirty_bytes: [u64; 64] = [0; 64];
+            let mut dirty_hi: u64 = 0;
+            let ep = b.blocks[0];
             if has_load {
-                let ep = b.blocks[0];
                 let ep_len = (ep.param_len as usize).min((CL_FROZEN - CL_NOALIAS) as usize);
                 for k in 0..b.refs.len().min(ep_len) {
                     if (b.refs[k] & REF_NOALIAS) != 0 {
                         let c = CL_NOALIAS + k as u8;
-                        if self.pcls[(ep.param_start + k as u32) as usize] == c {
-                            ro_noalias |= class_bit(c);
+                        if self.pcls[(ep.param_start + k as u32) as usize] == c && (class_bit(c) & (self.sbits | self.fbits | self.obits)) == 0 {
+                            cand_na |= 1u64 << k as u64;
                         }
                     }
                 }
-                ro_noalias &= ~(self.sbits | self.fbits | self.obits);
-                if ro_noalias != 0 && (self.body_ops & OF_MEM_WRITE) != 0 {
-                    let mut fn_wr: u64 = 0;
+                if cand_na != 0 && (self.body_ops & OF_MEM_WRITE) != 0 {
+                    let mut live_na = cand_na;
                     for k in 0..nb {
                         if (self.blk_ops[k] & OF_MEM_WRITE) == 0 {
                             continue;
@@ -1919,18 +1921,119 @@ extend Opt {
                             if (fl & OF_MEM_WRITE) == 0 || (fl & OF_DEAD_STORE_OP) != 0 && self.private(t) {
                                 continue;
                             }
-                            if self.writes_inst(pk, b, t) {
-                                fn_wr |= self.read_bits(pk, b, idx, t);
-                                if (ro_noalias & ~fn_wr) == 0 {
-                                    break;
+                            if !self.writes_inst(pk, b, t) {
+                                continue;
+                            }
+                            let wr = self.read_bits(pk, b, idx, t);
+                            let mut hit = live_na & wr >> 1;
+                            while hit != 0 {
+                                let pk_i = hit.trailing_zeros();
+                                hit &= hit - 1;
+                                let pbit = 1u64 << pk_i as u64;
+                                let ep_v = VPARAM | ep.param_start + pk_i as u32;
+                                if t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 {
+                                    let (base, off) = address_of(b, t.a);
+                                    let lo = off + (t.c as i32) as i64;
+                                    let sz = type_bytes(b.type_of(t.b), pk.ptr_bytes) as i64;
+                                    if base == ep_v && lo >= 0 && lo <= 1i64 << 48 && sz > 0 {
+                                        let hi = lo + sz;
+                                        if lo < 64 {
+                                            let hi64 = hi.min(64);
+                                            let cnt = (hi64 - lo) as u64;
+                                            let bm = if cnt >= 64 {
+                                                ~0u64
+                                            } else {
+                                                (1u64 << cnt) - 1
+                                            };
+                                            dirty_bytes[pk_i] |= bm << lo as u64;
+                                        }
+                                        if hi > 64 {
+                                            dirty_hi |= pbit;
+                                        }
+                                    } else {
+                                        dirty_bytes[pk_i] = ~0u64;
+                                        dirty_hi |= pbit;
+                                    }
+                                } else if (t.op == O_MEMCPY || t.op == O_MEMSET) && (t.aux & MEM_VOLATILE) == 0 {
+                                    let (base, off) = address_of(b, t.a);
+                                    let sz = int_bits(b, t.c);
+                                    if base == ep_v && off >= 0 && off <= 1i64 << 48 && sz.is_some() && sz.unwrap() <= 1u64 << 48 {
+                                        let hi = off + sz.unwrap() as i64;
+                                        if off < 64 && hi > off {
+                                            let hi64 = hi.min(64);
+                                            let cnt = (hi64 - off) as u64;
+                                            let bm = if cnt >= 64 {
+                                                ~0u64
+                                            } else {
+                                                (1u64 << cnt) - 1
+                                            };
+                                            dirty_bytes[pk_i] |= bm << off as u64;
+                                        }
+                                        if hi > 64 {
+                                            dirty_hi |= pbit;
+                                        }
+                                    } else {
+                                        dirty_bytes[pk_i] = ~0u64;
+                                        dirty_hi |= pbit;
+                                    }
+                                } else if t.op == O_CALL {
+                                    let sy = pk.syms[b.syms[t.a as usize] as usize];
+                                    let pc = CL_NOALIAS + pk_i as u8;
+                                    for q in 0..t.aux as u32 {
+                                        let av = b.pool[(t.c + q) as usize];
+                                        if (self.under_bits(self.acc(b, idx, av)) & class_bit(pc)) == 0 {
+                                            continue;
+                                        }
+                                        let sp = if sy.span != NONE && q as u64 < pk.spans[sy.span as usize] {
+                                            pk.spans[(sy.span + 1 + q) as usize]
+                                        } else {
+                                            SPAN_ANY
+                                        };
+                                        if sp == SPAN_NONE {
+                                            continue;
+                                        }
+                                        let (vb, vo) = address_of(b, av);
+                                        if sp != SPAN_ANY && vb == ep_v && vo >= -(1i64 << 48) && vo <= 1i64 << 48 {
+                                            let slo = span_lo(sp) + vo;
+                                            let shi = span_hi(sp) + vo;
+                                            if slo >= 0 && shi >= slo {
+                                                if slo < 64 && shi > slo {
+                                                    let hi64 = shi.min(64);
+                                                    let cnt = (hi64 - slo) as u64;
+                                                    let bm = if cnt >= 64 {
+                                                        ~0u64
+                                                    } else {
+                                                        (1u64 << cnt) - 1
+                                                    };
+                                                    dirty_bytes[pk_i] |= bm << slo as u64;
+                                                }
+                                                if shi > 64 {
+                                                    dirty_hi |= pbit;
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                        dirty_bytes[pk_i] = ~0u64;
+                                        dirty_hi |= pbit;
+                                        break;
+                                    }
+                                } else {
+                                    dirty_bytes[pk_i] = ~0u64;
+                                    dirty_hi |= pbit;
+                                }
+                                if dirty_bytes[pk_i] == ~0u64 && (dirty_hi & pbit) != 0 {
+                                    live_na &= ~pbit;
                                 }
                             }
+                            if live_na == 0 {
+                                break;
+                            }
                         }
-                        if (ro_noalias & ~fn_wr) == 0 {
+                        if live_na == 0 {
                             break;
                         }
                     }
-                    ro_noalias &= ~fn_wr;
+                    cand_na = live_na;
                 }
             }
             for k in 0..nb {
@@ -1944,7 +2047,30 @@ extend Opt {
                     if op == O_LOAD {
                         self.aobj[i] = self.object(pk, b, b.insts[i].a);
                         let ac = self.acc(b, idx, b.insts[i].a);
-                        if self.frz[i] || self.rodata(pk, idx) || ro_noalias != 0 && ac < CL_MANY && (class_bit(ac) & ro_noalias) != 0 && (b.insts[i].aux & MEM_VOLATILE) == 0 {
+                        let mut ro_hit = false;
+                        if cand_na != 0 && ac >= CL_NOALIAS && ac < CL_FROZEN && (b.insts[i].aux & MEM_VOLATILE) == 0 {
+                            let pk_i = (ac - CL_NOALIAS) as usize;
+                            let pbit = 1u64 << pk_i as u64;
+                            if (cand_na & pbit) != 0 {
+                                if dirty_bytes[pk_i] == 0 && (dirty_hi & pbit) == 0 {
+                                    ro_hit = true;
+                                } else if dirty_bytes[pk_i] != ~0u64 {
+                                    let (base, off) = address_of(b, b.insts[i].a);
+                                    let lo = off + (b.insts[i].c as i32) as i64;
+                                    let hi = lo + type_bytes(b.insts[i].ty, pk.ptr_bytes) as i64;
+                                    if base == (VPARAM | ep.param_start + pk_i as u32) && lo >= 0 && hi > lo && hi <= 64 {
+                                        let cnt = (hi - lo) as u64;
+                                        let bm = if cnt >= 64 {
+                                            ~0u64
+                                        } else {
+                                            (1u64 << cnt) - 1
+                                        };
+                                        ro_hit = (dirty_bytes[pk_i] & bm << lo as u64) == 0;
+                                    }
+                                }
+                            }
+                        }
+                        if self.frz[i] || self.rodata(pk, idx) || ro_hit {
                             self.acls[i] = CL_FROZEN;
                         } else {
                             self.acls[i] = ac;

@@ -7,8 +7,8 @@ including one-worker versus every-core identity checks under each `SC_TASK_DELAY
 (`ci/contract.sh`).
 
 The gate keeps the per-TU cache on and excludes only `CONTRACT_NONDET_FILES` (`.tu_cache`,
-`.opt_cache`) in `same_tree`. The manual form below disables all caches and compares the two
-binaries directly.
+`.opt_cache`, `.ws_image`, `.ws_objs`, `.ws_dirty`) in `same_tree`. The manual form below disables
+all caches and compares the two binaries directly.
 
 Both generations must use the same source, output, `std/`, and `ffi/` paths. Place the
 bootstrap binary beside the copied `std/` and `ffi/` directories so executable-relative library
@@ -58,8 +58,8 @@ Disable build-record, emit-stamp, and per-TU caches with the three variables abo
 each generation without a `build/` directory. `touch` does not invalidate content-hash caches.
 
 The per-TU cache header and `.opt_cache` hash `tuc_id()` (`header_hash` in `src/driver/tuc.spc`,
-`COMPILER_SOURCE_HASH` in `src/driver/util.spc`, falling back to `compiler_id()` when unstamped;
-`compiler_id()` also falls back to `COMPILER_SOURCE_HASH` on Wasm where `exe_path()` is unavailable),
+`compiler_source_hash()` in `src/driver/util.spc`, falling back to `compiler_id()` when unstamped;
+`compiler_id()` also falls back to `compiler_source_hash()` on Wasm where `exe_path()` is unavailable),
 and `.opt_cache` hashes optimizer settings. Setting `SC_NO_TU_CACHE=1` prevents writing them so the
 diff needs no exclusions.
 
@@ -73,7 +73,7 @@ diff needs no exclusions.
 | Different constant values | Compile-time evaluation order dependency |
 | Different line/column in emitted comments | Formatter or emitter position tracking changed |
 | Path-only diffs in `__sc_fwd.h`, `__sc_manifest` | Compilers selected different `std/`/`ffi/` roots outside cwd |
-| Only `.tu_cache` or `.opt_cache` differs | Per-TU cache not disabled or excluded |
+| Only `.tu_cache`, `.opt_cache`, or `.ws_*` differs | Incremental cache not disabled or excluded |
 | `super_rt.h` static assertion on `CHAR_MIN` | `-funsigned-char` missing from C compile |
 
 Prevention:

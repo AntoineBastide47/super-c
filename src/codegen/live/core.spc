@@ -417,6 +417,43 @@ extend Live {
         return false;
     }
 
+    // Bounded dominance check using predecessor chains (`d == x` or every path from `x`'s preds reaches `d`).
+    pub(package) const fn dominates_small(self: &Self, d: u32, x: u32) bool {
+        if d == x {
+            return true;
+        }
+        if x == 0 || x as usize >= self.npred.len() {
+            return false;
+        }
+        let np = self.npred[x as usize];
+        if np == 0 || np > 4 {
+            return false;
+        }
+        let p0 = self.pat[x as usize] as usize;
+        for q in 0..np as usize {
+            let mut cur = self.preds[p0 + q];
+            let mut ok = false;
+            for _ in 0..8 {
+                if cur == d {
+                    ok = true;
+                    break;
+                }
+                if cur == 0 || cur as usize >= self.npred.len() || self.npred[cur as usize] != 1 {
+                    break;
+                }
+                let next = self.preds[self.pat[cur as usize] as usize];
+                if next == cur {
+                    break;
+                }
+                cur = next;
+            }
+            if !ok {
+                return false;
+            }
+        }
+        return true;
+    }
+
     pub(package) const fn reads(self: &Self, x: u32) u32 {
         return self.uses[x as usize] - self.wn[x as usize];
     }

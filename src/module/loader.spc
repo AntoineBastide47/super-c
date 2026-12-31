@@ -42,6 +42,8 @@ pub(package) struct Module {
     pub(package) source: String,
     pub(package) orig_src_len: u32, // pre-`gen_struct` length; `0xFFFFFFFF` if no synthetic suffix
     pub(package) src_id: u64,
+    pub(package) tok_id: u64,
+    pub(package) loc_tok_id: u64,
     pub(package) mtime: i64,
     pub(package) ast: UnsafeCell<Ast>, // becomes HIR in place after `hir::lower`
     pub(package) has_ast: bool,
@@ -227,6 +229,8 @@ pub(package) struct Package {
     pub(package) gen_root: String,
     pub(package) prove_dir: String,
     pub(package) obj_dir: String,
+    pub(package) stamp_mod: i32,
+    pub(package) stamp_hash: u64,
     pub(package) unit_files: u64,
     pub(package) std_root: String,
     pub(package) std_internals: bool,
@@ -386,6 +390,32 @@ pub(package) struct PreludeCarry {
 extend ItemMeta as PlainPersist {}
 extend ItemSig as PlainPersist {}
 extend LookupHit as PlainPersist {}
+extend GenFnEntry as PlainPersist {}
+extend ItemSched as Persist {}
+extend DynGenSlot as Persist {
+    pub fn save(self: &Self, w: &mut Writer) {
+        self.iface_ty.save(w);
+        self.iface_stem.save(w);
+        self.method.save(w);
+        for i in 0..8 {
+            self.targs[i].save(w);
+        }
+        self.ntargs.save(w);
+        self.suffix.save(w);
+    }
+
+    pub fn load(self: &mut Self, r: &mut Reader) {
+        self.iface_ty.load(r);
+        self.iface_stem.load(r);
+        self.method.load(r);
+        for i in 0..8 {
+            self.targs[i].load(r);
+        }
+        self.ntargs.load(r);
+        self.suffix.load(r);
+    }
+}
+extend DirCache as Persist {}
 
 /// Cross-item reference edge (`key` packs target `DefId` or symbol hash; `owner` holds item id
 /// with bit 31 `REF_BODY_EDGE` for body-only edges or `REF_MODULE_WIDE` for module-level edges).
@@ -411,6 +441,8 @@ pub(package) struct ParseResult {
     pub(package) ast: Ast,
     pub(package) ok: bool,
     pub(package) tokens: Vector<tok::Token>,
+    pub(package) tok_id: u64,
+    pub(package) loc_tok_id: u64,
 }
 
 /// Resolved module-level item lookup result (`node == NODE_NONE` on miss).
@@ -2160,6 +2192,62 @@ fn parse_source(source: &mut String, file: str, bootstrap_tags: bool, recycled: 
     return parse_source_q(source, file, bootstrap_tags, recycled, false);
 }
 
+/// Compute `(tok_id, loc_tok_id)` for a scanned token stream:
+/// `tok_id` hashes `(kind, slice)` ignoring comments and whitespace;
+/// `loc_tok_id` hashes `(kind, line, col, slice)` ignoring comments while preserving token positions.
+/// Returns non-zero values (bit 0 set) so 0 remains the uncomputed sentinel.
+pub(package) const fn hash_token_stream(src: str, toks: &Vector<tok::Token>) (u64, u64) {
+    let mut ht = dutil::FNV_BASIS;
+    let mut hl = dutil::FNV_BASIS;
+    let mut pos: usize = 0;
+    let mut line: u32 = 1;
+    let mut line_start: usize = 0;
+    let n = src.len();
+    for i in 0..toks.len() {
+        let t = toks[i];
+        if t.kind() == tt::TokenType::Eof {
+            continue;
+        }
+        let st = t.start() as usize;
+        let en = t.end() as usize;
+        while pos < st && pos < n {
+            if src[pos] == b'\n' {
+                line += 1;
+                line_start = pos + 1;
+            }
+            pos += 1;
+        }
+        let col = (st - line_start) as u32 + 1;
+        let sp = if st <= en && en <= n {
+            src.slice(st, en)
+        } else {
+            ""
+        };
+        let k = t.kind() as u64;
+        ht = dutil::fnv_cont(skey_mix(ht, k), sp);
+        hl = dutil::fnv_cont(skey_mix(skey_mix(hl, k), line as u64 | col as u64 << 32), sp);
+    }
+    return (ht | 1, hl | 1);
+}
+
+/// Read `path`, write its raw content hash into `src_id`, and return its `loc_tok_id` (0 on read or lex error).
+pub(package) fn file_loc_tok_id(path: str, src_id: &mut u64) u64 {
+    let opt = read_file(path);
+    if opt.is_none() {
+        *src_id = 0;
+        return 0;
+    }
+    let mut src = opt.unwrap();
+    *src_id = dutil::str_id(&src);
+    let mut lx = lexer::Lexer::new(&mut src, path);
+    lx.scan_tokens();
+    if lx.has_errors() {
+        return 0;
+    }
+    let (_, loc) = hash_token_stream(lx.bytes, &lx.tokens);
+    return loc;
+}
+
 fn parse_source_q(source: &mut String, file: str, bootstrap_tags: bool, recycled: Vector<tok::Token>, quiet: bool) ParseResult {
     let mut lx = lexer::Lexer::new(source, file);
     lx.tokens = recycled;
@@ -2168,11 +2256,12 @@ fn parse_source_q(source: &mut String, file: str, bootstrap_tags: bool, recycled
         if !quiet {
             lx.log_errors();
         }
-        return ParseResult { ast: Ast::new(0), ok: false, tokens: lx.take_tokens() };
+        return ParseResult { ast: Ast::new(0), ok: false, tokens: lx.take_tokens(), tok_id: 0, loc_tok_id: 0 };
     }
     let toks = lx.take_tokens();
     let vectors = lx.vectors;
     let src = source.as_str();
+    let (tok_id, loc_tok_id) = hash_token_stream(src, &toks);
     let mut ps = parser::Parser::new(toks, src, file);
     ps.set_bootstrap_tags(bootstrap_tags);
     ps.build_ast();
@@ -2180,12 +2269,12 @@ fn parse_source_q(source: &mut String, file: str, bootstrap_tags: bool, recycled
         if !quiet {
             ps.log_errors();
         }
-        return ParseResult { ast: Ast::new(0), ok: false, tokens: ps.take_tokens() };
+        return ParseResult { ast: Ast::new(0), ok: false, tokens: ps.take_tokens(), tok_id: 0, loc_tok_id: 0 };
     }
     let mut out = ps.take_ast();
     out.init_types();
     out.names_vectors = vectors;
-    return ParseResult { ast: out, ok: true, tokens: ps.take_tokens() };
+    return ParseResult { ast: out, ok: true, tokens: ps.take_tokens(), tok_id: tok_id, loc_tok_id: loc_tok_id };
 }
 
 const fn norm_std_path(p: str) str {
@@ -2262,6 +2351,8 @@ pub(package) struct PUnit {
     pub(package) file: String,
     pub(package) source: String,
     pub(package) src_id: u64,
+    pub(package) tok_id: u64,
+    pub(package) loc_tok_id: u64,
     pub(package) mtime: i64,
     pub(package) ast: Ast,
     pub(package) ok: bool,
@@ -2294,6 +2385,8 @@ extend PUnits {
                     file: String::from_str(file),
                     source: String::new(),
                     src_id: 0,
+                    tok_id: 0,
+                    loc_tok_id: 0,
                     mtime: 0,
                     ast: Ast::new(0),
                     ok: false,
@@ -2440,6 +2533,8 @@ fn par_parse_one(t: PParse) {
         return;
     }
     u.ast = replace(&mut parsed.ast, Ast::new(0));
+    u.tok_id = parsed.tok_id;
+    u.loc_tok_id = parsed.loc_tok_id;
     u.ok = true;
 }
 
@@ -3261,6 +3356,8 @@ extend Package {
         for i in 0..q.modules.len() {
             let m = q.modules.at(i);
             let _ = v.add_module(m.path.clone(), m.file.clone(), String::new(), m.src_id, m.mtime, Ast::new(0), false);
+            v.modules[i].tok_id = m.tok_id;
+            v.modules[i].loc_tok_id = m.loc_tok_id;
             v.modules[i].prelude = m.prelude;
         }
         v.root_module = q.modules.len() as u32;
@@ -3386,6 +3483,8 @@ extend Package {
             replace(&mut parsed.ast, Ast::new(0)),
             true,
         );
+        self.modules[id as usize].tok_id = parsed.tok_id;
+        self.modules[id as usize].loc_tok_id = parsed.loc_tok_id;
         self.modules[id as usize].ast.get_mut().module = id as ModuleId;
         self.modules[id as usize].prelude = true;
         self.build_module = id;
@@ -4206,6 +4305,8 @@ extend Package {
             rt_lanes: -1,
             lazy_std: false,
             root: -1,
+            stamp_mod: -1,
+            stamp_hash: 0,
             tt: Box::<UnsafeCell<TypePool>>::new(UnsafeCell::<TypePool>::new(TypePool::new())),
             ok: true,
             jobs: 1,
@@ -5913,6 +6014,8 @@ extend Package {
             replace(&mut parsed.ast, Ast::new(0)),
             ok,
         ) as usize;
+        self.modules[id].tok_id = parsed.tok_id;
+        self.modules[id].loc_tok_id = parsed.loc_tok_id;
         self.root = id as i32;
         if ok {
             self.modules[id].ast.get_mut().module = id as ModuleId;
@@ -5950,6 +6053,8 @@ extend Package {
                 source: source,
                 orig_src_len: 0xFFFFFFFF,
                 src_id: src_id,
+                tok_id: 0,
+                loc_tok_id: 0,
                 mtime: mtime,
                 ast: UnsafeCell::<Ast>::new(ast),
                 has_ast: has_ast,
@@ -6628,6 +6733,8 @@ extend Package {
             replace(&mut u.ast, Ast::new(0)),
             true,
         );
+        self.modules[id as usize].tok_id = u.tok_id;
+        self.modules[id as usize].loc_tok_id = u.loc_tok_id;
         self.modules[id as usize].ast.get_mut().module = id as ModuleId;
         let log = replace(&mut us.units.index_mut(ui).log, String::new());
         self.print_log(id, &log);
@@ -6740,6 +6847,8 @@ extend Package {
             replace(&mut parsed.ast, Ast::new(0)),
             ok,
         );
+        self.modules[id as usize].tok_id = parsed.tok_id;
+        self.modules[id as usize].loc_tok_id = parsed.loc_tok_id;
         if !ok {
             self.ok = false;
             return id;

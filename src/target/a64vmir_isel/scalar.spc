@@ -508,17 +508,32 @@ extend Isel {
                 if kmb || kma {
                     let cv = km & mask_of(bits);
                     if cv >= 3 && Isel::can_mul_const_val(sf, cv) {
+                        let mv_src = if kmb {
+                            mt.a
+                        } else {
+                            mt.b
+                        };
+                        let mut ko: u64 = 0;
+                        if !is_sub && cr.const_of(other, &mut ko) {
+                            let uo = ko & mask_of(bits);
+                            let (ok_p, im_p, sh_p) = addsub_imm_enc(uo);
+                            let neg_uo = 0u64.wrapping_sub(uo) & mask_of(bits);
+                            let (ok_n, im_n, sh_n) = addsub_imm_enc(neg_uo);
+                            if ok_p || ok_n {
+                                let tmp = mf.new_vreg(false, 8);
+                                if self.try_lower_mul_const(cr, cfg, mf, tmp, mv_src, cv, sf) {
+                                    let (sub_op, im, sh12) = if ok_p {
+                                        (0u32, im_p, sh_p)
+                                    } else {
+                                        (1u32, im_n, sh_n)
+                                    };
+                                    self.emit_raw1(mf, a::addsub_imm(sf, sub_op, false, 0, 0, im, sh12), dst, tmp, fl64);
+                                    return;
+                                }
+                            }
+                        }
                         let ra = self.val_reg(cr, cfg, mf, other);
-                        let rn = self.val_reg(
-                            cr,
-                            cfg,
-                            mf,
-                            if kmb {
-                                mt.a
-                            } else {
-                                mt.b
-                            },
-                        );
+                        let rn = self.val_reg(cr, cfg, mf, mv_src);
                         if self.try_lower_mul_add_const(mf, sf, is_sub, dst, ra, rn, cv) {
                             return;
                         }
@@ -873,6 +888,19 @@ extend Isel {
                 a::DP2_UDIV
             };
             if !is_rem {
+                let cur_blk = cr.lv.def_blk[i as usize];
+                for rq in 0..self.rem_q_op.len() {
+                    if self.rem_q_op[rq] == op && self.rem_q_ty[rq] == ty && self.rem_q_a[rq] == t.a && self.rem_q_b[rq] == t.b && cr.lv.dominates_small(
+                        self.rem_q_blk[rq],
+                        cur_blk,
+                    ) {
+                        self.emit_copy(mf, dst, self.rem_q_reg[rq], false, 8);
+                        if !signed && bits < 32 {
+                            self.clean[i as usize] = true;
+                        }
+                        return;
+                    }
+                }
                 self.emit_raw2(mf, a::dp2(sf, opc, 0, 0, 0), dst, rn, rm, fl64);
                 if !signed && bits < 32 {
                     self.clean[i as usize] = true;
@@ -883,6 +911,14 @@ extend Isel {
                 self.emit_raw3(mf, a::madd(sf, true, 0, 0, 0, 0), dst, q, rm, rn, fl64);
                 if !signed && bits < 32 {
                     self.clean[i as usize] = true;
+                }
+                if self.rem_q_op.len() < 16 {
+                    self.rem_q_op.push(ast::pick(signed, O_SDIV, O_UDIV));
+                    self.rem_q_ty.push(ty);
+                    self.rem_q_a.push(t.a);
+                    self.rem_q_b.push(t.b);
+                    self.rem_q_blk.push(cr.lv.def_blk[i as usize]);
+                    self.rem_q_reg.push(q);
                 }
             }
             return;
@@ -924,11 +960,17 @@ extend Isel {
             let mut kv: u64 = 0;
             if cr.const_of(t.b, &mut kv) {
                 let sh = kv as u32 & bits - 1;
-                let src_a = if op == O_SHL {
+                let mut src_a = if op == O_SHL {
                     lv::shl_source(cr.b(), &cr.lv.pfold, t.a)
                 } else {
                     t.a
                 };
+                if op == O_SHL && sh > 0 && src_a != VNONE && (src_a & (VPARAM | VFLAG)) == 0 {
+                    let xt = cr.b().insts[src_a as usize];
+                    if (xt.op == O_ZEXT || xt.op == O_SEXT) && type_bits(cr.vt(xt.a), 8) >= bits - sh {
+                        src_a = xt.a;
+                    }
+                }
                 let rn = if op == O_LSHR && bits < 32 {
                     self.val_zext(cr, cfg, mf, src_a, ty)
                 } else if op == O_ASHR && bits < 32 {
@@ -1059,7 +1101,14 @@ extend Isel {
         } else {
             2
         };
-        return (true, kind, sh, t.a);
+        let mut base = t.a;
+        if kind == 0 && sh > 0 && base != VNONE && (base & (VPARAM | VFLAG)) == 0 {
+            let xt = cr.b().insts[base as usize];
+            if (xt.op == O_ZEXT || xt.op == O_SEXT) && type_bits(cr.vt(xt.a), 8) >= bits - sh {
+                base = xt.a;
+            }
+        }
+        return (true, kind, sh, base);
     }
 
     fn try_lower_mul_const(

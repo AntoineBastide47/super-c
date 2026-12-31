@@ -273,13 +273,17 @@ extend Slp {
                 } else {
                     self.def_block(l0)
                 };
-                cost += if self.consts(b, pk) || pk.kind == PK_SPLAT {
-                    1u64
+                let c = if pk.kind == PK_SPLAT {
+                    let xc = self.splat_xfer_cost(b, pk);
+                    ast::pick(xc != 0, xc, 1u64)
+                } else if self.consts(b, pk) {
+                    self.const_gather_cost()
                 } else if is_float(pk.ty) && pk.n <= 8 {
                     pk.n as u64
                 } else {
                     pk.n as u64 + 1 + GATHER_COST
-                } * w[k as usize];
+                };
+                cost += c * w[k as usize];
             } else if pk.kind == PK_PERM {
                 cost += perm_cost(pk) * w[pk.blk as usize];
             } else if pk.kind == PK_EXTR {
@@ -303,9 +307,14 @@ extend Slp {
             };
         }
         for x in 0..self.reds.len() {
-            let (r, p0, _) = self.reds[x];
-            let lanes = self.packs[self.rpk[p0 as usize] as usize].n;
-            cost += self.red_step * lanes.trailing_zeros() as u64 * w[self.iblk[r as usize] as usize];
+            let (r, p0, np) = self.reds[x];
+            let rt = b.insts[r as usize];
+            let rk = self.rkind[x];
+            let per = self.packs[self.rpk[p0 as usize] as usize].n;
+            let per_op = ast::pick(rk != RK_OP, 2u64, 1u64);
+            let rw = w[self.iblk[r as usize] as usize];
+            gain += (np * per - np) as u64 * per_op * rw;
+            cost += self.red_cost(rt.ty, per) * rw;
         }
         return gain > cost;
     }
@@ -755,7 +764,7 @@ extend Slp {
                 }
                 let w = self.wgt[k as usize] as i64;
                 let per_op = ast::pick(rk != RK_OP, 2i64, 1i64);
-                let saved = (got - np - rest) as i64 * per_op * w - self.red_step as i64 * per.trailing_zeros() as i64 * w - neg_cost * w;
+                let saved = (got - np - rest) as i64 * per_op * w - self.red_cost(t.ty, per) as i64 * w - neg_cost * w;
                 for x in at..at + (got - rest) as usize {
                     self.use_lane(self.tmp[x], self.tuse[x]);
                 }
@@ -2030,6 +2039,33 @@ extend Slp {
         }
     }
 
+    const fn splat_xfer_cost(self: &Self, b: &Body, pk: Pack) u64 {
+        if self.consts(b, pk) || is_float(pk.ty) {
+            return 0u64;
+        }
+        // Runtime integer splat crosses GPR -> SIMD (`dup v, x` / `movq + pshufd`).
+        return ast::pick(self.pairs, 3u64, 2u64);
+    }
+
+    const fn const_gather_cost(self: &Self) u64 {
+        // Non-splat constant vector: `adrp + ldr q` on AArch64; folds into memory operand on x86-64.
+        return ast::pick(self.pairs, 1u64, 0u64);
+    }
+
+    const fn red_cost(self: &Self, ty: u8, per: u32) u64 {
+        let steps = per.trailing_zeros() as u64;
+        let base = self.red_step * steps;
+        if !is_int(ty) {
+            return base;
+        }
+        // Integer horizontal reductions cross SIMD -> GPR (`fmov`/`umov`/`movq`/`movd`);
+        // 2-lane i64 also lacks a single-instruction horizontal op (`ext`/`pshufd` + vec op + `fmov`/`movq`).
+        if type_bytes(ty, self.ptr) == 8 && per <= 2 {
+            return base + 5;
+        }
+        return base + 1;
+    }
+
     const fn pays(self: &mut Self, b: &Body, np0: usize, saved: i64) bool {
         return self.pays_of(b, np0, self.packs.len(), saved);
     }
@@ -2078,13 +2114,33 @@ extend Slp {
                     0i64
                 };
                 gain += ((real - 1) * op_w - extra) * self.wgt[self.iblk[pk.tpl as usize] as usize] as i64;
-            } else if pk.kind == PK_GATHER && !self.consts(b, pk) {
-                let gc = if is_float(pk.ty) && pk.n <= 8 {
-                    pk.n as i64
+            } else if pk.kind == PK_SPLAT {
+                let xc = self.splat_xfer_cost(b, pk);
+                if xc != 0 {
+                    let l0 = self.lv[pk.lane as usize];
+                    let mut again = false;
+                    for x in 0..p {
+                        let o = self.packs[x];
+                        again = again || o.kind == PK_SPLAT && o.n == pk.n && o.ty == pk.ty && self.lv[o.lane as usize] == l0;
+                    }
+                    if !again {
+                        gain -= xc as i64 * self.wgt[self.def_block(l0) as usize] as i64;
+                    }
+                }
+            } else if pk.kind == PK_GATHER {
+                if self.consts(b, pk) {
+                    let cc = self.const_gather_cost();
+                    if cc != 0 {
+                        gain -= cc as i64 * self.wgt[pk.blk as usize] as i64;
+                    }
                 } else {
-                    pk.n as i64 + 1 + GATHER_COST as i64
-                };
-                gain -= gc * self.wgt[pk.blk as usize] as i64;
+                    let gc = if is_float(pk.ty) && pk.n <= 8 {
+                        pk.n as i64
+                    } else {
+                        pk.n as i64 + 1 + GATHER_COST as i64
+                    };
+                    gain -= gc * self.wgt[pk.blk as usize] as i64;
+                }
             } else if pk.kind == PK_PERM {
                 gain -= perm_cost(pk) as i64 * self.wgt[pk.blk as usize] as i64;
             } else if pk.kind == PK_EXTR {

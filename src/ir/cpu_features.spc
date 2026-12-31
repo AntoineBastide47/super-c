@@ -736,3 +736,5 @@ pub(package) struct SimdEntry {
     pub(package) module: u16,
     pub(package) node: u32,
 }
+
+extend SimdEntry as PlainPersist {}

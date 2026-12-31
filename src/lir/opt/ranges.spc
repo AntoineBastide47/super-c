@@ -12,6 +12,13 @@ import lir::ir as *;
 import lir::ir as ir;
 import ast::ast as ast;
 
+// Scoped interior-window keys in `Opt.ub` (bits 57..61 are free in `ub_tags`).
+const WIN_LIM_KEY: u64 = 1u64 << 57;
+const WIN_GAP_KEY: u64 = 1u64 << 58;
+const WIN2_LIM_KEY: u64 = 1u64 << 59;
+const WIN2_GAP_KEY: u64 = 1u64 << 60;
+const WIN_LB_KEY: u64 = 1u64 << 61;
+
 extend Opt {
     @inline
     pub(module) const fn as_ult(b: &Body, c: Value) (Value, Value, bool) {
@@ -785,6 +792,364 @@ extend Opt {
                 }
             }
         }
+        self.order_facts_window(pk, b, x, y, lt);
+    }
+
+    // Records a direct unsigned lower bound `v >= lb` (`lb >= 1`) without requiring a materialized constant.
+    fn note_win_lb(self: &mut Self, v: Value, lb: u64) {
+        if v == VNONE || (v & VFLAG) != 0 || lb == 0 {
+            return;
+        }
+        let lb32 = lb.min(0x7FFFFFFFu64) as u32;
+        let prev = if self.ub_has(WIN_LB_KEY) {
+            switch self.ub.get(&(WIN_LB_KEY | v as u64)) {
+                Some(p) => *p,
+                None => 0u32,
+            }
+        } else {
+            0u32
+        };
+        if lb32 <= prev {
+            return;
+        }
+        self.enter(LOG_UB, WIN_LB_KEY | v as u64, lb32);
+        // Set `NZ_KEY` so `lb_bloom` tracks `v` for `lbound`'s fast path.
+        self.enter(LOG_UB, NZ_KEY | v as u64, 1);
+    }
+
+    // Records a proven non-overflowing interior window `pos + gap <= lim` (`gap >= 1`).
+    fn note_window(self: &mut Self, pk: &Package, b: &Body, pos0: Value, lim0: Value, gap: u64) {
+        let pos = self.val_known(pos0);
+        let lim = self.val_known(lim0);
+        if pos == VNONE || lim == VNONE || (pos & VFLAG) != 0 || (lim & VFLAG) != 0 || pos == lim {
+            return;
+        }
+        let ty = b.type_of(pos);
+        if ty != b.type_of(lim) || !is_int(ty) || is_vec(ty) || ty == T_I128 {
+            return;
+        }
+        let m = width_mask(ty, pk.ptr_bytes);
+        if gap == 0 || gap > (m >> 1) + 1 {
+            return;
+        }
+        let g32 = gap.min(0x7FFFFFFFu64) as u32;
+        if g32 == 0 {
+            return;
+        }
+        let p1_lim = if self.ub_has(WIN_LIM_KEY) {
+            switch self.ub.get(&(WIN_LIM_KEY | pos as u64)) {
+                Some(p) => *p,
+                None => VNONE,
+            }
+        } else {
+            VNONE
+        };
+        if p1_lim == VNONE || p1_lim == lim {
+            let p1_g = if p1_lim == lim {
+                switch self.ub.get(&(WIN_GAP_KEY | pos as u64)) {
+                    Some(g) => *g,
+                    None => 0u32,
+                }
+            } else {
+                0u32
+            };
+            if g32 > p1_g {
+                self.enter(LOG_UB, WIN_LIM_KEY | pos as u64, lim);
+                self.enter(LOG_UB, WIN_GAP_KEY | pos as u64, g32);
+            }
+        } else {
+            let p2_lim = if self.ub_has(WIN2_LIM_KEY) {
+                switch self.ub.get(&(WIN2_LIM_KEY | pos as u64)) {
+                    Some(p) => *p,
+                    None => VNONE,
+                }
+            } else {
+                VNONE
+            };
+            let p2_g = if p2_lim == lim {
+                switch self.ub.get(&(WIN2_GAP_KEY | pos as u64)) {
+                    Some(g) => *g,
+                    None => 0u32,
+                }
+            } else {
+                0u32
+            };
+            if p2_lim != lim || g32 > p2_g {
+                self.enter(LOG_UB, WIN2_LIM_KEY | pos as u64, lim);
+                self.enter(LOG_UB, WIN2_GAP_KEY | pos as u64, g32);
+            }
+        }
+        let prev_room = if self.ub_has(ROOM_KEY) {
+            switch self.ub.get(&(ROOM_KEY | pos as u64)) {
+                Some(r) => *r,
+                None => 0u32,
+            }
+        } else {
+            0u32
+        };
+        if g32 > prev_room {
+            self.enter(LOG_UB, ROOM_KEY | pos as u64, g32);
+        }
+        self.enter(LOG_REL, rel_key(pos, lim), 1);
+        self.note_le(pos, lim);
+        self.note_win_lb(lim, g32);
+    }
+
+    // Proves `v = pos + k` did not unsigned-overflow.
+    fn add_no_overflow(self: &Self, pk: &Package, b: &Body, v: Value, pos: Value, k: u64, m: u64) bool {
+        let t = b.insts[v as usize];
+        if t.op == O_ADDO {
+            if (t.aux & OV_SIGNED) != 0 {
+                return false;
+            }
+            if let Some(f) = self.cond.get(&((VFLAG | v) as u64)) {
+                if *f == 0 {
+                    return true;
+                }
+            }
+        }
+        if t.op == O_ADD && (t.aux & ARITH_NUW) != 0 {
+            return true;
+        }
+        if self.room(pk, b, pos, ROOM_DEPTH) >= k {
+            return true;
+        }
+        if let Some(u) = self.ubound(pk, b, pos, UB_DEPTH) {
+            if u <= m - k {
+                return true;
+            }
+        }
+        if let Some(lb) = self.lbound(pk, b, v, UB_DEPTH) {
+            if lb >= k {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Proves `v = lim - k` did not unsigned-underflow.
+    fn sub_no_underflow(self: &Self, pk: &Package, b: &Body, v: Value, lim: Value, k: u64, m: u64) bool {
+        let t = b.insts[v as usize];
+        if t.op == O_SUBO {
+            if (t.aux & OV_SIGNED) != 0 {
+                return false;
+            }
+            if let Some(f) = self.cond.get(&((VFLAG | v) as u64)) {
+                if *f == 0 {
+                    return true;
+                }
+            }
+        }
+        if t.op == O_SUB && (t.aux & ARITH_NUW) != 0 {
+            return true;
+        }
+        if let Some(lb) = self.lbound(pk, b, lim, UB_DEPTH) {
+            if lb >= k {
+                return true;
+            }
+        }
+        if let Some(ub) = self.ubound(pk, b, v, UB_DEPTH) {
+            if ub <= m - k {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Matches `select(cond, lim - k_sub, 0)` (either arm zero) where the `sub` arm implies `lim >= k_sub`.
+    // Returns `(lim, k_sub)` when matched, or `(VNONE, 0)`.
+    const fn select_sub_window(self: &Self, pk: &Package, b: &Body, sel: Value) (Value, u64) {
+        if sel == VNONE || (sel & (VPARAM | VFLAG)) != 0 {
+            return (VNONE, 0);
+        }
+        let t = b.insts[sel as usize];
+        if t.op != O_SELECT || !is_int(t.ty) || is_vec(t.ty) || t.ty == T_I128 {
+            return (VNONE, 0);
+        }
+        let m = width_mask(t.ty, pk.ptr_bytes);
+        let half = m >> 1;
+        let (u0, w0, neg) = Opt::as_ult(b, self.val_known(t.a));
+        if u0 == VNONE {
+            return (VNONE, 0);
+        }
+        let u = self.val_known(u0);
+        let w = self.val_known(w0);
+        for side in 0..2u32 {
+            let d = self.val_known(ast::pick(side == 0, t.b, t.c));
+            let z = self.val_known(ast::pick(side == 0, t.c, t.b));
+            if int_bits(b, z) != Some(0u64) || d == VNONE || (d & (VPARAM | VFLAG)) != 0 {
+                continue;
+            }
+            let st = b.insts[d as usize];
+            if st.ty != t.ty || st.op != O_SUB && !(st.op == O_SUBO && (st.aux & OV_SIGNED) == 0) {
+                continue;
+            }
+            let kb = int_bits(b, st.b);
+            if kb.is_none() {
+                continue;
+            }
+            let k_sub = kb.unwrap() & m;
+            if k_sub > half {
+                continue;
+            }
+            let lim = self.val_known(st.a);
+            if lim == VNONE || (lim & VFLAG) != 0 || int_bits(b, lim).is_some() {
+                continue;
+            }
+            // `d` is chosen when `(u <u w) == lt_on_d`.
+            let on_true = side == 0;
+            let lt_on_d = neg != on_true;
+            let mut lb_sel: u64 = 0;
+            let mut ok = false;
+            if !lt_on_d && u == lim {
+                if let Some(kw) = int_bits(b, w) {
+                    lb_sel = kw & m;
+                    ok = true;
+                }
+            } else if lt_on_d && w == lim {
+                if let Some(ku) = int_bits(b, u) {
+                    let k = ku & m;
+                    if k < m {
+                        lb_sel = k + 1;
+                        ok = true;
+                    }
+                }
+            }
+            if ok && lb_sel >= k_sub {
+                return (lim, k_sub);
+            }
+        }
+        return (VNONE, 0);
+    }
+
+    // Derives proven non-overflowing interior windows `pos + gap <= lim` from branch guards.
+    @noinline
+    fn order_facts_window(self: &mut Self, pk: &Package, b: &Body, x0: Value, y0: Value, lt: bool) {
+        let lo = self.val_known(ast::pick(lt, x0, y0));
+        let hi = self.val_known(ast::pick(lt, y0, x0));
+        if lo == VNONE || hi == VNONE || (lo & VFLAG) != 0 || (hi & VFLAG) != 0 {
+            return;
+        }
+        let ty = b.type_of(lo);
+        if ty != b.type_of(hi) || !is_int(ty) || is_vec(ty) || ty == T_I128 {
+            return;
+        }
+        let m = width_mask(ty, pk.ptr_bytes);
+        let half = m >> 1;
+        let strict_inc = lt as u64;
+        let lo_c = int_bits(b, lo);
+        let hi_c = int_bits(b, hi);
+
+        // Idiom 1: `add/addo.u(pos, K) <= hi` (or `< hi`) with proven no-overflow.
+        if hi_c.is_none() && (lo & VPARAM) == 0 {
+            let lt_inst = b.insts[lo as usize];
+            if lt_inst.ty == ty && (lt_inst.op == O_ADD || lt_inst.op == O_ADDO && (lt_inst.aux & OV_SIGNED) == 0) {
+                let mut pos = VNONE;
+                let mut k: u64 = 0;
+                if let Some(kb) = int_bits(b, lt_inst.b) {
+                    if int_bits(b, lt_inst.a).is_none() {
+                        pos = self.val_known(lt_inst.a);
+                        k = kb & m;
+                    }
+                } else if let Some(ka) = int_bits(b, lt_inst.a) {
+                    if int_bits(b, lt_inst.b).is_none() {
+                        pos = self.val_known(lt_inst.b);
+                        k = ka & m;
+                    }
+                }
+                if pos != VNONE && (pos & VFLAG) == 0 && k >= 1 && k <= half && self.add_no_overflow(
+                    pk,
+                    b,
+                    lo,
+                    pos,
+                    k,
+                    m,
+                ) {
+                    self.note_window(pk, b, pos, hi, k + strict_inc);
+                }
+            }
+        }
+
+        // Idiom 2: `lo <= sub/subo.u(lim, K)` (or `<`) with proven no-underflow.
+        if (hi & VPARAM) == 0 {
+            let ht = b.insts[hi as usize];
+            if ht.ty == ty && (ht.op == O_SUB || ht.op == O_SUBO && (ht.aux & OV_SIGNED) == 0) {
+                if let Some(kb) = int_bits(b, ht.b) {
+                    let k = kb & m;
+                    let lim = self.val_known(ht.a);
+                    if lim != VNONE && (lim & VFLAG) == 0 && int_bits(b, lim).is_none() && k >= 1 && k <= half && self.sub_no_underflow(
+                        pk,
+                        b,
+                        hi,
+                        lim,
+                        k,
+                        m,
+                    ) {
+                        let gap = k + strict_inc;
+                        if let Some(pv) = lo_c {
+                            let p = pv & m;
+                            if p <= m - gap {
+                                self.note_win_lb(lim, p + gap);
+                            }
+                        } else {
+                            self.note_window(pk, b, lo, lim, gap);
+                        }
+                    }
+                } else if let Some(kv) = lo_c {
+                    // Idiom 4: `K <= sub/subo.u(lim, pos)` (or `K < ...`) with `pos <= lim` (no underflow).
+                    let lim = self.val_known(ht.a);
+                    let pos = self.val_known(ht.b);
+                    let k0 = kv & m;
+                    let k = if lt {
+                        if k0 < m {
+                            k0 + 1
+                        } else {
+                            0u64
+                        }
+                    } else {
+                        k0
+                    };
+                    if lim != VNONE && pos != VNONE && (lim & VFLAG) == 0 && (pos & VFLAG) == 0 && int_bits(b, lim).is_none() && int_bits(
+                        b,
+                        pos,
+                    ).is_none() && k >= 1 && k <= half {
+                        let no_uf = ht.op == O_SUBO && (ht.aux & OV_SIGNED) == 0 && (switch self.cond.get(
+                            &((VFLAG | hi) as u64),
+                        ) {
+                            Some(f) => *f == 0,
+                            None => false,
+                        }) || ht.op == O_SUB && (ht.aux & ARITH_NUW) != 0 || self.known_le(pos, lim) || self.le_holds(
+                            pk,
+                            b,
+                            pos,
+                            lim,
+                            2,
+                        );
+                        if no_uf {
+                            self.note_window(pk, b, pos, lim, k);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Idiom 3: `lo < select(cond, lim - K, 0)` (or `lo <= ...` when select result is non-zero).
+        if (hi & VPARAM) == 0 {
+            let (lim, k_sub) = self.select_sub_window(pk, b, hi);
+            if lim != VNONE && (lt || self.lbound(pk, b, hi, 1).unwrap_or(0) >= 1) {
+                let gap = k_sub + strict_inc;
+                if gap >= 1 {
+                    if let Some(pv) = lo_c {
+                        let p = pv & m;
+                        if p <= m - gap {
+                            self.note_win_lb(lim, p + gap);
+                        }
+                    } else {
+                        self.note_window(pk, b, lo, lim, gap);
+                    }
+                }
+            }
+        }
     }
 
     fn add_upper_back(self: &mut Self, pk: &Package, b: &Body, v: Value, hi: u64) {
@@ -1460,6 +1825,14 @@ extend Opt {
         }
         if lb_hit && (best.is_none() || best.unwrap() == 0) && self.ub_has(NZ_KEY) && self.ub.get(&(NZ_KEY | v as u64)).is_some() {
             best = Some(1);
+        }
+        if lb_hit && self.ub_has(WIN_LB_KEY) {
+            if let Some(wlb) = self.ub.get(&(WIN_LB_KEY | v as u64)) {
+                let wv = ((*wlb) as u64).min(m);
+                if best.is_none() || wv > best.unwrap() {
+                    best = Some(wv);
+                }
+            }
         }
         if (v & VPARAM) != 0 && b.ranges.len() != 0 {
             if let Some((sg, plo, _)) = param_range(b, v) {
@@ -2226,7 +2599,7 @@ extend Opt {
                         b.insts[i as usize] = iconst(t.ty, yes as u64);
                         return VNONE;
                     }
-                    if self.ub_has(LB_KEY | NZ_KEY | UP_KEY | UP2_KEY | UB_PLAIN_KEY) || b.ranges.len() != 0 {
+                    if self.ub_has(LB_KEY | NZ_KEY | UP_KEY | UP2_KEY | UB_PLAIN_KEY | ROOM_KEY | WIN_LIM_KEY) || b.ranges.len() != 0 {
                         if c == C_ULT || c == C_UGE {
                             if let Some(lt) = self.offset_order(pk, b, t.a, t.b) {
                                 b.insts[i as usize] = iconst(t.ty, (lt == (c == C_ULT)) as u64);
@@ -2244,6 +2617,10 @@ extend Opt {
                                 b.insts[i as usize] = iconst(t.ty, (c == C_NE) as u64);
                                 return VNONE;
                             }
+                        }
+                        if let Some(wr) = self.window_cmp(pk, b, c, t.a, t.b) {
+                            b.insts[i as usize] = iconst(t.ty, wr as u64);
+                            return VNONE;
                         }
                     }
                 }
@@ -2750,7 +3127,205 @@ extend Opt {
                 }
             }
         }
+        if self.ub_has(WIN_LIM_KEY | UP_KEY | UP2_KEY) {
+            let ty = b.type_of(u);
+            if ty == b.type_of(y) && is_int(ty) && !is_vec(ty) && ty != T_I128 {
+                let (ubase, uc) = self.split_add_const(b, u, width_mask(ty, pk.ptr_bytes));
+                if self.window_gap(pk, b, ubase, y) > uc {
+                    return true;
+                }
+            }
+        }
         return self.offset_order(pk, b, u, y) == Some(true);
+    }
+
+    // Splits `v = base + c` (`O_ADD` or unsigned `O_ADDO`, `1 <= c <= m >> 1`) without requiring
+    // `v` itself to be proven non-overflowing; callers prove non-overflow from a window/room fact.
+    const fn split_add_const(self: &Self, b: &Body, v0: Value, m: u64) (Value, u64) {
+        let v = self.val_known(v0);
+        if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+            return (v, 0);
+        }
+        let t = b.insts[v as usize];
+        if t.op != O_ADD && !(t.op == O_ADDO && (t.aux & OV_SIGNED) == 0) {
+            return (v, 0);
+        }
+        let half = m >> 1;
+        if let Some(kb) = int_bits(b, t.b) {
+            let k = kb & m;
+            if k >= 1 && k <= half && (t.a & VFLAG) == 0 && int_bits(b, t.a).is_none() {
+                return (self.val_known(t.a), k);
+            }
+        } else if let Some(ka) = int_bits(b, t.a) {
+            let k = ka & m;
+            if k >= 1 && k <= half && (t.b & VFLAG) == 0 && int_bits(b, t.b).is_none() {
+                return (self.val_known(t.b), k);
+            }
+        }
+        return (v, 0);
+    }
+
+    // Returns the largest proven `gap` with `pos + gap <= lim` (exact unsigned, no overflow).
+    // When `lim0 == VNONE`, returns the largest proven window gap against any limit (headroom).
+    fn window_gap(self: &Self, pk: &Package, b: &Body, pos0: Value, lim0: Value) u64 {
+        let pos = self.val_known(pos0);
+        let any_lim = lim0 == VNONE;
+        let lim = ast::pick(any_lim, VNONE, self.val_known(lim0));
+        if pos == VNONE || (pos & VFLAG) != 0 || !any_lim && (lim == VNONE || (lim & VFLAG) != 0 || pos == lim) {
+            return 0;
+        }
+        let ty = b.type_of(pos);
+        if !is_int(ty) || is_vec(ty) || ty == T_I128 || !any_lim && ty != b.type_of(lim) {
+            return 0;
+        }
+        let m = width_mask(ty, pk.ptr_bytes);
+        let half = m >> 1;
+        let mut best: u64 = 0;
+        if self.ub_has(WIN_GAP_KEY) {
+            let mut match1 = any_lim;
+            if !match1 && self.ub_has(WIN_LIM_KEY) {
+                if let Some(wl0) = self.ub.get(&(WIN_LIM_KEY | pos as u64)) {
+                    let wl = self.val_known(*wl0);
+                    match1 = wl == lim || self.known_eq(wl, lim) || self.known_le(wl, lim);
+                }
+            }
+            if match1 {
+                if let Some(wg) = self.ub.get(&(WIN_GAP_KEY | pos as u64)) {
+                    if *wg > best {
+                        best = *wg;
+                    }
+                }
+            }
+        }
+        if self.ub_has(WIN2_GAP_KEY) {
+            let mut match2 = any_lim;
+            if !match2 && self.ub_has(WIN2_LIM_KEY) {
+                if let Some(wl0) = self.ub.get(&(WIN2_LIM_KEY | pos as u64)) {
+                    let wl = self.val_known(*wl0);
+                    match2 = wl == lim || self.known_eq(wl, lim) || self.known_le(wl, lim);
+                }
+            }
+            if match2 {
+                if let Some(wg) = self.ub.get(&(WIN2_GAP_KEY | pos as u64)) {
+                    if *wg > best {
+                        best = *wg;
+                    }
+                }
+            }
+        }
+        if self.ub_has(UP_KEY | UP2_KEY) && (self.ub_bloom & bloom_bit(pos)) != 0 {
+            for key in [UP_KEY, UP2_KEY] {
+                if let Some(fp) = self.ub.get(&(key | pos as u64)) {
+                    let f = self.val_known(*fp);
+                    if f == pos || f == VNONE || (f & (VPARAM | VFLAG)) != 0 || b.type_of(f) != ty {
+                        continue;
+                    }
+                    let strict = self.below(pos, f) || self.below(pos, *fp);
+                    let (slim, k_sub) = self.select_sub_window(pk, b, f);
+                    if slim != VNONE && (strict || self.lbound(pk, b, f, 1).unwrap_or(0) >= 1) {
+                        let g = k_sub + strict as u64;
+                        if g > best && (any_lim || slim == lim || self.known_eq(slim, lim) || self.known_le(slim, lim)) {
+                            best = g;
+                        }
+                    } else {
+                        let ft = b.insts[f as usize];
+                        if ft.ty == ty && (ft.op == O_SUB || ft.op == O_SUBO && (ft.aux & OV_SIGNED) == 0) {
+                            if let Some(kb) = int_bits(b, ft.b) {
+                                let k = kb & m;
+                                let dlim = self.val_known(ft.a);
+                                if dlim != VNONE && (dlim & VFLAG) == 0 && int_bits(b, dlim).is_none() && k >= 1 && k <= half && self.sub_no_underflow(
+                                    pk,
+                                    b,
+                                    f,
+                                    dlim,
+                                    k,
+                                    m,
+                                ) {
+                                    let g = k + strict as u64;
+                                    if g > best && (any_lim || dlim == lim || self.known_eq(dlim, lim) || self.known_le(
+                                        dlim,
+                                        lim,
+                                    )) {
+                                        best = g;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    // Folds unsigned comparisons `(pos + c) cmp lim`, `lim cmp (pos + c)`, and `(pos + c1) cmp (pos + c2)`
+    // using proven non-overflowing interior window bounds.
+    fn window_cmp(self: &Self, pk: &Package, b: &Body, cmp: u16, a0: Value, b0: Value) Option<bool> {
+        let ty = b.type_of(a0);
+        if ty != b.type_of(b0) || !is_int(ty) || is_vec(ty) || ty == T_I128 {
+            return None;
+        }
+        let m = width_mask(ty, pk.ptr_bytes);
+        let (pa, ca) = self.split_add_const(b, a0, m);
+        let (pb, cb) = self.split_add_const(b, b0, m);
+        if pa == VNONE || pb == VNONE {
+            return None;
+        }
+        if pa == pb && ca != cb {
+            let mx = ca.max(cb);
+            let rm = self.room(pk, b, pa, ROOM_DEPTH).max(self.window_gap(pk, b, pa, VNONE));
+            if mx <= rm {
+                return Some(
+                    if cmp == C_ULT {
+                        ca < cb
+                    } else if cmp == C_ULE {
+                        ca <= cb
+                    } else if cmp == C_UGT {
+                        ca > cb
+                    } else if cmp == C_UGE {
+                        ca >= cb
+                    } else if cmp == C_EQ {
+                        false
+                    } else {
+                        true
+                    },
+                );
+            }
+            return None;
+        }
+        if cb == 0 {
+            let w = self.window_gap(pk, b, pa, pb);
+            if w > 0 {
+                if ca < w {
+                    return Some(cmp == C_ULT || cmp == C_ULE || cmp == C_NE);
+                }
+                if ca == w {
+                    if cmp == C_ULE {
+                        return Some(true);
+                    }
+                    if cmp == C_UGT {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+        if ca == 0 {
+            let w = self.window_gap(pk, b, pb, pa);
+            if w > 0 {
+                if cb < w {
+                    return Some(cmp == C_UGT || cmp == C_UGE || cmp == C_NE);
+                }
+                if cb == w {
+                    if cmp == C_UGE {
+                        return Some(true);
+                    }
+                    if cmp == C_ULT {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+        return None;
     }
 
     pub(module) const fn below(self: &Self, x: Value, y: Value) bool {
@@ -2967,6 +3542,13 @@ extend Opt {
                         }
                     }
                 }
+            }
+        }
+        if self.ub_has(WIN_LIM_KEY | UP_KEY | UP2_KEY) {
+            let (ubase, uc) = self.split_add_const(b, u, width_mask(ty, pk.ptr_bytes));
+            let w = self.window_gap(pk, b, ubase, y);
+            if w > 0 && uc <= w {
+                return true;
             }
         }
         return false;

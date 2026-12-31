@@ -4047,6 +4047,37 @@ extend InstGraph {
         }
     }
 
+    /// Populate `kept` / `kept_ix` / `kept_taken` directly from `keep` without a full workspace
+    /// `collect()`, so surgical incremental emission reuses proved facts and contract-bridge data.
+    pub(package) fn load_keep(self: &mut Self, keep: &mut irl::Keep) {
+        let nk = keep.kept.len();
+        self.kept.reserve(nk);
+        self.wcache.reserve(nk);
+        self.kept_ix.reserve(nk);
+        for i in 0..nk {
+            let d = keep.kept.at(i).body.owner;
+            if d.node == NODE_NONE {
+                continue;
+            }
+            let key = skey_mix(0, d.module as u64 << 32 | d.node as u64);
+            if self.kept_ix.contains_key(&key) {
+                continue;
+            }
+            let moved = replace(keep.kept.index_mut(i), irl::KeptBody::empty(d.module, d.node));
+            let slot = self.kept.len() as u64;
+            self.kept.push(moved);
+            self.wcache.push(WalkCache { built: false });
+            self.kept_ix.insert(key, slot);
+        }
+        keep.clear();
+        let kt = self.kept_taken.get_mut();
+        kt.clear();
+        kt.reserve(self.kept.len());
+        for _ in 0..self.kept.len() {
+            kt.push(0);
+        }
+    }
+
     const fn seeds(self: &Self, m: usize, node: NodeId) bool {
         if self.keep == null || !self.p().bc_lazy(m) {
             return true;

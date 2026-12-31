@@ -5,6 +5,7 @@
 import ast::ast as *;
 import lexer::token as tok;
 import lexer::token_type as tt;
+import utils::persist as *;
 
 pub(package) type BlockId = u32;
 pub(package) type LocalId = u32;
@@ -3003,3 +3004,37 @@ extend CoreArena {
         return self.t.switch_pool.view().len();
     }
 }
+
+extend LocalDecl as PlainPersist {}
+extend AsmRec as PlainPersist {}
+extend Projection as PlainPersist {}
+extend Place as PlainPersist {}
+extend Operand as PlainPersist {}
+extend Constant as PlainPersist {}
+extend FieldFact as PlainPersist {}
+extend Rvalue as PlainPersist {}
+extend Statement as PlainPersist {}
+extend Terminator as PlainPersist {}
+extend BasicBlock as PlainPersist {}
+extend ContractSite as PlainPersist {}
+extend RangeLoop as PlainPersist {}
+extend QuantSite as PlainPersist {}
+extend CoreTables as Persist {}
+
+extend CoreArena as Persist {
+    fn save(self: &CoreArena, w: &mut Writer) {
+        self.t.save(w);
+    }
+
+    fn load(self: &mut CoreArena, r: &mut Reader) {
+        let mut t = CoreTables::empty();
+        t.load(r);
+        if r.ok {
+            *self = CoreArena::seal(t);
+        } else {
+            *self = CoreArena::empty();
+        }
+    }
+}
+
+extend CoreBody as Persist {}

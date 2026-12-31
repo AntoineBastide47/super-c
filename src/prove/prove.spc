@@ -2722,6 +2722,11 @@ struct Shared {
 }
 
 // Mark kept `const fn` and spec bodies that transitively read `static mut`: such calls are not
+pub(package) fn impure_const_set(p: &loader::Package, keep: &irl::Keep) Map<u64, bool> {
+    let mut deps = Map::<u64, Vector<u64>>::new();
+    return impure_consts(p, keep, &mut deps);
+}
+
 // pure functions of their arguments (raw-pointer reads stay pure per memory epoch via `reads_raw`).
 fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vector<u64>>) Map<u64, bool> {
     let mut out = Map::<u64, bool>::new();
@@ -48590,7 +48595,15 @@ extend Prover {
         let cb = switch self.kept(d) {
             Some(b) => b,
             None => {
-                return false;
+                if self.pkg().bc_lazy(d.module as usize) {
+                    return false;
+                }
+                let rets = a.ext(d.node).function.returns;
+                if rets.len != 1 {
+                    return false;
+                }
+                let rt = a.type_of(a.list(rets)[0]);
+                return rt != TYPE_NONE && self.frozen_d(d.module, rt, 0, FZ_NO_BORROW);
             },
         };
         return cb.returns == 1 && cb.locals_len() != 0 && self.frozen_d(cb.module, cb.local(0).ty, 0, FZ_NO_BORROW);

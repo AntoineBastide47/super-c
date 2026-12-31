@@ -666,7 +666,11 @@ fn keys_compute(
     let mut shp = Vector::<u64>::new();
     let mut pre = Vector::<u32>::new();
     for i in 0..n {
-        let o = fnv_mix(fnv_mix(p.modules[i].src_id, rows_hash(p, i)), sh.ceh[i]);
+        let sid = pick(p.modules[i].loc_tok_id != 0, p.modules[i].loc_tok_id, p.modules[i].src_id);
+        let mut o = fnv_mix(fnv_mix(sid, rows_hash(p, i)), sh.ceh[i]);
+        if i as i32 == p.stamp_mod && p.stamp_hash != 0 {
+            o = fnv_mix(o, p.stamp_hash);
+        }
         own.push(o);
         if p.modules[i].prelude {
             shp.push(fnv_mix(sh.mh[i], sh.ceh[n + 1 + i]));

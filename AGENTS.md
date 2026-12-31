@@ -85,6 +85,7 @@
 - Use Super-C's compiler, formatter, test runner, build system, LSP, and benchmark harness when they fit.
 - `src/*.spc` files often exceed 10,000 lines; never read them whole. Search with `git grep -c`/`-n -- src std` first, then read at most ~200 lines around literal hits (do not compute ranges in shell variables).
 - Compiler depends only on `libc` (no third-party libraries, build generators, or parser generators); use direct POSIX and Win32 integration in `std`.
+- Always run `check.sh` with socket permissions so that the reactor, TCP/UDP, and process-timeout test suites can be ran.
 
 ## 5. Git
 

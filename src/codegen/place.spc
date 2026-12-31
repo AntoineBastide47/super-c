@@ -3590,8 +3590,8 @@ pub(package) fn shrink_eval(
         return (true, false);
     }
     let into = cr.lv.after_into(b);
-    let out = cr.lv.after_out_for(b, width);
-    if cr.lv.frame_half_for(into, out, width) {
+    let out = cr.lv.after_out_for(b);
+    if cr.lv.frame_half_for(into, out) {
         return (true, false);
     }
     if !cr.lv.frame_pays(into, 0) {
@@ -3833,6 +3833,52 @@ extend Core {
                 }
             } else if op == O_ZEXT {
                 self.clean_z[i] = 2;
+            } else if a64 && (op == O_ADDO || op == O_SUBO) && (t.aux & OV_SIGNED) == 0 {
+                // On ARM64, unsigned narrow `addo`/`subo` computes in 32-bit and checks `cmp w, w, uxtb/uxth`.
+                // When its overflow flag traps immediately and the result is never read before or inside the
+                // trap block, every reachable use observes zeroed upper bits (`bits..63`).
+                let bk = b.blocks[db as usize];
+                let bt = b.insts[(bk.start + bk.len - 1) as usize];
+                if bt.op == O_BR && bt.a == (VFLAG | i as u32) {
+                    let tb = b.edge_target(bt.b);
+                    let tbk = b.blocks[tb as usize];
+                    let ttop = b.insts[(tbk.start + tbk.len - 1) as usize].op;
+                    if (ttop == O_PANIC || ttop == O_UNREACHABLE) && tb != b.edge_target(bt.c) {
+                        let mut safe = true;
+                        let mut uvec = Vector::<Value>::new();
+                        for j in i as u32 + 1..bk.start + bk.len {
+                            uvec.truncate(0);
+                            lv::each_use(b, b.insts[j as usize], &mut uvec);
+                            for ui in 0..uvec.len() {
+                                if uvec[ui] == i as u32 {
+                                    safe = false;
+                                    break;
+                                }
+                            }
+                            if !safe {
+                                break;
+                            }
+                        }
+                        if safe {
+                            for j in tbk.start..tbk.start + tbk.len {
+                                uvec.truncate(0);
+                                lv::each_use(b, b.insts[j as usize], &mut uvec);
+                                for ui in 0..uvec.len() {
+                                    if uvec[ui] == i as u32 {
+                                        safe = false;
+                                        break;
+                                    }
+                                }
+                                if !safe {
+                                    break;
+                                }
+                            }
+                        }
+                        if safe {
+                            self.clean_z[i] = 2;
+                        }
+                    }
+                }
             }
         }
         // Stage 3: optimistically seed bit-preserving ops (`select`, `and`/`or`/`xor`) before fixpoint narrowing.

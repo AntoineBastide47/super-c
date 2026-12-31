@@ -583,6 +583,42 @@ extend<T, A: Allocator> Vector<T, A> {
         }
         self.len = w;
     }
+
+    /// Force the vector's length to `new_len` without initializing or dropping elements.
+    ///
+    /// Safety: all elements in `0..new_len` must be initialized before drop or read.
+    /// Panics: `new_len > self.capacity()`.
+    pub unsafe const fn set_len(self: &mut Vector<T, A>, new_len: usize)
+        panics if new_len > self.cap
+    {
+        if unlikely(new_len > self.cap) {
+            panic("Vector::set_len: new_len exceeds capacity");
+        }
+        self.len = new_len;
+    }
+
+    /// Move all elements from `other` onto the end of `self`, leaving `other` empty.
+    ///
+    /// Panics: combined length overflows capacity or allocation fails.
+    pub const fn append(self: &mut Vector<T, A>, other: &mut Vector<T, A>)
+        panics if self.view().len() + other.view().len() > Vector::<T, A>::max_len()
+    {
+        let n = other.len;
+        if n == 0 {
+            return;
+        }
+        self.reserve(n);
+        let m = self.len;
+        other.len = 0;
+        if sizeof(T) > 0 {
+            for j in 0..n
+                invariant self.invariant() && other.invariant() && self.len == m && m as int + n as int <= self.cap as int
+            {
+                unsafe self.ptr[m + j] = unsafe other.ptr[j];
+            }
+        }
+        self.len = m + n;
+    }
 }
 
 extend<T, A: Allocator + Default> Vector<T, A> {

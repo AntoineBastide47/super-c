@@ -233,6 +233,19 @@ fn count_u8_with_u16(src: []u8, dst: []mut u16, k: u8) usize {
     return c;
 }
 
+@noinline
+@export("swar_string_special_u64")
+fn swar_string_special_u64(w: u64) u64 {
+    let ones = 0x0101_0101_0101_0101u64;
+    let highs = 0x8080_8080_8080_8080u64;
+    let mc = w.wrapping_sub(0x2020_2020_2020_2020u64) & ~w & highs;
+    let xq = w ^ 0x2222_2222_2222_2222u64;
+    let mq = xq.wrapping_sub(ones) & ~xq & highs;
+    let xb = w ^ 0x5C5C_5C5C_5C5C_5C5Cu64;
+    let mb = xb.wrapping_sub(ones) & ~xb & highs;
+    return (mq | mb) | mc;
+}
+
 fn check_f32_bits(a: f32, b: f32) bool {
     return a.to_bits() == b.to_bits();
 }
@@ -462,6 +475,24 @@ fn main() i32 {
             }
         }
     }
+
+    // pure-GPR 2x u64 SWAR special-byte mask (`"`, `\`, < 0x20).
+    let plain_w: u64 = 0x6162_6364_6566_6768u64; // "hgfedcba"
+    if swar_string_special_u64(plain_w) != 0u64 {
+        return 26;
+    }
+    let quote_w: u64 = 0x6162_2264_6566_6768u64; // '"' at byte 5
+    if swar_string_special_u64(quote_w) != 0x0000_8000_0000_0000u64 {
+        return 27;
+    }
+    let slash_w: u64 = 0x6162_6364_655C_6768u64; // '\\' at byte 2
+    if swar_string_special_u64(slash_w) != 0x0000_0000_0080_0000u64 {
+        return 28;
+    }
+    let ctrl_w: u64 = 0x6162_6364_6566_670Au64; // '\n' at byte 0
+    if swar_string_special_u64(ctrl_w) != 0x0000_0000_0000_0080u64 {
+        return 29;
+    }
     return 0;
 }
 )";
@@ -633,6 +664,14 @@ fn check_target_invariants(out: str, is_x64: bool, is_v4: bool, is_win64: bool) 
     assert(ssc.contains("vsumw.v"), ssc);
     let c816 = fn_lir(out, "count_u8_with_u16");
     assert(c816.contains("vsumw.v"), c816);
+
+    // pure-GPR 2x u64 SWAR reduction stays in GPRs (no dup/splat + reduce_or + fmov).
+    let swar = fn_lir(out, "swar_string_special_u64");
+    assert(!swar.contains("v2i64") && !swar.contains("splat.v") && !swar.contains("reduce_or"), swar);
+    if !is_x64 {
+        let swar_a = fn_asm(out, "swar_string_special_u64");
+        assert(!swar_a.contains("dup ") && !swar_a.contains("fmov "), swar_a);
+    }
 }
 
 @test

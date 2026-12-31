@@ -201,6 +201,10 @@ extend KeptBody {
         return KeptBody { body: ir::CoreBody::compact_from(body), closures: closures.clone() };
     }
 
+    pub(package) fn from_body(body: ir::CoreBody) KeptBody {
+        return KeptBody { body: body, closures: Vector::<NodeId>::new() };
+    }
+
     pub(package) fn empty(m: ModuleId, owner: NodeId) KeptBody {
         return KeptBody {
             body: ir::CoreBody::new(DefId { module: m, node: owner }, m),

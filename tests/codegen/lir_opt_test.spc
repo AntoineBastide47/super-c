@@ -34317,3 +34317,216 @@ b2:
     let t_xb = text_of(&pa, "cross_block_no_merge");
     assert_eq(count_of(&t_xb, "call @sugar_write_out("), 2u32);
 }
+
+const fn find_substr(hay: str, needle: str, from: usize) Option<usize> {
+    if needle.len() == 0 || from + needle.len() > hay.len() {
+        return None;
+    }
+    let mut i = from;
+    while i + needle.len() <= hay.len() {
+        let mut eq = true;
+        for j in 0..needle.len() {
+            if hay.byte_at(i + j) != needle.byte_at(j) {
+                eq = false;
+                break;
+            }
+        }
+        if eq {
+            return Some(i);
+        }
+        i += 1;
+    }
+    return None;
+}
+
+fn asm_section_of<'a>(out: str<'a>, name: str) str<'a> {
+    let asm_at = find_substr(out, "=== Assembly ", 0).unwrap();
+    let mut lbl = String::from(name);
+    lbl.push(':');
+    lbl.push('\n');
+    let ls = lbl.as_str();
+    let mut start = out.len();
+    let mut i = asm_at;
+    while i + ls.len() <= out.len() {
+        if (i == 0 || out.byte_at(i - 1) == b'\n') && find_substr(out.slice(i, i + ls.len()), ls, 0).is_some() {
+            start = i;
+            break;
+        }
+        i += 1;
+    }
+    assert(start < out.len(), name);
+    let mut end = out.len();
+    let mut k = start + ls.len();
+    while k < out.len() {
+        if out.byte_at(k - 1) == b'\n' && out.byte_at(k) != b' ' && out.byte_at(k) != b'\n' && out.byte_at(k) != b'\r' {
+            end = k;
+            break;
+        }
+        k += 1;
+    }
+    return out.slice(start, end);
+}
+
+// Blocks dominated by `unlikely(...)` / `!likely(...)` branches inside hot loops (including
+// nested loops and inline multi-branch slow fallbacks) sink to the cold tail of the function
+// after the hot return epilogue on AArch64, never interleaved between hot loop blocks.
+@test
+fn a64_unlikely_cold_blocks_sink_to_cold_tail() {
+    let src = M"(@noinline
+fn slow_work(x: u64, y: u64) u64 {
+    return x.wrapping_mul(6364136223846793005u64).wrapping_add(y ^ 1442695040888963407u64);
+}
+
+@noinline
+@export("hot_nested_unlikely")
+fn hot_nested_unlikely(a: []u64, b: []u64) u64 {
+    let mut sum: u64 = 0;
+    let mut i: usize = 0;
+    while i < a.len() {
+        let mut x = a[i];
+        if unlikely((x & 0xFFFFu64) == 0xBEEFu64) {
+            let mut k: usize = 0;
+            while k < b.len() {
+                x = slow_work(x, b[k]);
+                k += 1;
+            }
+            sum = sum.wrapping_add(x ^ 12345u64);
+        }
+        let mut j: usize = 0;
+        while j < b.len() {
+            let v = b[j];
+            if unlikely((v & 0xFFFFu64) == 0xBABEu64) {
+                let z = slow_work(v, x);
+                sum = sum.wrapping_add(slow_work(z, v ^ 3u64));
+            }
+            sum = sum.wrapping_add(x.wrapping_mul(v));
+            j += 1;
+        }
+        i += 1;
+    }
+    return sum;
+}
+
+@noinline
+@export("ondemand_inline_fallback")
+fn ondemand_inline_fallback(data: []u64, extra: []u64) u64 {
+    let mut sum: u64 = 0;
+    let mut i: usize = 0;
+    while i < data.len() {
+        let mut a = data[i];
+        let mut b: u64 = 0;
+        let mut c: u64 = 0;
+        if likely((a & 1) == 0) {
+            b = a.wrapping_add(1);
+            if likely((a & 2) == 0) {
+                c = a.wrapping_add(2);
+                if likely((a & 4) == 0) {
+                    sum = sum.wrapping_add(a ^ b ^ c);
+                    i += 1;
+                    continue;
+                }
+            }
+            let mut k: usize = 0;
+            while k < extra.len() {
+                b = slow_work(b, extra[k]);
+                c = slow_work(c, extra[k] ^ 7u64);
+                k += 1;
+            }
+        } else {
+            let mut k: usize = 0;
+            while k < extra.len() {
+                a = slow_work(a, extra[k] ^ 13u64);
+                k += 1;
+            }
+        }
+        sum = sum.wrapping_add(a ^ b ^ c);
+        i += 1;
+    }
+    return sum;
+}
+
+fn main() i32 {
+    let a: [u64; 3] = [8, 0x1_BEEFu64, 16];
+    let b: [u64; 3] = [2, 0x2_BABEu64, 4];
+    let r1 = hot_nested_unlikely(&a[0..3], &b[0..3]);
+    let mut exp1: u64 = 0;
+    for i in 0..3usize {
+        let mut x = a[i];
+        if (x & 0xFFFFu64) == 0xBEEFu64 {
+            for k in 0..3usize {
+                x = slow_work(x, b[k]);
+            }
+            exp1 = exp1.wrapping_add(x ^ 12345u64);
+        }
+        for j in 0..3usize {
+            let v = b[j];
+            if (v & 0xFFFFu64) == 0xBABEu64 {
+                let z = slow_work(v, x);
+                exp1 = exp1.wrapping_add(slow_work(z, v ^ 3u64));
+            }
+            exp1 = exp1.wrapping_add(x.wrapping_mul(v));
+        }
+    }
+    if r1 != exp1 {
+        return 1;
+    }
+
+    let d: [u64; 4] = [0, 8, 2, 1];
+    let e: [u64; 2] = [11, 22];
+    let r2 = ondemand_inline_fallback(&d[0..4], &e[0..2]);
+    let mut exp2: u64 = 0;
+    for i in 0..4usize {
+        let mut av = d[i];
+        let mut bv: u64 = 0;
+        let mut cv: u64 = 0;
+        if (av & 1) == 0 {
+            bv = av.wrapping_add(1);
+            if (av & 2) == 0 {
+                cv = av.wrapping_add(2);
+                if (av & 4) == 0 {
+                    exp2 = exp2.wrapping_add(av ^ bv ^ cv);
+                    continue;
+                }
+            }
+            for k in 0..2usize {
+                bv = slow_work(bv, e[k]);
+                cv = slow_work(cv, e[k] ^ 7u64);
+            }
+        } else {
+            for k in 0..2usize {
+                av = slow_work(av, e[k] ^ 13u64);
+            }
+        }
+        exp2 = exp2.wrapping_add(av ^ bv ^ cv);
+    }
+    if r2 != exp2 {
+        return 2;
+    }
+    return 0;
+}
+)";
+    let p = cli::proj_new();
+    p.mkfile("main.spc", src);
+
+    // 1. Verify runtime correctness across both hot and cold paths at -O3.
+    let br = p.native_build("--profile=release", "main.spc");
+    assert(br.ok(), br.text());
+    assert_eq(p.run_bin(), 0);
+
+    // 2. Inspect AArch64 disassembly: all cold `slow_work` calls must appear after the hot `ret`.
+    let ri = cli::superc_in(p.dir(), "inspect -O3 --opt-lir --asm --target=macos --arch=aarch64 main.spc");
+    assert(ri.ok(), ri.text());
+    let out = ri.text();
+
+    let a_nest = asm_section_of(out, "hot_nested_unlikely");
+    let first_bl_nest = find_substr(a_nest, "bl ", 0).unwrap();
+    // Locate the hot epilogue `ret` (after the first hot loop `madd` instruction).
+    let madd_at = find_substr(a_nest, "madd ", 0).unwrap();
+    let hot_ret_nest = find_substr(a_nest, "  ret\n", madd_at).unwrap();
+    assert(first_bl_nest > hot_ret_nest, a_nest);
+
+    let a_od = asm_section_of(out, "ondemand_inline_fallback");
+    let first_bl_od = find_substr(a_od, "bl ", 0).unwrap();
+    let hot_ret_od = find_substr(a_od, "  ret\n", 0).unwrap();
+    assert(first_bl_od > hot_ret_od, a_od);
+}

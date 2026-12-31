@@ -122,6 +122,7 @@ pub(package) struct RaConfig {
     pub(package) fp_callee: u64, /// callee-saved subset of `fp_alloc`
     pub(package) fp_base: u8, // first FP physical reg index (16 on x86-64, 32 on ARM64; 0 defaults to 16)
     pub(package) csr_cost: u32, /// minimum spill cost required before activating an unused CSR
+    pub(package) csr_pair_free: bool, /// true when CSRs are saved in pairs (`stp`/`ldp`), making an even-up CSR free
     pub(package) allow_split: bool,
     pub(package) allow_remat: bool,
     pub(package) allow_fold: bool,

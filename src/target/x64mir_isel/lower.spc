@@ -550,9 +550,9 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                         }
                     }
                 }
-            } else if cfg.avx && t.op == O_AND && is_vec(t.ty) && !is_float(lane_type(t.ty)) && t.a != t.b {
+            } else if t.op == O_AND && is_vec(t.ty) && !is_float(lane_type(t.ty)) && t.a != t.b {
                 let nb = type_bytes(t.ty, 8);
-                if nb == 16 || nb == 32 {
+                if nb == 16 || cfg.avx && nb == 32 {
                     for side in 0..2u32 {
                         let cand = ast::pick(side == 0, t.b, t.a);
                         let other = ast::pick(side == 0, t.a, t.b);
@@ -1916,6 +1916,13 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 let sz = wsz(bits);
                 let sgn = op == O_SDIV || op == O_SREM;
                 let is_div = op == O_SDIV || op == O_UDIV;
+                if is_div && cx.div_from_rem[i as usize] != NONE {
+                    let ri = cx.div_from_rem[i as usize] as usize;
+                    if cx.rem_q_vreg[ri] != m::NO_REG {
+                        cx.emit_copy(cx.inst_vreg[i as usize], cx.rem_q_vreg[ri], sz, false);
+                        continue;
+                    }
+                }
                 let dsub = if op == O_UDIV {
                     m::DIV_UDIV
                 } else if op == O_SDIV {
@@ -1945,6 +1952,11 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 dv.src0 = div_v;
                 dv.fl |= m::MIF_WFLAGS;
                 cx.emit(dv);
+                if !is_div && cx.rem_save_q[i as usize] {
+                    let qv = mf.new_vreg(false);
+                    cx.rem_q_vreg[i as usize] = qv;
+                    cx.emit_copy(qv, x::RAX, sz, false);
+                }
                 cx.emit_copy(cx.inst_vreg[i as usize], ast::pick(is_div, x::RAX, x::RDX), sz, false);
                 continue;
             }

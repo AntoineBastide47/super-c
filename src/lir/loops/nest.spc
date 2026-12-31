@@ -1166,6 +1166,275 @@ extend LoopOpt {
         return true;
     }
 
+    // Versions a square-bounded loop (`d*d < n` or `d*d <= n`, stepping `d' = d + 1`, `sq' = d' * d'`)
+    // on `n <= half_max^2` (or `half_max^2 - 1` for `<=`) so the fast loop drops both `addo.u` and
+    // `mulo.u` overflow checks while the slow fallback preserves exact trap semantics near `uN::MAX`.
+    pub(module) fn version_square_bound(
+        self: &mut Self,
+        b: &mut Body,
+        h: u32,
+        p: u32,
+        u: u32,
+        dpre: []u32,
+        dpost: []u32,
+    ) bool {
+        if p == NONE || self.lblocks.len() == 0 || self.lblocks.len() > 16 {
+            return false;
+        }
+        let tp = term(b, p);
+        if tp.op != O_JMP || b.edge_target(tp.a) != h {
+            return false;
+        }
+        let entry_ed = tp.a;
+        let tu = term(b, u);
+        let back_ed = if tu.op == O_JMP && b.edge_target(tu.a) == h {
+            tu.a
+        } else if tu.op == O_BR && b.edge_target(tu.b) == h && b.edge_target(tu.c) != h {
+            tu.b
+        } else if tu.op == O_BR && b.edge_target(tu.c) == h && b.edge_target(tu.b) != h {
+            tu.c
+        } else {
+            NONE
+        };
+        if back_ed == NONE {
+            return false;
+        }
+        let th = term(b, h);
+        if th.op != O_BR || th.a == VNONE {
+            return false;
+        }
+        let hb = b.blocks[h as usize];
+        // Shape A (pre-rotation): `h` checks `sq, ov = mulo.u(d, d); br ov, panic, cmp_blk` and
+        // `cmp_blk` branches on `sq < n` / `sq <= n`.
+        // Shape B (rotated): `h` branches directly on `sq_param < n` / `<= n` with `sq_next = mulo.u(d', d')`.
+        let mut cmp_v = VNONE;
+        let mut stay_is_b = false;
+        let mut sq_nx: u32 = NONE;
+        let mut d_nx: u32 = NONE;
+        let mut d_v = VNONE;
+        let mut sq_v = VNONE;
+        let mut q_sq = NONE;
+        let mut pre_rot = false;
+        if (th.a & VFLAG) != 0 {
+            let mi = th.a & ~VFLAG;
+            let tb = b.edge_target(th.b);
+            let tc = b.edge_target(th.c);
+            if !self.cold_trap_ok(b, tb) || !self.inl[tc as usize] || tc == h || b.blocks[tc as usize].param_len != 0 {
+                return false;
+            }
+            let mt = b.insts[mi as usize];
+            if mt.op != O_MULO || (mt.aux & OV_SIGNED) != 0 || mt.a != mt.b || (mt.a & VPARAM) == 0 {
+                return false;
+            }
+            let tcmp = term(b, tc);
+            if tcmp.op != O_BR || tcmp.a == VNONE || (tcmp.a & (VPARAM | VFLAG)) != 0 {
+                return false;
+            }
+            let cb_t = b.edge_target(tcmp.b);
+            let cc_t = b.edge_target(tcmp.c);
+            let in_b = self.inl[cb_t as usize] && !self.inl[cc_t as usize];
+            let in_c = self.inl[cc_t as usize] && !self.inl[cb_t as usize];
+            if !in_b && !in_c {
+                return false;
+            }
+            pre_rot = true;
+            sq_nx = mi;
+            sq_v = mi;
+            d_v = mt.a;
+            cmp_v = tcmp.a;
+            stay_is_b = in_b;
+        } else if (th.a & VPARAM) == 0 {
+            let tb = b.edge_target(th.b);
+            let tc = b.edge_target(th.c);
+            let in_b = self.inl[tb as usize] && !self.inl[tc as usize];
+            let in_c = self.inl[tc as usize] && !self.inl[tb as usize];
+            if !in_b && !in_c {
+                return false;
+            }
+            cmp_v = th.a;
+            stay_is_b = in_b;
+        } else {
+            return false;
+        }
+        let cmp = b.insts[cmp_v as usize];
+        if cmp.op != O_ICMP {
+            return false;
+        }
+        let cc = if stay_is_b {
+            cmp.aux
+        } else {
+            opposite(cmp.aux)
+        };
+        let (cmp_sq, bound_v, is_ule) = if cc == C_ULT {
+            (cmp.a, cmp.b, false)
+        } else if cc == C_ULE {
+            (cmp.a, cmp.b, true)
+        } else if cc == C_UGT {
+            (cmp.b, cmp.a, false)
+        } else if cc == C_UGE {
+            (cmp.b, cmp.a, true)
+        } else {
+            (VNONE, VNONE, false)
+        };
+        if cmp_sq == VNONE || self.defined_in(bound_v) {
+            return false;
+        }
+        let mut ty: u8 = T_NONE;
+        if pre_rot {
+            if cmp_sq != sq_v {
+                return false;
+            }
+            let q_d = param_in_block(hb, d_v);
+            if q_d == NONE {
+                return false;
+            }
+            ty = b.params[(hb.param_start + q_d) as usize];
+            if ty != T_I32 && ty != T_I64 || b.type_of(bound_v) != ty || b.insts[sq_nx as usize].ty != ty {
+                return false;
+            }
+            let dn = b.edge_arg(back_ed, q_d);
+            if dn == VNONE || (dn & (VPARAM | VFLAG)) != 0 {
+                return false;
+            }
+            d_nx = dn;
+        } else {
+            if (cmp_sq & VPARAM) == 0 {
+                return false;
+            }
+            sq_v = cmp_sq;
+            q_sq = param_in_block(hb, sq_v);
+            if q_sq == NONE {
+                return false;
+            }
+            ty = b.params[(hb.param_start + q_sq) as usize];
+            if ty != T_I32 && ty != T_I64 || b.type_of(bound_v) != ty {
+                return false;
+            }
+            let sn = b.edge_arg(back_ed, q_sq);
+            if sn == VNONE || (sn & (VPARAM | VFLAG)) != 0 {
+                return false;
+            }
+            let sq_t = b.insts[sn as usize];
+            if sq_t.op != O_MULO || sq_t.ty != ty || (sq_t.aux & OV_SIGNED) != 0 || sq_t.a != sq_t.b {
+                return false;
+            }
+            sq_nx = sn;
+            if sq_t.a == VNONE || (sq_t.a & (VPARAM | VFLAG)) != 0 {
+                return false;
+            }
+            d_nx = sq_t.a;
+        }
+        let dt = b.insts[d_nx as usize];
+        let d_is_addo = dt.op == O_ADDO && (dt.aux & OV_SIGNED) == 0;
+        if !d_is_addo && dt.op != O_ADD || dt.ty != ty {
+            return false;
+        }
+        let d_step_base = if is_const(b, dt.b) && (raw_const(b, dt.b) & mask_of(type_bits(ty, 8))) == 1 {
+            dt.a
+        } else if is_const(b, dt.a) && (raw_const(b, dt.a) & mask_of(type_bits(ty, 8))) == 1 {
+            dt.b
+        } else {
+            VNONE
+        };
+        if pre_rot {
+            if d_step_base != d_v {
+                return false;
+            }
+        } else {
+            d_v = d_step_base;
+        }
+        if d_v == VNONE || (d_v & VPARAM) == 0 {
+            return false;
+        }
+        let q_d = param_in_block(hb, d_v);
+        if q_d == NONE || b.params[(hb.param_start + q_d) as usize] != ty || b.edge_arg(back_ed, q_d) != d_nx {
+            return false;
+        }
+        let d_init_v = b.edge_arg(entry_ed, q_d);
+        if !is_const(b, d_init_v) {
+            return false;
+        }
+        let half_max: u64 = if ty == T_I64 {
+            0xFFFFFFFFu64
+        } else {
+            0xFFFFu64
+        };
+        let d0 = raw_const(b, d_init_v) & mask_of(type_bits(ty, 8));
+        if d0 == 0 || d0 > half_max {
+            return false;
+        }
+        if !pre_rot {
+            let sq_init_v = b.edge_arg(entry_ed, q_sq);
+            if !is_const(b, sq_init_v) {
+                return false;
+            }
+            let sq0 = raw_const(b, sq_init_v) & mask_of(type_bits(ty, 8));
+            if d0 * d0 != sq0 {
+                return false;
+            }
+        }
+        let mut br_blks = Vector::<u32>::new();
+        if !self.addo_flag_brs(b, sq_nx, &mut br_blks) {
+            return false;
+        }
+        if d_is_addo && !self.addo_flag_brs(b, d_nx, &mut br_blks) {
+            return false;
+        }
+        if !self.close(b, h, dpre, dpost) {
+            return false;
+        }
+        let limit = half_max * half_max - is_ule as u64;
+        self.fixes.truncate(0);
+        self.fside.truncate(0);
+        for k in 0..br_blks.len() {
+            self.fixes.push(br_blks[k]);
+            self.fside.push(1u8);
+        }
+        self.hn.truncate(0);
+        self.hn.push(bound_v);
+        self.gx.truncate(0);
+        self.gy.truncate(0);
+        self.gsh.truncate(0);
+        self.goff.truncate(0);
+        self.gred.truncate(0);
+        self.gbase.truncate(0);
+        self.gsub.truncate(0);
+        self.gsubv.truncate(0);
+        self.gmul.truncate(0);
+        self.ginv.truncate(0);
+        self.ginh.truncate(0);
+        self.cap_len.truncate(0);
+        self.cap_v.truncate(0);
+        self.cap_k.truncate(0);
+        self.cap_x.truncate(0);
+        self.gx.push(bound_v);
+        self.gy.push(VNONE);
+        self.gsh.push(0);
+        self.goff.push(~limit);
+        self.gred.push(0);
+        self.gbase.push(VNONE);
+        self.gsub.push(0);
+        self.gsubv.push(VNONE);
+        self.gmul.push(VNONE);
+        self.grot = NONE;
+        self.gq = NONE;
+        self.grev = false;
+        self.gclip = false;
+        self.asink = false;
+        self.wq = NONE;
+        self.gcond = C_ULE;
+        self.version(b, h, p, VNONE);
+        let sq_c = self.imap[sq_nx as usize];
+        let sq_ct = b.insts[sq_c as usize];
+        b.insts[sq_c as usize] = Inst { op: O_MUL, ty: sq_ct.ty, aux: ARITH_NUW, a: sq_ct.a, b: sq_ct.b, c: 0 };
+        if d_is_addo {
+            let d_c = self.imap[d_nx as usize];
+            let d_ct = b.insts[d_c as usize];
+            b.insts[d_c as usize] = Inst { op: O_ADD, ty: d_ct.ty, aux: ARITH_NUW, a: d_ct.a, b: d_ct.b, c: 0 };
+        }
+        return true;
+    }
+
     // Versions a pure loop with a single checked `u32` `O_ADDO` accumulator into a fast `u64`
     // unchecked-sum clone (guarded by `trips <= u32::MAX`) that checks `sum <= u32::MAX` once at
     // exit and falls back to the original checked loop on overflow so exact trap semantics are preserved.

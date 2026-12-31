@@ -381,3 +381,84 @@ pub fn xar<const N: i32>(a: u64x2, b: u64x2) u64x2 {
     static_assert(N >= 0 && N < 64, "xar: the rotation is below 64");
     return v_u64(unsafe vxarq_u64(q_u64(a), q_u64(b), N));
 }
+
+/// Perform 64x64 -> 128-bit carry-less (polynomial) multiplication over GF(2).
+///
+/// Note: requires `aarch64` with `pmull`.
+@arch(aarch64)
+@target_feature([cpu::Feature::Pmull])
+pub fn pmull(a: u64, b: u64) u128 {
+    return arm_neon::vmull_p64(a, b);
+}
+
+/// Pairwise add adjacent unsigned byte pairs across `a` and `b` (`addp v.16b`).
+///
+/// Note: requires `aarch64` with `neon`.
+@arch(aarch64)
+@target_feature([cpu::Feature::Neon])
+pub fn pairwise_add_u8(a: u8x16, b: u8x16) u8x16 {
+    return v_u8(vpaddq_u8(q_u8(a), q_u8(b)));
+}
+
+/// Variable per-lane shift of unsigned bytes by signed shift counts (`ushl v.16b`; negative shifts right).
+///
+/// Note: requires `aarch64` with `neon`.
+@arch(aarch64)
+@target_feature([cpu::Feature::Neon])
+pub fn shl_u8(v: u8x16, shift: i8x16) u8x16 {
+    return v_u8(vshlq_u8(q_u8(v), q_s8(shift)));
+}
+
+/// Unsigned horizontal maximum across all 16 byte lanes (`umaxv`).
+///
+/// Note: requires `aarch64` with `neon`.
+@arch(aarch64)
+@target_feature([cpu::Feature::Neon])
+pub fn max_u8(v: u8x16) u8 {
+    return vmaxvq_u8(q_u8(v));
+}
+
+/// Unsigned horizontal minimum across all 16 byte lanes (`uminv`).
+///
+/// Note: requires `aarch64` with `neon`.
+@arch(aarch64)
+@target_feature([cpu::Feature::Neon])
+pub fn min_u8(v: u8x16) u8 {
+    return vminvq_u8(q_u8(v));
+}
+
+/// Lane-wise unsigned byte minimum (`umin v.16b`).
+///
+/// Note: requires `aarch64` with `neon`.
+@arch(aarch64)
+@target_feature([cpu::Feature::Neon])
+pub fn min_u8_vec(a: u8x16, b: u8x16) u8x16 {
+    return v_u8(vminq_u8(q_u8(a), q_u8(b)));
+}
+
+/// Lane-wise bit test nonzero (`cmtst v.16b`): returns `0xFF` where `(a & b) != 0`, else `0x00`.
+///
+/// Note: requires `aarch64` with `neon`.
+@arch(aarch64)
+@target_feature([cpu::Feature::Neon])
+pub fn tst_u8(a: u8x16, b: u8x16) u8x16 {
+    return v_u8(vtstq_u8(q_u8(a), q_u8(b)));
+}
+
+/// Lane-wise equality mask returning raw `u8x16` (`cmeq v.16b`: `0xFF` where `a == b`, else `0x00`).
+///
+/// Note: requires `aarch64` with `neon`.
+@arch(aarch64)
+@target_feature([cpu::Feature::Neon])
+pub fn eq_u8(a: u8x16, b: u8x16) u8x16 {
+    return v_u8(vceqq_u8(q_u8(a), q_u8(b)));
+}
+
+/// Lane-wise unsigned less-than mask returning raw `u8x16` (`cmhi v.16b`: `0xFF` where `a < b`).
+///
+/// Note: requires `aarch64` with `neon`.
+@arch(aarch64)
+@target_feature([cpu::Feature::Neon])
+pub fn lt_u8(a: u8x16, b: u8x16) u8x16 {
+    return v_u8(vcltq_u8(q_u8(a), q_u8(b)));
+}

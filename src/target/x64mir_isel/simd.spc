@@ -478,6 +478,7 @@ extend Isel {
                 w_lo: 0,
                 w_len: 0,
             };
+            let fl = m::MIF_FP | ast::pick(!cfg.avx && nb <= 16, m::MIF_TIED, 0u16);
             self.emit_simd(
                 mf,
                 ms,
@@ -487,9 +488,86 @@ extend Isel {
                 self.use_vreg(other_v),
                 m::NO_REG,
                 m::NO_REG,
-                m::MIF_FP,
+                fl,
             );
             return;
+        }
+
+        if op == O_MUL && eb == 4 && nb == 16 && !is_float(lt) && !cfg.avx && !cfg.cpu.sse41 && xsimd::in_reg_of(
+            cfg.cpu,
+            ty,
+        ) {
+            let mut k_val: u32 = 0;
+            let mut var_v = VNONE;
+            for side in 0..2u32 {
+                let cv = ast::pick(side == 0, t.b, t.a);
+                let vv = ast::pick(side == 0, t.a, t.b);
+                if cv == VNONE || (cv & (VPARAM | VFLAG)) != 0 {
+                    continue;
+                }
+                let ct = b.insts[cv as usize];
+                if ct.op == O_WCONST && ct.b >= 2 {
+                    let w0 = b.words[ct.a as usize];
+                    let w1 = b.words[ct.a as usize + 1];
+                    let lane = w0 as u32;
+                    let rep = lane as u64 | lane as u64 << 32;
+                    if w0 == rep && w1 == rep {
+                        k_val = lane;
+                        var_v = vv;
+                        break;
+                    }
+                } else if ct.op == O_SPLAT && ct.a != VNONE && (ct.a & (VPARAM | VFLAG)) == 0 {
+                    let mut kv: u64 = 0;
+                    if lv::const_of(b, ct.a, &mut kv) {
+                        k_val = kv as u32;
+                        var_v = vv;
+                        break;
+                    }
+                }
+            }
+            if var_v != VNONE && k_val >= 3 {
+                let vx = self.use_vreg(var_v);
+                if k_val == 3 {
+                    let t2 = mf.new_vreg(true);
+                    self.emit_vec_bin(m::FP_PADDD, t2, vx, vx);
+                    self.emit_vec_bin(m::FP_PADDD, self.inst_vreg[i as usize], t2, vx);
+                    return;
+                }
+                let km1 = k_val - 1;
+                let kp1 = k_val + 1;
+                if (km1 & km1 - 1) == 0 {
+                    let mut sh_amt: i32 = 0;
+                    while 1u32 << sh_amt as u32 < km1 {
+                        sh_amt += 1;
+                    }
+                    let ts = mf.new_vreg(true);
+                    let mut sh = m::minit(m::MI_FP_ALU_RR, 16);
+                    sh.sub = m::FP_PSLLD_I;
+                    sh.dst = ts;
+                    sh.src0 = vx;
+                    sh.disp = sh_amt;
+                    sh.fl |= m::MIF_FP | m::MIF_TIED;
+                    self.emit(sh);
+                    self.emit_vec_bin(m::FP_PADDD, self.inst_vreg[i as usize], ts, vx);
+                    return;
+                }
+                if kp1 != 0 && (kp1 & kp1 - 1) == 0 {
+                    let mut sh_amt: i32 = 0;
+                    while 1u32 << sh_amt as u32 < kp1 {
+                        sh_amt += 1;
+                    }
+                    let ts = mf.new_vreg(true);
+                    let mut sh = m::minit(m::MI_FP_ALU_RR, 16);
+                    sh.sub = m::FP_PSLLD_I;
+                    sh.dst = ts;
+                    sh.src0 = vx;
+                    sh.disp = sh_amt;
+                    sh.fl |= m::MIF_FP | m::MIF_TIED;
+                    self.emit(sh);
+                    self.emit_vec_bin(m::FP_PSUBD, self.inst_vreg[i as usize], ts, vx);
+                    return;
+                }
+            }
         }
 
         if op == O_NEG && cfg.avx && !is_float(lt) && xsimd::in_reg_of(cfg.cpu, ty) && (nb == 16 || nb == 32 || nb == 64) {
@@ -1130,6 +1208,10 @@ extend Isel {
         let b = cr.b();
         let vt = b.type_of(t.a);
         let nb = type_bytes(vt, 8);
+        if !cfg.avx && nb == 16 && !is_float(lane_type(vt)) {
+            self.emit_vec_cmp(mf, dst, type_bytes(lane_type(vt), 8), cc, self.use_vreg(t.a), self.use_vreg(t.b));
+            return;
+        }
         let ms = m::MirSimd {
             kind: m::MS_VCMP,
             ty: t.ty,

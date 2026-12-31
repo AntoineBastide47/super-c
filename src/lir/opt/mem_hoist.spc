@@ -2045,7 +2045,7 @@ extend Opt {
             return false;
         }
         let cur_n = b.blocks[k as usize].param_len as u32;
-        if cur_n >= 6 || self.inner[k as usize] == NONE && self.pre_d_args.len() >= 2 || self.pre_j_writes.len() > 16 || !(is_int(
+        if cur_n >= 6 || self.inner[k as usize] == NONE && self.pre_d_args.len() >= 4 || self.pre_j_writes.len() > 16 || !(is_int(
             t.ty,
         ) && t.ty != T_I128 || t.ty == T_PTR || t.ty == T_F32 || t.ty == T_F64) {
             return false;
@@ -2085,10 +2085,15 @@ extend Opt {
             return false;
         }
         let val_d = self.val(val_d0);
-        let in_dom = self.val_in_blk(val_d, self.pre_dom) || self.inner[k as usize] != NONE && b.blocks[self.pre_dom as usize].len <= 8 && self.idom[self.pre_dom as usize] != NONE && self.inner[self.idom[self.pre_dom as usize] as usize] == self.inner[k as usize] && self.val_in_blk(
+        let ac = self.class(t.a);
+        let na_dom = ac >= CL_NOALIAS && ac < CL_FROZEN && (class_bit(ac) & self.sbits) == 0 && self.val_dom(
+            val_d,
+            self.pre_dom,
+        );
+        let in_dom = self.val_in_blk(val_d, self.pre_dom) || int_bits(b, val_d).is_some() || na_dom || self.idom[self.pre_dom as usize] != NONE && self.val_in_blk(
             val_d,
             self.idom[self.pre_dom as usize],
-        );
+        ) && (self.inner[k as usize] == NONE || b.blocks[self.pre_dom as usize].len <= 8 && self.inner[self.idom[self.pre_dom as usize] as usize] == self.inner[k as usize]);
         if !self.val_dom(t.a, self.pre_dom) || !in_dom {
             return false;
         }
@@ -2800,7 +2805,17 @@ extend Opt {
         self.sl_bgen = bgen;
     }
 
-    const fn arg_span_apart(pk: &Package, b: &Body, sy: Sym, base: Value, off: i64, lo: i64, hi: i64, k: u32, v: Value) bool {
+    pub(module) const fn arg_span_apart(
+        pk: &Package,
+        b: &Body,
+        sy: Sym,
+        base: Value,
+        off: i64,
+        lo: i64,
+        hi: i64,
+        k: u32,
+        v: Value,
+    ) bool {
         let (vb, vo) = address_of(b, v);
         let s = if sy.span != NONE && k as u64 < pk.spans[sy.span as usize] {
             pk.spans[(sy.span + 1 + k) as usize]
@@ -3063,7 +3078,8 @@ extend Opt {
     @noinline
     fn hoist_slow(self: &mut Self, pk: &Package, b: &Body, k: u32, i: u32, fl: u32) bool {
         let load = (fl & 1) != 0;
-        let kept = (fl & 2) != 0;
+        let frozen_load = load && i as usize < self.acls.len() && self.acls[i as usize] == CL_FROZEN;
+        let kept = (fl & 2) != 0 || frozen_load;
         let one = (fl & 4) != 0;
         let t = b.insts[i as usize];
         let tls = tls_addr(pk, b, t);
@@ -3076,13 +3092,20 @@ extend Opt {
         let private = load && self.private(t);
         let delta_load = load && tbaa(t) == TBAA_COUNT_DELTA as usize;
         let rodata = load && self.rodata_load(pk, b, t);
+        let spec_safe_load = load && !one && (rodata || private || frozen_load || {
+            let ac = self.class(t.a);
+            ac >= CL_NOALIAS && ac < CL_FROZEN && (class_bit(ac) & self.sbits) == 0
+        }) && self.safe_load(pk, b, t);
         loop {
             let h = self.inner[target as usize];
-            if h == NONE || self.preh[h as usize] == NONE || !self.invariant(b, t, h) || load && !self.dom_latches(
+            if h == NONE || self.preh[h as usize] == NONE || !self.invariant(b, t, h) || (tls || delta_load) && self.moves_task(
+                pk,
                 b,
-                target,
                 h,
-            ) || (tls || delta_load) && self.moves_task(pk, b, h) {
+            ) {
+                break;
+            }
+            if load && !self.dom_latches(b, target, h) && !(spec_safe_load && (b.blocks[target as usize].flags & BLOCK_RARE) == 0) {
                 break;
             }
             if load && !kept && !delta_load && !rodata {

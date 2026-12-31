@@ -77,14 +77,12 @@ extend Opt {
                 let ed = pe.ed;
                 let a = b.edge_arg(ed, q);
                 let tp = term(b, pb);
-                nz = nz && (a == p || tp.op == O_BR && b.edge_target(tp.b) != b.edge_target(tp.c) && self.nonzero_on(
-                    pk,
-                    b,
-                    tp,
-                    ed == tp.b,
-                    a,
-                    !self.in_loop(h, pb),
-                ) || tp.op != O_BR && !self.in_loop(h, pb) && self.nonzero_on(pk, b, tp, true, a, true));
+                nz = nz && (a == p || self.add_nonzero_at(pk, b, pb, ed, a) || tp.op == O_BR && b.edge_target(tp.b) != b.edge_target(
+                    tp.c,
+                ) && self.nonzero_on(pk, b, tp, ed == tp.b, a, !self.in_loop(h, pb)) || tp.op != O_BR && !self.in_loop(
+                    h,
+                    pb,
+                ) && self.nonzero_on(pk, b, tp, true, a, true));
                 if !self.in_loop(h, pb) {
                     eo = eo && (e == VNONE || e == a) && self.outside(a, h);
                     ok = ok && (e == VNONE || e == a) && self.outside(a, h);
@@ -811,6 +809,41 @@ extend Opt {
             return (y, 0);
         }
         return (VNONE, 0);
+    }
+
+    // True when `a` is an unsigned non-overflowing add of a nonzero constant whose non-overflow
+    // guarantee holds at edge `ed` leaving block `pb`.
+    const fn add_nonzero_at(self: &Self, pk: &Package, b: &Body, pb: u32, ed: u32, a: Value) bool {
+        if a == VNONE || (a & (VPARAM | VFLAG)) != 0 {
+            return false;
+        }
+        let at = b.insts[a as usize];
+        if (at.op != O_ADDO || (at.aux & OV_SIGNED) != 0) && (at.op != O_ADD || (at.aux & ARITH_NUW) == 0) {
+            return false;
+        }
+        let m = width_mask(at.ty, pk.ptr_bytes);
+        let kb = int_bits(b, at.b);
+        let ka = int_bits(b, at.a);
+        let has_nz = kb.is_some() && (kb.unwrap() & m) != 0 || ka.is_some() && (ka.unwrap() & m) != 0;
+        if !has_nz {
+            return false;
+        }
+        if at.op == O_ADD {
+            return true;
+        }
+        let ab = self.blk_of[a as usize];
+        let tb = term(b, ab);
+        if tb.op != O_BR || tb.a != (VFLAG | a) {
+            return false;
+        }
+        if ab == pb {
+            return ed == tb.c;
+        }
+        let ok_blk = b.edge_target(tb.c);
+        return ok_blk != b.edge_target(tb.b) && self.pred_at[(ok_blk + 1) as usize] - self.pred_at[ok_blk as usize] == 1 && self.dominates(
+            ok_blk,
+            pb,
+        );
     }
 
     fn nonzero_on(self: &Self, pk: &Package, b: &Body, t: Inst, holds: bool, a: Value, out: bool) bool {

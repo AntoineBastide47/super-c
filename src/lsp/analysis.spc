@@ -1342,6 +1342,8 @@ pub(package) fn recompile_with_disk(
         p.modules[i].ast.get_mut().gt.p = old_gt;
         p.refresh_gen_syntax();
         p.modules[i].src_id = dutil::str_id(&ns9);
+        p.modules[i].tok_id = 0;
+        p.modules[i].loc_tok_id = 0;
         p.modules[i].mtime = 0;
         p.modules[i].source = ns9;
         p.modules[i].orig_src_len = 0xFFFFFFFF;

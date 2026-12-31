@@ -3224,6 +3224,7 @@ extend Gen {
         if !self.laid {
             self.cr.lv.relayout(b);
         }
+        self.sink_cold_blocks(b);
         self.cr.pos = self.cr.lv.pos[0];
         gc::func_reset_phase(self, 64);
         fill(&mut self.zin, b.blocks.len(), 0);
@@ -3505,6 +3506,112 @@ extend Gen {
             }
         }
         return true;
+    }
+
+    // Move `rare` blocks (`BLOCK_COLD` / `BLOCK_UNLIKELY` dominated regions) to the cold tail of
+    // `self.cr.lv.order` (preserving shrink-wrap `after` partitioning when active) so cold fallbacks
+    // are never interleaved between hot loop blocks or ahead of the hot return epilogue.
+    fn sink_cold_blocks(self: &mut Self, b: &Body) {
+        let nb = b.blocks.len();
+        let n = self.cr.lv.order.len();
+        if self.cr.lv.in_place || n <= 1 || self.cr.lv.rare.len() != nb {
+            return;
+        }
+        let has_after = self.cr.shrink && self.cr.lv.after.len() == nb;
+        let mut need = false;
+        if has_after {
+            let mut seen_pre = false;
+            let mut seen_post = false;
+            for i in 0..n {
+                let k = self.cr.lv.order[i] as usize;
+                let r = self.cr.lv.rare[k];
+                if !self.cr.lv.after[k] {
+                    if r {
+                        seen_pre = true;
+                    } else if seen_pre {
+                        need = true;
+                        break;
+                    }
+                } else if r {
+                    seen_post = true;
+                } else if seen_post {
+                    need = true;
+                    break;
+                }
+            }
+        } else {
+            let mut seen_rare = false;
+            for i in 0..n {
+                let k = self.cr.lv.order[i] as usize;
+                if self.cr.lv.rare[k] {
+                    seen_rare = true;
+                } else if seen_rare {
+                    need = true;
+                    break;
+                }
+            }
+        }
+        if !need {
+            return;
+        }
+        let mut out = Vector::<u32>::with_capacity(n);
+        if has_after {
+            for i in 0..n {
+                let k = self.cr.lv.order[i];
+                if !self.cr.lv.after[k as usize] && !self.cr.lv.rare[k as usize] {
+                    out.push(k);
+                }
+            }
+            for i in 0..n {
+                let k = self.cr.lv.order[i];
+                if !self.cr.lv.after[k as usize] && self.cr.lv.rare[k as usize] {
+                    out.push(k);
+                }
+            }
+            for i in 0..n {
+                let k = self.cr.lv.order[i];
+                if self.cr.lv.after[k as usize] && !self.cr.lv.rare[k as usize] {
+                    out.push(k);
+                }
+            }
+            for i in 0..n {
+                let k = self.cr.lv.order[i];
+                if self.cr.lv.after[k as usize] && self.cr.lv.rare[k as usize] {
+                    out.push(k);
+                }
+            }
+        } else {
+            for i in 0..n {
+                let k = self.cr.lv.order[i];
+                if !self.cr.lv.rare[k as usize] {
+                    out.push(k);
+                }
+            }
+            for i in 0..n {
+                let k = self.cr.lv.order[i];
+                if self.cr.lv.rare[k as usize] {
+                    out.push(k);
+                }
+            }
+        }
+        self.cr.lv.order = out;
+        fill(&mut self.cr.lv.pos, nb, NONE);
+        for i in 0..n {
+            self.cr.lv.pos[self.cr.lv.order[i] as usize] = i as u32;
+        }
+        fill(&mut self.cr.lv.lend, nb, 0);
+        for i in 0..n {
+            let k = self.cr.lv.order[i];
+            let mut h = self.cr.lv.inner[k as usize];
+            while h != NONE {
+                if self.cr.lv.lend[h as usize] < i as u32 {
+                    self.cr.lv.lend[h as usize] = i as u32;
+                }
+                h = self.cr.lv.parent[h as usize];
+            }
+        }
+        self.cr.lv.late.truncate(0);
+        self.cr.lv.ranges(b);
     }
 
     pub(module) const fn frame_use(self: &mut Self, base: u32) {

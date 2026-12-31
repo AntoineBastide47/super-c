@@ -509,6 +509,8 @@ pub(package) const fn v3(q: bool, u: bool, size: u32, opcode: u32, rd: u32, rn: 
 pub(package) const V3_ADD: u32 = 0x10;
 pub(package) const V3_SUB: u32 = 0x30;
 pub(package) const V3_MUL: u32 = 0x13;
+pub(package) const V3_MLA: u32 = 0x12;
+pub(package) const V3_MLS: u32 = 0x32;
 pub(package) const V3_SMAX: u32 = 0x0C;
 pub(package) const V3_UMAX: u32 = 0x2C;
 pub(package) const V3_SMIN: u32 = 0x0D;
@@ -531,6 +533,7 @@ pub(package) const fn v2op(q: bool, op: u32, size: u32, rd: u32, rn: u32) u32 {
 }
 
 pub(package) const V2_NEG: u32 = 0x2B;
+pub(package) const V2_CMEQ0: u32 = 0x09;
 pub(package) const V2_ABS: u32 = 0x0B;
 pub(package) const V2_NOT: u32 = 0x25;
 pub(package) const V2_FNEG: u32 = 0x2F;

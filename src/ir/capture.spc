@@ -6,6 +6,7 @@ import ast::ast as *;
 import ir::core as ir;
 import ir::lower as irl;
 import module::loader as loader;
+import utils::persist as *;
 
 const SCAN_ROUNDS: u32 = 8;
 
@@ -71,6 +72,53 @@ extend CaptureStore {
     pub(package) fn keeps_none(self: &Self, pkg: &loader::Package, t: &ir::Terminator, i: u32) bool {
         let x = self.entry(target(pkg, t));
         return x != ir::IR_NONE && i < 64 && (self.esc[x as usize] >> i as u64 & 1) == 0;
+    }
+
+    /// Return true when `b`'s re-scanned escape, return-alias, and view-length summary matches the
+    /// stored entry for `b.owner` under existing callee summaries in `self`.
+    pub(package) fn body_matches(self: &mut Self, pkg: &loader::Package, b: &ir::CoreBody) bool {
+        let x = self.entry(key_of(b.owner));
+        if x == ir::IR_NONE {
+            return false;
+        }
+        let saved_blk = replace(&mut self.blk, Vector::<u32>::new());
+        self.blk.resize_default(self.esc.len());
+        let old_len = self.tgt.len();
+        self.blk.set(x as usize, old_len as u32);
+        for k in 0..b.blocks_len() {
+            let t = b.block(k as u32).term;
+            let e = if t.kind == ir::TM_CALL {
+                self.entry(target(pkg, &t))
+            } else {
+                ir::IR_NONE
+            };
+            self.tgt.push(e);
+        }
+        let mut edges = Vector::<Edge>::new();
+        let mut held = Vector::<u64>::new();
+        let sc = scan(pkg, self, b, x, &mut edges, &mut held, true);
+        let scalar = scalar_result(pkg, b);
+        let new_ret = if scalar {
+            0u64
+        } else {
+            sc.ret
+        };
+        let mut new_esc = sc.esc;
+        for i in 0..edges.len() {
+            let e = edges[i];
+            if (self.esc[e.to as usize] >> e.arg as u64 & 1) != 0 {
+                new_esc |= 1u64 << e.bit as u64;
+            }
+        }
+        let mut lv = Vector::<u32>::new();
+        let new_rlen = if !scalar && view_result(pkg, b) {
+            view_len_param(pkg, self, b, &mut lv)
+        } else {
+            ir::IR_NONE
+        };
+        self.blk = saved_blk;
+        self.tgt.truncate(old_len);
+        return new_esc == self.esc[x as usize] && new_ret == self.ret[x as usize] && new_rlen == self.rlen[x as usize];
     }
 
     /// Return true when some kept body reachable from call `t` may let argument `i` outlive the call;
@@ -827,3 +875,5 @@ fn scan(
     }
     return Scan { esc: o.esc | ~all, ret: o.ret | ~all };
 }
+
+extend CaptureStore as Persist {}

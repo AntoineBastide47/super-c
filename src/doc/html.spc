@@ -4,8 +4,14 @@
 import ast::ast as ast;
 import doc::extract as ext;
 import doc::model as model;
+import doc::pages as pages;
 import doc::playground as play;
+import module::loader as loader;
 import std::platform::fs as pfs;
+
+const SUPERC_SITE_URL: str<'static> = "https://antoinebastide47.github.io/super-c/";
+const SUPERC_REPO_URL: str<'static> = "https://github.com/AntoineBastide47/super-c";
+const FAVICON_SVG_DATA: str<'static> = "data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'0%200%2028%2028'%3E%3Crect%20width%3D'28'%20height%3D'28'%20rx%3D'6'%20fill%3D'%230c0c0e'%2F%3E%3Crect%20x%3D'1.5'%20y%3D'1.5'%20width%3D'25'%20height%3D'25'%20rx%3D'4.5'%20fill%3D'none'%20stroke%3D'%23eab367'%20stroke-opacity%3D'0.45'%20stroke-width%3D'1.25'%2F%3E%3Cpath%20d%3D'M7.5%208.5L13%2014L7.5%2019.5'%20fill%3D'none'%20stroke%3D'%23f3efe6'%20stroke-width%3D'2.1'%20stroke-linecap%3D'square'%2F%3E%3Cpath%20d%3D'M15.25%2019.5H20.75'%20fill%3D'none'%20stroke%3D'%23f3efe6'%20stroke-width%3D'2.1'%20stroke-linecap%3D'square'%2F%3E%3Crect%20x%3D'17.2'%20y%3D'8.2'%20width%3D'3.6'%20height%3D'3.6'%20transform%3D'rotate(45%2019%2010)'%20fill%3D'%23eab367'%2F%3E%3C%2Fsvg%3E";
 
 fn push_html_esc(out: &mut String, s: str) {
     for i in 0..s.len() {
@@ -34,6 +40,40 @@ fn push_json_esc(out: &mut String, s: str) {
             out.push_str("\\\"");
         } else if b == b'\\' {
             out.push_str("\\\\");
+        } else if b == b'\n' {
+            out.push_str("\\n");
+        } else if b == b'\r' {
+            out.push_str("\\r");
+        } else if b == b'\t' {
+            out.push_str("\\t");
+        } else if b < 0x20 {
+            out.push_str("\\u00");
+            let hi = b >> 4 & 0xF;
+            let lo = b & 0xF;
+            let hex = "0123456789abcdef";
+            out.push_byte(hex[hi as usize]);
+            out.push_byte(hex[lo as usize]);
+        } else {
+            out.push_byte(b);
+        }
+    }
+    out.push_byte(b'"');
+}
+
+fn push_json_html_esc(out: &mut String, s: str) {
+    out.push_byte(b'"');
+    for i in 0..s.len() {
+        let b = s[i];
+        if b == b'"' {
+            out.push_str("\\\"");
+        } else if b == b'\\' {
+            out.push_str("\\\\");
+        } else if b == b'<' {
+            out.push_str("\\u003c");
+        } else if b == b'>' {
+            out.push_str("\\u003e");
+        } else if b == b'&' {
+            out.push_str("\\u0026");
         } else if b == b'\n' {
             out.push_str("\\n");
         } else if b == b'\r' {
@@ -750,17 +790,221 @@ fn push_asset_url(out: &mut String, root_rel: str, name: str, hash: u64) {
 }
 
 fn push_search_script(out: &mut String, root_rel: str) {
-    out.push_str("<script src=\"");
+    out.push_str("<script defer src=\"");
     push_asset_url(out, root_rel, "search.js", ast::fnv(search_js()));
     out.push_str("\"></script>\n");
 }
 
-fn render_html_head(out: &mut String, title: str, root_rel: str) {
+fn clean_meta_desc(raw: str, fallback: str) String {
+    let mut out = String::with_capacity(176);
+    let mut i: usize = 0;
+    let mut prev_space = true;
+    while i < raw.len() && out.len() < 156 {
+        let b = raw[i];
+        if b == b'`' || b == b'*' || b == b'#' {
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            i += 1;
+            continue;
+        }
+        if b == b']' && i + 1 < raw.len() && raw[i + 1] == b'(' {
+            i += 2;
+            while i < raw.len() && raw[i] != b')' {
+                i += 1;
+            }
+            if i < raw.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+            if !prev_space {
+                out.push_byte(b' ');
+                prev_space = true;
+            }
+            i += 1;
+            continue;
+        }
+        out.push_byte(b);
+        prev_space = false;
+        i += 1;
+    }
+    let mut end = out.len();
+    while end != 0 && out.as_str()[end - 1] == b' ' {
+        end -= 1;
+    }
+    if end == 0 {
+        return String::from_str(fallback);
+    }
+    if i < raw.len() && end >= 140 {
+        let mut cut = end;
+        while cut > 100 && out.as_str()[cut - 1] != b' ' {
+            cut -= 1;
+        }
+        if cut > 100 {
+            end = cut - 1;
+        }
+        let mut res = String::from_str(out.as_str().slice(0, end));
+        res.push_str("...");
+        return res;
+    }
+    return String::from_str(out.as_str().slice(0, end));
+}
+
+fn push_canonical_url(out: &mut String, rel_url: str) {
+    out.push_str(SUPERC_SITE_URL);
+    if rel_url != "index.html" {
+        out.push_str(rel_url);
+    }
+}
+
+fn build_home_jsonld(site_name: str, is_superc: bool, desc: str) String {
+    let mut out = String::with_capacity(768);
+    out.push_str("{\"@context\":\"https://schema.org\",\"@graph\":[{\"@type\":\"WebSite\",\"name\":");
+    push_json_html_esc(&mut out, site_name);
+    out.push_str(",\"description\":");
+    push_json_html_esc(&mut out, desc);
+    if is_superc {
+        out.push_str(",\"url\":");
+        push_json_html_esc(&mut out, SUPERC_SITE_URL);
+        out.push_str(
+            ",\"potentialAction\":{\"@type\":\"SearchAction\",\"target\":\"https://antoinebastide47.github.io/super-c/search.html?q={search_term_string}\",\"query-input\":\"required name=search_term_string\"}",
+        );
+    }
+    out.push_byte(b'}');
+    if is_superc {
+        out.push_str(
+            ",{\"@type\":\"SoftwareApplication\",\"name\":\"Super-C\",\"applicationCategory\":\"DeveloperApplication\",\"operatingSystem\":\"macOS, Linux, Windows, WebAssembly\",\"softwareRequirements\":\"libc only (zero LLVM)\",\"license\":\"https://www.apache.org/licenses/LICENSE-2.0\",\"url\":",
+        );
+        push_json_html_esc(&mut out, SUPERC_SITE_URL);
+        out.push_str(",\"downloadUrl\":\"https://github.com/AntoineBastide47/super-c/releases\",\"codeRepository\":");
+        push_json_html_esc(&mut out, SUPERC_REPO_URL);
+        out.push_str(",\"description\":");
+        push_json_html_esc(&mut out, desc);
+        out.push_str(",\"offers\":{\"@type\":\"Offer\",\"price\":\"0\",\"priceCurrency\":\"USD\"}}");
+    }
+    out.push_str("]}");
+    return out;
+}
+
+fn build_article_jsonld(
+    site_name: str,
+    is_superc: bool,
+    headline: str,
+    desc: str,
+    rel_url: str,
+    crumb_sec: str,
+    crumb_sec_rel: str,
+    extra_node: str,
+) String {
+    let mut out = String::with_capacity(768 + extra_node.len());
+    out.push_str("{\"@context\":\"https://schema.org\",\"@graph\":[{\"@type\":\"TechArticle\",\"headline\":");
+    push_json_html_esc(&mut out, headline);
+    out.push_str(",\"description\":");
+    push_json_html_esc(&mut out, desc);
+    if is_superc {
+        let mut full = String::with_capacity(SUPERC_SITE_URL.len() + rel_url.len());
+        push_canonical_url(&mut full, rel_url);
+        out.push_str(",\"url\":");
+        push_json_html_esc(&mut out, &full);
+        out.push_str(",\"mainEntityOfPage\":");
+        push_json_html_esc(&mut out, &full);
+    }
+    out.push_str(",\"publisher\":{\"@type\":\"Organization\",\"name\":");
+    push_json_html_esc(&mut out, site_name);
+    out.push_str("}}");
+    if is_superc {
+        out.push_str(
+            ",{\"@type\":\"BreadcrumbList\",\"itemListElement\":[{\"@type\":\"ListItem\",\"position\":1,\"name\":\"Super-C\",\"item\":",
+        );
+        push_json_html_esc(&mut out, SUPERC_SITE_URL);
+        out.push_byte(b'}');
+        let mut pos: u64 = 2;
+        if crumb_sec.len() != 0 {
+            let mut sec_url = String::with_capacity(SUPERC_SITE_URL.len() + crumb_sec_rel.len());
+            push_canonical_url(&mut sec_url, crumb_sec_rel);
+            out.push_str(",{\"@type\":\"ListItem\",\"position\":2,\"name\":");
+            push_json_html_esc(&mut out, crumb_sec);
+            out.push_str(",\"item\":");
+            push_json_html_esc(&mut out, &sec_url);
+            out.push_byte(b'}');
+            pos = 3;
+        }
+        let mut leaf_url = String::with_capacity(SUPERC_SITE_URL.len() + rel_url.len());
+        push_canonical_url(&mut leaf_url, rel_url);
+        out.push_str(",{\"@type\":\"ListItem\",\"position\":");
+        out.push_u64(pos);
+        out.push_str(",\"name\":");
+        push_json_html_esc(&mut out, headline);
+        out.push_str(",\"item\":");
+        push_json_html_esc(&mut out, &leaf_url);
+        out.push_str("}]}");
+    }
+    if extra_node.len() != 0 {
+        out.push_byte(b',');
+        out.push_str(extra_node);
+    }
+    out.push_str("]}");
+    return out;
+}
+
+fn render_html_head(
+    out: &mut String,
+    site: &model::DocSite,
+    title: str,
+    desc: str,
+    rel_url: str,
+    og_type: str,
+    noindex: bool,
+    root_rel: str,
+    jsonld: str,
+) {
+    let is_superc = site.name.as_str() == "Super-C";
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
     out.push_str("<title>");
     push_html_esc(out, title);
-    out.push_str("</title>\n<link rel=\"stylesheet\" href=\"");
+    out.push_str("</title>\n<meta name=\"description\" content=\"");
+    push_html_esc(out, desc);
+    out.push_str("\">\n<meta name=\"robots\" content=\"");
+    if noindex {
+        out.push_str("noindex, follow");
+    } else {
+        out.push_str("index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1");
+    }
+    out.push_str("\">\n<meta name=\"theme-color\" content=\"#0c0c0e\" media=\"(prefers-color-scheme: dark)\">\n");
+    out.push_str("<meta name=\"theme-color\" content=\"#f7f3eb\" media=\"(prefers-color-scheme: light)\">\n");
+    out.push_str("<link rel=\"icon\" type=\"image/svg+xml\" href=\"");
+    out.push_str(FAVICON_SVG_DATA);
+    out.push_str("\">\n");
+    if is_superc && !noindex {
+        out.push_str("<link rel=\"canonical\" href=\"");
+        push_canonical_url(out, rel_url);
+        out.push_str("\">\n<meta property=\"og:url\" content=\"");
+        push_canonical_url(out, rel_url);
+        out.push_str("\">\n");
+    }
+    out.push_str("<meta property=\"og:type\" content=\"");
+    push_html_esc(out, og_type);
+    out.push_str("\">\n<meta property=\"og:site_name\" content=\"");
+    push_html_esc(out, &site.name);
+    out.push_str("\">\n<meta property=\"og:title\" content=\"");
+    push_html_esc(out, title);
+    out.push_str("\">\n<meta property=\"og:description\" content=\"");
+    push_html_esc(out, desc);
+    out.push_str("\">\n<meta name=\"twitter:card\" content=\"summary\">\n<meta name=\"twitter:title\" content=\"");
+    push_html_esc(out, title);
+    out.push_str("\">\n<meta name=\"twitter:description\" content=\"");
+    push_html_esc(out, desc);
+    out.push_str("\">\n");
+    if jsonld.len() != 0 {
+        out.push_str("<script type=\"application/ld+json\">");
+        out.push_str(jsonld);
+        out.push_str("</script>\n");
+    }
+    out.push_str("<link rel=\"stylesheet\" href=\"");
     push_asset_url(out, root_rel, "style.css", ast::fnv(style_css()));
     out.push_str(
         "\">\n<script>(function(){try{var t=localStorage.getItem('sc_theme');if(t==='dark'||t==='light'){document.documentElement.setAttribute('data-theme',t);}}catch(_){}})();</script>\n</head>\n<body data-root=\"",
@@ -770,13 +1014,20 @@ fn render_html_head(out: &mut String, title: str, root_rel: str) {
 }
 
 fn render_masthead(out: &mut String, site: &model::DocSite, root_rel: str, active_nav: str) {
+    let is_superc = site.name.as_str() == "Super-C";
     out.push_str("<header class=\"mast\">\n<div class=\"mast-inner\">\n<a class=\"mast-brand\" href=\"");
     out.push_str(root_rel);
     out.push_str(
         "index.html\"><span class=\"mast-mark\" aria-hidden=\"true\"><svg viewBox=\"0 0 28 28\" width=\"26\" height=\"26\" fill=\"none\"><rect x=\"1.25\" y=\"1.25\" width=\"25.5\" height=\"25.5\" rx=\"5\" stroke=\"currentColor\" stroke-opacity=\"0.28\" stroke-width=\"1.25\"/><path d=\"M7.5 8.5L13 14L7.5 19.5\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"square\" stroke-linejoin=\"miter\"/><path d=\"M15.25 19.5H20.75\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"square\"/><rect x=\"17.2\" y=\"8.2\" width=\"3.6\" height=\"3.6\" transform=\"rotate(45 19 10)\" fill=\"var(--accent)\"/></svg></span><span class=\"mast-name\">",
     );
     push_html_esc(out, &site.name);
-    out.push_str("</span></a>\n<nav class=\"mast-nav\" aria-label=\"Primary\">\n");
+    out.push_str("</span></a>\n<nav class=\"mast-nav\" aria-label=\"Primary\">\n<a href=\"");
+    out.push_str(root_rel);
+    out.push_str("index.html\"");
+    if active_nav == "home" {
+        out.push_str(" class=\"active\" aria-current=\"page\"");
+    }
+    out.push_str(">Home</a>\n");
     if first_book_guide(site) >= 0 {
         let bi = first_book_guide(site) as usize;
         out.push_str("<a href=\"");
@@ -788,7 +1039,7 @@ fn render_masthead(out: &mut String, site: &model::DocSite, root_rel: str, activ
         }
         out.push_str(">Book</a>\n");
     }
-    if first_non_book_guide(site) >= 0 {
+    if !is_superc && first_non_book_guide(site) >= 0 {
         let gi = first_non_book_guide(site) as usize;
         out.push_str("<a href=\"");
         out.push_str(root_rel);
@@ -799,27 +1050,100 @@ fn render_masthead(out: &mut String, site: &model::DocSite, root_rel: str, activ
         }
         out.push_str(">Guides</a>\n");
     }
+    if is_superc {
+        out.push_str("<a href=\"");
+        out.push_str(root_rel);
+        out.push_str("compare.html\"");
+        if active_nav == "compare" {
+            out.push_str(" class=\"active\" aria-current=\"page\"");
+        }
+        out.push_str(">Compare</a>\n<a href=\"");
+        out.push_str(root_rel);
+        out.push_str("benchmarks.html\"");
+        if active_nav == "benchmarks" {
+            out.push_str(" class=\"active\" aria-current=\"page\"");
+        }
+        out.push_str(">Benchmarks</a>\n<a href=\"");
+        out.push_str(root_rel);
+        out.push_str("install.html\"");
+        if active_nav == "install" {
+            out.push_str(" class=\"active\" aria-current=\"page\"");
+        }
+        out.push_str(">Install</a>\n<a href=\"");
+        out.push_str(root_rel);
+        out.push_str("status.html\"");
+        if active_nav == "status" {
+            out.push_str(" class=\"active\" aria-current=\"page\"");
+        }
+        out.push_str(">Status</a>\n");
+    }
     out.push_str("<a href=\"");
     out.push_str(root_rel);
     out.push_str("play.html\"");
     if active_nav == "play" {
         out.push_str(" class=\"active\" aria-current=\"page\"");
     }
-    out.push_str(">Play</a>\n");
-    out.push_str("<a href=\"");
-    out.push_str(root_rel);
-    out.push_str("search.html\"");
-    if active_nav == "search" {
-        out.push_str(" class=\"active\" aria-current=\"page\"");
-    }
-    out.push_str(">Search</a>\n</nav>\n<div class=\"mast-actions\">\n");
+    out.push_str(">Play</a>\n</nav>\n<div class=\"mast-actions\">\n");
     out.push_str(
-        "<button id=\"cmd-open\" class=\"cmd-trigger\" type=\"button\" aria-label=\"Quick search\"><svg viewBox=\"0 0 16 16\" width=\"14\" height=\"14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" aria-hidden=\"true\"><circle cx=\"7\" cy=\"7\" r=\"4.5\"/><path d=\"M10.5 10.5L14 14\" stroke-linecap=\"round\"/></svg><span>Search</span><kbd>&#8984;K</kbd></button>\n",
+        "<button id=\"cmd-open\" class=\"cmd-trigger\" type=\"button\" aria-label=\"Quick search\"><svg viewBox=\"0 0 16 16\" width=\"14\" height=\"14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" aria-hidden=\"true\"><circle cx=\"7\" cy=\"7\" r=\"4.5\"/><path d=\"M10.5 10.5L14 14\" stroke-linecap=\"round\"/></svg><span>Search</span><kbd>/</kbd></button>\n",
     );
     out.push_str(
         "<button id=\"theme-toggle\" class=\"theme-btn\" type=\"button\" title=\"Toggle theme\" aria-label=\"Toggle light or dark theme\"><svg class=\"ico-sun\" viewBox=\"0 0 16 16\" width=\"15\" height=\"15\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" aria-hidden=\"true\"><circle cx=\"8\" cy=\"8\" r=\"2.8\"/><path d=\"M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1\"/></svg><svg class=\"ico-moon\" viewBox=\"0 0 16 16\" width=\"15\" height=\"15\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" aria-hidden=\"true\"><path d=\"M13.2 9.6A5.4 5.4 0 0 1 6.4 2.8a5.4 5.4 0 1 0 6.8 6.8Z\"/></svg></button>\n",
     );
     out.push_str("</div>\n</div>\n</header>\n");
+}
+
+fn render_footer(out: &mut String, site: &model::DocSite, root_rel: str) {
+    let is_superc = site.name.as_str() == "Super-C";
+    let book_idx = first_book_guide(site);
+    out.push_str(
+        "<footer class=\"site-footer\">\n<div class=\"footer-inner\">\n<div class=\"footer-brand\">\n<a class=\"footer-logo\" href=\"",
+    );
+    out.push_str(root_rel);
+    out.push_str("index.html\">");
+    push_html_esc(out, &site.name);
+    out.push_str("</a>\n<p class=\"footer-copy\">");
+    if is_superc {
+        out.push_str("Self-hosted native systems language. Zero LLVM, libc only, Apache-2.0 licensed.");
+    } else {
+        out.push_str("Static documentation generated by Super-C.");
+    }
+    out.push_str(
+        "</p>\n</div>\n<nav class=\"footer-links\" aria-label=\"Footer\">\n<div class=\"footer-col\">\n<span class=\"footer-col-title\">Documentation</span>\n",
+    );
+    if book_idx >= 0 {
+        out.push_str("<a href=\"");
+        out.push_str(root_rel);
+        push_html_esc(out, &site.guides.at(book_idx as usize).page);
+        out.push_str("\">The Book</a>\n");
+    }
+    out.push_str("<a href=\"");
+    out.push_str(root_rel);
+    out.push_str("index.html#modules\">API Modules</a>\n<a href=\"");
+    out.push_str(root_rel);
+    out.push_str("play.html\">Playground</a>\n<a href=\"");
+    out.push_str(root_rel);
+    out.push_str("search.html\">Search</a>\n</div>\n");
+    if is_superc {
+        out.push_str("<div class=\"footer-col\">\n<span class=\"footer-col-title\">Evaluate</span>\n<a href=\"");
+        out.push_str(root_rel);
+        out.push_str("compare.html\">Compare</a>\n<a href=\"");
+        out.push_str(root_rel);
+        out.push_str("benchmarks.html\">Benchmarks</a>\n<a href=\"");
+        out.push_str(root_rel);
+        out.push_str("install.html\">Install</a>\n<a href=\"");
+        out.push_str(root_rel);
+        out.push_str(
+            "status.html\">Status &amp; Roadmap</a>\n</div>\n<div class=\"footer-col\">\n<span class=\"footer-col-title\">Project</span>\n<a href=\"https://github.com/AntoineBastide47/super-c\" target=\"_blank\" rel=\"noopener\">GitHub</a>\n<a href=\"https://github.com/AntoineBastide47/super-c/releases\" target=\"_blank\" rel=\"noopener\">Releases</a>\n<a href=\"https://github.com/AntoineBastide47/super-c/blob/main/LICENSE\" target=\"_blank\" rel=\"noopener\">Apache-2.0 License</a>\n<a href=\"",
+        );
+        out.push_str(root_rel);
+        out.push_str("llms.txt\">llms.txt</a>\n</div>\n");
+    } else {
+        out.push_str("<div class=\"footer-col\">\n<span class=\"footer-col-title\">Exports</span>\n<a href=\"");
+        out.push_str(root_rel);
+        out.push_str("llms.txt\">llms.txt</a>\n</div>\n");
+    }
+    out.push_str("</nav>\n</div>\n</footer>\n");
 }
 
 fn push_chapter_num(out: &mut String, idx: usize) {
@@ -1588,8 +1912,18 @@ fn render_index_html(site: &model::DocSite, trees: &ModTrees) String {
         }
     }
     let is_superc = site.name.as_str() == "Super-C";
+    let mut home_title = site.name.clone();
+    if is_superc {
+        home_title = String::from_str("Super-C: Native Systems Language with Static Proofs");
+    }
+    let home_desc = if is_superc {
+        "Super-C is a self-hosted, zero-LLVM systems language with RAII ownership, compile-time contract proofs, M:N concurrency, portable SIMD, and direct ARM64/x86-64/Wasm codegen."
+    } else {
+        "Static documentation, guides, API reference, and interactive WebAssembly playground."
+    };
+    let home_jsonld = build_home_jsonld(&site.name, is_superc, home_desc);
 
-    render_html_head(&mut out, &site.name, "");
+    render_html_head(&mut out, site, &home_title, home_desc, "index.html", "website", false, "", &home_jsonld);
     render_masthead(&mut out, site, "", "home");
     out.push_str(
         "<div class=\"layout layout-home\">\n<div id=\"index-drawer-backdrop\" class=\"drawer-backdrop\" hidden></div>\n<div id=\"index-drawer\" class=\"home-drawer\">\n<div class=\"drawer-head\"><span>Index</span><button id=\"index-drawer-close\" class=\"drawer-close\" type=\"button\" aria-label=\"Close index\">&times;</button></div>\n",
@@ -1603,75 +1937,105 @@ fn render_index_html(site: &model::DocSite, trees: &ModTrees) String {
     } else {
         push_html_esc(&mut out, &site.name);
     }
-    out.push_str("</h1>\n<p class=\"hero-lead\">");
-    if is_superc {
-        out.push_str(
-            "Native ARM64 and x86-64 machine code, zero-GC ownership, static contract proofs, and structured concurrency. Self-hosted in a single dependency-free binary.",
-        );
-    } else {
-        out.push_str(
-            "The language manual, API reference, and a zero-server WebAssembly playground compiled directly from source.",
-        );
-    }
-    out.push_str("</p>\n<div class=\"hero-actions\">\n");
-    if book_start >= 0 {
-        out.push_str("<a class=\"btn btn-primary\" href=\"");
-        push_html_esc(&mut out, &site.guides.at(book_start as usize).page);
-        out.push_str("\">Read the Book &rarr;</a>\n");
-    } else if guide_start >= 0 {
-        out.push_str("<a class=\"btn btn-primary\" href=\"");
-        push_html_esc(&mut out, &site.guides.at(guide_start as usize).page);
-        out.push_str("\">Read the Guides &rarr;</a>\n");
-    }
-    out.push_str(
-        "<a class=\"btn\" href=\"play.html\"><svg viewBox=\"0 0 16 16\" width=\"13\" height=\"13\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" aria-hidden=\"true\"><path d=\"M4.5 3.2L12.5 8L4.5 12.8Z\" stroke-linejoin=\"round\"/></svg><span>Open Playground</span></a>\n",
-    );
-    out.push_str("<a class=\"hero-link\" href=\"#modules\">Browse Modules &darr;</a>\n");
-    out.push_str(
-        "<button id=\"index-drawer-open\" class=\"hero-link hero-link-btn\" type=\"button\">Open Index</button>\n",
-    );
-    out.push_str("</div>\n");
+    out.push_str("</h1>\n");
 
     if is_superc {
         out.push_str(
-            M"(<div id="home-showcase" class="home-showcase">
-  <div class="showcase-tabs" role="tablist" aria-label="Language capabilities">
-    <button type="button" class="showcase-tab active" role="tab" aria-selected="true" data-demo="proofs">Static Proofs</button>
-    <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-demo="ownership">Ownership</button>
-    <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-demo="concurrency">Concurrency</button>
-    <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-demo="simd">Portable SIMD</button>
-    <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-demo="comptime">Comptime</button>
+            M"(<div class="hero-install"><a id="sc-hero-install" class="btn btn-primary" href="install.html">Install Super-C</a></div>
+<div id="home-pipeline" class="home-pipeline">
+  <div class="pipe-glow" aria-hidden="true"></div>
+  <div class="pipe-rail" role="tablist" aria-label="Super-C compiler pipeline">
+    <div class="pipe-spine" aria-hidden="true"><div id="sc-pipe-fill" class="pipe-spine-fill" style="width:0%"></div></div>
+    <button type="button" class="pipe-node active" role="tab" aria-selected="true" data-stage="0">
+      <span class="pipe-num">01</span>
+      <span class="pipe-dot" aria-hidden="true"></span>
+      <span class="pipe-name">Parse &amp; Typecheck</span>
+      <span class="pipe-sub">AST &middot; HIR &middot; Freeze</span>
+    </button>
+    <button type="button" class="pipe-node" role="tab" aria-selected="false" data-stage="1">
+      <span class="pipe-num">02</span>
+      <span class="pipe-dot" aria-hidden="true"></span>
+      <span class="pipe-name">Borrow &amp; Proofs</span>
+      <span class="pipe-sub">Core IR &middot; Loans &middot; Solver</span>
+    </button>
+    <button type="button" class="pipe-node" role="tab" aria-selected="false" data-stage="2">
+      <span class="pipe-num">03</span>
+      <span class="pipe-dot" aria-hidden="true"></span>
+      <span class="pipe-name">Lower to LIR</span>
+      <span class="pipe-sub">InstGraph &middot; BCE &middot; H2S</span>
+    </button>
+    <button type="button" class="pipe-node" role="tab" aria-selected="false" data-stage="3">
+      <span class="pipe-num">04</span>
+      <span class="pipe-dot" aria-hidden="true"></span>
+      <span class="pipe-name">LIR Optimize</span>
+      <span class="pipe-sub">Select &middot; Fold &middot; CT Check</span>
+    </button>
+    <button type="button" class="pipe-node" role="tab" aria-selected="false" data-stage="4">
+      <span class="pipe-num">05</span>
+      <span class="pipe-dot" aria-hidden="true"></span>
+      <span class="pipe-name">Native &amp; Link</span>
+      <span class="pipe-sub">ARM64 &middot; x86-64 &middot; Wasm &middot; C11</span>
+    </button>
   </div>
-  <div class="showcase-console">
-    <div class="showcase-glow" aria-hidden="true"></div>
-    <div class="showcase-grid">
-      <div class="showcase-pane showcase-pane-src">
-        <div class="showcase-pane-head">
-          <div class="showcase-pane-title"><span class="showcase-file" id="sc-demo-file">proofs.spc</span><span class="showcase-badge" id="sc-demo-tag">requires / ensures</span></div>
-          <div class="showcase-pane-tools">
-            <button type="button" id="sc-demo-run" class="code-tool-btn code-tool-run">Run</button>
-            <button type="button" id="sc-demo-asm" class="code-tool-btn">Inspect ASM</button>
-            <button type="button" id="sc-demo-edit" class="code-tool-btn">Edit</button>
-          </div>
+  <div class="pipe-detail">
+    <div class="pipe-spec">
+      <div class="pipe-spec-top">
+        <span id="sc-pipe-step" class="pipe-step">STAGE 01 / 05</span>
+        <span id="sc-pipe-badge" class="pipe-badge">Parallel AST &amp; HIR</span>
+      </div>
+      <h2 id="sc-pipe-title" class="pipe-title">Parse, Resolve &amp; Type Freeze</h2>
+      <p id="sc-pipe-desc" class="pipe-desc">Reads user modules in parallel while loading the cached std prelude image, desugars language sugar into HIR per module, runs component-scheduled type inference, and freezes the package type table.</p>
+      <dl id="sc-pipe-facts" class="pipe-facts">
+        <div class="pipe-fact-row"><dt>Input</dt><dd>Source modules + cached std prelude image</dd></div>
+        <div class="pipe-fact-row"><dt>Passes</dt><dd>@platform filter, resolve + HIR desugar, typecheck, freeze</dd></div>
+        <div class="pipe-fact-row"><dt>Invariant</dt><dd>Semantic tables are immutable after typecheck</dd></div>
+      </dl>
+      <a id="sc-pipe-link" class="pipe-deep-link" href="guides/book-16-for-the-compiler-nerds-01-pipeline-and-ir.html">Read Ch. 16.1: Compiler Pipeline &amp; IR &rarr;</a>
+    </div>
+    <div class="pipe-artifact">
+      <div class="pipe-art-head">
+        <div class="pipe-art-title">
+          <span id="sc-pipe-art-name" class="pipe-art-name">clamp_percent.spc</span>
+          <span id="sc-pipe-art-tag" class="pipe-art-tag">Super-C Source</span>
         </div>
-        <div class="showcase-code-body">
-          <div class="play-editor-wrap play-editor-readonly"><div id="sc-demo-gutter" class="play-gutter" aria-hidden="true"></div><div id="sc-demo-stage" class="play-editor-stage"><div class="play-surface"><div id="sc-demo-code" class="play-highlight"></div></div></div></div>
+        <div id="sc-pipe-arch" class="pipe-arch-tabs" hidden>
+          <button type="button" class="pipe-arch-btn active" data-arch="arm64">ARM64</button>
+          <button type="button" class="pipe-arch-btn" data-arch="x64">x86-64</button>
         </div>
       </div>
-      <div class="showcase-pane showcase-pane-out">
-        <div class="showcase-pane-head">
-          <div class="showcase-pane-title"><span class="showcase-out-label" id="sc-demo-out-label">ARM64 Release</span><span class="showcase-out-status" id="sc-demo-status">Verified</span></div>
-          <div class="showcase-mode-tabs">
-            <button type="button" class="showcase-mode-btn active" data-out-mode="asm">ASM</button>
-            <button type="button" class="showcase-mode-btn" data-out-mode="stdout">Output</button>
-          </div>
-        </div>
-        <div id="sc-demo-out" class="showcase-out-body"></div>
+      <div id="sc-pipe-view" class="pipe-view">
+        <div class="pipe-src-grid"><div class="pipe-src-gutter" aria-hidden="true">1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12</div><div class="pipe-src-code">pub fn clamp_percent(x: i32, lo: i32, hi: i32) i32
+    requires lo &lt;= hi
+    ensures |r| r &gt;= lo &amp;&amp; r &lt;= hi
+{
+    if x &lt; lo { return lo; }
+    if x &gt; hi { return hi; }
+    return x;
+}
+
+pub fn main() i32 {
+    return clamp_percent(140, 0, 100) - 100;
+}</div></div>
       </div>
     </div>
-    <div class="showcase-foot">
-      <span id="sc-demo-note" class="showcase-note"></span>
-      <span class="showcase-targets">ARM64 &middot; x86-64 &middot; WebAssembly &middot; C11</span>
+  </div>
+  <div class="pipe-foot">
+    <div id="sc-pipe-trace" class="pipe-trace" aria-label="Lowering progression"><button type="button" class="pipe-trace-step active" data-stage="0">12 lines .spc</button><span class="pipe-trace-arrow" aria-hidden="true">&rarr;</span><button type="button" class="pipe-trace-step" data-stage="1">0 checks</button><span class="pipe-trace-arrow" aria-hidden="true">&rarr;</span><button type="button" class="pipe-trace-step" data-stage="2">15 LIR ops</button><span class="pipe-trace-arrow" aria-hidden="true">&rarr;</span><button type="button" class="pipe-trace-step" data-stage="3">5 Opt-LIR ops</button><span class="pipe-trace-arrow" aria-hidden="true">&rarr;</span><button type="button" class="pipe-trace-step" data-stage="4">5 ARM64 insns</button></div>
+    <div class="pipe-foot-actions">
+      <button type="button" id="sc-pipe-prev" class="pipe-nav-btn" aria-label="Previous stage" disabled>&larr; Prev</button>
+      <button type="button" id="sc-pipe-next" class="pipe-nav-btn" aria-label="Next stage">Next &rarr;</button>
+      <a id="sc-pipe-play" class="pipe-play-link" href="play.html">Open in Playground &rarr;</a>
     </div>
   </div>
 </div>
@@ -1916,6 +2280,81 @@ fn render_index_html(site: &model::DocSite, trees: &ModTrees) String {
         out.push_str("</div>\n");
     }
     out.push_str("</div>\n</section>\n</div>\n</main>\n</div>\n");
+    render_footer(&mut out, site, "");
+    push_search_script(&mut out, "");
+    out.push_str("</body>\n</html>\n");
+    return out;
+}
+
+fn render_compare_page_html(site: &model::DocSite) String {
+    let mut out = String::with_capacity(20480);
+    let title = "Super-C vs C, C++, Rust, Zig, Go, and Odin - Super-C";
+    let desc = "Compare Super-C against C, C++, Rust, Zig, Go, and Odin across memory safety, built-in compile-time proofs, M:N concurrency, custom allocators, portable SIMD, zero-LLVM codegen, and C interop.";
+    let jsonld = build_article_jsonld(
+        &site.name,
+        true,
+        "Super-C vs C, C++, Rust, Zig, Go, and Odin",
+        desc,
+        "compare.html",
+        "",
+        "",
+        "",
+    );
+    render_html_head(&mut out, site, title, desc, "compare.html", "article", false, "", &jsonld);
+    render_masthead(&mut out, site, "", "compare");
+    out.push_str(pages::compare_main_html());
+    render_footer(&mut out, site, "");
+    push_search_script(&mut out, "");
+    out.push_str("</body>\n</html>\n");
+    return out;
+}
+
+fn render_install_page_html(site: &model::DocSite) String {
+    let mut out = String::with_capacity(12288);
+    let title = "Install Super-C (macOS, Linux, Windows, WASI) - Super-C";
+    let desc = "Install the single self-hosted Super-C compiler binary on macOS ARM64, Linux x86-64/ARM64, Windows x86-64, or WebAssembly WASI with zero LLVM dependencies.";
+    let jsonld = build_article_jsonld(&site.name, true, "Install Super-C", desc, "install.html", "", "", "");
+    render_html_head(&mut out, site, title, desc, "install.html", "article", false, "", &jsonld);
+    render_masthead(&mut out, site, "", "install");
+    out.push_str(pages::install_main_html());
+    render_footer(&mut out, site, "");
+    push_search_script(&mut out, "");
+    out.push_str("</body>\n</html>\n");
+    return out;
+}
+
+fn render_benchmarks_page_html(site: &model::DocSite) String {
+    let mut out = String::with_capacity(16384);
+    let title = "Benchmarks: Compiler Speed & Native ARM64 Codegen - Super-C";
+    let desc = "Measured 13-kernel native ARM64 a64gen benchmarks vs Clang 23.1.7 -O3 -flto=full (0.82x geomean, 11/13 wins), self-hosted release compiler speed (0.43 s 1-file edit), and std::json throughput and peak RSS vs simdjson, Glaze, yyjson, sonic-rs, Go sonic, and orjson (5.88 GB/s On-Demand, 6.44 GB/s serialize, 14.74 GB/s NDJSON).";
+    let jsonld = build_article_jsonld(
+        &site.name,
+        true,
+        "Super-C Benchmarks & Performance",
+        desc,
+        "benchmarks.html",
+        "",
+        "",
+        "",
+    );
+    render_html_head(&mut out, site, title, desc, "benchmarks.html", "article", false, "", &jsonld);
+    render_masthead(&mut out, site, "", "benchmarks");
+    out.push_str(pages::benchmarks_main_html());
+    render_footer(&mut out, site, "");
+    push_search_script(&mut out, "");
+    out.push_str("</body>\n</html>\n");
+    return out;
+}
+
+fn render_status_page_html(site: &model::DocSite) String {
+    let mut out = String::with_capacity(16384);
+    let title = "Status & Roadmap - Super-C";
+    let desc = "Super-C target support matrix across 11 OS/architecture pairs, self-hosted fixpoint verification status, engineering roadmap timeline, and Apache-2.0 license.";
+    let jsonld = build_article_jsonld(&site.name, true, "Super-C Status & Roadmap", desc, "status.html", "", "", "");
+    render_html_head(&mut out, site, title, desc, "status.html", "article", false, "", &jsonld);
+    render_masthead(&mut out, site, "", "status");
+    out.push_str(pages::status_main_html());
+    render_footer(&mut out, site, "");
     push_search_script(&mut out, "");
     out.push_str("</body>\n</html>\n");
     return out;
@@ -1925,7 +2364,8 @@ fn render_search_page_html(site: &model::DocSite) String {
     let mut out = String::with_capacity(4096);
     let mut title = String::from_str("Search - ");
     title.push_string(&site.name);
-    render_html_head(&mut out, &title, "");
+    let desc = "Search guides, standard library modules, structs, enums, interfaces, functions, and methods.";
+    render_html_head(&mut out, site, &title, desc, "search.html", "website", true, "", "");
     render_masthead(&mut out, site, "", "search");
     out.push_str(
         "<main class=\"content narrow search-shell\" id=\"top\">\n<header class=\"search-hero\">\n<div class=\"search-hero-left\">\n<div class=\"hero-overline\"><span class=\"overline-rule\" aria-hidden=\"true\"></span><span>Client-Side Index</span></div>\n<h1>Search</h1>\n</div>\n<p class=\"search-corpus\">",
@@ -1965,6 +2405,7 @@ fn render_search_page_html(site: &model::DocSite) String {
 </main>
 )",
     );
+    render_footer(&mut out, site, "");
     push_search_script(&mut out, "");
     out.push_str("</body>\n</html>\n");
     return out;
@@ -1974,12 +2415,19 @@ fn render_play_page_html(site: &model::DocSite, has_wasm: bool, worker_url: str)
     let mut out = String::with_capacity(6144);
     let mut title = String::from_str("Playground - ");
     title.push_string(&site.name);
-    render_html_head(&mut out, &title, "");
+    let is_superc = site.name.as_str() == "Super-C";
+    let desc = if is_superc {
+        "Run, lint, benchmark, and inspect LIR and native ARM64/x86-64 assembly for Super-C directly in your browser using the zero-server WebAssembly compiler."
+    } else {
+        "Interactive browser playground compiled with WebAssembly."
+    };
+    let jsonld = build_article_jsonld(&site.name, is_superc, &title, desc, "play.html", "", "", "");
+    render_html_head(&mut out, site, &title, desc, "play.html", "website", false, "", &jsonld);
     render_masthead(&mut out, site, "", "play");
     let body = play::play_main_html(has_wasm, worker_url);
     out.push_string(&body);
     push_search_script(&mut out, "");
-    out.push_str("<script src=\"");
+    out.push_str("<script defer src=\"");
     push_asset_url(&mut out, "", "play.js", ast::fnv(play::play_js()));
     out.push_str("\"></script>\n</body>\n</html>\n");
     return out;
@@ -2018,18 +2466,34 @@ fn render_module_section(
 
 fn render_module_html(site: &model::DocSite, trees: &ModTrees, mi: usize) String {
     let m = site.modules.at(mi);
-    let mut title = String::from_str(
-        if m.path.len() != 0 {
-            m.path.as_str()
-        } else {
-            "root"
-        },
-    );
+    let mname = if m.path.len() != 0 {
+        m.path.as_str()
+    } else {
+        "root"
+    };
+    let mut title = String::from_str(mname);
     title.push_str(" - ");
     title.push_string(&site.name);
+    let is_superc = site.name.as_str() == "Super-C";
+    let mut fallback_desc = String::from_str("API documentation for module ");
+    fallback_desc.push_str(mname);
+    fallback_desc.push_str(" in ");
+    fallback_desc.push_string(&site.name);
+    fallback_desc.push_byte(b'.');
+    let desc = clean_meta_desc(&m.doc.summary, &fallback_desc);
+    let jsonld = build_article_jsonld(
+        &site.name,
+        is_superc,
+        mname,
+        &desc,
+        &m.page,
+        "API Modules",
+        "index.html#modules",
+        "",
+    );
 
     let mut out = String::with_capacity(8192);
-    render_html_head(&mut out, &title, "../");
+    render_html_head(&mut out, site, &title, &desc, &m.page, "article", false, "../", &jsonld);
     render_masthead(&mut out, site, "../", "");
     out.push_str("<div class=\"layout\">\n");
     render_sidebar(&mut out, site, trees, &m.path, "", "../", mi as i64);
@@ -2075,6 +2539,7 @@ fn render_module_html(site: &model::DocSite, trees: &ModTrees, mi: usize) String
     render_module_section(&mut out, site, m, "Constants", model::ITEM_CONST, model::ITEM_STATIC);
 
     out.push_str("</main>\n</div>\n");
+    render_footer(&mut out, site, "../");
     push_search_script(&mut out, "../");
     out.push_str("</body>\n</html>\n");
     return out;
@@ -2664,12 +3129,38 @@ fn render_guide_markdown_html(out: &mut String, g: &model::DocGuide, site: &mode
 fn render_guide_html(site: &model::DocSite, trees: &ModTrees, gi: usize, emit_markdown: bool) String {
     let g = site.guides.at(gi);
     let in_book = is_book_guide(&g.rel_path);
+    let is_superc = site.name.as_str() == "Super-C";
     let mut title = g.title.clone();
-    title.push_str(" - ");
-    title.push_string(&site.name);
+    title.push_str(
+        if in_book && is_superc {
+            " - The Super-C Book"
+        } else {
+            " - "
+        },
+    );
+    if !(in_book && is_superc) {
+        title.push_string(&site.name);
+    }
+    let mut fallback_desc = g.title.clone();
+    fallback_desc.push_str(" in ");
+    fallback_desc.push_string(&site.name);
+    fallback_desc.push_str(" documentation.");
+    let desc = clean_meta_desc(&g.summary, &fallback_desc);
+    let bs_idx = first_book_guide(site);
+    let sec_name = if in_book {
+        "The Super-C Book"
+    } else {
+        "Guides"
+    };
+    let sec_rel = if in_book && bs_idx >= 0 {
+        site.guides.at(bs_idx as usize).page.as_str()
+    } else {
+        "index.html"
+    };
+    let jsonld = build_article_jsonld(&site.name, is_superc, &g.title, &desc, &g.page, sec_name, sec_rel, "");
 
     let mut out = String::with_capacity(8192);
-    render_html_head(&mut out, &title, "../");
+    render_html_head(&mut out, site, &title, &desc, &g.page, "article", false, "../", &jsonld);
     render_masthead(
         &mut out,
         site,
@@ -2759,18 +3250,37 @@ fn render_guide_html(site: &model::DocSite, trees: &ModTrees, gi: usize, emit_ma
     }
 
     out.push_str("</main>\n</div>\n");
+    render_footer(&mut out, site, "../");
     push_search_script(&mut out, "../");
     out.push_str("</body>\n</html>\n");
     return out;
 }
 
+fn push_site_search_entry(out: &mut String, first: &mut bool, name: str, url: str, summary: str) {
+    if !*first {
+        out.push_byte(b',');
+    }
+    *first = false;
+    out.push_str("{\"name\":");
+    push_json_esc(out, name);
+    out.push_str(",\"short\":");
+    push_json_esc(out, name);
+    out.push_str(",\"mod\":\"\",\"kind\":\"guide\",\"url\":");
+    push_json_esc(out, url);
+    out.push_str(",\"sig\":\"\",\"summary\":");
+    push_json_esc(out, summary);
+    out.push_byte(b'}');
+}
+
 fn render_search_index_json(site: &model::DocSite) String {
     let mut out = String::with_capacity(4096);
     out.push_byte(b'[');
+    let mut first = true;
     for i in 0..site.symbols.len() {
-        if i != 0 {
+        if !first {
             out.push_byte(b',');
         }
+        first = false;
         let s = site.symbols.at(i);
         let mut url = s.page.clone();
         if s.anchor.len() != 0 {
@@ -2793,8 +3303,76 @@ fn render_search_index_json(site: &model::DocSite) String {
         push_json_esc(&mut out, &s.summary);
         out.push_byte(b'}');
     }
+    if site.name.as_str() == "Super-C" {
+        push_site_search_entry(
+            &mut out,
+            &mut first,
+            "Compare: Super-C vs C, C++, Rust, Zig, Go, and Odin",
+            "compare.html",
+            "Side-by-side comparison of memory safety, static proofs, concurrency, custom allocators, portable SIMD, zero-LLVM codegen, and tradeoffs.",
+        );
+        push_site_search_entry(
+            &mut out,
+            &mut first,
+            "Benchmarks: Compiler Speed & Native ARM64 Codegen",
+            "benchmarks.html",
+            "Measured self-hosted compile times, binary sizes, and 13-kernel native a64gen benchmarks vs Apple Clang 21 -O3.",
+        );
+        push_site_search_entry(
+            &mut out,
+            &mut first,
+            "Install Super-C (macOS, Linux, Windows, WASI)",
+            "install.html",
+            "One-line curl installer, GitHub release archives, WASI invocation, LSP setup, and building from source.",
+        );
+        push_site_search_entry(
+            &mut out,
+            &mut first,
+            "Status, Target Matrix & FAQ",
+            "status.html",
+            "All 11 OS/ISA targets, self-hosted fixpoint verification, active roadmap, Apache-2.0 license, and FAQ.",
+        );
+    }
     out.push_str("]\n");
     return out;
+}
+
+fn push_sitemap_url(out: &mut String, rel: str, priority: str) {
+    out.push_str("  <url><loc>");
+    push_canonical_url(out, rel);
+    out.push_str("</loc><priority>");
+    out.push_str(priority);
+    out.push_str("</priority></url>\n");
+}
+
+fn render_sitemap_xml(site: &model::DocSite) String {
+    let mut out = String::with_capacity(8192);
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
+    push_sitemap_url(&mut out, "index.html", "1.0");
+    push_sitemap_url(&mut out, "compare.html", "0.9");
+    push_sitemap_url(&mut out, "benchmarks.html", "0.9");
+    push_sitemap_url(&mut out, "install.html", "0.9");
+    push_sitemap_url(&mut out, "status.html", "0.9");
+    push_sitemap_url(&mut out, "play.html", "0.8");
+    for gi in 0..site.guides.len() {
+        let g = site.guides.at(gi);
+        let prio = if is_book_guide(&g.rel_path) {
+            "0.8"
+        } else {
+            "0.7"
+        };
+        push_sitemap_url(&mut out, &g.page, prio);
+    }
+    for mi in 0..site.modules.len() {
+        push_sitemap_url(&mut out, &site.modules.at(mi).page, "0.6");
+    }
+    out.push_str("</urlset>\n");
+    return out;
+}
+
+const fn render_robots_txt() str<'static> {
+    return "User-agent: *\nAllow: /\nDisallow: /play/\n\nSitemap: https://antoinebastide47.github.io/super-c/sitemap.xml\n";
 }
 
 const fn style_css() str<'static> {
@@ -3088,7 +3666,7 @@ details[open] > summary .tree-chev::before { transform: rotate(45deg) translate(
 .content.narrow { max-width: 1160px; margin: 0 auto; }
 .content.guide-page { max-width: 1200px; }
 .content.landing { max-width: none; padding: 0 0 5rem; }
-.home-stage { position: relative; overflow: hidden; padding: clamp(3rem, 7vh, 5.25rem) clamp(1.25rem, 3.5vw, 3rem) clamp(3.5rem, 7vh, 5.5rem); border-bottom: 1px solid var(--border); }
+.home-stage { position: relative; overflow: hidden; padding: clamp(1.25rem, 2.6vh, 2rem) clamp(1.25rem, 3.5vw, 3rem) clamp(3rem, 6vh, 4.75rem); border-bottom: 1px solid var(--border); }
 .stage-aura { position: absolute; inset: 0; pointer-events: none; background: radial-gradient(ellipse 72% 58% at 50% 6%, rgba(154, 79, 28, 0.14), rgba(154, 79, 28, 0.04) 44%, transparent 74%); }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .stage-aura { background: radial-gradient(ellipse 72% 62% at 50% 4%, rgba(234, 179, 103, 0.16), rgba(196, 98, 42, 0.06) 44%, transparent 74%); }
@@ -3099,63 +3677,89 @@ details[open] > summary .tree-chev::before { transform: rotate(45deg) translate(
 .hero-overline { display: inline-flex; align-items: center; gap: 0.85rem; color: var(--accent); font-family: var(--font-sans); font-size: 0.72rem; font-weight: 600; letter-spacing: 0.2em; text-transform: uppercase; margin-bottom: 1.35rem; }
 .overline-rule { position: relative; display: inline-block; width: 42px; height: 1px; background: linear-gradient(90deg, transparent, currentColor); }
 .overline-rule::after { content: ""; position: absolute; right: 0; top: 50%; width: 5px; height: 5px; background: currentColor; transform: translate(50%, -50%) rotate(45deg); }
-.home-stage h1 { margin: 0 auto 1.35rem; font-family: var(--font-display); font-size: clamp(3.35rem, 6.8vw, 6.1rem); font-weight: 400; letter-spacing: -0.052em; line-height: 0.94; color: var(--fg); text-wrap: balance; }
+.home-stage h1 { margin: 0 auto 0; font-family: var(--font-display); font-size: clamp(3.35rem, 6.8vw, 6.1rem); font-weight: 400; letter-spacing: -0.052em; line-height: 0.94; color: var(--fg); text-wrap: balance; }
 .home-stage h1 em { font-style: italic; color: var(--accent); font-weight: 400; }
-.hero-lead { margin: 0 auto 2.15rem; font-size: clamp(1.06rem, 1.38vw, 1.24rem); color: var(--fg-muted); max-width: 54ch; line-height: 1.58; text-wrap: pretty; }
-.hero-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0.85rem 1.2rem; }
+.hero-install { display: flex; justify-content: center; margin-top: clamp(2.35rem, 4.6vh, 3.05rem); }
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 0.55rem; min-height: 46px; padding: 0 1.45rem; border: 1px solid var(--border-strong); border-radius: var(--radius); background: transparent; color: var(--fg); font-family: var(--font-sans); font-size: 0.94rem; font-weight: 560; letter-spacing: -0.012em; cursor: pointer; line-height: 1.2; transition: border-color 0.18s ease, background 0.18s ease, color 0.18s ease, transform 0.22s var(--ease); }
 .btn:hover { border-color: var(--fg-muted); background: var(--bg-alt); text-decoration: none; transform: translateY(-1px); }
 .btn:active { transform: translateY(0); }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
 .btn-primary { background: var(--ink-btn-bg); border-color: var(--ink-btn-bg); color: var(--ink-btn-fg); font-weight: 600; }
 .btn-primary:hover { background: var(--ink-btn-bg); border-color: var(--ink-btn-bg); color: var(--ink-btn-fg); opacity: 0.9; }
-.hero-link { display: inline-flex; align-items: center; gap: 0.35rem; margin-left: 0.25rem; padding: 0.42rem 0; color: var(--fg-muted); font-family: var(--font-sans); font-size: 0.92rem; font-weight: 500; border: 0; border-bottom: 1px solid var(--border-strong); background: transparent; cursor: pointer; transition: color 0.16s ease, border-color 0.16s ease; }
-.hero-link:hover { color: var(--accent); border-bottom-color: var(--accent); text-decoration: none; }
 .hero-colophon { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.65rem; margin-top: 2rem; font-family: var(--font-mono); font-size: 0.8rem; color: var(--fg-dim); font-variant-numeric: tabular-nums; }
 .hero-colophon-center { justify-content: center; padding-bottom: 1.5rem; border-bottom: 1px solid var(--border); }
 .hero-colophon a { color: var(--fg-muted); transition: color 0.14s ease; }
 .hero-colophon a:hover { color: var(--accent); text-decoration: none; }
 .colophon-sep { color: var(--fg-dim); opacity: 0.6; }
-.home-showcase { margin: clamp(2.5rem, 5vh, 3.75rem) auto 0; max-width: 1260px; text-align: left; }
-.showcase-tabs { display: inline-flex; flex-wrap: wrap; justify-content: center; gap: 0.25rem; padding: 0.26rem; border: 1px solid var(--border-strong); border-radius: 9px; background: var(--bg-card); margin: 0 auto 1.25rem; position: relative; left: 50%; transform: translateX(-50%); max-width: 100%; }
-.showcase-tab { appearance: none; -webkit-appearance: none; border: 0; border-radius: 6px; background: transparent; color: var(--fg-muted); font-family: var(--font-sans); font-size: 0.86rem; font-weight: 540; padding: 0.5rem 1.05rem; cursor: pointer; transition: color 0.16s ease, background 0.16s ease; white-space: nowrap; }
-.showcase-tab:hover { color: var(--fg); }
-.showcase-tab.active { background: var(--ink-btn-bg); color: var(--ink-btn-fg); font-weight: 600; }
-.showcase-console { position: relative; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--ed-bg); box-shadow: 0 28px 80px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(234, 179, 103, 0.08); overflow: hidden; }
+.home-pipeline { position: relative; margin: 1rem auto 0; max-width: 1280px; text-align: left; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-card); box-shadow: 0 28px 80px rgba(0, 0, 0, 0.24), 0 0 0 1px rgba(234, 179, 103, 0.08); overflow: hidden; }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .showcase-console { box-shadow: 0 32px 96px rgba(0, 0, 0, 0.72), 0 0 90px -18px rgba(234, 179, 103, 0.22); }
+  :root:not([data-theme="light"]) .home-pipeline { box-shadow: 0 34px 96px rgba(0, 0, 0, 0.72), 0 0 96px -18px rgba(234, 179, 103, 0.22); }
 }
-:root[data-theme="dark"] .showcase-console { box-shadow: 0 32px 96px rgba(0, 0, 0, 0.72), 0 0 90px -18px rgba(234, 179, 103, 0.22); }
-.showcase-glow { position: absolute; inset: -1px 12% auto; height: 2px; background: linear-gradient(90deg, transparent, var(--accent), transparent); opacity: 0.85; pointer-events: none; z-index: 3; }
-.showcase-grid { display: grid; grid-template-columns: minmax(0, 1.18fr) minmax(0, 0.82fr); }
-.showcase-pane { display: flex; flex-direction: column; min-width: 0; }
-.showcase-pane-src { border-right: 1px solid var(--border); }
-.showcase-pane-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.58rem 0.9rem; border-bottom: 1px solid var(--border); background: var(--bg-alt); }
-.showcase-pane-title { display: inline-flex; align-items: center; gap: 0.6rem; min-width: 0; }
-.showcase-file, .showcase-out-label { font-family: var(--font-mono); font-size: 0.8rem; font-weight: 600; color: var(--fg); }
-.showcase-badge { font-family: var(--font-mono); font-size: 0.7rem; color: var(--accent); padding: 0.1rem 0.45rem; border: 1px solid var(--border); border-radius: 3px; background: var(--accent-soft); white-space: nowrap; }
-.showcase-out-status { font-family: var(--font-mono); font-size: 0.72rem; color: var(--req); white-space: nowrap; }
-.showcase-out-status.busy { color: var(--accent); }
-.showcase-out-status.err { color: var(--danger); }
-.showcase-pane-tools { display: flex; align-items: center; gap: 0.35rem; flex-shrink: 0; }
-.showcase-mode-tabs { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; background: var(--bg-card); }
-.showcase-mode-btn { appearance: none; -webkit-appearance: none; border: 0; border-right: 1px solid var(--border); background: transparent; color: var(--fg-muted); font-family: var(--font-mono); font-size: 0.71rem; font-weight: 500; padding: 0.2rem 0.58rem; cursor: pointer; }
-.showcase-mode-btn:last-child { border-right: 0; }
-.showcase-mode-btn:hover { color: var(--fg); }
-.showcase-mode-btn.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-.showcase-code-body { flex: 1; display: flex; min-height: 365px; max-height: 410px; overflow: hidden; }
-.showcase-code-body .play-editor-wrap.play-editor-readonly { min-height: 0; width: 100%; }
-.showcase-code-body .play-editor-stage { min-height: 0; cursor: text; }
-.showcase-code-body .play-gutter { padding: 14px 10px 14px 8px; min-width: 44px; }
-.showcase-code-body .play-highlight { padding: 14px 16px; pointer-events: auto; user-select: text; }
-.showcase-out-body { flex: 1; padding: 12px 0; min-height: 365px; max-height: 410px; overflow: auto; background: var(--bg-code); font-family: var(--font-mono); font-size: 12.8px; line-height: 1.62; color: var(--fg); }
-.showcase-stdout { margin: 0; padding: 6px 18px 14px; border: 0; background: transparent; font-family: var(--font-mono); font-size: 13.2px; line-height: 1.65; white-space: pre-wrap; color: var(--fg); }
-.showcase-stdout-head { padding: 2px 18px 8px; font-family: var(--font-mono); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--fg-dim); }
-.showcase-out-div { border-top: 1px solid var(--border); margin: 10px 0 8px; }
-.showcase-foot { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; padding: 0.78rem 1.05rem; border-top: 1px solid var(--border); background: var(--bg-card); font-size: 0.86rem; color: var(--fg-muted); }
-.showcase-note { line-height: 1.45; }
-.showcase-note code { font-size: 0.84em; color: var(--fg); }
-.showcase-targets { font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.04em; color: var(--fg-dim); white-space: nowrap; }
+:root[data-theme="dark"] .home-pipeline { box-shadow: 0 34px 96px rgba(0, 0, 0, 0.72), 0 0 96px -18px rgba(234, 179, 103, 0.22); }
+.pipe-glow { position: absolute; inset: -1px 10% auto; height: 2px; background: linear-gradient(90deg, transparent, var(--accent), transparent); opacity: 0.9; pointer-events: none; z-index: 3; }
+.pipe-rail { position: relative; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); padding: 1.35rem 1.25rem 1.2rem; border-bottom: 1px solid var(--border); background: var(--bg-alt); }
+.pipe-spine { position: absolute; left: 10%; right: 10%; top: 2.95rem; height: 2px; background: var(--border-strong); pointer-events: none; z-index: 1; }
+.pipe-spine-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent-2), var(--accent)); box-shadow: 0 0 14px rgba(234, 179, 103, 0.55); transition: width 0.28s var(--ease); }
+.pipe-node { position: relative; z-index: 2; appearance: none; -webkit-appearance: none; border: 0; border-radius: 7px; background: transparent; padding: 0.25rem 0.5rem 0.45rem; display: flex; flex-direction: column; align-items: center; text-align: center; cursor: pointer; color: var(--fg-muted); transition: color 0.16s ease, background 0.16s ease; }
+.pipe-node:hover { color: var(--fg); background: var(--accent-soft); }
+.pipe-node:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.pipe-num { font-family: var(--font-mono); font-size: 0.68rem; font-weight: 600; letter-spacing: 0.12em; color: var(--fg-dim); margin-bottom: 0.52rem; transition: color 0.16s ease; }
+.pipe-dot { width: 10px; height: 10px; transform: rotate(45deg); border: 1.5px solid var(--border-strong); background: var(--bg-alt); margin-bottom: 0.72rem; transition: border-color 0.2s ease, background 0.2s ease, box-shadow 0.2s ease, transform 0.2s var(--ease); }
+.pipe-node.passed .pipe-dot { border-color: var(--accent); background: var(--accent); }
+.pipe-node.passed .pipe-num { color: var(--accent); }
+.pipe-node.active { color: var(--fg); }
+.pipe-node.active .pipe-num { color: var(--accent); }
+.pipe-node.active .pipe-dot { border-color: var(--accent); background: var(--accent); transform: rotate(45deg) scale(1.22); box-shadow: 0 0 0 5px var(--accent-soft), 0 0 18px rgba(234, 179, 103, 0.7); }
+.pipe-name { font-family: var(--font-sans); font-size: 0.88rem; font-weight: 600; letter-spacing: -0.015em; color: inherit; line-height: 1.25; }
+.pipe-sub { font-family: var(--font-mono); font-size: 0.69rem; color: var(--fg-dim); margin-top: 0.2rem; line-height: 1.3; }
+.pipe-node.active .pipe-sub { color: var(--fg-muted); }
+.pipe-detail { display: grid; grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr); height: 432px; }
+.pipe-spec { padding: 1.5rem 1.8rem 1.4rem; border-right: 1px solid var(--border); display: flex; flex-direction: column; justify-content: space-between; gap: 0.65rem; background: var(--bg-card); min-height: 0; overflow-y: auto; }
+.pipe-spec-top { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; }
+.pipe-step { font-family: var(--font-mono); font-size: 0.72rem; font-weight: 600; letter-spacing: 0.14em; color: var(--accent); }
+.pipe-badge { font-family: var(--font-mono); font-size: 0.72rem; color: var(--req); padding: 0.14rem 0.52rem; border: 1px solid var(--border); border-radius: 3px; background: var(--bg-alt); white-space: nowrap; }
+.pipe-title { margin: 0.35rem 0 0.5rem; font-family: var(--font-display); font-size: clamp(1.5rem, 2.1vw, 1.98rem); font-weight: 400; letter-spacing: -0.036em; line-height: 1.08; color: var(--fg); border: 0; padding: 0; }
+.pipe-desc { margin: 0; font-size: 0.92rem; line-height: 1.6; color: var(--fg-muted); }
+.pipe-facts { margin: 0.65rem 0 0; border-top: 1px solid var(--border); }
+.pipe-fact-row { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 0.75rem; padding: 0.52rem 0; border-bottom: 1px solid var(--border); align-items: baseline; }
+.pipe-fact-row dt { font-family: var(--font-mono); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.09em; color: var(--fg-dim); margin: 0; }
+.pipe-fact-row dd { font-family: var(--font-mono); font-size: 0.78rem; color: var(--fg); margin: 0; line-height: 1.45; }
+.pipe-deep-link { display: inline-flex; align-items: center; gap: 0.35rem; align-self: flex-start; margin-top: 0.25rem; font-family: var(--font-sans); font-size: 0.85rem; font-weight: 560; color: var(--accent); border-bottom: 1px solid transparent; padding-bottom: 2px; transition: border-color 0.16s ease; }
+.pipe-deep-link:hover { border-bottom-color: var(--accent); text-decoration: none; }
+.pipe-artifact { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--ed-bg); }
+.pipe-art-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.62rem 1.05rem; border-bottom: 1px solid var(--border); background: var(--bg-alt); }
+.pipe-art-title { display: inline-flex; align-items: center; gap: 0.6rem; min-width: 0; }
+.pipe-art-name { font-family: var(--font-mono); font-size: 0.8rem; font-weight: 600; color: var(--fg); }
+.pipe-art-tag { font-family: var(--font-mono); font-size: 0.7rem; color: var(--accent); padding: 0.1rem 0.48rem; border: 1px solid var(--border); border-radius: 3px; background: var(--accent-soft); white-space: nowrap; }
+.pipe-arch-tabs { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; background: var(--bg-card); }
+.pipe-arch-tabs[hidden] { display: none; }
+.pipe-arch-btn { appearance: none; -webkit-appearance: none; border: 0; border-right: 1px solid var(--border); background: transparent; color: var(--fg-muted); font-family: var(--font-mono); font-size: 0.72rem; font-weight: 500; padding: 0.2rem 0.62rem; cursor: pointer; }
+.pipe-arch-btn:last-child { border-right: 0; }
+.pipe-arch-btn:hover { color: var(--fg); }
+.pipe-arch-btn.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.pipe-view { flex: 1; min-height: 0; padding: 0.85rem 0; overflow: auto; font-family: var(--font-mono); font-size: 13px; line-height: 1.65; color: var(--fg); }
+.pipe-src-grid { display: flex; min-width: max-content; }
+.pipe-src-gutter { padding: 0 12px 0 14px; text-align: right; color: var(--fg-dim); border-right: 1px solid var(--border); user-select: none; flex-shrink: 0; }
+.pipe-src-code { padding: 0 18px 0 16px; white-space: pre; }
+.pipe-proof-list { padding: 0.35rem 1.25rem 0.5rem; display: flex; flex-direction: column; gap: 0.55rem; }
+.pipe-proof-item { display: grid; grid-template-columns: 78px minmax(0, 1fr); gap: 0.85rem; padding: 0.62rem 0.8rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-card); align-items: baseline; }
+.pipe-proof-tag { font-family: var(--font-mono); font-size: 0.68rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--req); }
+.pipe-proof-tag.accent { color: var(--accent); }
+.pipe-proof-body { font-family: var(--font-mono); font-size: 0.79rem; color: var(--fg); line-height: 1.48; }
+.pipe-proof-sub { display: block; margin-top: 0.14rem; font-family: var(--font-sans); font-size: 0.78rem; color: var(--fg-muted); }
+.pipe-foot { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; padding: 0.72rem 1.15rem; border-top: 1px solid var(--border); background: var(--bg-alt); }
+.pipe-trace { display: flex; align-items: center; flex-wrap: wrap; gap: 0.35rem; font-family: var(--font-mono); font-size: 0.74rem; color: var(--fg-dim); }
+.pipe-trace-step { appearance: none; -webkit-appearance: none; border: 0; background: transparent; padding: 0.12rem 0.38rem; border-radius: 4px; font-family: inherit; font-size: inherit; color: var(--fg-dim); cursor: pointer; transition: color 0.14s ease, background 0.14s ease; }
+.pipe-trace-step:hover { color: var(--fg); }
+.pipe-trace-step.passed { color: var(--fg-muted); }
+.pipe-trace-step.active { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+.pipe-trace-arrow { color: var(--fg-dim); opacity: 0.55; user-select: none; }
+.pipe-foot-actions { display: flex; align-items: center; gap: 0.45rem; flex-shrink: 0; }
+.pipe-nav-btn { appearance: none; -webkit-appearance: none; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--bg-card); color: var(--fg-muted); font-family: var(--font-mono); font-size: 0.73rem; padding: 0.24rem 0.62rem; cursor: pointer; transition: color 0.14s ease, border-color 0.14s ease; }
+.pipe-nav-btn:hover:not(:disabled) { color: var(--fg); border-color: var(--accent); }
+.pipe-nav-btn:disabled { opacity: 0.38; cursor: not-allowed; }
+.pipe-play-link { margin-left: 0.45rem; font-family: var(--font-sans); font-size: 0.8rem; font-weight: 550; color: var(--accent); white-space: nowrap; }
+.pipe-play-link:hover { text-decoration: underline; }
 .home-pillars { max-width: 1560px; margin: 0 auto; padding: clamp(2.75rem, 5.5vh, 4.25rem) clamp(1.5rem, 3.5vw, 3.5rem); display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-bottom: 1px solid var(--border); }
 .pillar { position: relative; padding: 0.35rem clamp(1.1rem, 2.2vw, 2.25rem); }
 .pillar:first-child { padding-left: 0; }
@@ -3307,7 +3911,7 @@ details[open] > summary .tree-chev::before { transform: rotate(45deg) translate(
 .pager-next { text-align: right; }
 .pager-dir { font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--fg-dim); }
 .pager-title { font-weight: 600; font-size: 0.94rem; }
-.search-shell { max-width: 1240px; padding-top: clamp(2.5rem, 6vh, 4.25rem); }
+.content.narrow.search-shell { max-width: 1800px; padding: clamp(2.5rem, 6vh, 4.25rem) clamp(1.25rem, 3vw, 2.75rem) 5rem; }
 .search-hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 1rem 2rem; flex-wrap: wrap; margin-bottom: 2.25rem; }
 .search-hero-left .hero-overline { margin-bottom: 0.85rem; }
 .search-hero h1 { margin: 0; font-family: var(--font-display); font-size: clamp(2.75rem, 5vw, 4.1rem); font-weight: 400; letter-spacing: -0.048em; line-height: 0.96; color: var(--fg); }
@@ -3541,6 +4145,105 @@ details[open] > summary .tree-chev::before { transform: rotate(45deg) translate(
 .play-local-loader { padding: 1rem; border-top: 1px solid var(--border); background: var(--bg-alt); font-size: 0.86rem; }
 .play-local-loader p { margin: 0 0 0.6rem; }
 .play-local-inputs { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.content.site-page { max-width: 1800px; margin: 0 auto; padding: clamp(2.4rem, 5vh, 3.75rem) clamp(1.25rem, 3vw, 2.75rem) 4.5rem; }
+.site-hero { padding-bottom: 2rem; border-bottom: 1px solid var(--border); margin-bottom: 2.5rem; }
+.site-hero h1 { margin: 0 0 0.9rem; font-family: var(--font-display); font-size: clamp(2.35rem, 4.4vw, 3.6rem); font-weight: 400; letter-spacing: -0.044em; line-height: 1.02; color: var(--fg); text-wrap: balance; }
+.site-lead { margin: 0; max-width: 68ch; font-size: 1.05rem; line-height: 1.62; color: var(--fg-muted); }
+.site-section { margin-bottom: 3rem; }
+.site-section:last-child { margin-bottom: 0; }
+.site-section h2 { margin: 0 0 1rem; padding-bottom: 0.55rem; border-bottom: 1px solid var(--border); font-family: var(--font-display); font-size: clamp(1.5rem, 2.2vw, 1.95rem); font-weight: 400; letter-spacing: -0.032em; color: var(--fg); }
+.site-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; flex-wrap: wrap; border-bottom: 1px solid var(--border); margin-bottom: 1rem; padding-bottom: 0.55rem; }
+.site-section-head h2 { margin: 0; padding: 0; border: 0; }
+.site-section-head .band-link { margin-top: 0; }
+.site-note { margin: 0 0 1.15rem; font-size: 0.92rem; line-height: 1.6; color: var(--fg-muted); max-width: none; }
+.cmp-filters { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 1.35rem; }
+.cmp-table-wrap { overflow-x: auto; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--bg-card); margin-bottom: 1rem; }
+.cmp-table { width: 100%; border-collapse: collapse; margin: 0; font-size: 0.87rem; line-height: 1.5; }
+.cmp-table th, .cmp-table td { padding: 0.72rem 0.9rem; border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); text-align: left; vertical-align: top; }
+.cmp-table th:last-child, .cmp-table td:last-child { border-right: 0; }
+.cmp-table tbody tr:last-child th, .cmp-table tbody tr:last-child td { border-bottom: 0; }
+.cmp-table thead th { background: var(--bg-alt); font-family: var(--font-mono); font-size: 0.74rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--fg-muted); white-space: nowrap; }
+.cmp-table tbody th { font-weight: 600; color: var(--fg); white-space: nowrap; background: var(--bg-card); }
+.cmp-table tfoot th, .cmp-table tfoot td { background: var(--bg-alt); border-top: 1px solid var(--border-strong); border-bottom: 0; font-weight: 600; }
+.cmp-table.cmp-matrix { table-layout: fixed; min-width: 1020px; font-size: 0.84rem; line-height: 1.45; }
+.cmp-table.cmp-matrix th, .cmp-table.cmp-matrix td { padding: 0.9rem 0.95rem; border-right: 0; overflow-wrap: break-word; }
+.cmp-table.cmp-matrix th:first-child { width: 14.5%; border-right: 1px solid var(--border); }
+.cmp-table.cmp-matrix thead th { padding: 0.82rem 0.95rem; font-size: 0.72rem; letter-spacing: 0.07em; white-space: normal; border-bottom: 1px solid var(--border-strong); color: var(--fg-muted); }
+.cmp-table.cmp-matrix tbody th { font-weight: 560; font-size: 0.84rem; color: var(--fg-muted); white-space: normal; background: transparent; }
+.cmp-table.cmp-matrix tbody tr:nth-child(even) { background: rgba(128, 128, 128, 0.032); }
+.cmp-table.cmp-matrix tbody tr:hover { background: var(--bg-alt); }
+.cmp-main { display: block; font-weight: 560; color: var(--fg); line-height: 1.35; }
+.cmp-sub { display: block; margin-top: 0.22rem; font-size: 0.75rem; line-height: 1.42; color: var(--fg-dim); }
+.cmp-table .cmp-dim { opacity: 0.28; transition: opacity 0.16s ease; }
+.cmp-table .cmp-focus { background: var(--bg-alt); }
+.site-card-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.1rem; }
+.site-page-wide .site-card-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.site-card { padding: 1.35rem 1.45rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-card); display: flex; flex-direction: column; gap: 0.55rem; }
+.site-card-honest { border-color: var(--border-strong); background: var(--bg-alt); }
+.site-card-kicker { font-family: var(--font-mono); font-size: 0.71rem; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; color: var(--accent); }
+.site-card h3 { margin: 0; font-family: var(--font-display); font-size: 1.28rem; font-weight: 400; letter-spacing: -0.025em; color: var(--fg); line-height: 1.2; }
+.site-card p { margin: 0; font-size: 0.9rem; line-height: 1.58; color: var(--fg-muted); }
+.site-cta-row { display: flex; flex-wrap: wrap; gap: 0.85rem 2rem; margin-top: 1.35rem; }
+.site-cta-row .band-link { margin-top: 0; }
+.inst-cmd-card { border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--ed-bg); overflow: hidden; margin-bottom: 0.85rem; }
+.inst-cmd-compact { margin: 0.25rem 0 0.35rem; }
+.inst-cmd-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.48rem 0.85rem; border-bottom: 1px solid var(--border); background: var(--bg-alt); }
+.inst-cmd-label { font-family: var(--font-mono); font-size: 0.73rem; color: var(--fg-muted); }
+.inst-cmd-pre { margin: 0; padding: 0.85rem 1rem; border: 0; background: transparent; overflow-x: auto; font-family: var(--font-mono); font-size: 0.86rem; line-height: 1.5; color: var(--fg); }
+.inst-cmd-pre code { background: transparent; padding: 0; border: 0; font-size: inherit; color: inherit; }
+.inst-sub-cmds { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 0.85rem; }
+.inst-quick-title { display: inline-flex; align-items: center; gap: 0.7rem; flex-wrap: wrap; }
+.inst-host-badge { margin-left: 0.5rem; vertical-align: middle; }
+.cmp-table tbody tr.inst-row-match, .cmp-table tbody tr.inst-row-match th { background: var(--bg-alt); }
+.bench-env-strip { display: flex; flex-wrap: wrap; gap: 0.45rem 1.4rem; margin-top: 1.25rem; padding: 0.72rem 1rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-card); font-family: var(--font-mono); font-size: 0.76rem; color: var(--fg-muted); }
+.bench-env-strip strong { color: var(--fg); }
+.bench-pillars { max-width: none; padding: 1.5rem 0 2.5rem; margin-bottom: 2.5rem; }
+.bench-table td { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.bench-ratio { display: inline-block; min-width: 3.4rem; font-family: var(--font-mono); font-size: 0.8rem; font-weight: 600; }
+.bench-ratio.win { color: var(--req); }
+.bench-ratio.tie { color: var(--accent); }
+.bench-ratio.slow { color: var(--danger); }
+.bench-bar { display: inline-block; vertical-align: middle; width: 120px; height: 7px; border-radius: 99px; background: var(--bg-alt); border: 1px solid var(--border); overflow: hidden; margin-left: 0.45rem; }
+.bench-bar-fill { display: block; height: 100%; border-radius: 99px; }
+.bench-bar-fill.win { background: var(--req); }
+.bench-bar-fill.tie { background: var(--accent); }
+.bench-bar-fill.slow { background: var(--danger); }
+.status-pill { display: inline-block; font-family: var(--font-mono); font-size: 0.72rem; padding: 0.12rem 0.5rem; border-radius: 3px; border: 1px solid var(--border); background: var(--bg-alt); color: var(--fg-muted); }
+.status-pill.ok { border-color: rgba(21, 128, 61, 0.35); background: rgba(21, 128, 61, 0.12); color: var(--req); }
+.status-pill.active { border-color: rgba(234, 179, 103, 0.45); background: var(--accent-soft); color: var(--accent); }
+.rm-timeline { position: relative; display: flex; flex-direction: column; margin: 1.5rem 0 1.4rem; padding: 0; list-style: none; }
+.rm-step { position: relative; display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 1.1rem; padding-bottom: 1.5rem; }
+.rm-step:last-child { padding-bottom: 0; }
+.rm-rail { position: relative; display: flex; flex-direction: column; align-items: center; }
+.rm-rail::after { content: ""; position: absolute; top: 24px; bottom: -14px; left: 50%; width: 2px; transform: translateX(-50%); background: var(--border-strong); }
+.rm-step:last-child .rm-rail::after { display: none; }
+.rm-step.is-done .rm-rail::after { background: var(--req); opacity: 0.5; }
+.rm-step.is-active .rm-rail::after { background: linear-gradient(180deg, var(--accent), var(--border-strong)); }
+.rm-node { position: relative; z-index: 2; width: 13px; height: 13px; margin-top: 0.95rem; transform: rotate(45deg); border-radius: 2px; border: 2px solid var(--border-strong); background: var(--bg); flex-shrink: 0; }
+.rm-step.is-done .rm-node { border-color: var(--req); background: var(--req); box-shadow: 0 0 0 4px rgba(74, 222, 128, 0.14); }
+.rm-step.is-active .rm-node { border-color: var(--accent); background: var(--accent); box-shadow: 0 0 0 5px var(--accent-soft); }
+.rm-card { padding: 1.15rem 1.35rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-card); }
+.rm-step.is-done .rm-card { border-color: rgba(74, 222, 128, 0.24); }
+.rm-step.is-active .rm-card { border-color: rgba(234, 179, 103, 0.42); }
+.rm-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin-bottom: 0.45rem; }
+.rm-stage { font-family: var(--font-mono); font-size: 0.72rem; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--fg-muted); }
+.rm-card h3 { margin: 0 0 0.45rem; font-family: var(--font-display); font-size: 1.28rem; font-weight: 400; letter-spacing: -0.025em; color: var(--fg); line-height: 1.2; }
+.rm-card p { margin: 0; font-size: 0.91rem; line-height: 1.58; color: var(--fg-muted); }
+.rm-chips { display: flex; flex-wrap: wrap; gap: 0.4rem; list-style: none; margin: 0.8rem 0 0; padding: 0; }
+.rm-chips li { font-family: var(--font-mono); font-size: 0.72rem; padding: 0.16rem 0.52rem; border: 1px solid var(--border); border-radius: 3px; background: var(--bg-alt); color: var(--fg-muted); }
+.rm-license-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1.25rem; padding: 0.85rem 1.15rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-alt); font-size: 0.86rem; color: var(--fg-muted); }
+.rm-license-bar strong { color: var(--fg); }
+.site-footer { border-top: 1px solid var(--border); background: var(--bg-alt); margin-top: 3rem; }
+.footer-inner { max-width: 1560px; margin: 0 auto; padding: 2.5rem clamp(1.25rem, 3.5vw, 3.5rem); display: flex; align-items: flex-start; justify-content: space-between; gap: 2.5rem; flex-wrap: wrap; }
+.footer-brand { max-width: 34ch; }
+.footer-logo { font-family: var(--font-display); font-size: 1.32rem; font-weight: 400; letter-spacing: -0.03em; color: var(--fg); text-decoration: none; }
+.footer-logo:hover { color: var(--accent); text-decoration: none; }
+.footer-copy { margin: 0.45rem 0 0; font-size: 0.84rem; line-height: 1.55; color: var(--fg-muted); }
+.footer-links { display: flex; flex-wrap: wrap; gap: 1.75rem 3.25rem; }
+.footer-col { display: flex; flex-direction: column; gap: 0.42rem; min-width: 112px; }
+.footer-col-title { font-family: var(--font-mono); font-size: 0.7rem; font-weight: 600; letter-spacing: 0.12em; text-transform: uppercase; color: var(--fg-dim); margin-bottom: 0.2rem; }
+.footer-col a { font-size: 0.86rem; color: var(--fg-muted); text-decoration: none; transition: color 0.14s ease; }
+.footer-col a:hover { color: var(--accent); text-decoration: none; }
 @media (max-width: 1120px) {
   .book-list, .guide-list, .mod-list { grid-template-columns: 1fr; gap: 1.25rem; }
   .band-rail { position: static; }
@@ -3548,11 +4251,19 @@ details[open] > summary .tree-chev::before { transform: rotate(45deg) translate(
   .pillar { padding: 0.35rem 1.25rem; }
   .pillar:nth-child(odd) { padding-left: 0; }
   .pillar:nth-child(odd)::before { display: none; }
+  .mast-nav { gap: 1.15rem; font-size: 0.86rem; }
+  .site-page-wide .site-card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 960px) {
-  .showcase-grid { grid-template-columns: 1fr; }
-  .showcase-pane-src { border-right: 0; border-bottom: 1px solid var(--border); }
-  .showcase-code-body, .showcase-out-body { min-height: 240px; }
+  .pipe-rail { grid-template-columns: 1fr; gap: 0.35rem; padding: 0.85rem; }
+  .pipe-spine { display: none; }
+  .pipe-node { flex-direction: row; justify-content: flex-start; gap: 0.7rem; text-align: left; padding: 0.5rem 0.7rem; }
+  .pipe-num, .pipe-dot { margin-bottom: 0; }
+  .pipe-sub { margin-top: 0; margin-left: auto; }
+  .pipe-detail { grid-template-columns: 1fr; height: auto; }
+  .pipe-spec { border-right: 0; border-bottom: 1px solid var(--border); overflow-y: visible; }
+  .pipe-view { max-height: 360px; }
+  .site-card-grid, .site-page-wide .site-card-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 900px) {
   :root { --mast-h: 62px; }
@@ -3760,6 +4471,15 @@ const fn search_js() str<'static> {
     return a;
   }
 
+  var activePageInput = null;
+  var activeDrawer = null;
+  var activeDrawerBackdrop = null;
+  var activeLspObserver = null;
+  var prewarmTriggered = false;
+  var cachedHostKey = null;
+  var hostKeyResolved = false;
+
+  function initChromeAndSearch() {
   // Theme toggle.
   var themeBtn = document.getElementById('theme-toggle');
   if (themeBtn) {
@@ -3773,6 +4493,9 @@ const fn search_js() str<'static> {
       try { localStorage.setItem('sc_theme', next); } catch (_) {}
     });
   }
+
+  var cmdOpenBtn = document.getElementById('cmd-open');
+  if (cmdOpenBtn) cmdOpenBtn.addEventListener('click', openCmd);
 
   // Sidebar quick filter.
   var input = document.getElementById('doc-search');
@@ -3793,6 +4516,7 @@ const fn search_js() str<'static> {
 
   // Dedicated search.html controller.
   var pageInput = document.getElementById('page-search-input');
+  activePageInput = pageInput;
   var pageClear = document.getElementById('page-search-clear');
   var pageResults = document.getElementById('page-search-results');
   var pageMeta = document.getElementById('page-search-meta');
@@ -3928,7 +4652,7 @@ const fn search_js() str<'static> {
         updatePageSelection();
       } else if (ev.key === 'Enter' && links.length > 0 && pageSel >= 0) {
         ev.preventDefault();
-        window.location.href = links[pageSel].getAttribute('href');
+        navigateTo(links[pageSel].href);
       }
     });
     if (pageClear) {
@@ -3965,8 +4689,9 @@ const fn search_js() str<'static> {
       for (var d = 0; d < tdirs.length; d++) tdirs[d].open = open;
     });
   }
+  }
 
-  // Global Command Palette (Cmd+K / Ctrl+K / /).
+  // Global Quick Search (/).
   var cmdBackdrop = document.createElement('div');
   cmdBackdrop.className = 'cmd-backdrop';
   cmdBackdrop.hidden = true;
@@ -4014,8 +4739,6 @@ const fn search_js() str<'static> {
     cmdBackdrop.hidden = true;
   }
 
-  var cmdOpenBtn = document.getElementById('cmd-open');
-  if (cmdOpenBtn) cmdOpenBtn.addEventListener('click', openCmd);
   cmdBackdrop.addEventListener('click', function (ev) {
     if (ev.target === cmdBackdrop) closeCmd();
   });
@@ -4034,7 +4757,8 @@ const fn search_js() str<'static> {
       updateCmdSelection();
     } else if (ev.key === 'Enter' && links.length > 0) {
       ev.preventDefault();
-      window.location.href = links[cmdSel].getAttribute('href');
+      closeCmd();
+      navigateTo(links[cmdSel].href);
     }
   });
 
@@ -4042,32 +4766,39 @@ const fn search_js() str<'static> {
     var active = document.activeElement;
     var tag = active ? active.tagName : '';
     var typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!(active && active.isContentEditable);
-    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
+    if (ev.key === '/' && !typing && cmdBackdrop.hidden && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
       ev.preventDefault();
-      if (cmdBackdrop.hidden) openCmd(); else closeCmd();
+      if (activePageInput) {
+        activePageInput.focus();
+        activePageInput.select();
+      } else {
+        openCmd();
+      }
       return;
     }
-    if (ev.key === '/' && !typing && cmdBackdrop.hidden) {
-      ev.preventDefault();
-      openCmd();
-      return;
-    }
-    if (ev.key === 'Escape' && !cmdBackdrop.hidden) {
-      closeCmd();
-      return;
+    if (ev.key === 'Escape') {
+      if (!cmdBackdrop.hidden) {
+        closeCmd();
+        return;
+      }
+      if (activeDrawer && activeDrawer.classList.contains('open')) {
+        activeDrawer.classList.remove('open');
+        if (activeDrawerBackdrop) activeDrawerBackdrop.hidden = true;
+        return;
+      }
     }
     if (!typing && cmdBackdrop.hidden && !ev.defaultPrevented && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
       if (ev.key === 'ArrowLeft') {
         var prevLink = document.querySelector('a.pager-prev[href]');
         if (prevLink) {
           ev.preventDefault();
-          window.location.href = prevLink.href;
+          navigateTo(prevLink.href);
         }
       } else if (ev.key === 'ArrowRight') {
         var nextLink = document.querySelector('a.pager-next[href]');
         if (nextLink) {
           ev.preventDefault();
-          window.location.href = nextLink.href;
+          navigateTo(nextLink.href);
         }
       }
     }
@@ -4698,7 +5429,7 @@ const fn search_js() str<'static> {
       return;
     }
     snippetLspBusy = true;
-    var id = snippetNextId++;
+    var id = 's_' + (snippetNextId++);
     var ver = snippetLspVer++;
     snippetLspPending[id] = function (msg) {
       snippetLspBusy = false;
@@ -4718,11 +5449,7 @@ const fn search_js() str<'static> {
             if (e0 > 0) dst.push({ start: Math.max(0, s0), end: e0, cls: arr[si].cls });
           }
         }
-        if (typeof item.onTokens === 'function') {
-          item.onTokens(mapped);
-        } else if (item.highlightEl) {
-          item.highlightEl.innerHTML = renderCodeLines(item.displayText, { semByLine: mapped }).highlightHtml;
-        }
+        item.highlightEl.innerHTML = renderCodeLines(item.displayText, { semByLine: mapped }).highlightHtml;
       }
       setTimeout(pumpLspQueue, 0);
     };
@@ -4736,9 +5463,67 @@ const fn search_js() str<'static> {
     });
   }
 
+  var keepAlivePorts = {};
+  var fallbackWorkers = {};
+
+  function resolveAbsUrl(relOrAbs) {
+    try { return new URL(relOrAbs, window.location.href).href; } catch (_) { return relOrAbs; }
+  }
+
+  function acquireWorker(wurl, onMsg) {
+    var absUrl = resolveAbsUrl(wurl);
+    try {
+      if (typeof SharedWorker === 'function') {
+        if (!keepAlivePorts[absUrl]) {
+          var ka = new SharedWorker(absUrl);
+          ka.port.start();
+          keepAlivePorts[absUrl] = ka.port;
+        }
+        var sw = new SharedWorker(absUrl);
+        sw.port.start();
+        sw.port.onmessage = onMsg;
+        return {
+          postMessage: function (m, t) {
+            if (t && t.length) sw.port.postMessage(m, t);
+            else sw.port.postMessage(m);
+          },
+          release: function () {
+            sw.port.onmessage = null;
+            try { sw.port.close(); } catch (_) {}
+          }
+        };
+      }
+    } catch (_) {}
+    var entry = fallbackWorkers[absUrl];
+    if (!entry) {
+      var w = new Worker(absUrl);
+      entry = { worker: w, listeners: [] };
+      w.onmessage = function (ev) {
+        var list = entry.listeners.slice();
+        for (var i = 0; i < list.length; i++) {
+          try { list[i](ev); } catch (_) {}
+        }
+      };
+      fallbackWorkers[absUrl] = entry;
+    }
+    entry.listeners.push(onMsg);
+    return {
+      postMessage: function (m, t) {
+        if (t && t.length) entry.worker.postMessage(m, t);
+        else entry.worker.postMessage(m);
+      },
+      release: function () {
+        var idx = entry.listeners.indexOf(onMsg);
+        if (idx >= 0) entry.listeners.splice(idx, 1);
+      }
+    };
+  }
+  window.__SC_CODE__.acquireWorker = acquireWorker;
+
   function fetchPlayManifest() {
     if (!snippetManifestPromise) {
-      snippetManifestPromise = fetch(root + 'play/manifest.json', { cache: 'no-cache' }).then(function (r) {
+      var manUrl = resolveAbsUrl(root + 'play/manifest.json');
+      snippetManifestPromise = fetch(manUrl, { cache: 'no-cache' }).then(function (r) {
         return r.ok ? r.json() : null;
       }).catch(function () { return null; });
     }
@@ -4758,18 +5543,7 @@ const fn search_js() str<'static> {
 
   function connectSnippetPort(wurl) {
     if (snippetPort) return snippetPort;
-    var port = null;
-    try {
-      if (typeof SharedWorker === 'function') {
-        var sw = new SharedWorker(wurl);
-        sw.port.start();
-        port = sw.port;
-      }
-    } catch (_) {}
-    if (!port) {
-      port = new Worker(wurl);
-    }
-    port.onmessage = function (ev) {
+    var port = acquireWorker(wurl, function (ev) {
       var msg = ev.data || {};
       if (msg.type === 'ready' || msg.type === 'prewarmed') {
         snippetReady = true;
@@ -4813,7 +5587,7 @@ const fn search_js() str<'static> {
           var lecb = snippetLspPending[msg.id];
           delete snippetLspPending[msg.id];
           lecb(null);
-        } else {
+        } else if (!msg.id) {
           var rej = snippetReadyReject;
           snippetReadyPromise = null;
           snippetReadyResolve = null;
@@ -4822,7 +5596,7 @@ const fn search_js() str<'static> {
           failAllSnippetPending(err);
         }
       }
-    };
+    });
     snippetPort = port;
     return port;
   }
@@ -5077,26 +5851,6 @@ const fn search_js() str<'static> {
     return src;
   }
 
-  // Enhance code blocks using the shared playground editor surface for Super-C snippets,
-  // instant VSCode/LSP coloring, inline Run, Edit (Playground), and standardized Copy icon.
-  var blocks = document.querySelectorAll('pre.code-block');
-  var snippetCount = 0;
-  var lspObserver = null;
-  if (!isPlayPage && window.location.protocol !== 'file:' && typeof IntersectionObserver === 'function') {
-    lspObserver = new IntersectionObserver(function (entries) {
-      for (var ei = 0; ei < entries.length; ei++) {
-        var en = entries[ei];
-        if (!en.isIntersecting) continue;
-        var it = en.target && en.target.__scLspItem;
-        if (it && !it.queued && !it.done) {
-          it.queued = true;
-          snippetLspQueue.unshift(it);
-          lspObserver.unobserve(en.target);
-          pumpLspQueue();
-        }
-      }
-    }, { rootMargin: '250px 0px' });
-  }
   function makeCopyBtn(textToCopy) {
     var copyBtn = document.createElement('button');
     copyBtn.type = 'button';
@@ -5121,6 +5875,29 @@ const fn search_js() str<'static> {
     });
     return copyBtn;
   }
+
+  function initPageContent() {
+  // Enhance code blocks using the shared playground editor surface for Super-C snippets,
+  // instant VSCode/LSP coloring, inline Run, Edit (Playground), and standardized Copy icon.
+  var blocks = document.querySelectorAll('pre.code-block');
+  var snippetCount = 0;
+  var lspObserver = null;
+  if (!isPlayPage && window.location.protocol !== 'file:' && typeof IntersectionObserver === 'function') {
+    lspObserver = new IntersectionObserver(function (entries) {
+      for (var ei = 0; ei < entries.length; ei++) {
+        var en = entries[ei];
+        if (!en.isIntersecting) continue;
+        var it = en.target && en.target.__scLspItem;
+        if (it && !it.queued && !it.done) {
+          it.queued = true;
+          snippetLspQueue.unshift(it);
+          lspObserver.unobserve(en.target);
+          pumpLspQueue();
+        }
+      }
+    }, { rootMargin: '250px 0px' });
+  }
+  activeLspObserver = lspObserver;
   for (var b = 0; b < blocks.length; b++) {
     (function (pre) {
       if (pre.closest('.play-local-loader')) return;
@@ -5516,7 +6293,7 @@ const fn search_js() str<'static> {
               }
             }).then(function (port) {
               outStatus.textContent = busyLabel;
-              var id = snippetNextId++;
+              var id = 's_' + (snippetNextId++);
               snippetPending[id] = {
                 onResult: function (res) {
                   setSnippetBusy(false, null, '');
@@ -5732,7 +6509,7 @@ const fn search_js() str<'static> {
         editBtn.addEventListener('click', function () {
           var src = prepareSnippetSource(pre, displayText, 'edit');
           try { sessionStorage.setItem('sc_play_snippet', src); } catch (_) {}
-          window.location.href = root + 'play.html';
+          navigateTo(root + 'play.html');
         });
         tools.appendChild(editBtn);
       }
@@ -5743,6 +6520,8 @@ const fn search_js() str<'static> {
   // Home page Index Drawer controller.
   var drawer = document.getElementById('index-drawer');
   var drawerBackdrop = document.getElementById('index-drawer-backdrop');
+  activeDrawer = drawer;
+  activeDrawerBackdrop = drawerBackdrop;
   var drawerOpenBtn = document.getElementById('index-drawer-open');
   var drawerCloseBtn = document.getElementById('index-drawer-close');
   function setDrawerOpen(open) {
@@ -5753,37 +6532,159 @@ const fn search_js() str<'static> {
   if (drawerOpenBtn) drawerOpenBtn.addEventListener('click', function () { setDrawerOpen(true); });
   if (drawerCloseBtn) drawerCloseBtn.addEventListener('click', function () { setDrawerOpen(false); });
   if (drawerBackdrop) drawerBackdrop.addEventListener('click', function () { setDrawerOpen(false); });
-  document.addEventListener('keydown', function (ev) {
-    if (ev.key === 'Escape' && drawer && drawer.classList.contains('open')) setDrawerOpen(false);
-  });
 
-  // Home page interactive showcase (live syntax coloring + WebAssembly Run / Inspect ASM).
-  var homeShowcase = document.getElementById('home-showcase');
-  if (homeShowcase) {
-    var DEMOS = {
-      proofs: {
-        file: 'proofs.spc',
-        tag: 'requires / ensures',
-        outLabel: 'ARM64 Release',
-        status: '5 branchless instructions',
-        note: 'Contracts are proved statically at compile time. clamp_percent lowers to 5 branchless ARM64 instructions, and main folds to one write call.',
-        code: [
-          'pub fn clamp_percent(x: i32, lo: i32, hi: i32) i32',
-          '    requires lo <= hi && lo >= 0 && hi <= 100',
-          '    ensures |r| r >= lo && r <= hi',
-          '{',
-          '    if x < lo { return lo; }',
-          '    if x > hi { return hi; }',
-          '    return x;',
-          '}',
+  // Home page interactive compiler pipeline diagram.
+  var homePipe = document.getElementById('home-pipeline');
+  if (homePipe) {
+    var PIPE_SRC = [
+      'pub fn clamp_percent(x: i32, lo: i32, hi: i32) i32',
+      '    requires lo <= hi',
+      '    ensures |r| r >= lo && r <= hi',
+      '{',
+      '    if x < lo { return lo; }',
+      '    if x > hi { return hi; }',
+      '    return x;',
+      '}',
+      '',
+      'pub fn main() i32 {',
+      '    return clamp_percent(140, 0, 100) - 100;',
+      '}'
+    ].join('\n');
+
+    var PIPE_STAGES = [
+      {
+        step: 'STAGE 01 / 05',
+        badge: 'Parallel AST & HIR',
+        trace: '12 lines .spc',
+        title: 'Parse, Resolve & Type Freeze',
+        desc: 'Reads user modules in parallel while loading the cached std prelude image, desugars language sugar into HIR per module, runs component-scheduled type inference, and freezes the package type table.',
+        facts: [
+          ['Input', 'Source modules + cached std prelude image'],
+          ['Passes', '@platform filter, resolve + HIR desugar, typecheck, freeze'],
+          ['Invariant', 'Semantic tables are immutable after typecheck']
+        ],
+        linkHref: 'guides/book-16-for-the-compiler-nerds-01-pipeline-and-ir.html',
+        linkLabel: 'Read Ch. 16.1: Compiler Pipeline & IR \u2192',
+        artName: 'clamp_percent.spc',
+        artTag: 'Super-C Source',
+        kind: 'source',
+        text: PIPE_SRC
+      },
+      {
+        step: 'STAGE 02 / 05',
+        badge: '0 runtime checks',
+        trace: '0 checks',
+        title: 'Borrow Check, Drops & Proofs',
+        desc: 'Lowers function bodies to Core IR in parallel 64-item chunks, replays the loan event tape, elaborates deterministic Free destructors, verifies bounded recursion, and proves contracts statically.',
+        facts: [
+          ['Ownership', 'Single-owner moves, region loans, deterministic Free drops'],
+          ['Contracts', 'requires / ensures / invariant discharged at compile time'],
+          ['IR Export', 'Proven relation facts (rel, total) flow directly into LIR']
+        ],
+        linkHref: 'guides/book-11-contracts-and-proofs-01-contracts-and-invariants.html',
+        linkLabel: 'Read Ch. 11.1: Contracts & Static Proofs \u2192',
+        artName: 'clamp_percent',
+        artTag: 'Borrow & Proof Ledger',
+        kind: 'proof',
+        proofs: [
+          { tag: 'PASS', cls: '', body: 'Loans & Drops: 0 active borrows, 0 heap drops', sub: 'All parameters and locals are Copy i32 scalars; no destructor calls emitted.' },
+          { tag: 'PROVED', cls: '', body: 'Call precondition: lo <= hi  (0 <= 100)', sub: 'Discharged statically at clamp_percent(140, 0, 100) in main.' },
+          { tag: 'PROVED', cls: '', body: 'Postcondition: r >= lo && r <= hi', sub: 'Verified across all three return paths using path-sensitive constraints.' },
+          { tag: 'IR FACT', cls: 'accent', body: 'rel p1 p2 s 3  \u00b7  rel p1 ret s 3  \u00b7  rel ret p2 s 3  \u00b7  total', sub: 'Carried into LIR so callers can eliminate downstream range and overflow checks.' },
+          { tag: 'ELIDED', cls: 'accent', body: '0 contract guard branches emitted into machine code', sub: 'Contracts cost zero bytes and zero cycles in release binaries.' }
+        ]
+      },
+      {
+        step: 'STAGE 03 / 05',
+        badge: 'SSA LIR lowered',
+        trace: '15 LIR ops',
+        title: 'Specialize, Elide & Lower',
+        desc: 'Collects reachable generic instances via InstGraph, runs Core IR inlining, eliminates proved bounds checks, promotes non-escaping heap allocations to stack slots, and lowers each function to SSA LIR.',
+        facts: [
+          ['Specialize', 'Reachable InstGraph monomorphization + Core IR inliner'],
+          ['Eliminate', 'Bounds-check elimination (BCE) + heap-to-stack (H2S)'],
+          ['Memory', 'Front-end AST arenas are freed before backend codegen']
+        ],
+        linkHref: 'guides/book-16-for-the-compiler-nerds-01-pipeline-and-ir.html',
+        linkLabel: 'Read Ch. 16.1: Core IR to SSA LIR \u2192',
+        artName: 'clamp_percent',
+        artTag: 'Unoptimized LIR',
+        kind: 'lir',
+        text: [
+          'fn @clamp_percent',
+          '  sig (i32, i32, i32) -> i32',
+          '  rel p1 p2 s 3',
+          '  rel p1 ret s 3',
+          '  rel ret p2 s 3',
+          '  total',
+          'b0(v0: i32, v1: i32, v2: i32):',
+          '  v3 = icmp.slt v0, v1',
+          '  br v3, b4, b1',
+          'b1:',
+          '  v4 = icmp.sgt v0, v2',
+          '  br v4, b3, b2',
+          'b2:',
+          '  ret v0',
+          'b3:',
+          '  ret v2',
+          'b4:',
+          '  ret v1'
+        ].join('\n')
+      },
+      {
+        step: 'STAGE 04 / 05',
+        badge: '5 blocks \u2192 1 block',
+        trace: '5 Opt-LIR ops',
+        title: 'SSA Optimizer & Constant-Time',
+        desc: 'Optimizes SSA LIR with content-addressed per-TU caching: collapses branches via if-conversion into select ops, folds constants and overflow panics, vectorizes loops, and checks @constant_time code.',
+        facts: [
+          ['Opt Passes', 'GVN, LICM, SROA, if-conversion, constant folding, SLP'],
+          ['Security', 'Secret-taint @constant_time verification before mark strip'],
+          ['Result', 'clamp_percent becomes branchless; main folds to 0']
+        ],
+        linkHref: 'guides/book-16-for-the-compiler-nerds-02-lir-optimizer.html',
+        linkLabel: 'Read Ch. 16.2: The LIR Optimizer \u2192',
+        artName: 'clamp_percent + main',
+        artTag: 'Optimized LIR (Release)',
+        kind: 'lir',
+        text: [
+          'fn @clamp_percent',
+          '  sig (i32, i32, i32) -> i32',
+          '  rel p1 p2 s 3',
+          '  rel p1 ret s 3',
+          '  rel ret p2 s 3',
+          '  total',
+          'b0(v0: i32, v1: i32, v2: i32):',
+          '  v3 = icmp.slt v0, v1',
+          '  v4 = icmp.sgt v0, v2',
+          '  v5 = select.i32 v4, v2, v0',
+          '  v6 = select.i32 v3, v1, v5',
+          '  ret v6',
           '',
-          'pub fn main() i32 {',
-          '    println("clamped = {}", clamp_percent(140, 0, 100));',
-          '    println("in-range = {}", clamp_percent(42, 0, 100));',
-          '    return 0;',
-          '}'
-        ].join('\n'),
-        asm: [
+          'fn @main',
+          '  sig () -> i32',
+          'b0:',
+          '  v0 = iconst.i32 0',
+          '  ret v0'
+        ].join('\n')
+      },
+      {
+        step: 'STAGE 05 / 05',
+        badge: '5 insns \u00b7 0 branches',
+        trace: '5 ARM64 insns',
+        title: 'Direct Native Codegen & Linker',
+        desc: 'Emits native ARM64, x86-64, or WebAssembly machine code in parallel with zero LLVM dependency, or writes readable strict C11 with --emit-c. Links binaries directly with Super-C\u2019s own linker.',
+        facts: [
+          ['Backends', 'a64gen (ARM64), x64gen (x86-64), wasmgen (Wasm32), C11'],
+          ['Linker', 'Built-in Mach-O, ELF, PE, and Wasm linker (libc only)'],
+          ['Determinism', '--jobs=N matches --jobs=1; byte-identical 2x fixpoint']
+        ],
+        linkHref: 'guides/book-16-for-the-compiler-nerds-03-native-codegen-and-linker.html',
+        linkLabel: 'Read Ch. 16.3: Native Codegen & Linker \u2192',
+        artName: 'clamp_percent + main',
+        artTag: 'ARM64 Release',
+        kind: 'asm',
+        arm64: [
           'clamp_percent:',
           '  0000:  cmp w0, w2',
           '  0004:  csel w3, w2, w0, gt',
@@ -5792,377 +6693,395 @@ const fn search_js() str<'static> {
           '  0010:  ret',
           '',
           'main:',
-          '  0000:  stp x29, x30, [sp, #-16]!',
-          '  0004:  mov x29, sp',
-          '  0008:  adrp x0, #0  ; .str.clamped',
-          '  000c:  add x0, x0, #0  ; .str.clamped',
-          '  0010:  mov x1, #28',
-          '  0014:  bl #0  ; sugar_write_out',
-          '  0018:  mov w0, #0',
-          '  001c:  ldp x29, x30, [sp], #16',
-          '  0020:  ret'
+          '  0000:  mov w0, #0',
+          '  0004:  ret'
         ].join('\n'),
-        stdout: 'clamped = 100\nin-range = 42\n'
-      },
-      ownership: {
-        file: 'ownership.spc',
-        tag: 'RAII / Zero-GC',
-        outLabel: 'Program Output',
-        status: 'Deterministic drop',
-        note: 'Single-owner move semantics and shared &T borrows guarantee zero use-after-free and deterministic Free destructors with no garbage collector.',
-        code: [
-          'struct Packet {',
-          '    id: u32,',
-          '    payload: String,',
-          '}',
-          '',
-          'extend Packet as Free {',
-          '    pub fn free(self: &mut Packet) {',
-          '        println("freed packet #{}", self.id);',
-          '    }',
-          '}',
-          '',
-          'fn inspect(p: &Packet) {',
-          '    println("packet #{}: {}", p.id, p.payload.as_str());',
-          '}',
-          '',
-          'pub fn main() i32 {',
-          '    let pkt = Packet { id: 7, payload: String::from_str("zero-gc") };',
-          '    inspect(&pkt);',
-          '    return 0;',
-          '}'
-        ].join('\n'),
-        asm: [
-          'main:',
-          '  ; 1. Allocate Packet.payload on heap',
-          '  ; 2. Pass immutable borrow &pkt to inspect (zero copy)',
-          '  ; 3. Drop elaboration emits Packet::free(&mut pkt) on exit',
-          '  ; 4. String::free releases buffer deterministically',
-          '',
-          'Packet__free:',
-          '  0000:  stp x29, x30, [sp, #-16]!',
-          '  0004:  ldr w1, [x0]',
-          '  0008:  bl #0  ; println("freed packet #{}")',
-          '  000c:  ldp x29, x30, [sp], #16',
-          '  0010:  ret'
-        ].join('\n'),
-        stdout: 'packet #7: zero-gc\nfreed packet #7\n'
-      },
-      concurrency: {
-        file: 'parallel.spc',
-        tag: 'Disjoint proof',
-        outLabel: 'Parallel Proof',
-        status: 'Race-free at compile time',
-        note: 'parallel for statically proves every iteration writes a disjoint element of out. Conflicting writes like out[0] = i are rejected at compile time.',
-        code: [
-          'import std::parallel::disjoint;',
-          '',
-          'pub fn main() i32 {',
-          '    let mut out = Vector::<i64>::with_capacity(8);',
-          '    for _ in 0..8 { out.push(0); }',
-          '',
-          '    // Compiler proves each iteration writes a disjoint index.',
-          '    parallel for i in 0..8 {',
-          '        let n = (i + 1) as i64;',
-          '        out[i] = n * n;',
-          '    }',
-          '',
-          '    let mut total: i64 = 0;',
-          '    for i in 0usize..8usize { total += out[i]; }',
-          '    println("sum of squares = {}", total);',
-          '    return 0;',
-          '}'
-        ].join('\n'),
-        asm: [
-          '; Disjointness analysis: out[i] -> affine index (1 * i + 0)',
-          '; Proof: i != j  ==>  &mut out[i] disjoint from &mut out[j]',
-          '; Lowering: hoisted DisjointWrite<i64>, zero locks, zero unsafe',
-          '',
-          'parallel_body:',
-          '  0000:  add x1, x0, #1',
-          '  0004:  mul x1, x1, x1',
-          '  0008:  str x1, [x2, x0, lsl #3]',
-          '  000c:  ret'
-        ].join('\n'),
-        stdout: 'sum of squares = 204\n'
-      },
-      simd: {
-        file: 'simd.spc',
-        tag: 'NEON / AVX2',
-        outLabel: 'ARM64 NEON',
-        status: '4 vector instructions',
-        note: 'Portable std::simd types compile directly to ARM64 NEON or x86-64 AVX2 registers with deterministic cross-architecture semantics.',
-        code: [
-          'import std::simd as simd;',
-          '',
-          '@noinline',
-          'pub fn blend(a: simd::f32x4, b: simd::f32x4, t: f32) simd::f32x4 {',
-          '    let w = simd::f32x4::splat(t);',
-          '    return a + (b - a) * w;',
-          '}',
-          '',
-          'pub fn main() i32 {',
-          '    let lo = simd::f32x4::from_array([1.0, 2.0, 3.0, 4.0]);',
-          '    let hi = simd::f32x4::from_array([5.0, 6.0, 7.0, 8.0]);',
-          '    let mid = blend(lo, hi, 0.25);',
-          '    let lanes = mid.to_array();',
-          '    println("blend = [{}, {}, {}, {}]", lanes[0], lanes[1], lanes[2], lanes[3]);',
-          '    return 0;',
-          '}'
-        ].join('\n'),
-        asm: [
-          'blend:',
-          '  0000:  fsub v3.4s, v1.4s, v0.4s',
-          '  0004:  fmul v4.4s, v3.4s, v2.s[0]',
-          '  0008:  fadd v0.4s, v0.4s, v4.4s',
-          '  000c:  ret',
-          '',
-          '; 4-wide single-precision vector lerp in 4 NEON instructions.',
-          '; On x86-64: vsubps / vmulps / vaddps / ret.'
-        ].join('\n'),
-        stdout: 'blend = [2, 3, 4, 5]\n'
-      },
-      comptime: {
-        file: 'comptime.spc',
-        tag: 'const fn heap',
-        outLabel: 'Static Materialization',
-        status: '0 runtime allocs',
-        note: 'const fn can allocate real Vector and String values at compile time and materialize them directly into static read-only storage.',
-        code: [
-          'const fn fib_table() Vector<u64> {',
-          '    let mut v = Vector::<u64>::new();',
-          '    v.push(0);',
-          '    v.push(1);',
-          '    for i in 2usize..12usize {',
-          '        let next = v[i - 1] + v[i - 2];',
-          '        v.push(next);',
-          '    }',
-          '    return v;',
-          '}',
-          '',
-          '// Heap Vector materialized into static storage at compile time.',
-          'const FIBS: Vector<u64> = fib_table();',
-          '',
-          'pub fn main() i32 {',
-          '    println("FIBS[10] = {} (0 runtime allocs)", FIBS[10]);',
-          '    return 0;',
-          '}'
-        ].join('\n'),
-        asm: [
-          '; Static read-only table baked into binary at compile time:',
-          'FIBS.data:',
-          '  .quad 0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89',
+        x64: [
+          'clamp_percent:',
+          '  0000:  cmpl %edx, %edi',
+          '  0002:  movq %rdi, %rax',
+          '  0005:  cmovgl %edx, %eax',
+          '  0008:  cmpl %esi, %edi',
+          '  000a:  cmovll %esi, %eax',
+          '  000d:  retq',
           '',
           'main:',
-          '  0028:  adrp x17, #0  ; FIBS+8 (len = 12)',
-          '  0038:  adrp x17, #0  ; FIBS   (static ptr)',
-          '  0040:  ldr x1, [x4, #80]  ; FIBS[10] = 55',
-          '  0048:  bl #0  ; SugarPrintBuf__push_u64'
-        ].join('\n'),
-        stdout: 'FIBS[10] = 55 (0 runtime allocs)\n'
+          '  0000:  xorl %eax, %eax',
+          '  0002:  retq'
+        ].join('\n')
       }
-    };
+    ];
 
-    var demoFile = document.getElementById('sc-demo-file');
-    var demoTag = document.getElementById('sc-demo-tag');
-    var demoGutter = document.getElementById('sc-demo-gutter');
-    var demoStage = document.getElementById('sc-demo-stage');
-    var demoCode = document.getElementById('sc-demo-code');
-    var demoOutLabel = document.getElementById('sc-demo-out-label');
-    var demoStatus = document.getElementById('sc-demo-status');
-    var demoOut = document.getElementById('sc-demo-out');
-    var demoNote = document.getElementById('sc-demo-note');
-    var demoRunBtn = document.getElementById('sc-demo-run');
-    var demoAsmBtn = document.getElementById('sc-demo-asm');
-    var demoEditBtn = document.getElementById('sc-demo-edit');
-    var demoTabs = homeShowcase.querySelectorAll('.showcase-tab');
-    var modeBtns = homeShowcase.querySelectorAll('.showcase-mode-btn');
-    var curDemoKey = 'proofs';
-    var curOutMode = 'asm';
-    var liveCache = {};
-    var demoSemCache = {};
-    var demoLspQueued = {};
+    var pipeNodes = homePipe.querySelectorAll('.pipe-node');
+    var pipeFill = document.getElementById('sc-pipe-fill');
+    var pipeStep = document.getElementById('sc-pipe-step');
+    var pipeBadge = document.getElementById('sc-pipe-badge');
+    var pipeTitle = document.getElementById('sc-pipe-title');
+    var pipeDesc = document.getElementById('sc-pipe-desc');
+    var pipeFacts = document.getElementById('sc-pipe-facts');
+    var pipeLink = document.getElementById('sc-pipe-link');
+    var pipeArtName = document.getElementById('sc-pipe-art-name');
+    var pipeArtTag = document.getElementById('sc-pipe-art-tag');
+    var pipeArchBox = document.getElementById('sc-pipe-arch');
+    var pipeArchBtns = homePipe.querySelectorAll('.pipe-arch-btn');
+    var pipeView = document.getElementById('sc-pipe-view');
+    var pipeTrace = document.getElementById('sc-pipe-trace');
+    var pipePrev = document.getElementById('sc-pipe-prev');
+    var pipeNext = document.getElementById('sc-pipe-next');
+    var pipePlay = document.getElementById('sc-pipe-play');
+    var curStage = 0;
+    var curArch = 'arm64';
 
-    if (demoStage && demoGutter) {
-      demoStage.addEventListener('scroll', function () {
-        demoGutter.scrollTop = demoStage.scrollTop;
-      });
-    }
-
-    function buildDirectLspJob(code) {
-      var lines = String(code || '').split('\n');
-      var lineMap = {};
-      for (var i = 0; i < lines.length; i++) {
-        lineMap[i] = { vis: i, colShift: 0 };
-      }
-      return { code: code, lineMap: lineMap };
-    }
-
-    function queueDemoLsp(key) {
-      if (window.location.protocol === 'file:' || demoLspQueued[key] || !DEMOS[key]) return;
-      demoLspQueued[key] = true;
-      var d = DEMOS[key];
-      snippetLspQueue.push({
-        displayText: d.code,
-        job: buildDirectLspJob(d.code),
-        queued: true,
-        done: false,
-        onTokens: function (mapped) {
-          demoSemCache[key] = mapped;
-          if (curDemoKey === key && demoCode) {
-            demoCode.innerHTML = renderCodeLines(d.code, { semByLine: mapped }).highlightHtml;
-          }
-        }
-      });
-      pumpLspQueue();
-    }
-
-    function renderAsmHtml(text) {
+    function renderInspectLines(text, kind) {
       var lines = String(text || '').split('\n');
       if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
       var html = [];
       for (var i = 0; i < lines.length; i++) {
-        html.push('<div class="ins-line"><span class="ins-ln">' + (i + 1) + '</span><span class="ins-code">' + highlightInspectLine(lines[i], 'asm') + '</span></div>');
+        html.push('<div class="ins-line"><span class="ins-ln">' + (i + 1) + '</span><span class="ins-code">' + highlightInspectLine(lines[i], kind) + '</span></div>');
       }
       return html.join('');
     }
 
-    function syncModeButtons() {
-      for (var i = 0; i < modeBtns.length; i++) {
-        modeBtns[i].classList.toggle('active', modeBtns[i].getAttribute('data-out-mode') === curOutMode);
+    function renderPipeTrace() {
+      if (!pipeTrace) return;
+      var parts = [];
+      for (var i = 0; i < PIPE_STAGES.length; i++) {
+        if (i > 0) parts.push('<span class="pipe-trace-arrow" aria-hidden="true">\u2192</span>');
+        var cls = 'pipe-trace-step' + (i === curStage ? ' active' : (i < curStage ? ' passed' : ''));
+        var lbl = (i === 4 && curArch === 'x64') ? '6 x86-64 insns' : PIPE_STAGES[i].trace;
+        parts.push('<button type="button" class="' + cls + '" data-stage="' + i + '">' + escHtml(lbl) + '</button>');
+      }
+      pipeTrace.innerHTML = parts.join('');
+      var btns = pipeTrace.querySelectorAll('.pipe-trace-step');
+      for (var b = 0; b < btns.length; b++) {
+        btns[b].addEventListener('click', function () {
+          selectStage(parseInt(this.getAttribute('data-stage'), 10));
+        });
       }
     }
 
-    function renderDemoOutput() {
-      var d = DEMOS[curDemoKey];
-      var live = liveCache[curDemoKey] || {};
-      syncModeButtons();
-      if (curOutMode === 'stdout') {
-        var outText = live.stdout !== undefined ? live.stdout : d.stdout;
-        demoOutLabel.textContent = live.stdout !== undefined ? 'Live Wasm Output' : 'Expected Output';
-        demoStatus.className = 'showcase-out-status' + (live.err ? ' err' : '');
-        demoStatus.textContent = live.stdoutStatus || 'Exit 0';
-        demoOut.innerHTML = '<div class="showcase-stdout-head">stdout</div><pre class="showcase-stdout">' + escHtml(outText) + '</pre>';
-      } else {
-        var asmText = live.asm !== undefined ? live.asm : d.asm;
-        demoOutLabel.textContent = live.asm !== undefined ? 'Live ARM64 Release' : d.outLabel;
-        demoStatus.className = 'showcase-out-status';
-        demoStatus.textContent = live.asmStatus || d.status;
-        demoOut.innerHTML = renderAsmHtml(asmText);
+    function selectStage(idx) {
+      if (idx < 0 || idx >= PIPE_STAGES.length) return;
+      curStage = idx;
+      var st = PIPE_STAGES[idx];
+      for (var i = 0; i < pipeNodes.length; i++) {
+        var isAct = i === idx;
+        var isPass = i < idx;
+        pipeNodes[i].classList.toggle('active', isAct);
+        pipeNodes[i].classList.toggle('passed', isPass);
+        pipeNodes[i].setAttribute('aria-selected', isAct ? 'true' : 'false');
       }
-    }
-
-    function selectDemo(key) {
-      if (!DEMOS[key]) return;
-      curDemoKey = key;
-      var d = DEMOS[key];
-      for (var i = 0; i < demoTabs.length; i++) {
-        var on = demoTabs[i].getAttribute('data-demo') === key;
-        demoTabs[i].classList.toggle('active', on);
-        demoTabs[i].setAttribute('aria-selected', on ? 'true' : 'false');
+      if (pipeFill) {
+        var pct = (idx / (PIPE_STAGES.length - 1)) * 100;
+        pipeFill.style.width = pct + '%';
       }
-      if (demoFile) demoFile.textContent = d.file;
-      if (demoTag) demoTag.textContent = d.tag;
-      if (demoNote) demoNote.textContent = d.note;
-      var rendered = renderCodeLines(d.code, demoSemCache[key] ? { semByLine: demoSemCache[key] } : null);
-      if (demoCode) demoCode.innerHTML = rendered.highlightHtml;
-      if (demoGutter) demoGutter.innerHTML = rendered.gutterHtml;
-      if (demoStage) demoStage.scrollTop = 0;
-      if (demoGutter) demoGutter.scrollTop = 0;
-      renderDemoOutput();
-      queueDemoLsp(key);
-    }
-
-    function execHomeDemo(mode) {
-      var key = curDemoKey;
-      var d = DEMOS[key];
-      var isAsm = mode === 'inspect';
-      curOutMode = isAsm ? 'asm' : 'stdout';
-      syncModeButtons();
-      demoStatus.className = 'showcase-out-status busy';
-      demoStatus.textContent = isAsm ? 'Compiling ARM64...' : 'Compiling & running...';
-      if (demoRunBtn) demoRunBtn.disabled = true;
-      if (demoAsmBtn) demoAsmBtn.disabled = true;
-      snippetExecActive += 1;
-
-      function done() {
-        if (demoRunBtn) demoRunBtn.disabled = false;
-        if (demoAsmBtn) demoAsmBtn.disabled = false;
-        snippetExecActive = Math.max(0, snippetExecActive - 1);
-        setTimeout(pumpLspQueue, 0);
+      if (pipeStep) pipeStep.textContent = st.step;
+      if (pipeBadge) {
+        pipeBadge.textContent = (st.kind === 'asm' && curArch === 'x64') ? '6 insns \u00b7 0 branches' : st.badge;
       }
-
-      ensureSnippetRunner(function (st) {
-        demoStatus.textContent = st;
-      }).then(function (port) {
-        demoStatus.textContent = isAsm ? 'Compiling ARM64...' : 'Compiling & running...';
-        var id = snippetNextId++;
-        snippetPending[id] = {
-          onResult: function (res) {
-            done();
-            var ms = (res.compileMs || 0) + (res.runMs || 0);
-            var rc = typeof res.exitCode === 'number' ? res.exitCode : 0;
-            liveCache[key] = liveCache[key] || {};
-            if (isAsm && rc === 0 && res.inspect && res.inspect.asm && res.inspect.asm.text) {
-              liveCache[key].asm = res.inspect.asm.text;
-              liveCache[key].asmStatus = res.cached ? 'Cached (0 ms)' : (ms + ' ms');
-            } else {
-              var combined = (res.stdout || '') + (res.stderr ? (res.stdout ? '\n' : '') + res.stderr : '');
-              liveCache[key].stdout = combined || '(no output)';
-              liveCache[key].err = rc !== 0;
-              liveCache[key].stdoutStatus = (rc === 0 ? 'Exit 0' : 'Exit ' + rc) + ' \u00b7 ' + ms + ' ms';
-              curOutMode = 'stdout';
-            }
-            if (curDemoKey === key) renderDemoOutput();
-          },
-          onError: function (err) {
-            done();
-            demoStatus.className = 'showcase-out-status err';
-            demoStatus.textContent = err && err.message ? err.message : 'Run failed';
+      if (pipeTitle) pipeTitle.textContent = st.title;
+      if (pipeDesc) pipeDesc.textContent = st.desc;
+      if (pipeFacts) {
+        var fHtml = [];
+        for (var fi = 0; fi < st.facts.length; fi++) {
+          fHtml.push('<div class="pipe-fact-row"><dt>' + escHtml(st.facts[fi][0]) + '</dt><dd>' + escHtml(st.facts[fi][1]) + '</dd></div>');
+        }
+        pipeFacts.innerHTML = fHtml.join('');
+      }
+      if (pipeLink) {
+        pipeLink.setAttribute('href', root + st.linkHref);
+        pipeLink.textContent = st.linkLabel;
+      }
+      if (pipeArtName) pipeArtName.textContent = st.artName;
+      if (pipeArtTag) {
+        pipeArtTag.textContent = st.kind === 'asm'
+          ? (curArch === 'x64' ? 'x86-64 Release (x64gen)' : 'ARM64 Release (a64gen)')
+          : st.artTag;
+      }
+      if (pipeArchBox) pipeArchBox.hidden = st.kind !== 'asm';
+      for (var ai = 0; ai < pipeArchBtns.length; ai++) {
+        pipeArchBtns[ai].classList.toggle('active', pipeArchBtns[ai].getAttribute('data-arch') === curArch);
+      }
+      if (pipeView) {
+        if (st.kind === 'source') {
+          var rendered = renderCodeLines(st.text, null);
+          pipeView.innerHTML = '<div class="pipe-src-grid"><div class="pipe-src-gutter" aria-hidden="true">' + rendered.gutterHtml + '</div><div class="pipe-src-code">' + rendered.highlightHtml + '</div></div>';
+        } else if (st.kind === 'proof') {
+          var pHtml = ['<div class="pipe-proof-list">'];
+          for (var pi = 0; pi < st.proofs.length; pi++) {
+            var pf = st.proofs[pi];
+            pHtml.push('<div class="pipe-proof-item"><span class="pipe-proof-tag' + (pf.cls ? ' ' + pf.cls : '') + '">' + escHtml(pf.tag) + '</span><div class="pipe-proof-body">' + escHtml(pf.body) + '<span class="pipe-proof-sub">' + escHtml(pf.sub) + '</span></div></div>');
           }
-        };
-        var opts = isAsm ? { target: 'macos', arch: 'aarch64', profile: 'release', flags: ['--profile=release'] } : {};
-        port.postMessage({ type: 'exec', id: id, mode: mode, code: d.code, opts: opts });
-      }).catch(function (err) {
-        done();
-        var m = err && err.message ? err.message : String(err);
-        demoStatus.className = 'showcase-out-status err';
-        demoStatus.textContent = m === 'file-protocol' ? 'Serve over HTTP for live Wasm' : (m === 'not-bundled' ? 'Wasm bundle missing' : m);
-      });
+          pHtml.push('</div>');
+          pipeView.innerHTML = pHtml.join('');
+        } else if (st.kind === 'lir') {
+          pipeView.innerHTML = renderInspectLines(st.text, 'lir');
+        } else if (st.kind === 'asm') {
+          pipeView.innerHTML = renderInspectLines(curArch === 'x64' ? st.x64 : st.arm64, 'asm');
+        }
+        pipeView.scrollTop = 0;
+      }
+      if (pipePrev) pipePrev.disabled = idx === 0;
+      if (pipeNext) pipeNext.disabled = idx === PIPE_STAGES.length - 1;
+      renderPipeTrace();
     }
 
-    for (var ti = 0; ti < demoTabs.length; ti++) {
-      demoTabs[ti].addEventListener('click', function () {
-        selectDemo(this.getAttribute('data-demo'));
+    for (var ni = 0; ni < pipeNodes.length; ni++) {
+      pipeNodes[ni].addEventListener('click', function () {
+        selectStage(parseInt(this.getAttribute('data-stage'), 10));
+      });
+      pipeNodes[ni].addEventListener('keydown', function (ev) {
+        var cur = parseInt(this.getAttribute('data-stage'), 10);
+        if (ev.key === 'ArrowRight' && cur < PIPE_STAGES.length - 1) {
+          ev.preventDefault();
+          selectStage(cur + 1);
+          pipeNodes[cur + 1].focus();
+        } else if (ev.key === 'ArrowLeft' && cur > 0) {
+          ev.preventDefault();
+          selectStage(cur - 1);
+          pipeNodes[cur - 1].focus();
+        }
       });
     }
-    for (var mi = 0; mi < modeBtns.length; mi++) {
-      modeBtns[mi].addEventListener('click', function () {
-        curOutMode = this.getAttribute('data-out-mode') || 'asm';
-        renderDemoOutput();
+    for (var bi = 0; bi < pipeArchBtns.length; bi++) {
+      pipeArchBtns[bi].addEventListener('click', function () {
+        curArch = this.getAttribute('data-arch') || 'arm64';
+        selectStage(curStage);
       });
     }
-    if (demoRunBtn) demoRunBtn.addEventListener('click', function () { execHomeDemo('run'); });
-    if (demoAsmBtn) demoAsmBtn.addEventListener('click', function () { execHomeDemo('inspect'); });
-    if (demoEditBtn) {
-      demoEditBtn.addEventListener('click', function () {
-        var d = DEMOS[curDemoKey];
-        try { sessionStorage.setItem('sc_play_snippet', d.code); } catch (_) {}
-        window.location.href = root + 'play.html';
+    if (pipePrev) pipePrev.addEventListener('click', function () { selectStage(curStage - 1); });
+    if (pipeNext) pipeNext.addEventListener('click', function () { selectStage(curStage + 1); });
+    if (pipePlay) {
+      pipePlay.addEventListener('click', function () {
+        try { sessionStorage.setItem('sc_play_snippet', PIPE_SRC); } catch (_) {}
       });
     }
-    selectDemo('proofs');
+    selectStage(0);
   }
 
-  // Pre-warm the WebAssembly playground (HTTP cache, IndexedDB .prelude + compiled wasm,
-  // and SharedWorker LSP RAM). Run immediately when the page has Super-C snippets to color.
-  if (window.location.protocol !== 'file:' && !isPlayPage) {
-    var hasSnippetsToColor = snippetCount > 0 || !!homeShowcase;
+  // Compare page column spotlight filter.
+  var cmpTable = document.getElementById('sc-cmp-table');
+  if (cmpTable) {
+    var cmpBtns = document.querySelectorAll('[data-cmp-focus]');
+    var cmpCells = cmpTable.querySelectorAll('[data-cmp-col]');
+    for (var ci = 0; ci < cmpBtns.length; ci++) {
+      cmpBtns[ci].addEventListener('click', function () {
+        var target = this.getAttribute('data-cmp-focus') || 'all';
+        for (var j = 0; j < cmpBtns.length; j++) cmpBtns[j].classList.toggle('active', cmpBtns[j] === this);
+        for (var k = 0; k < cmpCells.length; k++) {
+          var col = cmpCells[k].getAttribute('data-cmp-col');
+          cmpCells[k].classList.toggle('cmp-dim', target !== 'all' && col !== target);
+          cmpCells[k].classList.toggle('cmp-focus', target !== 'all' && col === target);
+        }
+      });
+    }
+  }
+
+  // Host target + architecture detection for main hero and install page.
+  var heroInstall = document.getElementById('sc-hero-install');
+  var instQuickH = document.getElementById('inst-quick-h');
+  if (heroInstall || instQuickH) {
+    var HOST_TARGETS = {
+      'macos-arm64': {
+        shortLabel: 'macOS ARM64',
+        pill: 'Detected: macOS ARM64',
+        cmdLabel: 'macOS (Apple Silicon \u00b7 arm64) \u00b7 Shell installer',
+        cmd: 'curl -fsSL https://antoinebastide47.github.io/super-c/install.sh | sh\nexport PATH="$HOME/.super-c/bin:$PATH"\nsuper-c new hello && cd hello && super-c run',
+        note: 'Installs the latest macOS ARM64 release binary plus std/, ffi/, and prebuilt std proof caches into ~/.super-c, updates PATH, and runs your first project.',
+        archive: 'super-c-macos-arm64.tar.gz',
+        url: 'https://github.com/AntoineBastide47/super-c/releases/latest/download/super-c-macos-arm64.tar.gz'
+      },
+      'linux-x86_64': {
+        shortLabel: 'Linux x86-64',
+        pill: 'Detected: Linux x86-64',
+        cmdLabel: 'Linux (x86_64) \u00b7 Shell installer',
+        cmd: 'curl -fsSL https://antoinebastide47.github.io/super-c/install.sh | sh\nexport PATH="$HOME/.super-c/bin:$PATH"\nsuper-c new hello && cd hello && super-c run',
+        note: 'Installs the latest Linux x86-64 release binary plus std/, ffi/, and prebuilt std proof caches into ~/.super-c, updates PATH, and runs your first project.',
+        archive: 'super-c-linux-x86_64.tar.gz',
+        url: 'https://github.com/AntoineBastide47/super-c/releases/latest/download/super-c-linux-x86_64.tar.gz'
+      },
+      'linux-aarch64': {
+        shortLabel: 'Linux ARM64',
+        pill: 'Detected: Linux ARM64',
+        cmdLabel: 'Linux (aarch64) \u00b7 Shell installer',
+        cmd: 'curl -fsSL https://antoinebastide47.github.io/super-c/install.sh | sh\nexport PATH="$HOME/.super-c/bin:$PATH"\nsuper-c new hello && cd hello && super-c run',
+        note: 'Installs the latest Linux ARM64 release binary plus std/, ffi/, and prebuilt std proof caches into ~/.super-c, updates PATH, and runs your first project.',
+        archive: 'super-c-linux-aarch64.tar.gz',
+        url: 'https://github.com/AntoineBastide47/super-c/releases/latest/download/super-c-linux-aarch64.tar.gz'
+      },
+      'windows-x86_64': {
+        shortLabel: 'Windows x86-64',
+        pill: 'Detected: Windows x86-64',
+        cmdLabel: 'Windows (x86_64) \u00b7 PowerShell download & unpack',
+        cmd: 'irm https://github.com/AntoineBastide47/super-c/releases/latest/download/super-c-windows-x86_64.zip -OutFile super-c.zip; Expand-Archive super-c.zip -DestinationPath "$HOME\\.super-c" -Force\n$env:PATH = "$HOME\\.super-c\\super-c-windows-x86_64;$env:PATH"\nsuper-c new hello; cd hello; super-c run',
+        note: 'Downloads and unpacks the Windows x86-64 release archive into %USERPROFILE%\\.super-c, adds it to PATH for the current shell, and runs your first project.',
+        archive: 'super-c-windows-x86_64.zip',
+        url: 'https://github.com/AntoineBastide47/super-c/releases/latest/download/super-c-windows-x86_64.zip'
+      }
+    };
+
+    function detectMacGpuArch() {
+      try {
+        var c = document.createElement('canvas');
+        var gl = c.getContext('webgl') || c.getContext('experimental-webgl');
+        if (!gl) return '';
+        var ext = gl.getExtension('WEBGL_debug_renderer_info');
+        var r = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '') : String(gl.getParameter(gl.RENDERER) || '');
+        if (/apple\s*(m\d|gpu)/i.test(r)) return 'arm';
+        if (/intel|amd|radeon|nvidia/i.test(r)) return 'x86';
+      } catch (_) {}
+      return '';
+    }
+
+    function resolveHostKey(osRaw, archRaw, uaRaw, allowWebgl) {
+      var ua = String(uaRaw || '');
+      var osS = String(osRaw || '');
+      var archS = String(archRaw || '');
+      if (/android|iphone|ipad|ipod/i.test(ua)) return '';
+      var isIpadDesktop = /mac/i.test(osS || ua) && typeof navigator !== 'undefined' && navigator.maxTouchPoints > 1;
+      if (isIpadDesktop) return '';
+      var os = '';
+      if (/mac/i.test(osS) || /macintosh|mac os x/i.test(ua)) os = 'macos';
+      else if (/win/i.test(osS) || /windows/i.test(ua)) os = 'windows';
+      else if (/linux/i.test(osS) || /linux/i.test(ua)) os = 'linux';
+      if (!os) return '';
+
+      var arch = '';
+      if (/arm|aarch64/i.test(archS)) arch = 'arm';
+      else if (/x86|x64|amd64|win64|wow64/i.test(archS)) arch = 'x86';
+      if (!arch) {
+        if (/aarch64|arm64/i.test(ua)) arch = 'arm';
+        else if (/x86_64|x64|amd64|win64|wow64/i.test(ua)) arch = 'x86';
+      }
+      if (os === 'macos' && !arch && allowWebgl) arch = detectMacGpuArch();
+      if (os === 'macos') return arch === 'arm' ? 'macos-arm64' : '';
+      if (os === 'linux') return arch === 'arm' ? 'linux-aarch64' : (arch === 'x86' ? 'linux-x86_64' : '');
+      if (os === 'windows') return arch === 'x86' ? 'windows-x86_64' : '';
+      return '';
+    }
+
+    function applyHostTarget(key) {
+      var info = key ? HOST_TARGETS[key] : null;
+      if (!info) return;
+      if (heroInstall) heroInstall.textContent = 'Install for ' + info.shortLabel;
+      if (instQuickH) instQuickH.textContent = 'Install for ' + info.shortLabel;
+      var pill = document.getElementById('inst-detected-pill');
+      if (pill) {
+        pill.textContent = info.pill;
+        pill.hidden = false;
+      }
+      var direct = document.getElementById('inst-direct-link');
+      if (direct) {
+        direct.setAttribute('href', info.url);
+        direct.textContent = 'Download ' + info.archive + ' \u2193';
+        direct.hidden = false;
+      }
+      var note = document.getElementById('inst-quick-note');
+      if (note) note.textContent = info.note;
+      var lbl = document.getElementById('inst-cmd-label');
+      if (lbl) lbl.textContent = info.cmdLabel;
+      var codeEl = document.getElementById('inst-cmd-code');
+      if (codeEl) codeEl.textContent = info.cmd;
+      var copyBtn = document.getElementById('inst-cmd-copy');
+      if (copyBtn) copyBtn.setAttribute('data-copy-text', info.cmd);
+      var rows = document.querySelectorAll('tr[data-target-id]');
+      for (var ri = 0; ri < rows.length; ri++) {
+        var isMatch = rows[ri].getAttribute('data-target-id') === key;
+        rows[ri].classList.toggle('inst-row-match', isMatch);
+        var oldBadge = rows[ri].querySelector('.inst-host-badge');
+        if (oldBadge && !isMatch) oldBadge.parentNode.removeChild(oldBadge);
+        if (isMatch && !oldBadge) {
+          var th = rows[ri].querySelector('th');
+          if (th) {
+            var b = document.createElement('span');
+            b.className = 'status-pill ok inst-host-badge';
+            b.textContent = 'Detected';
+            th.appendChild(b);
+          }
+        }
+      }
+    }
+
+    if (hostKeyResolved) {
+      if (cachedHostKey) applyHostTarget(cachedHostKey);
+    } else {
+      var navUa = (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : '';
+      var navPlat = (typeof navigator !== 'undefined' && navigator.platform) ? navigator.platform : '';
+      var uadPlat = (typeof navigator !== 'undefined' && navigator.userAgentData && navigator.userAgentData.platform) ? navigator.userAgentData.platform : '';
+      var syncKey = resolveHostKey(uadPlat || navPlat, navPlat, navUa, false);
+      if (syncKey) {
+        cachedHostKey = syncKey;
+        hostKeyResolved = true;
+        applyHostTarget(syncKey);
+      } else if (typeof navigator !== 'undefined' && navigator.userAgentData && navigator.userAgentData.getHighEntropyValues) {
+        navigator.userAgentData.getHighEntropyValues(['architecture', 'platform']).then(function (vals) {
+          var hiKey = resolveHostKey(vals.platform || uadPlat || navPlat, vals.architecture || '', navUa, false);
+          if (!hiKey) hiKey = resolveHostKey(vals.platform || uadPlat || navPlat, vals.architecture || '', navUa, true);
+          cachedHostKey = hiKey;
+          hostKeyResolved = true;
+          if (hiKey) applyHostTarget(hiKey);
+        }, function () {
+          setTimeout(function () {
+            cachedHostKey = resolveHostKey(uadPlat || navPlat, navPlat, navUa, true);
+            hostKeyResolved = true;
+            if (cachedHostKey) applyHostTarget(cachedHostKey);
+          }, 0);
+        });
+      } else {
+        setTimeout(function () {
+          cachedHostKey = resolveHostKey(uadPlat || navPlat, navPlat, navUa, true);
+          hostKeyResolved = true;
+          if (cachedHostKey) applyHostTarget(cachedHostKey);
+        }, 0);
+      }
+    }
+  }
+
+  // Install / Benchmarks one-click copy buttons.
+  var instCopyBtns = document.querySelectorAll('.inst-copy-btn[data-copy-text]');
+  for (var ic = 0; ic < instCopyBtns.length; ic++) {
+    instCopyBtns[ic].addEventListener('click', function () {
+      var btn = this;
+      var txt = btn.getAttribute('data-copy-text') || '';
+      if (!txt) return;
+      var finish = function () {
+        btn.textContent = 'Copied';
+        setTimeout(function () { btn.textContent = 'Copy'; }, 1400);
+      };
+      if (navigator && navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(finish, function () {});
+      } else {
+        try {
+          var ta = document.createElement('textarea');
+          ta.value = txt;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+          finish();
+        } catch (_) {}
+      }
+    });
+  }
+
+  // Pre-warm the WebAssembly playground once per tab session. With soft navigation keeping
+  // this window alive, the SharedWorker (or fallback Worker) stays warm across every page.
+  if (window.location.protocol !== 'file:' && !isPlayPage && !snippetReady && (!prewarmTriggered || snippetCount > 0)) {
+    prewarmTriggered = true;
+    var hasSnippetsToColor = snippetCount > 0;
     var scheduleWarm = hasSnippetsToColor
-      ? function (fn) { setTimeout(fn, 0); }
+      ? function (fn) {
+          if (window.requestAnimationFrame) {
+            window.requestAnimationFrame(function () { setTimeout(fn, 0); });
+          } else {
+            setTimeout(fn, 0);
+          }
+        }
       : (window.requestIdleCallback
-          ? function (fn) { window.requestIdleCallback(fn, { timeout: 1200 }); }
-          : function (fn) { setTimeout(fn, 250); });
+          ? function (fn) { window.requestIdleCallback(fn, { timeout: 2500 }); }
+          : function (fn) { setTimeout(fn, 1200); });
     scheduleWarm(function () {
       fetchPlayManifest().then(function (man) {
         if (!man || !man.bundled || !man.worker) return;
@@ -6184,6 +7103,240 @@ const fn search_js() str<'static> {
       }).catch(function () {});
     });
   }
+  }
+
+  function initPage() {
+    root = document.body.getAttribute('data-root') || '';
+    isPlayPage = !!document.querySelector('.play-shell');
+    initChromeAndSearch();
+    initPageContent();
+  }
+
+  // Same-origin soft navigation: keeps this window, SharedWorker/Worker, search index,
+  // and page cache alive across bench -> book -> play -> search -> mod navigations.
+  var pageCache = new Map();
+  var inflightPages = {};
+  var PAGE_CACHE_MAX = 32;
+  var navSeq = 0;
+  var playScriptPromise = null;
+  var currentNavKey = window.location.pathname + window.location.search;
+
+  function canSoftNav(url) {
+    if (window.location.protocol !== 'http:' && window.location.protocol !== 'https:') return false;
+    if (url.origin !== window.location.origin) return false;
+    var p = url.pathname || '';
+    return p.slice(-5) === '.html' || p.slice(-1) === '/';
+  }
+
+  function pageCacheKey(url) {
+    return url.pathname + url.search;
+  }
+
+  function fetchPageHtml(url) {
+    var key = pageCacheKey(url);
+    if (pageCache.has(key)) return Promise.resolve(pageCache.get(key));
+    if (inflightPages[key]) return inflightPages[key];
+    var p = fetch(url.href, { credentials: 'same-origin' }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.text();
+    }).then(function (html) {
+      delete inflightPages[key];
+      if (pageCache.size >= PAGE_CACHE_MAX) {
+        var firstKey = pageCache.keys().next().value;
+        if (firstKey !== undefined) pageCache.delete(firstKey);
+      }
+      pageCache.set(key, html);
+      return html;
+    }, function (err) {
+      delete inflightPages[key];
+      throw err;
+    });
+    inflightPages[key] = p;
+    return p;
+  }
+
+  function ensurePlayScript(parsedDoc, baseUrl) {
+    if (typeof window.__scMountPlay === 'function') return Promise.resolve();
+    if (playScriptPromise) return playScriptPromise;
+    var sc = parsedDoc.querySelector('script[src*="play.js"]');
+    var rawSrc = sc ? sc.getAttribute('src') : 'play.js';
+    var absSrc = new URL(rawSrc, baseUrl.href).href;
+    playScriptPromise = new Promise(function (resolve, reject) {
+      var el = document.createElement('script');
+      el.src = absSrc;
+      el.onload = function () { resolve(); };
+      el.onerror = function (err) { playScriptPromise = null; reject(err); };
+      document.body.appendChild(el);
+    });
+    return playScriptPromise;
+  }
+
+  function teardownPage() {
+    closeCmd();
+    if (activeDrawer) {
+      activeDrawer.classList.remove('open');
+      if (activeDrawerBackdrop) activeDrawerBackdrop.hidden = true;
+    }
+    if (activeLspObserver) {
+      try { activeLspObserver.disconnect(); } catch (_) {}
+      activeLspObserver = null;
+    }
+    snippetLspQueue = [];
+    snippetLspPending = {};
+    snippetLspBusy = false;
+    snippetPending = {};
+    snippetExecActive = 0;
+    if (typeof window.__scUnmountPlay === 'function') {
+      try { window.__scUnmountPlay(); } catch (_) {}
+    }
+  }
+
+  function instantScrollTo(y) {
+    try {
+      window.scrollTo({ top: y, left: 0, behavior: 'instant' });
+    } catch (_) {
+      window.scrollTo(0, y);
+    }
+  }
+
+  function scrollToHashOrTop(hash, mode, restoreY) {
+    if (hash && hash.length > 1) {
+      var id = hash.slice(1);
+      try { id = decodeURIComponent(id); } catch (_) {}
+      var tgt = document.getElementById(id);
+      if (tgt && tgt.scrollIntoView) {
+        tgt.scrollIntoView({ behavior: 'instant' });
+        return;
+      }
+    }
+    if (mode === 'pop' && typeof restoreY === 'number') {
+      instantScrollTo(restoreY);
+    } else {
+      instantScrollTo(0);
+    }
+  }
+
+  function softNavigate(rawHref, mode, restoreScrollY) {
+    var targetUrl;
+    try { targetUrl = new URL(rawHref, window.location.href); } catch (_) {
+      window.location.href = rawHref;
+      return;
+    }
+    if (!canSoftNav(targetUrl)) {
+      window.location.href = targetUrl.href;
+      return;
+    }
+    var nextKey = pageCacheKey(targetUrl);
+    if (nextKey === currentNavKey) {
+      if (mode === 'push' && targetUrl.hash !== window.location.hash) {
+        history.pushState({ scSoftNav: true, scrollY: window.scrollY || 0 }, '', targetUrl.href);
+      }
+      if (targetUrl.hash) scrollToHashOrTop(targetUrl.hash, mode, restoreScrollY);
+      return;
+    }
+    if (mode === 'push') {
+      try {
+        history.replaceState({ scSoftNav: true, scrollY: window.scrollY || 0 }, '');
+      } catch (_) {}
+    }
+    var seq = ++navSeq;
+    fetchPageHtml(targetUrl).then(function (html) {
+      if (seq !== navSeq) return;
+      var parsed = new DOMParser().parseFromString(html, 'text/html');
+      if (!parsed || !parsed.body || !parsed.body.querySelector('header.mast')) {
+        window.location.href = targetUrl.href;
+        return;
+      }
+      teardownPage();
+      if (mode === 'push') {
+        history.pushState({ scSoftNav: true, scrollY: 0 }, '', targetUrl.href);
+      }
+      currentNavKey = nextKey;
+      document.title = parsed.title || document.title;
+      var nextRoot = parsed.body.getAttribute('data-root') || '';
+      document.body.setAttribute('data-root', nextRoot);
+
+      var cur = document.body.firstChild;
+      while (cur) {
+        var nxt = cur.nextSibling;
+        if (cur !== cmdBackdrop && cur.nodeName !== 'SCRIPT') {
+          document.body.removeChild(cur);
+        }
+        cur = nxt;
+      }
+      var incoming = parsed.body.firstChild;
+      while (incoming) {
+        var incNext = incoming.nextSibling;
+        if (incoming.nodeName !== 'SCRIPT') {
+          document.body.insertBefore(document.importNode(incoming, true), cmdBackdrop);
+        }
+        incoming = incNext;
+      }
+
+      initPage();
+      if (isPlayPage) {
+        if (typeof window.__scMountPlay === 'function') {
+          window.__scMountPlay();
+        } else {
+          ensurePlayScript(parsed, targetUrl).then(function () {
+            if (seq === navSeq && typeof window.__scMountPlay === 'function' && !window.__scPlayMounted) {
+              window.__scMountPlay();
+            }
+          }).catch(function () {
+            if (seq === navSeq) window.location.href = targetUrl.href;
+          });
+        }
+      }
+      scrollToHashOrTop(targetUrl.hash, mode, restoreScrollY);
+    }).catch(function () {
+      if (seq === navSeq) window.location.href = targetUrl.href;
+    });
+  }
+
+  function navigateTo(rawHref) {
+    softNavigate(rawHref, 'push', 0);
+  }
+
+  if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+    try {
+      history.replaceState({ scSoftNav: true, scrollY: window.scrollY || 0 }, '');
+    } catch (_) {}
+
+    document.addEventListener('pointerdown', function (ev) {
+      if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+      var a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+      if (!a || a.target && a.target !== '_self' || a.hasAttribute('download')) return;
+      try {
+        var u = new URL(a.href, window.location.href);
+        if (canSoftNav(u) && pageCacheKey(u) !== currentNavKey) {
+          fetchPageHtml(u).catch(function () {});
+        }
+      } catch (_) {}
+    }, { passive: true });
+
+    document.addEventListener('click', function (ev) {
+      if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+      var a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+      if (!a || (a.target && a.target !== '_self') || a.hasAttribute('download')) return;
+      var raw = a.getAttribute('href') || '';
+      if (!raw || raw.charAt(0) === '#' || raw.indexOf('javascript:') === 0 || raw.indexOf('mailto:') === 0) return;
+      var u;
+      try { u = new URL(a.href, window.location.href); } catch (_) { return; }
+      if (!canSoftNav(u)) return;
+      if (pageCacheKey(u) === currentNavKey) return;
+      ev.preventDefault();
+      softNavigate(u.href, 'push', 0);
+    });
+
+    window.addEventListener('popstate', function (ev) {
+      var nextKey = window.location.pathname + window.location.search;
+      if (nextKey === currentNavKey) return;
+      var y = ev.state && typeof ev.state.scrollY === 'number' ? ev.state.scrollY : 0;
+      softNavigate(window.location.href, 'pop', y);
+    });
+  }
+
+  initPage();
 })();
 )";
 }
@@ -6628,11 +7781,49 @@ pub(package) fn write_site_with_opts(
         return 1;
     }
     let has_wasm = wasm_path.len() != 0;
+    let is_superc = site.name.as_str() == "Super-C";
     let trees = build_mod_trees(site);
     let idx_html = render_index_html(site, &trees);
     let idx_path = join_path(out_dir, "index.html");
     if !write_out(&idx_path, &idx_html) {
         return 1;
+    }
+    if is_superc {
+        let cmp_html = render_compare_page_html(site);
+        let cmp_path = join_path(out_dir, "compare.html");
+        if !write_out(&cmp_path, &cmp_html) {
+            return 1;
+        }
+        let inst_html = render_install_page_html(site);
+        let inst_path = join_path(out_dir, "install.html");
+        if !write_out(&inst_path, &inst_html) {
+            return 1;
+        }
+        let bench_html = render_benchmarks_page_html(site);
+        let bench_path = join_path(out_dir, "benchmarks.html");
+        if !write_out(&bench_path, &bench_html) {
+            return 1;
+        }
+        let stat_html = render_status_page_html(site);
+        let stat_path = join_path(out_dir, "status.html");
+        if !write_out(&stat_path, &stat_html) {
+            return 1;
+        }
+        let sm_xml = render_sitemap_xml(site);
+        let sm_path = join_path(out_dir, "sitemap.xml");
+        if !write_out(&sm_path, &sm_xml) {
+            return 1;
+        }
+        let rb_path = join_path(out_dir, "robots.txt");
+        if !write_out(&rb_path, render_robots_txt()) {
+            return 1;
+        }
+        if let Some(inst_sh) = loader::read_file("install.sh") {
+            let inst_sh_path = join_path(out_dir, "install.sh");
+            if !write_out(&inst_sh_path, &inst_sh) {
+                return 1;
+            }
+        }
     }
     let search_html = render_search_page_html(site);
     let search_path = join_path(out_dir, "search.html");

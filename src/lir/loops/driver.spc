@@ -548,6 +548,11 @@ extend LoopOpt {
                 }
                 continue;
             }
+            if !pgo_low_trip && size <= bu.version && self.version_square_bound(b, h, p, u, dpre, dpost) {
+                self.exposed = true;
+                nt += 1;
+                continue;
+            }
             if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && size <= bu.version && (b.blocks[h as usize].flags & BLOCK_NOVEC) == 0 {
                 if self.version_bounded_addo(b, h, p, u, dpre, dpost) || self.widen_checked_sum(b, h, p, u, dpre, dpost) {
                     self.exposed = true;

@@ -2987,9 +2987,9 @@ fn emit_vop_reduce(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::Mi
     let is_fmin = cc == core::SIMD_REDUCE_MIN_NUM;
     while nb > 16 {
         if nb == 64 {
-            c.evex_rr(0x66, 3, 0x1B, true, cur, 0, SV1);
+            c.evex_rr(0x66, 3, ast::pick(is_float(lt), 0x1Bu32, 0x3Bu32), true, cur, 0, SV1);
         } else {
-            c.vex_rr(0x66, 3, 0x19, false, true, cur, 0, SV1);
+            c.vex_rr(0x66, 3, ast::pick(is_float(lt), 0x19u32, 0x39u32), false, true, cur, 0, SV1);
         }
         c.byte(1);
         nb /= 2;

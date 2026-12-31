@@ -1427,8 +1427,38 @@ extend Gen {
             self.cr.epi.sort();
         }
         let old_code_n = self.code.len() as u32;
+        let mut keep_cold_epi = false;
+        if self.cr.epi.len() >= 2 && self.cr.epi[self.cr.epi.len() - 1] + 1 == old_code_n && self.cjt_hdr.len() == 0 && self.cr.canary < 0 && self.dit < 0 && !self.pm && self.cr.tails.len() == 0 {
+            let mut m = self.cr.lv.order.len();
+            while m > 0 && self.cr.lv.rare[self.cr.lv.order[m - 1] as usize] {
+                m -= 1;
+            }
+            if m < self.cr.lv.order.len() {
+                let mut cold_at = NONE;
+                for j2 in m..self.cr.lv.order.len() {
+                    let at2 = self.cr.blk_at[self.cr.lv.order[j2] as usize];
+                    if at2 != NONE && at2 < old_code_n {
+                        cold_at = at2;
+                        break;
+                    }
+                }
+                let ra0 = if self.cr.shrink {
+                    self.cr.rare_at(old_code_n)
+                } else {
+                    0u32
+                };
+                if cold_at != NONE && cold_at > 0 && (!self.cr.shrink || cold_at > ra0) && (self.code[cold_at as usize - 1] & 0xFC000000) == 0x14000000 {
+                    for q in 0..self.cr.epi.len() {
+                        if self.cr.epi[q] == cold_at - 1 {
+                            keep_cold_epi = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let mut popped = false;
-        while self.cr.epi.len() != 0 && self.cr.epi[self.cr.epi.len() - 1] + 1 == self.code.len() as u32 {
+        while !keep_cold_epi && self.cr.epi.len() != 0 && self.cr.epi[self.cr.epi.len() - 1] + 1 == self.code.len() as u32 {
             let _ = self.cr.epi.pop();
             let _ = self.code.pop();
             popped = true;
@@ -2227,9 +2257,11 @@ extend Gen {
                         if epi_target == old_body_n {
                             epi_target = body_n;
                         }
-                        used = !sw || popped;
-                        for q in 0..self.cr.epi.len() {
-                            used = used || self.cr.epi[q] >= ra && self.cr.epi[q] < body_n;
+                        if epi_target == body_n {
+                            used = !sw || popped;
+                            for q in 0..self.cr.epi.len() {
+                                used = used || self.cr.epi[q] >= ra && self.cr.epi[q] < body_n;
+                            }
                         }
                     }
                 }

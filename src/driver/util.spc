@@ -39,7 +39,7 @@ pub(package) const fn fnv_cont(h: u64, s: str) u64 {
 static mut G_CID: u64 = 0;
 
 /// Return the memoized content hash of the running compiler executable, falling back to
-/// `COMPILER_SOURCE_HASH` when the binary path is unavailable (e.g. WASI/WebAssembly), or 0 if neither exists.
+/// `compiler_source_hash()` when the binary path is unavailable (e.g. WASI/WebAssembly), or 0 if neither exists.
 /// Cache callers disable caching when 0 is returned.
 pub(package) fn compiler_id() u64 {
     let c = unsafe atomic::load_u64(&G_CID, 0);
@@ -52,7 +52,7 @@ pub(package) fn compiler_id() u64 {
         h = exe_id(&exe);
     }
     if h == 0 {
-        h = COMPILER_SOURCE_HASH;
+        h = compiler_source_hash();
     }
     if h != 0 {
         unsafe atomic::store_u64(&mut G_CID, h, 0);
@@ -60,54 +60,74 @@ pub(package) fn compiler_id() u64 {
     return h;
 }
 
-/// Content hash of all compiler sources, stamped in memory by
+/// Return the content hash of all compiler sources, stamped in memory by
 /// `driver::emit::stamp_source_hashes` during self-compilation (0 under unstamped bootstrap binaries).
-pub(package) const COMPILER_SOURCE_HASH: u64 = 0x0000000000000000u64;
+@noinline
+@no_const
+fn compiler_source_hash() u64 {
+    return 0x0000000000000000u64;
+}
 
-/// Return `COMPILER_SOURCE_HASH`, falling back to `compiler_id()` when unstamped.
+/// Return `compiler_source_hash()`, falling back to `compiler_id()` when unstamped.
 /// Shared across debug, release, and Wasm compilers built from identical sources so `.tu_cache`
 /// and `.opt_cache` stay enabled on Wasm and portable across compiler profiles.
+@noinline
 pub(package) fn tuc_id() u64 {
-    let h = COMPILER_SOURCE_HASH;
+    let h = compiler_source_hash();
     if h != 0 {
         return h;
     }
     return compiler_id();
 }
 
-/// Content hash of prover-affecting compiler sources, stamped in memory by
+/// Return the content hash of prover-affecting compiler sources, stamped in memory by
 /// `driver::emit::stamp_source_hashes` during self-compilation (0 under unstamped bootstrap binaries).
-pub(package) const PROVER_SOURCE_HASH: u64 = 0x0000000000000000u64;
+@noinline
+@no_const
+fn prover_source_hash() u64 {
+    return 0x0000000000000000u64;
+}
 
-/// Return `PROVER_SOURCE_HASH`, falling back to `compiler_id()` when unstamped.
+/// Return `prover_source_hash()`, falling back to `compiler_id()` when unstamped.
+@noinline
 pub(package) fn prover_id() u64 {
-    let h = PROVER_SOURCE_HASH;
+    let h = prover_source_hash();
     if h != 0 {
         return h;
     }
     return compiler_id();
 }
 
-/// Content hash of native-codegen/object-emission compiler sources, stamped in memory by
+/// Return the content hash of native-codegen/object-emission compiler sources, stamped in memory by
 /// `driver::emit::stamp_source_hashes` during self-compilation (0 under unstamped bootstrap binaries).
-pub(package) const CODEGEN_SOURCE_HASH: u64 = 0x0000000000000000u64;
+@noinline
+@no_const
+fn codegen_source_hash() u64 {
+    return 0x0000000000000000u64;
+}
 
-/// Return `CODEGEN_SOURCE_HASH`, falling back to `compiler_id()` when unstamped.
+/// Return `codegen_source_hash()`, falling back to `compiler_id()` when unstamped.
+@noinline
 pub(package) fn codegen_id() u64 {
-    let h = CODEGEN_SOURCE_HASH;
+    let h = codegen_source_hash();
     if h != 0 {
         return h;
     }
     return compiler_id();
 }
 
-/// Content hash of prelude-frontend/serialization compiler sources, stamped in memory by
+/// Return the content hash of prelude-frontend/serialization compiler sources, stamped in memory by
 /// `driver::emit::stamp_source_hashes` during self-compilation (0 under unstamped bootstrap binaries).
-pub(package) const PRELUDE_SOURCE_HASH: u64 = 0x0000000000000000u64;
+@noinline
+@no_const
+fn prelude_source_hash() u64 {
+    return 0x0000000000000000u64;
+}
 
-/// Return `PRELUDE_SOURCE_HASH`, falling back to `compiler_id()` when unstamped.
+/// Return `prelude_source_hash()`, falling back to `compiler_id()` when unstamped.
+@noinline
 pub(package) fn prelude_id() u64 {
-    let h = PRELUDE_SOURCE_HASH;
+    let h = prelude_source_hash();
     if h != 0 {
         return h;
     }

@@ -717,6 +717,40 @@ extend Isel {
                 }
             }
         }
+        // Pair `urem`/`srem` with dominated matching `udiv`/`sdiv` to reuse `%rax` from one `div`/`idiv`.
+        let mut rems = Vector::<u32>::new();
+        for q in 0..cr.lv.order.len() {
+            let k = cr.lv.order[q];
+            let bk = b.blocks[k as usize];
+            for i in bk.start..bk.start + bk.len {
+                if self.skip_inst[i as usize] {
+                    continue;
+                }
+                let t = b.insts[i as usize];
+                if is_vec(t.ty) || t.ty == T_I128 {
+                    continue;
+                }
+                if t.op == O_UREM || t.op == O_SREM {
+                    if rems.len() < 16 {
+                        rems.push(i);
+                    }
+                } else if (t.op == O_UDIV || t.op == O_SDIV) && rems.len() > 0 {
+                    let want_rem = ast::pick(t.op == O_UDIV, O_UREM, O_SREM);
+                    for ri in 0..rems.len() {
+                        let r = rems[ri];
+                        let rt = b.insts[r as usize];
+                        if rt.op == want_rem && rt.ty == t.ty && rt.a == t.a && rt.b == t.b {
+                            let rb = def_blk[r as usize];
+                            if cr.lv.dominates_small(rb, k) {
+                                self.div_from_rem[i as usize] = r;
+                                self.rem_save_q[r as usize] = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Phase 3: detect compare/overflow flag folding into immediately consuming
         // branches, selects, and conditional increments without intervening flag clobbers.
         for q in 0..cr.lv.order.len() {

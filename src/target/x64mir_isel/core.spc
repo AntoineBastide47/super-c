@@ -771,6 +771,9 @@ pub(module) struct Isel {
     pub(module) rmw_alu: Vector<u32>, // Load inst -> ALU inst eligible for memory RMW (`add [mem], r/imm`)
     pub(module) twin_mul: Vector<u32>, // Paired `mul`+`mulh` inst index sharing a single `mul`/`imul`
     pub(module) twin_second: Vector<bool>, // True on the second half of a paired widening multiply
+    pub(module) div_from_rem: Vector<u32>, // `udiv`/`sdiv` inst index reusing quotient of a dominating `urem`/`srem`
+    pub(module) rem_save_q: Vector<bool>, // True on `urem`/`srem` whose `RAX` quotient is reused by a dominated div
+    pub(module) rem_q_vreg: Vector<u32>, // Saved quotient vreg produced alongside a paired `urem`/`srem`
     pub(module) bsr_src: Vector<Value>, // Matched `clz`/`bsr` source value for single-instruction folding
     pub(module) bit_hi8_src: Vector<Value>, // Matched high-byte extract (`(x >> 8) & 0xff`) source value
     pub(module) add_lea_shl: Vector<u32>, // `add` inst -> folded shift inst lowered as scaled `lea`
@@ -864,6 +867,9 @@ extend Isel {
             rmw_alu: Vector::<u32>::new(),
             twin_mul: Vector::<u32>::new(),
             twin_second: Vector::<bool>::new(),
+            div_from_rem: Vector::<u32>::new(),
+            rem_save_q: Vector::<bool>::new(),
+            rem_q_vreg: Vector::<u32>::new(),
             bsr_src: Vector::<Value>::new(),
             bit_hi8_src: Vector::<Value>::new(),
             add_lea_shl: Vector::<u32>::new(),
@@ -938,6 +944,9 @@ extend Isel {
         fill(&mut s.rmw_alu, ni, NONE);
         fill(&mut s.twin_mul, ni, NONE);
         fill(&mut s.twin_second, ni, false);
+        fill(&mut s.div_from_rem, ni, NONE);
+        fill(&mut s.rem_save_q, ni, false);
+        fill(&mut s.rem_q_vreg, ni, m::NO_REG);
         fill(&mut s.bsr_src, ni, VNONE);
         fill(&mut s.bit_hi8_src, ni, VNONE);
         fill(&mut s.add_lea_shl, ni, NONE);

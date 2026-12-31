@@ -6,6 +6,7 @@ import stdio;
 import build_system::build as bsys;
 import build_system::update as bupd;
 import driver::util as du;
+import lexer::lexer as lex;
 import module::loader as loader;
 import std::platform::env as penv;
 import std::platform::fs;
@@ -630,4 +631,95 @@ fn bindgen_jobs_flag_matches_serial() {
         assert(f1.len() != 0 && f1 == f4, "parallel bindgen matches serial output byte for byte");
     }
     assert_eq(cli::superc_in(root, "bindgen hdrs -o out0 --jobs=0").exit, 1);
+}
+
+fn scan_hash_pair(text: str) (u64, u64) {
+    let mut s = String::from_str(text);
+    s.pad_nul(lex::SOURCE_PAD);
+    let mut lx = lex::Lexer::new(&mut s, "test.spc");
+    lx.scan_tokens();
+    assert(!lx.has_errors(), "test snippet lexes cleanly");
+    return loader::hash_token_stream(lx.bytes, &lx.tokens);
+}
+
+@test
+fn hash_token_stream_comment_invariance() {
+    let (t0, l0) = scan_hash_pair("pub fn f() i32 {\n    return 1;\n}\n");
+    assert(t0 != 0 && l0 != 0, "hashes are non-zero");
+
+    // Trailing end-of-line and EOF comments preserve both tok_id and loc_tok_id.
+    let (t1, l1) = scan_hash_pair("pub fn f() i32 { // eol comment\n    return 1; // value\n}\n// trailing\n");
+    assert_eq(t0, t1);
+    assert_eq(l0, l1);
+
+    // A line-shifting comment preserves tok_id but changes loc_tok_id (for debug/trap line numbers).
+    let (t2, l2) = scan_hash_pair("// shifted\npub fn f() i32 {\n    return 1;\n}\n");
+    assert_eq(t0, t2);
+    assert(l0 != l2, "line shift changes loc_tok_id");
+
+    // A column-shifting inline block comment preserves tok_id but changes loc_tok_id.
+    let (t3, l3) = scan_hash_pair("/* pad */ pub fn f() i32 {\n    return 1;\n}\n");
+    assert_eq(t0, t3);
+    assert(l0 != l3, "column shift changes loc_tok_id");
+
+    // Any real code or string-literal change alters both hashes.
+    let (t4, l4) = scan_hash_pair("pub fn f() i32 {\n    return 2;\n}\n");
+    assert(t0 != t4 && l0 != l4, "code change alters both hashes");
+    let (ts1, ls1) = scan_hash_pair("pub fn s() str { return \"a // b\"; }\n");
+    let (ts2, ls2) = scan_hash_pair("pub fn s() str { return \"a // c\"; }\n");
+    assert(ts1 != ts2 && ls1 != ls2, "comment-like text inside string literal alters both hashes");
+
+    // Empty and comment-only sources produce non-zero, identical hashes.
+    let (te0, le0) = scan_hash_pair("");
+    let (te1, le1) = scan_hash_pair("// only comments\n/* block */\n");
+    assert(te0 != 0 && le0 != 0, "empty source hashes are non-zero");
+    assert_eq(te0, te1);
+    assert_eq(le0, le1);
+}
+
+@test
+fn emit_stamp_ignores_position_preserving_comments() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    let cache = format("{}/cache", p.dir());
+    let _env = cli::set_env("SC_CACHE_DIR", &cache);
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/lib.spc", "pub fn val() i32 {\n    return 3;\n}\n");
+    p.mkfile("src/main.spc", "import lib;\nfn main() i32 {\n    return lib::val();\n}\n");
+    let root = p.dir();
+
+    let cold = cli::superc_in(root, "build -o app");
+    assert(cold.ok(), "initial build succeeds");
+
+    // Position-preserving comment edit (end-of-line + EOF) hits .emit_stamp directly.
+    p.mkfile("src/lib.spc", "pub fn val() i32 { // unchanged position\n    return 3;\n}\n// trailing note\n");
+    let fast = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build -o app");
+    assert(fast.ok(), "comment-only build succeeds");
+    assert(!fast.out_has("phase load"), "position-preserving comment edit skips transpilation via .emit_stamp");
+
+    // Even when .emit_stamp is bypassed, prover and .tu_cache both reuse the comment-edited module.
+    p.mkfile("src/lib.spc", "pub fn val() i32 { // another eol note\n    return 3;\n}\n// second trailing note\n");
+    let bypass = cli::superc_env_in(root, "SC_NO_EMIT_CACHE", "1 SC_CEMIT_STATS=1 SC_BUILD_STATS=-", "build -o app");
+    assert(bypass.ok(), "SC_NO_EMIT_CACHE comment-only build succeeds");
+    assert(bypass.out_has("prove: 0 to prove"), "prover skips comment-edited module");
+    assert(bypass.out_has("\"stale\":0"), ".tu_cache replays all modules across position-preserving comment edit");
+
+    // Line-shifting comment edit must re-emit (for line info) while still hitting the proof record.
+    p.mkfile("src/lib.spc", "// shift line\npub fn val() i32 {\n    return 3;\n}\n");
+    let shifted = cli::superc_env_in(root, "SC_CEMIT_STATS", "1", "build -o app");
+    assert(shifted.ok(), "line-shifting comment edit builds");
+    assert(shifted.out_has("phase load"), "line-shifting comment edit does not skip .emit_stamp");
+    assert(shifted.out_has("prove: 0 to prove"), "line-shifting comment edit still hits canonical proof record");
+
+    // Unclosed block comment is a lex error and must not be swallowed by .emit_stamp.
+    p.mkfile("src/lib.spc", "pub fn val() i32 {\n    return 3;\n}\n/* unterminated\n");
+    let bad = cli::superc_in(root, "build -o app");
+    assert(bad.exit != 0, "unterminated block comment fails build");
+
+    // Real code edit compiles and produces the updated exit code.
+    p.mkfile("src/lib.spc", "pub fn val() i32 {\n    return 7;\n}\n");
+    let run = cli::superc_in(root, "run");
+    assert_eq(run.exit, 7);
 }

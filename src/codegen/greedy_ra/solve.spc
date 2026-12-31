@@ -459,10 +459,16 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         let no_csr = has_no_csr && v.orig_vreg as usize < nv && f.vreg_no_csr[v.orig_vreg as usize];
         let no_upper = has_no_upper && v.is_fp && v.orig_vreg as usize < nv && f.vreg_no_upper[v.orig_vreg as usize];
         let (pool, caller, callee) = vreg_pools(cfg, v.is_fp, no_csr, no_upper);
+        let pair_free = cfg.csr_pair_free && ((used_csr & callee).count_ones() & 1) != 0;
+        let eff_csr_cost: u64 = if pair_free {
+            0u64
+        } else {
+            cfg.csr_cost
+        };
         let csr_allowed = if v.is_remat && !(v.is_heavy_remat && v.has_loop_use) {
             v.raw_cost > remat_csr_thresh
         } else {
-            v.raw_cost > cfg.csr_cost as u64
+            v.raw_cost > eff_csr_cost
         };
 
         let mut chosen: u8 = PHYS_NONE;
@@ -745,7 +751,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     }
                     let cid = confs[0];
                     let cv = vregs[cid as usize];
-                    if cv.is_split_local || cv.raw_cost <= cfg.csr_cost as u64 {
+                    if cv.is_split_local || cv.raw_cost <= eff_csr_cost {
                         continue;
                     }
                     if has_no_csr && cv.orig_vreg as usize < nv && f.vreg_no_csr[cv.orig_vreg as usize] {

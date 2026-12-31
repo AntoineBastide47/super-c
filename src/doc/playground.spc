@@ -1220,6 +1220,10 @@ pub(package) const fn play_js() str<'static> {
     ].join('\n')
   };
 
+  var cachedExampleSnapshots = null;
+  var activeUnmount = null;
+
+  function mountPlay() {
   var shell = document.querySelector('.play-shell');
   var editorWrap = document.getElementById('play-editor-wrap');
   var editorStage = document.getElementById('play-editor-stage');
@@ -1263,7 +1267,14 @@ pub(package) const fn play_js() str<'static> {
   var pickWasm = document.getElementById('pick-wasm');
   var pickStd = document.getElementById('pick-std');
   var tabs = document.querySelectorAll('.play-tab');
-  if (!shell || !codeEl) return;
+  if (!shell || !codeEl) return null;
+
+  var mounted = true;
+  var globalCleanups = [];
+  function addGlobal(target, type, fn, opts) {
+    target.addEventListener(type, fn, opts);
+    globalCleanups.push([target, type, fn, opts]);
+  }
 
   var SC_CODE = window.__SC_CODE__;
   var COMP_KINDS = {
@@ -1289,7 +1300,8 @@ pub(package) const fn play_js() str<'static> {
 
   var worker = null;
   var workerPort = null;
-  var exampleSnapshots = null;
+  var workerHandle = null;
+  var exampleSnapshots = cachedExampleSnapshots;
   var ready = false;
   var busy = false;
   var reqId = 0;
@@ -3010,10 +3022,18 @@ pub(package) const fn play_js() str<'static> {
 
   function loadExampleSnapshots() {
     if (window.location.protocol === 'file:' || shell.getAttribute('data-bundled') !== 'true') return;
+    if (cachedExampleSnapshots) {
+      exampleSnapshots = cachedExampleSnapshots;
+      var ck = exampleEl ? exampleEl.value : 'hello';
+      if (codeEl.value === EXAMPLES[ck]) applyExampleSnapshot(ck);
+      return;
+    }
     fetch('play/examples-lsp.json').then(function (r) {
       return r.ok ? r.json() : null;
     }).then(function (data) {
       if (!data) return;
+      cachedExampleSnapshots = data;
+      if (!mounted) return;
       exampleSnapshots = data;
       var k = exampleEl ? exampleEl.value : 'hello';
       if (codeEl.value === EXAMPLES[k]) applyExampleSnapshot(k);
@@ -3058,28 +3078,11 @@ pub(package) const fn play_js() str<'static> {
       return;
     }
     var workerUrl = shell.getAttribute('data-worker') || 'play-worker.js';
-    try {
-      if (typeof SharedWorker === 'function') {
-        worker = new SharedWorker(workerUrl);
-        workerPort = worker.port;
-        workerPort.start();
-      } else {
-        worker = new Worker(workerUrl);
-        workerPort = worker;
-      }
-    } catch (_) {
-      try {
-        worker = new Worker(workerUrl);
-        workerPort = worker;
-      } catch (err) {
-        setStatus('Worker unavailable', 'status-err');
-        showBanner('Could not start playground worker: ' + String(err));
-        loaderEl.hidden = false;
-        return;
-      }
-    }
-    workerPort.onmessage = function (ev) {
+    function onWorkerMessage(ev) {
+      if (!mounted) return;
       var msg = ev.data || {};
+      if (msg.id && String(msg.id).indexOf('s_') === 0) return;
+      if (msg.type === 'prewarmed') return;
       if (msg.type === 'ready') {
         ready = true;
         loaderEl.hidden = true;
@@ -3371,7 +3374,33 @@ pub(package) const fn play_js() str<'static> {
         outputEl.textContent = 'Error: ' + (msg.error || 'Unknown error');
         setStatus('Error', 'status-err');
       }
-    };
+    }
+    try {
+      if (SC_CODE && typeof SC_CODE.acquireWorker === 'function') {
+        workerHandle = SC_CODE.acquireWorker(workerUrl, onWorkerMessage);
+        workerPort = workerHandle;
+      } else if (typeof SharedWorker === 'function') {
+        worker = new SharedWorker(workerUrl);
+        workerPort = worker.port;
+        workerPort.onmessage = onWorkerMessage;
+        workerPort.start();
+      } else {
+        worker = new Worker(workerUrl);
+        workerPort = worker;
+        workerPort.onmessage = onWorkerMessage;
+      }
+    } catch (err) {
+      try {
+        worker = new Worker(workerUrl);
+        workerPort = worker;
+        workerPort.onmessage = onWorkerMessage;
+      } catch (err2) {
+        setStatus('Worker unavailable', 'status-err');
+        showBanner('Could not start playground worker: ' + String(err2 || err));
+        loaderEl.hidden = false;
+        return;
+      }
+    }
     postWorker({ type: 'init', bundled: shell.getAttribute('data-bundled') === 'true', baseUrl: '' });
   }
 
@@ -3576,7 +3605,7 @@ pub(package) const fn play_js() str<'static> {
     });
   }
 
-  window.addEventListener('mousemove', function (ev) {
+    addGlobal(window, 'mousemove', function (ev) {
     if (!dragState) return;
     var pos = clientToPos(ev.clientX, ev.clientY, true);
     if (!pos) return;
@@ -3604,17 +3633,17 @@ pub(package) const fn play_js() str<'static> {
     renderCaretAndSelection(true);
   });
 
-  window.addEventListener('mouseup', function () {
+  addGlobal(window, 'mouseup', function () {
     dragState = null;
   });
 
-  window.addEventListener('scroll', function () {
+  addGlobal(window, 'scroll', function () {
     hideHover();
     hideComplete();
     hideSig();
   }, { passive: true });
 
-  window.addEventListener('resize', function () {
+  addGlobal(window, 'resize', function () {
     charMetrics = null;
     measureInlayHints();
     renderCaretAndSelection(false);
@@ -3632,7 +3661,7 @@ pub(package) const fn play_js() str<'static> {
     }, 150);
   });
 
-  document.addEventListener('selectionchange', function () {
+  addGlobal(document, 'selectionchange', function () {
     if (document.activeElement === codeEl) {
       renderCaretAndSelection(false);
     }
@@ -3649,14 +3678,14 @@ pub(package) const fn play_js() str<'static> {
     });
   }
 
-  window.addEventListener('keydown', function (ev) {
+  addGlobal(window, 'keydown', function (ev) {
     if (ev.key === 'Control' || ev.key === 'Meta') {
       ctrlKeyDown = true;
       if (editorStage) editorStage.classList.add('ctrl-link-mode');
     }
   });
 
-  window.addEventListener('keyup', function (ev) {
+  addGlobal(window, 'keyup', function (ev) {
     if (ev.key === 'Control' || ev.key === 'Meta') {
       ctrlKeyDown = false;
       ctrlHoverLink = null;
@@ -3665,7 +3694,7 @@ pub(package) const fn play_js() str<'static> {
     }
   });
 
-  window.addEventListener('blur', function () {
+  addGlobal(window, 'blur', function () {
     ctrlKeyDown = false;
     ctrlHoverLink = null;
     dragState = null;
@@ -3967,6 +3996,46 @@ pub(package) const fn play_js() str<'static> {
   syncTestBenchButtons();
   setBusy(false);
   startWorker();
+
+  return function unmountPlay() {
+    mounted = false;
+    if (lspSyncTimer) { clearTimeout(lspSyncTimer); lspSyncTimer = null; }
+    if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = null; }
+    if (hoverHideTimer) { clearTimeout(hoverHideTimer); hoverHideTimer = null; }
+    if (compTimer) { clearTimeout(compTimer); compTimer = null; }
+    if (caretTypingTimer) { clearTimeout(caretTypingTimer); caretTypingTimer = null; }
+    for (var gi = 0; gi < globalCleanups.length; gi++) {
+      var g = globalCleanups[gi];
+      try { g[0].removeEventListener(g[1], g[2], g[3]); } catch (_) {}
+    }
+    globalCleanups = [];
+    if (workerHandle && workerHandle.release) {
+      try { workerHandle.release(); } catch (_) {}
+    } else if (workerPort) {
+      workerPort.onmessage = null;
+    }
+    workerHandle = null;
+    workerPort = null;
+    worker = null;
+  };
+  }
+
+  window.__scUnmountPlay = function () {
+    window.__scPlayMounted = false;
+    if (activeUnmount) {
+      var fn = activeUnmount;
+      activeUnmount = null;
+      fn();
+    }
+  };
+  window.__scMountPlay = function () {
+    window.__scUnmountPlay();
+    activeUnmount = mountPlay();
+    window.__scPlayMounted = !!activeUnmount;
+  };
+  if (document.querySelector('.play-shell')) {
+    window.__scMountPlay();
+  }
 })();
 )";
 }
@@ -5981,9 +6050,6 @@ pub(package) const fn play_worker_js() str<'static> {
 
     function loadFromUrls(wasmUrl, stdUrl, cacheUrl, statusPort) {
       if (statusPort) statusPort.postMessage({ type: 'status', text: 'Downloading super-c.wasm & std...' });
-      var fetchCache = cacheUrl
-        ? fetch(cacheUrl).then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; })
-        : Promise.resolve(null);
       return Promise.all([
         fetch(wasmUrl).then(function (r) {
           if (!r.ok) throw new Error('HTTP ' + r.status + ' for ' + wasmUrl);
@@ -5993,13 +6059,11 @@ pub(package) const fn play_worker_js() str<'static> {
           if (!r.ok) throw new Error('HTTP ' + r.status + ' for ' + stdUrl);
           return r.json();
         }),
-        fetchCache,
         openCacheDb()
-      ]).then(function (quad) {
-        var wasmBuf = quad[0];
-        var stdObj = quad[1];
-        var bundledCache = quad[2];
-        cacheDb = quad[3];
+      ]).then(function (triple) {
+        var wasmBuf = triple[0];
+        var stdObj = triple[1];
+        cacheDb = triple[2];
         cacheNs = computeCacheNamespace(wasmBuf, stdObj);
         if (statusPort) statusPort.postMessage({ type: 'status', text: 'Compiling WebAssembly module...' });
         return Promise.all([
@@ -6008,33 +6072,64 @@ pub(package) const fn play_worker_js() str<'static> {
         ]).then(function (resPair) {
           var mod = resPair[0];
           var idbCache = resPair[1] || {};
-          var merged = {};
-          persistedKeys = new Map();
-          if (bundledCache) {
-            var bkeys = Object.keys(bundledCache);
-            for (var bi = 0; bi < bkeys.length; bi++) {
-              merged[bkeys[bi]] = bundledCache[bkeys[bi]];
-            }
+          var markerKey = '__sc_bundle_url__';
+          var seededUrl = '';
+          if (idbCache[markerKey]) {
+            try { seededUrl = DECODER.decode(idbCache[markerKey]); } catch (_) { seededUrl = ''; }
+            delete idbCache[markerKey];
           }
-          var ikeys = Object.keys(idbCache);
-          for (var ii = 0; ii < ikeys.length; ii++) {
-            merged[ikeys[ii]] = idbCache[ikeys[ii]];
-            var iv = idbCache[ikeys[ii]];
-            var inLen = iv ? iv.length : 0;
-            var ih = (2166136261 ^ inLen) >>> 0;
-            var istep = inLen > 4096 ? Math.floor(inLen / 1024) : 1;
-            for (var iq = 0; iq < inLen; iq += istep) {
-              ih ^= iv[iq];
-              ih = Math.imul(ih, 16777619) >>> 0;
+          var needBundle = !!(cacheUrl && seededUrl !== cacheUrl);
+          var bundlePromise = needBundle
+            ? fetch(cacheUrl).then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; })
+            : Promise.resolve(null);
+          return bundlePromise.then(function (bundledCache) {
+            var merged = {};
+            persistedKeys = new Map();
+            var toPersist = [];
+            function recordSig(key, bytes) {
+              var inLen = bytes ? bytes.length : 0;
+              var ih = (2166136261 ^ inLen) >>> 0;
+              var istep = inLen > 4096 ? Math.floor(inLen / 1024) : 1;
+              for (var iq = 0; iq < inLen; iq += istep) {
+                ih ^= bytes[iq];
+                ih = Math.imul(ih, 16777619) >>> 0;
+              }
+              if (inLen > 0) {
+                ih ^= bytes[inLen - 1];
+                ih = Math.imul(ih, 16777619) >>> 0;
+              }
+              persistedKeys.set(key, inLen + ':' + ih.toString(16));
             }
-            if (inLen > 0) {
-              ih ^= iv[inLen - 1];
-              ih = Math.imul(ih, 16777619) >>> 0;
+            if (bundledCache) {
+              var bkeys = Object.keys(bundledCache);
+              for (var bi = 0; bi < bkeys.length; bi++) {
+                var bk = bkeys[bi];
+                var bv = bundledCache[bk];
+                var bbytes = bv instanceof Uint8Array ? bv : (typeof bv === 'string' ? decodeBase64(bv) : null);
+                if (bbytes && bbytes.length > 0) {
+                  var bp = bk.indexOf('/tmp/cache/') === 0 ? bk : ('/tmp/cache/' + bk.replace(/^\/+/, ''));
+                  merged[bp] = bbytes;
+                  if (!idbCache[bp]) {
+                    toPersist.push([bp, bbytes]);
+                    recordSig(bp, bbytes);
+                  }
+                }
+              }
+              if (cacheDb && cacheUrl) {
+                toPersist.push([markerKey, ENCODER.encode(cacheUrl)]);
+              }
             }
-            persistedKeys.set(ikeys[ii], inLen + ':' + ih.toString(16));
-          }
-          session = createSession(mod, stdObj, merged);
-          return session;
+            var ikeys = Object.keys(idbCache);
+            for (var ii = 0; ii < ikeys.length; ii++) {
+              merged[ikeys[ii]] = idbCache[ikeys[ii]];
+              recordSig(ikeys[ii], idbCache[ikeys[ii]]);
+            }
+            session = createSession(mod, stdObj, merged);
+            if (toPersist.length && cacheDb && cacheNs) {
+              idbSaveEntries(cacheDb, cacheNs, toPersist);
+            }
+            return session;
+          });
         });
       });
     }

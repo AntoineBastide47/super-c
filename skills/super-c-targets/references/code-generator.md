@@ -142,7 +142,8 @@ function. Never emit wrong machine code.
 ## Target-Specific Folds and Notes
 
 Read the target `.spc` file for full tables:
-  - **arm64 (`a64gen/`):** load/store pairing (`pair_next`, up to 7 pure scalar ops) with
+  - **arm64 (`a64gen/`):** cold-block tail sinking (`sink_cold_blocks`, preserving shrink-wrap
+    `after` partitions), load/store pairing (`pair_next`, up to 7 pure scalar ops) with
     partial-store forwarding hazard guards (`store_fwd_hazard`), compact 1-byte rodata word-offset
     jump tables (with wide-table retry), `VOP_VDOT` widening dot reductions (`udot`/`sdot`),
     `FOLD_XUSE`/`FOLD_XIDX` extended operands, `FOLD_CCMP`
