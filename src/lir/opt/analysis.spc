@@ -1757,7 +1757,7 @@ extend Opt {
 
     @noinline
     pub(module) const fn fields_apart(self: &Self, pk: &Package, b: &Body, h: u32, t: Inst, cls: u64) bool {
-        if (cls & cls - 1) != 0 || (cls & class_bit(CL_OTHER)) != 0 || (self.imprecise[h as usize] & cls) != 0 {
+        if (cls & cls - 1) != 0 || (cls & (class_bit(CL_OTHER) | self.sbits)) != 0 || (self.imprecise[h as usize] & cls) != 0 {
             return false;
         }
         let a = self.val(t.a);
@@ -1774,7 +1774,7 @@ extend Opt {
                 }
                 continue;
             }
-            if (class_bit(self.loop_acc(si, h)) & cls) == 0 {
+            if (self.under_bits(self.loop_acc(si, h)) & cls) == 0 {
                 continue;
             }
             if st.op != O_STORE {

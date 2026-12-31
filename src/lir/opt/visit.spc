@@ -1178,7 +1178,7 @@ extend Opt {
             if !wait && n >= 1 && n <= 32 {
                 let (di, ro_off) = ro_span(pk, b, t.b, 0, n as i64);
                 if di != NONE {
-                    let (base, base_off) = if is_op(b, t.a, O_PTRADD) && b.insts[t.a as usize].b == VNONE {
+                    let (base, base_off) = if is_op(b, t.a, O_PTRADD) && b.insts[t.a as usize].b == VNONE && (pk.ptr_bytes > 4 || (b.insts[t.a as usize].aux & PTR_INBOUNDS) != 0) {
                         (b.insts[t.a as usize].a, (b.insts[t.a as usize].c as i32) as i64)
                     } else {
                         (t.a, 0i64)
@@ -1240,7 +1240,7 @@ extend Opt {
             if n == 1 || n == 2 || n == 4 || n == 8 {
                 let ty = int_type(n as u32);
                 let v = self.constant(b, ty, (fill.unwrap() & 0xFF) * 0x0101010101010101 & width_mask(ty, 8));
-                let (base, off) = if is_op(b, t.a, O_PTRADD) && b.insts[t.a as usize].b == VNONE {
+                let (base, off) = if is_op(b, t.a, O_PTRADD) && b.insts[t.a as usize].b == VNONE && (pk.ptr_bytes > 4 || (b.insts[t.a as usize].aux & PTR_INBOUNDS) != 0) {
                     (b.insts[t.a as usize].a, b.insts[t.a as usize].c)
                 } else {
                     (t.a, 0u32)
@@ -2385,10 +2385,13 @@ extend Opt {
                         }
                     }
                     if t.op != O_PTRADD && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_PTRADD && b.insts[t.a as usize].b == VNONE {
-                        let off = (t.c as i32) as i64 + (b.insts[t.a as usize].c as i32) as i64;
-                        if off >= -0x80000000 && off <= 0x7FFFFFFF {
-                            t.a = b.insts[t.a as usize].a;
-                            t.c = off as u32;
+                        let pa = b.insts[t.a as usize];
+                        if pk.ptr_bytes > 4 || (pa.aux & PTR_INBOUNDS) != 0 {
+                            let off = (t.c as i32) as i64 + (pa.c as i32) as i64;
+                            if off >= -0x80000000 && off <= 0x7FFFFFFF {
+                                t.a = pa.a;
+                                t.c = off as u32;
+                            }
                         }
                     }
                     if (t.op != O_PTRADD || t.b != VNONE) && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_PTRADD && b.insts[t.a as usize].b != VNONE && b.insts[t.a as usize].c != 0 && !self.moved[t.a as usize] && !slot_based(
@@ -2397,7 +2400,7 @@ extend Opt {
                     ) {
                         let pa = b.insts[t.a as usize];
                         let off = (t.c as i32) as i64 + (pa.c as i32) as i64;
-                        if off >= -0x80000000 && off <= 0x7FFFFFFF {
+                        if (t.op == O_PTRADD || pk.ptr_bytes > 4 || (pa.aux & PTR_INBOUNDS) != 0) && off >= -0x80000000 && off <= 0x7FFFFFFF {
                             let mut q = switch self.unbiased.get(&t.a) {
                                 Some(x) => *x,
                                 None => NONE,
@@ -2423,10 +2426,13 @@ extend Opt {
                 ir::O_ALOAD | ir::O_ASTORE | ir::O_ARMW => {
                     self.note_deref_nonnull(b, t.a, t.c as i32);
                     if (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_PTRADD && b.insts[t.a as usize].b == VNONE {
-                        let off = (t.c as i32) as i64 + (b.insts[t.a as usize].c as i32) as i64;
-                        if off >= -0x80000000 && off <= 0x7FFFFFFF {
-                            t.a = b.insts[t.a as usize].a;
-                            t.c = off as u32;
+                        let pa = b.insts[t.a as usize];
+                        if pk.ptr_bytes > 4 || (pa.aux & PTR_INBOUNDS) != 0 {
+                            let off = (t.c as i32) as i64 + (pa.c as i32) as i64;
+                            if off >= -0x80000000 && off <= 0x7FFFFFFF {
+                                t.a = pa.a;
+                                t.c = off as u32;
+                            }
                         }
                     }
                     b.insts[i as usize] = t;

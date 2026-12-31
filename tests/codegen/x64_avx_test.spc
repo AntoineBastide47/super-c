@@ -182,6 +182,19 @@ fn vsel_i32x4_add(a: &[i32; 4], b: &[i32; 4], acc: &[i32; 4], x: &[i32; 4], out:
     *out = va.greater_than(vb).choose(vacc.wrapping_add(vx), vacc).to_array();
 }
 
+@noinline
+@export("choose_f32x2_v3")
+fn choose_f32x2_v3(a: &[f32; 2], b: &[f32; 2], m: &[i32; 2], out: &mut [f32; 2]) {
+    let va = simd::Simd::<f32, 2>::from_array(*a);
+    let vb = simd::Simd::<f32, 2>::from_array(*b);
+    let vm = simd::Simd::<i32, 2>::from_array(*m);
+    let z = simd::Simd::<i32, 2>::splat(0);
+    let c0 = vm.equal(z);
+    let c1 = vm.greater_than(z);
+    let r = c0.choose(va, vb);
+    *out = c1.choose(r + va, r + vb).to_array();
+}
+
 fn check_f32_bits(a: f32, b: f32) bool {
     return a.to_bits() == b.to_bits();
 }
@@ -447,6 +460,15 @@ fn main() i32 {
         }
     }
 
+    let c2a: [f32; 2] = [10.0, 20.0];
+    let c2b: [f32; 2] = [3.0, 4.0];
+    let c2m: [i32; 2] = [0, 1];
+    let mut c2o: [f32; 2] = [0.0; 2];
+    choose_f32x2_v3(&c2a, &c2b, &c2m, &mut c2o);
+    if !check_f32_bits(c2o[0], 13.0) || !check_f32_bits(c2o[1], 24.0) {
+        return 29;
+    }
+
     return 0;
 }
 )";
@@ -599,6 +621,12 @@ fn check_v3_invariants(out: str) {
     assert(!trim.contains("vmovdqu (%rsp)"), trim);
     assert(count_substr(trim, "vpcmpeqb (%rip)") >= 8, trim);
     assert(count_substr(trim, "vpcmpeqd") <= 4, trim);
+
+    // Sub-256-bit integer compares on AVX use 3-op VEX forms without clobbering SV2 (%xmm5).
+    let cf2 = fn_asm_prefix(out, "choose_f32x2_v3");
+    assert(cf2.contains("vpcmpeqd %xmm"), cf2);
+    assert(cf2.contains("vpcmpgtd %xmm"), cf2);
+    assert(!cf2.contains("vmovaps "), cf2);
 }
 
 fn check_v4_invariants(out: str) {

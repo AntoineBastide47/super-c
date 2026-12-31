@@ -19193,6 +19193,100 @@ b0(v0: i64):
     same_result(&b, &a, "top", x, 18);
 }
 
+// An outer read of `v0+24` outside an inlined scope (`scope @20:3 g0 v4`, `v4 = v0+16`) aliases a scoped store
+// to `v4+8`: `fields_apart` must check `under_bits` rather than `class_bit`, so LICM keeps the read in the loop.
+@test
+fn an_outer_read_sees_stores_inside_an_inlined_scope() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+file f0 "t.spc"
+sym @g fn global noinline
+sym @top fn global
+fn @g
+  file f0
+  sig (ptr, i64) -> i64
+  ref p0 40 noalias
+  scope @20:3 g0 v4
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = ptradd v0+16 inbounds nonnull !20:9
+  jmp b1(v2, v2)
+b1(v5: i64, v6: i64):
+  v7 = icmp.ult v5, v1
+  br v7, b2, b3
+b2:
+  v8 = load.i64 v0+24 align 3 tbaa 4
+  v9 = add.i64 v6, v8
+  v10 = add.i64 v8, v3 !10:5@20:3
+  store v10, v4+8 align 3 tbaa 4 !11:5@20:3
+  v11 = add.i64 v5, v3
+  jmp b1(v11, v9)
+b3:
+  ret v6
+fn @top
+  sig (i64) -> i64
+  slot s0 size 40 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 5
+  store v2, v1+24 align 3
+  v3 = call.i64 @g(v1, v0) : (ptr, i64) -> i64
+  ret v3
+)",
+    );
+    // n = 3: 5 + 6 + 7.
+    let x: []u64 = [3];
+    same_result(&b, &a, "top", x, 18);
+}
+
+// Loop promotion (`place_apart`) must normalize both classes to their common scope: a scoped store to `v4+8`
+// (`v4 = v0+16`, inside `scope @20:3`) is not disjoint from an outer load of `v0+24` outside that scope.
+@test
+fn loop_promotion_does_not_split_scoped_store_from_outer_load() {
+    let (b, a) = optimized(
+        M"(lir ptr 8
+file f0 "t.spc"
+sym @g fn global noinline
+sym @top fn global
+fn @g
+  file f0
+  sig (ptr, i64) -> i64
+  ref p0 40 noalias
+  scope @20:3 g0 v4
+b0(v0: ptr, v1: i64):
+  v2 = iconst.i64 0
+  v3 = iconst.i64 1
+  v4 = ptradd v0+16 inbounds nonnull !20:9
+  jmp b1(v2)
+b1(v5: i64):
+  v6 = load.i64 v0+24 align 3 tbaa 4
+  v7 = icmp.ugt v6, v1
+  br v7, b2, b3
+b2:
+  v8 = load.i64 v4+8 align 3 tbaa 4 !10:5@20:3
+  v9 = sub.i64 v8, v3 !10:5@20:3
+  store v9, v4+8 align 3 tbaa 4 !11:5@20:3
+  v10 = add.i64 v5, v3
+  jmp b1(v10)
+b3:
+  ret v5
+fn @top
+  sig (i64) -> i64
+  slot s0 size 40 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  v2 = iconst.i64 5
+  store v2, v1+24 align 3
+  v3 = call.i64 @g(v1, v0) : (ptr, i64) -> i64
+  ret v3
+)",
+    );
+    // Decrements from 5 down to 2: 3 iterations.
+    let x: []u64 = [2];
+    same_result(&b, &a, "top", x, 3);
+}
+
 // A chain `c == a || c == b || c == d` whose edges pass the tests' values into a join merges into one branch
 // on their `or` (`common_true`); the merged branch's false edge enters the join from a block the walk's
 // predecessor list does not hold, so the join's parameter is not taken as the one value the listed edges

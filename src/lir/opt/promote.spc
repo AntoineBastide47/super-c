@@ -1146,10 +1146,15 @@ extend Opt {
         let c = self.loop_acc(i, h);
         let qlo = (t.c as i32) as i64;
         let o = self.aobj[i as usize];
-        let scope_other = (class_bit(cls) & self.sbits) != 0 && c == CL_OTHER && (self.member(i) & class_bit(cls)) == 0;
-        return !scope_other && c < CL_MANY && c != cls || c == cls && t.a == s.a && (qlo + type_bytes(tt, pk.ptr_bytes) as i64 <= lo || lo + n <= qlo) || (c >= CL_MANY || c == CL_OTHER) && (tbaa(
+        let both = self.member(cand) & self.member(i);
+        let cl2 = self.base_at(cls, both, self.sbits);
+        let cs2 = self.base_at(c, both, self.sbits);
+        return cl2 < CL_MANY && cs2 < CL_MANY && cl2 != cs2 || cl2 == cs2 && t.a == s.a && (qlo + type_bytes(
+            tt,
+            pk.ptr_bytes,
+        ) as i64 <= lo || lo + n <= qlo) || (cs2 >= CL_MANY || cs2 == CL_OTHER) && (tbaa(t) != 0 && tbaa(s) != 0 && tbaa(
             t,
-        ) != 0 && tbaa(s) != 0 && tbaa(t) != tbaa(s) || tbaa(t) >= TBAA_COUNT_DELTA as usize != tbaa(s) >= TBAA_COUNT_DELTA as usize) || o != NONE && self.aobj[cand as usize] != NONE && o != self.aobj[cand as usize] || tt == ty && self.below_place(
+        ) != tbaa(s) || tbaa(t) >= TBAA_COUNT_DELTA as usize != tbaa(s) >= TBAA_COUNT_DELTA as usize) || o != NONE && self.aobj[cand as usize] != NONE && o != self.aobj[cand as usize] || tt == ty && self.below_place(
             b,
             h,
             s,

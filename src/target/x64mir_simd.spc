@@ -1134,7 +1134,7 @@ fn emit_vcmp_reg(c: &mut x::Code, cfg: &m::MirCfg, cc: u16, vt: u8, rd: u8, rx0:
     } else {
         4
     };
-    if cfg.avx && (nb == 32 || !fl && eb == 8 || fl) {
+    if cfg.avx {
         let l = nb == 32;
         if fl {
             c.vex_rr((lt == T_F64) as u32 * 0x66, 1, 0xC2, false, l, rd, rx, ry);

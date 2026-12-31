@@ -433,3 +433,29 @@ b0:
     // Undefined weak function pointer must not produce a table element section with 0xFFFFFFFF.
     assert(find_section(&linked, 9).is_none(), "undef weak fn ptr emits no bogus elem entry");
 }
+
+@test
+fn wasm_non_inbounds_ptradd_offset_wraps_with_i32_add() {
+    // Non-inbounds ptradd may wrap mod 2^32 (e.g. distributing `(os - 0xFE000000) * 36` into
+    // `os * 36 + 0x48000000`). Wasm `i32.load offset` adds in 33-bit unsigned arithmetic and traps
+    // if the wrapping offset is placed in memarg.offset instead of wrapping `i32.add`.
+    let lir = M"(lir ptr 4
+sym @wrapped_load fn global used
+fn @wrapped_load
+  sig (ptr, i32) -> i32
+b0(v0: ptr, v1: i32):
+  v2 = ptradd v0, v1 * 36
+  v3 = load.i32 v2+1207959564 align 0
+  ret v3
+)";
+    let mut obj = Vector::<u8>::new();
+    let mut err = String::new();
+    assert(wasm_object_of(lir, false, &mut obj, &mut err), err.as_str());
+    let sec = find_section(&obj, 10).unwrap();
+    let code = &obj[sec.0..sec.1];
+    // Expect `i32.add; i32.load align=0 offset=0`, never `i32.load align=0 offset=1207959564`.
+    let add_then_load0: [u8; 4] = [tw::I32_ADD, tw::I32_LOAD, 0, 0];
+    let bad_load_big: [u8; 7] = [tw::I32_LOAD, 0, 0x8C, 0x80, 0x80, 0xC0, 0x04];
+    assert(contains_bytes(code, add_then_load0[0..4]), "wrapped ptradd load emits i32.add + i32.load offset=0");
+    assert(!contains_bytes(code, bad_load_big[0..7]), "wrapped ptradd load must not fold offset into memarg");
+}

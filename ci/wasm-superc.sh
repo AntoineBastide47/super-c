@@ -55,8 +55,10 @@ else
   PRE=""
 fi
 # The guest finds the C compiler and the target's C headers as the host compiler does: through PATH, CC
-# and the WASI variables, passed whole (each may hold spaces).
-exec wasmtime run $PRE --dir=/ --argv0 "$WASM" $ENVF --env "PATH=$PATH" ${CC:+--env "CC=$CC"} \
+# and the WASI variables, passed whole (each may hold spaces). Pass the host working directory in PWD
+# so WASI libc anchors relative paths (such as `inspect ... main.spc`) against the caller's cwd.
+CWD_DIR="$(pwd -P)"
+exec wasmtime run $PRE --dir=/ --argv0 "$WASM" $ENVF --env "PWD=$CWD_DIR" --env "PATH=$PATH" ${CC:+--env "CC=$CC"} \
   ${SDKROOT:+--env "SDKROOT=$SDKROOT"} \
   ${WASI_SDK_PATH:+--env "WASI_SDK_PATH=$WASI_SDK_PATH"} ${WASI_SYSROOT:+--env "WASI_SYSROOT=$WASI_SYSROOT"} \
   -- "$MOD" "$@" $PIN

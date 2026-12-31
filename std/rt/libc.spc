@@ -2657,6 +2657,14 @@ fn preopens_init() {
         }
         fd += 1;
     }
+    if unsafe CWD == null {
+        let pwd = getenv("PWD".ptr() as *const char);
+        if pwd != null && unsafe *(pwd as *const u8) == 47 {
+            let saved = unsafe ERRNO;
+            let _ = chdir(pwd);
+            unsafe ERRNO = saved;
+        }
+    }
 }
 
 const fn prefix_matches(pre: *const u8, pl: usize, path: *const u8) bool {
@@ -2785,6 +2793,7 @@ fn dup_path(p: *const u8) *mut u8 {
 /// Writes the current working directory path into `buf[0..size]`, or allocates if `buf == null`.
 @export("getcwd")
 pub fn getcwd(buf: *mut char, size: usize) *mut char {
+    preopens_init();
     let cwd = if unsafe CWD == null {
         "/".ptr()
     } else {

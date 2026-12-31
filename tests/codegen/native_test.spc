@@ -9280,7 +9280,7 @@ b0(v0: ptr, v1: i32):
   v4 = load.v4i32 v0 align 2
   jmp b1(v2, v4, v4)
 b1(v5: i32, v6: v4i32, v7: v4i32):
-  v8 = ptradd v0, v5 * 4
+  v8 = ptradd v0, v5 * 4 inbounds
   v9 = load.v4i32 v8 align 2
   v10 = vop.max.s.v4i32 (v9, v6)
   v11 = load.v4i32 v8+16 align 2

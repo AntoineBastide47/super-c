@@ -2109,7 +2109,18 @@ extend Gen {
             return so;
         }
         self.get(v);
-        if off >= 0 {
+        if off == 0 {
+            return 0;
+        }
+        // Wasm memarg.offset adds in 33-bit unsigned arithmetic (no mod 2^32 wrap), so only
+        // fold positive offsets when `v` is not a potentially wrapped address.
+        let safe = if (v & (VPARAM | VFLAG)) != 0 {
+            true
+        } else {
+            let vt = self.b().insts[v as usize];
+            !(vt.op == O_PTRADD && (vt.aux & PTR_INBOUNDS) == 0 || vt.op == O_INTTOPTR)
+        };
+        if off > 0 && safe {
             return off as u32;
         }
         self.c.i32_const(off);
