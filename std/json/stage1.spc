@@ -1416,6 +1416,7 @@ fn stage1_x86_avx512(p: *const u8, n: usize, check_utf8: bool, idx: &mut Stage1I
     let mask_lo = Simd::<u8, 16>::splat(0x0Fu8);
     let ws_bits = Simd::<u8, 16>::splat(0x03u8);
     let op_bits = Simd::<u8, 16>::splat(0x1Cu8);
+    let zero = Simd::<u8, 16>::splat(0u8);
 
     let mut prev_esc: u64 = 0u64;
     let mut prev_in_str: u64 = 0u64;
@@ -1511,13 +1512,11 @@ fn resolve_stage1() Stage1Kernel {
 
 @arch(x86_64)
 fn resolve_stage1() Stage1Kernel {
-    if detect::has_level(cpu::Level::V4) && detect::has(cpu::Feature::Pclmulqdq) && detect::has(
-        cpu::Feature::Avx512vbmi,
-    ) {
-        return stage1_x86_avx512 as Stage1Kernel;
+    if detect::has_level(cpu::Level::V4Plus) {
+        return (unsafe stage1_x86_avx512) as Stage1Kernel;
     }
-    if detect::has_level(cpu::Level::V3) && detect::has(cpu::Feature::Pclmulqdq) {
-        return stage1_x86_avx2 as Stage1Kernel;
+    if detect::has_level(cpu::Level::V3Plus) {
+        return (unsafe stage1_x86_avx2) as Stage1Kernel;
     }
     return stage1_portable as Stage1Kernel;
 }
@@ -3590,8 +3589,8 @@ fn select_spec_chunk_kernel() SpecChunkKernel {
 
 @arch(x86_64)
 fn select_spec_chunk_kernel() SpecChunkKernel {
-    if detect::has_level(cpu::Level::V3) && detect::has(cpu::Feature::Pclmulqdq) {
-        return scan_chunk_spec_x86_avx2 as SpecChunkKernel;
+    if detect::has_level(cpu::Level::V3Plus) {
+        return (unsafe scan_chunk_spec_x86_avx2) as SpecChunkKernel;
     }
     return scan_chunk_spec_portable as SpecChunkKernel;
 }
@@ -4321,8 +4320,8 @@ fn select_spec_chunk_raw_kernel() SpecChunkRawKernel {
 
 @arch(x86_64)
 fn select_spec_chunk_raw_kernel() SpecChunkRawKernel {
-    if detect::has_level(cpu::Level::V3) && detect::has(cpu::Feature::Pclmulqdq) {
-        return scan_chunk_spec_raw_x86_avx2 as SpecChunkRawKernel;
+    if detect::has_level(cpu::Level::V3Plus) {
+        return (unsafe scan_chunk_spec_raw_x86_avx2) as SpecChunkRawKernel;
     }
     return scan_chunk_spec_raw_portable as SpecChunkRawKernel;
 }

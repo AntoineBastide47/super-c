@@ -1144,6 +1144,12 @@ extend Svc {
             return Layout { ok: false, unbound: true };
         }
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
+            if self.p().has_gen_syntax && y.kind == TypeKind::TYPE_STRUCT && (t & TYPE_PROV) == 0 {
+                let gm = self.p().gen_ty_of(t);
+                if gm != TYPE_NONE && gm != t {
+                    return self.layout_of(m, gm, null, depth + 1);
+                }
+            }
             return self.aggregate_layout(y.module, y.as_data.decl, null, depth + 1);
         }
         if y.kind == TypeKind::TYPE_INSTANCE {
@@ -1151,10 +1157,188 @@ extend Svc {
             if !self.has_ast(it.module) {
                 return Layout { ok: false };
             }
+            if self.p().has_gen_syntax && self.a(it.module).at_const(it.decl).kind == NodeKind::NODE_STRUCT && self.a(
+                it.module,
+            ).ext_agg(it.decl).is_generative {
+                let gm = self.resolve_gen_inst(m, t, &it, env, depth + 1);
+                if gm != TYPE_NONE && gm != t {
+                    return self.layout_of(m, gm, null, depth + 1);
+                }
+            }
             let frame = inst_frame(self.a(it.module), &it, m, env);
             return self.aggregate_layout(it.module, it.decl, &frame, depth + 1);
         }
         return Layout { ok: false };
+    }
+
+    // Read-only lookup of a synthesized generative struct (`gen_ty_map`) by grounding `it`'s type
+    // arguments under `env` against the frozen package `TypePool` without mutating it.
+    fn resolve_gen_inst(self: &Self, m: ModuleId, t: TypeId, it: &TyInstance, env: *const LayoutEnv, depth: i32) TypeId {
+        if (t & TYPE_PROV) == 0 {
+            let direct = self.p().gen_ty_of(t);
+            if direct != TYPE_NONE {
+                return direct;
+            }
+        }
+        let mut git = TyInstance { module: it.module, decl: it.decl, n: it.n };
+        for i in 0..it.n {
+            let g = self.ground_ty_ro(m, it.args[i as usize], env, depth + 1);
+            if g == TYPE_NONE {
+                return TYPE_NONE;
+            }
+            git.args[i as usize] = g;
+        }
+        let tt = self.p().tt.deref().get_ref();
+        let idx = tt.find_inst(&git);
+        if idx < 0 {
+            return TYPE_NONE;
+        }
+        let ny = Ast::ty_canon(
+            &Ty { kind: TYPE_INSTANCE, concrete: true, module: git.module, as_data: TyAs { inst: idx as u32 } },
+        );
+        let hit = tt.find_ty(&ny);
+        if hit < 0 {
+            return TYPE_NONE;
+        }
+        return self.p().gen_ty_of(hit as TypeId);
+    }
+
+    fn ground_ty_ro(self: &Self, m: ModuleId, t: TypeId, env: *const LayoutEnv, depth: i32) TypeId {
+        if depth > MAX_DEPTH || t == TYPE_NONE {
+            return TYPE_NONE;
+        }
+        let tt = self.p().tt.deref().get_ref();
+        if (t & TYPE_PROV) == 0 && self.a(m).type_concrete(t) {
+            let gm = self.p().gen_ty_of(t);
+            return pick(gm != TYPE_NONE, gm, t);
+        }
+        let y = *self.a(m).type_at(t);
+        if y.kind == TypeKind::TYPE_GENERIC {
+            let mut e = env;
+            while e != null {
+                let ev = unsafe &*e;
+                for i in 0..ev.n {
+                    if ev.pmod == y.module && ev.params[i as usize] == y.as_data.decl {
+                        let r = self.ground_ty_ro(ev.argm, ev.args[i as usize], ev.penv, depth + 1);
+                        if r != TYPE_NONE {
+                            return r;
+                        }
+                    }
+                }
+                e = ev.parent;
+            }
+            if self.defaults {
+                let dft = self.a(y.module).ext(y.as_data.decl).generic_param.default_type;
+                let d = if dft == NODE_NONE {
+                    DefId { module: 0, node: NODE_NONE }
+                } else {
+                    self.a(y.module).resolution_def(dft)
+                };
+                if d.node != NODE_NONE && self.has_ast(d.module) {
+                    let k = self.a(d.module).at_const(d.node).kind;
+                    if (k == NodeKind::NODE_STRUCT || k == NodeKind::NODE_ENUM) && self.a(d.module).ext(d.node).aggregate.generics.len == 0 {
+                        let tk = pick(k == NodeKind::NODE_STRUCT, TypeKind::TYPE_STRUCT, TypeKind::TYPE_ENUM);
+                        let ny = Ast::ty_canon(
+                            &Ty { kind: tk, concrete: true, module: d.module, as_data: TyAs { decl: d.node } },
+                        );
+                        let hit = tt.find_ty(&ny);
+                        return pick(hit >= 0, hit as TypeId, TYPE_NONE);
+                    }
+                }
+            }
+            return TYPE_NONE;
+        }
+        if y.kind == TypeKind::TYPE_CONST_EXPR {
+            let mut v = i128::zero();
+            if !self.cval_of(m, t, env, depth + 1, &mut v) {
+                return TYPE_NONE;
+            }
+            let l = *self.a(m).const_lin_at(y.as_data.inst);
+            let ny = Ast::ty_canon(
+                &Ty {
+                    kind: TYPE_CONST,
+                    qualifier: l.to as u8,
+                    concrete: true,
+                    module: 0,
+                    as_data: TyAs { value: cval_bits(v) },
+                },
+            );
+            let hit = tt.find_ty(&ny);
+            return pick(hit >= 0, hit as TypeId, TYPE_NONE);
+        }
+        if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_SLICE {
+            let ne = self.ground_ty_ro(m, y.as_data.elem, env, depth + 1);
+            if ne == TYPE_NONE {
+                return TYPE_NONE;
+            }
+            let mut ny = y;
+            ny.as_data.elem = ne;
+            ny.concrete = true;
+            let cy = Ast::ty_canon(&ny);
+            let hit = tt.find_ty(&cy);
+            return pick(hit >= 0, hit as TypeId, TYPE_NONE);
+        }
+        if y.arr_like() {
+            let ne = self.ground_ty_ro(m, y.as_data.arr.elem, env, depth + 1);
+            if ne == TYPE_NONE {
+                return TYPE_NONE;
+            }
+            let mut ny = y;
+            if y.arr_sym() || y.is_vec() {
+                let nl = self.ground_ty_ro(m, y.as_data.arr.len, env, depth + 1);
+                if nl == TYPE_NONE {
+                    return TYPE_NONE;
+                }
+                let ly = *tt.at(nl as usize);
+                ny = array_ty(y.kind, ne, nl, &ly);
+            } else {
+                ny.as_data.arr.elem = ne;
+            }
+            ny.concrete = true;
+            let cy = Ast::ty_canon(&ny);
+            let hit = tt.find_ty(&cy);
+            return pick(hit >= 0, hit as TypeId, TYPE_NONE);
+        }
+        if y.kind == TypeKind::TYPE_INSTANCE {
+            let it = *self.a(m).instance(y.as_data.inst);
+            let mut git = TyInstance { module: it.module, decl: it.decl, n: it.n };
+            for i in 0..it.n {
+                let g = self.ground_ty_ro(m, it.args[i as usize], env, depth + 1);
+                if g == TYPE_NONE {
+                    return TYPE_NONE;
+                }
+                git.args[i as usize] = g;
+            }
+            let mut v = tt.vec_of(git.module, git.decl, git.args[0..git.n as usize]);
+            if v.kind != TypeKind::TYPE_ERROR {
+                v.concrete = true;
+                let cv = Ast::ty_canon(&v);
+                let hit = tt.find_ty(&cv);
+                return pick(hit >= 0, hit as TypeId, TYPE_NONE);
+            }
+            let idx = tt.find_inst(&git);
+            if idx < 0 {
+                return TYPE_NONE;
+            }
+            let ny = Ast::ty_canon(
+                &Ty { kind: TYPE_INSTANCE, concrete: true, module: git.module, as_data: TyAs { inst: idx as u32 } },
+            );
+            let hit = tt.find_ty(&ny);
+            if hit < 0 {
+                return TYPE_NONE;
+            }
+            let tid = hit as TypeId;
+            let gm = self.p().gen_ty_of(tid);
+            return pick(gm != TYPE_NONE, gm, tid);
+        }
+        if y.kind == TypeKind::TYPE_BUILTIN || y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM || y.kind == TypeKind::TYPE_CONST {
+            let mut ny = y;
+            ny.concrete = true;
+            let cy = Ast::ty_canon(&ny);
+            let hit = tt.find_ty(&cy);
+            return pick(hit >= 0, hit as TypeId, TYPE_NONE);
+        }
+        return TYPE_NONE;
     }
 
     fn env_layout(self: &mut Self, m: ModuleId, tys: &Vector<TypeId>, by_ref: u64, env: *const LayoutEnv, depth: i32) Layout {

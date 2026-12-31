@@ -1428,7 +1428,9 @@ pub(package) fn transpile_step(
     let stamp_path = loader::join2(&pdir, ".emit_stamp");
     let mut stamp_new = stamp_path.clone();
     stamp_new.push_str(".new");
-    let cache_on = stdlib::getenv("SC_NO_EMIT_CACHE") == null && stdlib::getenv("SC_LIR_EVAL") == null && cx.opt_report.len() == 0 && cx.layout_report.len() == 0 && cx.emit_dts.len() == 0;
+    let cache_on = stdlib::getenv("SC_NO_EMIT_CACHE") == null && stdlib::getenv("SC_LIR_EVAL") == null && stdlib::getenv(
+        "SC_OPT_CACHE_VERIFY",
+    ) == null && cx.opt_report.len() == 0 && cx.layout_report.len() == 0 && cx.emit_dts.len() == 0;
     let external = cx.transpiler.len() != 0;
     let c_tree = sink == null && (topts == null || !unsafe (*topts).enabled);
     let cid = if !cache_on {

@@ -306,3 +306,20 @@ fn a_library_keeps_its_dyn_calls() {
     }
     assert(ok, "the library's dyn call checks the table and keeps the call through it");
 }
+
+// `LayoutCalc` must resolve generative struct fields (such as `SoAPtrs<T>` inside `SoA<T>`) when
+// laying out a containing aggregate or enum payload during C emission.
+@test
+fn emit_c_enum_payload_with_soa() {
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    p.mkfile(
+        "src/main.spc",
+        "import std::collections::soa as *;\n\n@derive(Copy)\nstruct Row {\n    pub id: u64,\n    pub ok: bool,\n}\n\nfn make() Result<SoA<Row>, i32> {\n    let mut a = SoA::<Row>::new();\n    a.push(Row { id: 7, ok: true });\n    return Ok(a);\n}\n\nfn main() i32 {\n    let a = make().unwrap();\n    return a.len() as i32 - 1;\n}\n",
+    );
+    let r = cli::superc_in(p.dir(), "build --emit-c");
+    if !r.ok() {
+        r.show();
+    }
+    assert(r.ok(), "C emission lays out Result<SoA<Row>, i32> without refusing");
+}
