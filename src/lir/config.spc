@@ -75,6 +75,7 @@ pub(package) const fn cpu_facts_for(arch: i32, fs: cf::CpuFeatureSet) lir_ir::Cp
         vpred: has_feature(arch, fs, "sve") || avx512,
         vnni: vnni,
         dot_sum: dotprod || vnni,
+        atomics: has_feature(arch, fs, "atomics"),
     };
 }
 

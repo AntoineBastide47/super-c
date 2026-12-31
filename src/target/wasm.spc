@@ -23,9 +23,10 @@ pub(package) const R_FUNCTION_OFFSET_I32: u8 = 8;
 pub(package) const R_SECTION_OFFSET_I32: u8 = 9;
 pub(package) const R_GLOBAL_INDEX_I32: u8 = 13;
 pub(package) const R_TABLE_NUMBER_LEB: u8 = 20;
+pub(package) const R_MEMORY_ADDR_TLS_SLEB: u8 = 21;
 
 pub(package) const fn has_addend(k: u8) bool {
-    return k == R_MEMORY_ADDR_LEB || k == R_MEMORY_ADDR_SLEB || k == R_MEMORY_ADDR_I32 || k == R_FUNCTION_OFFSET_I32 || k == R_SECTION_OFFSET_I32;
+    return k == R_MEMORY_ADDR_LEB || k == R_MEMORY_ADDR_SLEB || k == R_MEMORY_ADDR_I32 || k == R_FUNCTION_OFFSET_I32 || k == R_SECTION_OFFSET_I32 || k == R_MEMORY_ADDR_TLS_SLEB;
 }
 
 pub(package) const UNREACHABLE: u8 = 0x00;
@@ -189,6 +190,26 @@ pub(package) const I8X16_SWIZZLE: u32 = 0x0E;
 pub(package) const I8X16_POPCNT: u32 = 0x62;
 pub(package) const I16X8_EXTADD_PAIRWISE_I8X16_U: u32 = 0x7D;
 pub(package) const I32X4_EXTADD_PAIRWISE_I16X8_U: u32 = 0x7F;
+pub(package) const ATOMIC: u8 = 0xFE;
+pub(package) const MEMORY_ATOMIC_NOTIFY: u32 = 0x00;
+pub(package) const MEMORY_ATOMIC_WAIT32: u32 = 0x01;
+pub(package) const MEMORY_ATOMIC_WAIT64: u32 = 0x02;
+pub(package) const ATOMIC_FENCE: u32 = 0x03;
+pub(package) const I32_ATOMIC_LOAD: u32 = 0x10;
+pub(package) const I64_ATOMIC_LOAD: u32 = 0x11;
+pub(package) const I32_ATOMIC_LOAD8_U: u32 = 0x12;
+pub(package) const I32_ATOMIC_LOAD16_U: u32 = 0x13;
+pub(package) const I32_ATOMIC_STORE: u32 = 0x17;
+pub(package) const I64_ATOMIC_STORE: u32 = 0x18;
+pub(package) const I32_ATOMIC_STORE8: u32 = 0x19;
+pub(package) const I32_ATOMIC_STORE16: u32 = 0x1A;
+pub(package) const I32_ATOMIC_RMW_ADD: u32 = 0x1E;
+pub(package) const I32_ATOMIC_RMW_SUB: u32 = 0x25;
+pub(package) const I32_ATOMIC_RMW_AND: u32 = 0x2C;
+pub(package) const I32_ATOMIC_RMW_OR: u32 = 0x33;
+pub(package) const I32_ATOMIC_RMW_XOR: u32 = 0x3A;
+pub(package) const I32_ATOMIC_RMW_XCHG: u32 = 0x41;
+pub(package) const I32_ATOMIC_RMW_CMPXCHG: u32 = 0x48;
 
 /// Wasm function bytecode buffer paired with local-access and control-flow side tables for post-emit peepholes.
 pub(package) struct Code {
@@ -297,6 +318,11 @@ extend Code {
 
     pub(package) fn simd(self: &mut Self, code: u32) {
         self.bytes.push(SIMD);
+        self.uleb(code);
+    }
+
+    pub(package) fn atomic(self: &mut Self, code: u32) {
+        self.bytes.push(ATOMIC);
         self.uleb(code);
     }
 }
@@ -408,5 +434,5 @@ lemma memarg_slot_fold_holds(fp: u32, slot_off: u32, off: i32)
 
 @prove_exhaustive
 lemma has_addend_holds(k: u8)
-    ensures has_addend(k) == (k == R_MEMORY_ADDR_LEB || k == R_MEMORY_ADDR_SLEB || k == R_MEMORY_ADDR_I32 || k == R_FUNCTION_OFFSET_I32 || k == R_SECTION_OFFSET_I32)
+    ensures has_addend(k) == (k == R_MEMORY_ADDR_LEB || k == R_MEMORY_ADDR_SLEB || k == R_MEMORY_ADDR_I32 || k == R_FUNCTION_OFFSET_I32 || k == R_SECTION_OFFSET_I32 || k == R_MEMORY_ADDR_TLS_SLEB)
 {}

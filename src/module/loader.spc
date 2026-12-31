@@ -217,6 +217,7 @@ pub(package) struct Package {
     pub(package) rt_branch_hints: i32,
     pub(package) rt_sampler: i32,
     pub(package) rt_libc: i32,
+    pub(package) rt_libc_threads: i32,
     pub(package) rt_builtins: i32,
     pub(package) rt_libm: i32,
     pub(package) rt_lanes: i32,
@@ -3023,7 +3024,7 @@ extend Package {
     }
 
     pub(package) const fn is_libc(self: &Self, m: i32) bool {
-        return m >= 0 && (m == self.rt_libc || m == self.rt_libm);
+        return m >= 0 && (m == self.rt_libc || m == self.rt_libc_threads || m == self.rt_libm);
     }
 
     pub(package) fn decl_nlt(self: &Self, a: &Ast, m: ModuleId, d: NodeId) u32 {
@@ -4300,6 +4301,7 @@ extend Package {
             rt_branch_hints: -1,
             rt_sampler: -1,
             rt_libc: -1,
+            rt_libc_threads: -1,
             rt_builtins: -1,
             rt_libm: -1,
             rt_lanes: -1,
@@ -8618,6 +8620,12 @@ extend Package {
             if dutil::file_mtime(&cf) != 0 && dutil::file_mtime(&mf) != 0 {
                 self.rt_libc = self.load_module("std::rt::libc", &cf, self.bootstrap, target);
                 self.rt_libm = self.load_module("std::rt::libm", &mf, self.bootstrap, target);
+            }
+            if cf::has(self.features, cf::F_ATOMICS) && self.rt_libc_threads < 0 {
+                let tf = join2(std_dir, "rt/libc_threads.spc");
+                if dutil::file_mtime(&tf) != 0 {
+                    self.rt_libc_threads = self.load_module("std::rt::libc_threads", &tf, self.bootstrap, target);
+                }
             }
         }
         let vectors = user_vectors || self.names_vectors();

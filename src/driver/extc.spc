@@ -7,6 +7,7 @@ import ast::ast as *;
 import std::platform::fs;
 import module::loader as loader;
 import driver::util as *;
+import ir::cpu_features as cf;
 import target::table as tgt;
 
 /// Collect `@link` flags from all live modules into `<gen_root>/__ldflags`.
@@ -19,6 +20,14 @@ pub(package) fn ext_c_collect(p: &mut loader::Package, err: &mut bool, target: i
     let libm = tgt::os(target).libm;
     if libm.len() != 0 {
         ld.push(String::from_str(libm));
+    }
+    let is_wasm = switch tgt::target_of(target, p.arch) {
+        Some(r) => r.obj == tgt::OBJ_WASM,
+        None => false,
+    };
+    if is_wasm && cf::has(p.features, cf::F_ATOMICS) {
+        ld.push(String::from_str("-Wl,--shared-memory"));
+        ld.push(String::from_str("-Wl,--import-memory"));
     }
     let n = p.modules.len();
     for m in 0..n {

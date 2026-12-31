@@ -783,7 +783,11 @@ fn query_topology() CpuTopology {
 @platform(wasm)
 fn query_topology() CpuTopology {
     let mut t = empty_topology();
-    t.llc_groups[0] = make_range_group(0, 1);
+    let n = sc_runtime::sc_rt_ncpu();
+    t.logical_cores = n;
+    t.physical_cores = n;
+    t.performance_cores = n;
+    t.llc_groups[0] = make_range_group(0, n);
     t.llc_group_count = 1;
     return t;
 }

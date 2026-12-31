@@ -1627,8 +1627,8 @@ pub(package) fn wasm_reloc(
         return true;
     }
     if fx.kind == w::R_GLOBAL_INDEX_LEB {
-        if name != "__stack_pointer" {
-            err.format_into("'{}': the only global is '__stack_pointer'", name);
+        if name != "__stack_pointer" && name != "__tls_base" {
+            err.format_into("'{}': unknown wasm global (expected '__stack_pointer' or '__tls_base')", name);
             return false;
         }
         rel.sym = o.sym(name, wo::K_GLOBAL);
@@ -1687,6 +1687,7 @@ pub(package) fn wasm_module(o: &mut wo::WObj, text: str, err: &mut String) bool 
     statements(text, true, &mut sts);
     let mut types = Vector::<WasmType>::new();
     let mut globals = Vector::<String>::new();
+    let mut weaks = Vector::<String>::new();
     let mut hidden = Vector::<String>::new();
     let mut imods = Vector::<(String, String)>::new();
     let mut inames = Vector::<(String, String)>::new();
@@ -1746,12 +1747,22 @@ pub(package) fn wasm_module(o: &mut wo::WObj, text: str, err: &mut String) bool 
             }
             continue;
         }
-        if body.starts_with(".globl") || body.starts_with(".global") || body.starts_with(".hidden") {
-            let n = String::from_str(
-                after(body, ast::pick(body.starts_with(".globl") || body.starts_with(".hidden"), 7usize, 8usize)),
-            );
+        if body.starts_with(".globl") || body.starts_with(".global") || body.starts_with(".hidden") || body.starts_with(
+            ".weak",
+        ) {
+            let off: usize = if body.starts_with(".weak") {
+                6
+            } else if body.starts_with(".globl") || body.starts_with(".hidden") {
+                7
+            } else {
+                8
+            };
+            let n = String::from_str(after(body, off));
             if body.starts_with(".hidden") {
                 hidden.push(n);
+            } else if body.starts_with(".weak") {
+                weaks.push(n.clone());
+                globals.push(n);
             } else {
                 globals.push(n);
             }
@@ -1841,6 +1852,9 @@ pub(package) fn wasm_module(o: &mut wo::WObj, text: str, err: &mut String) bool 
         }
         if Asm::listed(&hidden, name) {
             fl |= wo::F_HIDDEN;
+        }
+        if Asm::listed(&weaks, name) {
+            fl |= wo::F_WEAK;
         }
         let ty = o.type_index(&enc);
         let mut wf = wo::WFunc {

@@ -2148,10 +2148,148 @@ pub fn sc_rt_now_ns() u64 {
     return t;
 }
 
-/// Online core count: wasm has one.
+@platform(wasm)
+extern "C" {
+    fn sc_wasm_thread_spawn(arg: *mut void) i32;
+    fn sc_wasm_wait32(word: *mut i32, expected: i32, timeout_ns: i64) i32;
+    fn sc_wasm_notify(word: *mut i32, count: i32) i32;
+    fn sc_wasm_tls_size() usize;
+    fn sc_wasm_tls_align() usize;
+    fn sc_wasm_sched_yield();
+}
+
+@platform(wasm)
+const WASM_THREADED: bool = (TARGET_FEATURES[0] >> 61 & 1) != 0;
+
+@platform(wasm)
+const fn wasm_threaded() bool {
+    return WASM_THREADED;
+}
+
+@platform(wasm)
+const WASM_EAGAIN: i32 = 6;
+@platform(wasm)
+const WASM_EINVAL: i32 = 28;
+@platform(wasm)
+const WASM_ENOMEM: i32 = 48;
+
+@platform(wasm)
+const WASM_THREAD_STACK_DEFAULT: usize = 1 * 1024 * 1024;
+@platform(wasm)
+static mut WASM_THREAD_STACK_BYTES: usize = WASM_THREAD_STACK_DEFAULT;
+
+// Descriptor shared between `sc_runtime` and `wasi_thread_start` asm trampoline in `std/rt/libc_threads.spc`.
+@platform(wasm)
+@ordered
+struct WasmThread {
+    stack_top: usize, // offset 0
+    tls_ptr: usize, // offset 4
+    done: i32, // offset 8
+    detached: i32, // offset 12
+    entry: fn(*mut void) *mut void, // offset 16
+    arg: *mut void, // offset 20
+    next_retired: *mut WasmThread, // offset 24
+}
+
+@platform(wasm)
+static mut WASM_RETIRED_LOCK: i32 = 0;
+@platform(wasm)
+static mut WASM_RETIRED_HEAD: *mut WasmThread = null;
+
+@platform(wasm)
+unsafe fn wasm_futex_lock(w: *mut i32) {
+    if atomic::cas_i32(w, 0, 1, false, ACQUIRE, RELAXED) {
+        return;
+    }
+    for _ in 0..32 {
+        if atomic::load_i32(w, RELAXED) == 0 && atomic::cas_i32(w, 0, 1, false, ACQUIRE, RELAXED) {
+            return;
+        }
+        sc_rt_cpu_relax();
+    }
+    loop {
+        if atomic::load_i32(w, RELAXED) == 2 || atomic::cas_i32(w, 1, 2, false, RELAXED, RELAXED) {
+            let _ = sc_wasm_wait32(w, 2, -1);
+        }
+        if atomic::cas_i32(w, 0, 2, false, ACQUIRE, RELAXED) {
+            return;
+        }
+    }
+}
+
+@platform(wasm)
+unsafe fn wasm_futex_unlock(w: *mut i32) {
+    if atomic::swap_i32(w, 0, RELEASE) == 2 {
+        let _ = sc_wasm_notify(w, 1);
+    }
+}
+
+@platform(wasm)
+unsafe fn wasm_reap_retired() {
+    let head = ((&WASM_RETIRED_HEAD) as *const *mut WasmThread) as *const usize;
+    if atomic::load_usize(head, RELAXED) == 0 {
+        return;
+    }
+    wasm_futex_lock(&mut WASM_RETIRED_LOCK);
+    let mut prev: *mut WasmThread = null;
+    let mut cur = ptr::from_addr_mut::<WasmThread>(atomic::load_usize(head, RELAXED));
+    while cur != null {
+        let next = (*cur).next_retired;
+        if atomic::load_i32(&(*cur).done, ACQUIRE) != 0 {
+            if prev == null {
+                atomic::store_usize(
+                    ((&mut WASM_RETIRED_HEAD) as *mut *mut WasmThread) as *mut usize,
+                    next as usize,
+                    RELAXED,
+                );
+            } else {
+                (*prev).next_retired = next;
+            }
+            stdlib::free(cur);
+        } else {
+            prev = cur;
+        }
+        cur = next;
+    }
+    wasm_futex_unlock(&mut WASM_RETIRED_LOCK);
+}
+
+@platform(wasm)
+fn wasm_parse_ncpu(p: *const char) usize {
+    if p == null {
+        return 0;
+    }
+    let mut v: usize = 0;
+    let mut i: usize = 0;
+    loop {
+        let c = unsafe *(p as *const u8 + i);
+        if c < b'0' || c > b'9' {
+            break;
+        }
+        v = v.wrapping_mul(10).wrapping_add(c.wrapping_sub(b'0') as usize);
+        if v > 256 {
+            return 256;
+        }
+        i = i.wrapping_add(1);
+    }
+    return v;
+}
+
+/// Online core count: reads `SC_NCPU`/`WASI_THREADS_NCPU` when compiled with `+atomics`, else `1`.
 @platform(wasm)
 pub fn sc_rt_ncpu() usize {
-    return 1;
+    if !wasm_threaded() {
+        return 1;
+    }
+    let mut n = wasm_parse_ncpu(unsafe c_getenv("SC_NCPU".ptr() as *const char));
+    if n == 0 {
+        n = wasm_parse_ncpu(unsafe c_getenv("WASI_THREADS_NCPU".ptr() as *const char));
+    }
+    return if n == 0 {
+        1usize
+    } else {
+        n
+    };
 }
 
 /// The page size, bytes: the wasm page.
@@ -2170,26 +2308,41 @@ pub fn sc_rt_sleep_ns(ns: i64) {
     unsafe nanosleep(&ts, null);
 }
 
-/// Yield this thread: nothing else runs on wasm.
+/// Yield this thread to the WASI scheduler when `+atomics` is enabled.
 @platform(wasm)
-pub fn sc_rt_thread_yield() {}
+pub fn sc_rt_thread_yield() {
+    if wasm_threaded() {
+        unsafe sc_wasm_sched_yield();
+    }
+}
 
-/// Park on `word`: returns at once (after the timeout, when one is given), as `*word` cannot change
-/// while this call runs. Callers re-check their condition in a loop, as after a spurious wakeup.
+/// Park on `word` using `memory.atomic.wait32` when `+atomics` is enabled, or sleep/return on single-threaded Wasm.
 @platform(wasm)
-pub unsafe fn sc_rt_park(_word: *mut i32, _expected: i32, timeout_ns: i64) {
+pub unsafe fn sc_rt_park(word: *mut i32, expected: i32, timeout_ns: i64) {
+    if wasm_threaded() {
+        let _ = sc_wasm_wait32(word, expected, timeout_ns);
+        return;
+    }
     if timeout_ns > 0 {
         sc_rt_sleep_ns(timeout_ns);
     }
 }
 
-/// Wake one thread parked on `word`: none can be.
+/// Wake one thread parked on `word`.
 @platform(wasm)
-pub unsafe fn sc_rt_unpark_one(_word: *mut i32) {}
+pub unsafe fn sc_rt_unpark_one(word: *mut i32) {
+    if wasm_threaded() {
+        let _ = sc_wasm_notify(word, 1);
+    }
+}
 
-/// Wake every thread parked on `word`: none can be.
+/// Wake every thread parked on `word`.
 @platform(wasm)
-pub unsafe fn sc_rt_unpark_all(_word: *mut i32) {}
+pub unsafe fn sc_rt_unpark_all(word: *mut i32) {
+    if wasm_threaded() {
+        let _ = sc_wasm_notify(word, 0x7FFFFFFF);
+    }
+}
 
 /// A task stack without a guard page (wasm has no mprotect): `size` a nonzero multiple of the wasm page,
 /// else null. Free with the same `size`.
@@ -2232,37 +2385,122 @@ pub unsafe fn sc_rt_stack_reuse(_usable: *mut void, _size: usize) {}
 @platform(wasm)
 pub unsafe fn sc_rt_stack_guard_install() {}
 
-/// Record the task stack size for the overflow report: there is none on wasm.
+/// Record the desired shadow-stack size for spawned Wasm worker threads (accepted range: 256 KiB..=16 MiB).
 @platform(wasm)
-pub unsafe fn sc_rt_stack_note_size(_bytes: usize) {}
+pub unsafe fn sc_rt_stack_note_size(bytes: usize) {
+    if bytes >= 256 * 1024 && bytes <= 16 * 1024 * 1024 {
+        atomic::store_usize(&mut WASM_THREAD_STACK_BYTES, bytes, RELAXED);
+    }
+}
 
-/// Start an OS thread: wasm has none, so this reports and aborts. A failure code would be worse:
-/// `spawn` hands the result slot to a `JoinHandle` without running the body, so a quiet failure reads
-/// back as the closure's return value.
+/// Start a WASI thread via `wasi:thread-spawn` when compiled with `+atomics`, or abort on single-threaded Wasm.
 @platform(wasm)
-pub unsafe fn sc_rt_thread_create(_out: *mut *mut void, entry: fn(*mut void) *mut void, arg: *mut void) i32
+pub unsafe fn sc_rt_thread_create(out: *mut *mut void, entry: fn(*mut void) *mut void, arg: *mut void) i32
     requires pre_of(entry, arg)
     ensures |r| r != 0 ==> pre_of(entry, arg)
     panics if true
 {
-    die("wasm has one thread; 'thread::spawn' has nothing to run the closure on");
-    return -1;
+    if !wasm_threaded() {
+        die("wasm has one thread; 'thread::spawn' has nothing to run the closure on");
+        return -1;
+    }
+    if fail_hit(FAIL_THREAD_CREATE) {
+        return WASM_EAGAIN;
+    }
+    wasm_reap_retired();
+    let stack_bytes = atomic::load_usize(&WASM_THREAD_STACK_BYTES, RELAXED);
+    let tsz = sc_wasm_tls_size();
+    let raw_al = sc_wasm_tls_align();
+    let tal = if raw_al < 16 {
+        16usize
+    } else {
+        raw_al
+    };
+    let tls_alloc = if tsz == 0 {
+        16usize
+    } else {
+        tsz
+    };
+    let hdr_pad = sizeof(WasmThread) + 15usize;
+    if tal - 1 > usize::MAX - hdr_pad {
+        return WASM_ENOMEM;
+    }
+    let mut total = hdr_pad + (tal - 1);
+    if tls_alloc > usize::MAX - total {
+        return WASM_ENOMEM;
+    }
+    total += tls_alloc;
+    if stack_bytes > usize::MAX - total {
+        return WASM_ENOMEM;
+    }
+    total += stack_bytes;
+    let d = rt_alloc(total, false) as *mut WasmThread;
+    if d == null {
+        return WASM_ENOMEM;
+    }
+    let base = d as usize;
+    let tls_ptr = base + sizeof(WasmThread) + (tal - 1) & ~(tal - 1);
+    let stack_top = tls_ptr + tls_alloc + stack_bytes + 15usize & ~15usize;
+    *d = WasmThread {
+        stack_top: stack_top,
+        tls_ptr: tls_ptr,
+        done: 0,
+        detached: 0,
+        entry: entry,
+        arg: arg,
+        next_retired: null,
+    };
+    let tid = sc_wasm_thread_spawn(d);
+    if tid < 0 {
+        stdlib::free(d);
+        return WASM_EAGAIN;
+    }
+    *out = d;
+    return 0;
 }
 
-/// Join a thread: wasm has none, so -1.
+/// Join a WASI thread by waiting on its completion word, then releasing its descriptor, stack, and TLS block.
 @platform(wasm)
-pub unsafe fn sc_rt_thread_join(_handle: *mut void) i32 {
-    return -1;
+pub unsafe fn sc_rt_thread_join(handle: *mut void) i32 {
+    if !wasm_threaded() || handle == null {
+        return -1;
+    }
+    if fail_hit(FAIL_THREAD_JOIN) {
+        return WASM_EINVAL;
+    }
+    let d = handle as *mut WasmThread;
+    while atomic::load_i32(&(*d).done, ACQUIRE) == 0 {
+        let _ = sc_wasm_wait32(&mut (*d).done, 0, -1);
+    }
+    stdlib::free(d);
+    wasm_reap_retired();
+    return 0;
 }
 
-/// Detach a thread: wasm has none, so -1.
+/// Detach a WASI thread: frees immediately if already finished, else queues for later reaping.
 @platform(wasm)
-pub unsafe fn sc_rt_thread_detach(_handle: *mut void) i32 {
-    return -1;
+pub unsafe fn sc_rt_thread_detach(handle: *mut void) i32 {
+    if !wasm_threaded() || handle == null {
+        return -1;
+    }
+    if fail_hit(FAIL_THREAD_DETACH) {
+        return WASM_EINVAL;
+    }
+    let d = handle as *mut WasmThread;
+    atomic::store_i32(&mut (*d).detached, 1, RELEASE);
+    if atomic::load_i32(&(*d).done, ACQUIRE) != 0 {
+        stdlib::free(d);
+        return 0;
+    }
+    wasm_futex_lock(&mut WASM_RETIRED_LOCK);
+    let head_mut = ((&mut WASM_RETIRED_HEAD) as *mut *mut WasmThread) as *mut usize;
+    (*d).next_retired = ptr::from_addr_mut::<WasmThread>(atomic::load_usize(head_mut, RELAXED));
+    atomic::store_usize(head_mut, d as usize, RELAXED);
+    wasm_futex_unlock(&mut WASM_RETIRED_LOCK);
+    return 0;
 }
 
-/// A mutex on wasm's single thread: never contended. It keeps a held flag, so locking twice traps
-/// instead of quietly succeeding. Null when allocation fails.
+/// A mutex on wasm: futex-backed when compiled with `+atomics`, or a single-thread held flag otherwise.
 @platform(wasm)
 pub unsafe fn sc_rt_mutex_new() *mut void {
     return rt_alloc(4, true);
@@ -2274,9 +2512,13 @@ pub unsafe fn sc_rt_mutex_free(m: *mut void) {
     stdlib::free(m);
 }
 
-/// Take the mutex; aborts when it is already held, which on one thread is a deadlock.
+/// Take the mutex.
 @platform(wasm)
 pub unsafe fn sc_rt_mutex_lock(m: *mut void) {
+    if wasm_threaded() {
+        wasm_futex_lock(m as *mut i32);
+        return;
+    }
     let held = m as *mut i32;
     if *held != 0 {
         die("deadlock: mutex locked twice on wasm's single thread");
@@ -2287,13 +2529,17 @@ pub unsafe fn sc_rt_mutex_lock(m: *mut void) {
 /// Release the mutex.
 @platform(wasm)
 pub unsafe fn sc_rt_mutex_unlock(m: *mut void) {
+    if wasm_threaded() {
+        wasm_futex_unlock(m as *mut i32);
+        return;
+    }
     *(m as *mut i32) = 0;
 }
 
-/// A condition variable on wasm's single thread; null when allocation fails.
+/// A condition variable on wasm: futex sequence word when `+atomics` is enabled; null when allocation fails.
 @platform(wasm)
 pub unsafe fn sc_rt_cond_new() *mut void {
-    return rt_alloc(1, true);
+    return rt_alloc(4, true);
 }
 
 /// Destroy a condition variable from `sc_rt_cond_new`.
@@ -2302,26 +2548,57 @@ pub unsafe fn sc_rt_cond_free(c: *mut void) {
     stdlib::free(c);
 }
 
-/// Wait for a signal: none can come on one thread, so this reports the deadlock and aborts.
+/// Wait for a signal while releasing `m`.
 @platform(wasm)
-pub unsafe fn sc_rt_cond_wait(_c: *mut void, _m: *mut void) {
-    die("deadlock: condition wait on wasm's single thread");
-}
-
-/// Wait `rel_ns` nanoseconds with `m` released; returns 1: only the deadline can end the wait.
-@platform(wasm)
-pub unsafe fn sc_rt_cond_timedwait_ns(_c: *mut void, m: *mut void, rel_ns: i64) i32 {
-    sc_rt_mutex_unlock(m);
-    if rel_ns > 0 {
-        sc_rt_sleep_ns(rel_ns);
+pub unsafe fn sc_rt_cond_wait(c: *mut void, m: *mut void) {
+    if !wasm_threaded() {
+        die("deadlock: condition wait on wasm's single thread");
+        return;
     }
+    let seq = c as *mut i32;
+    let s = atomic::load_i32(seq, ACQUIRE);
+    sc_rt_mutex_unlock(m);
+    let _ = sc_wasm_wait32(seq, s, -1);
     sc_rt_mutex_lock(m);
-    return 1;
 }
 
-/// Wake one waiter: none can wait.
+/// Wait up to `rel_ns` nanoseconds with `m` released; returns 1 on timeout, 0 on wake.
 @platform(wasm)
-pub unsafe fn sc_rt_cond_signal(_c: *mut void) {}
+pub unsafe fn sc_rt_cond_timedwait_ns(c: *mut void, m: *mut void, rel_ns: i64) i32 {
+    if !wasm_threaded() {
+        sc_rt_mutex_unlock(m);
+        if rel_ns > 0 {
+            sc_rt_sleep_ns(rel_ns);
+        }
+        sc_rt_mutex_lock(m);
+        return 1;
+    }
+    let seq = c as *mut i32;
+    let s = atomic::load_i32(seq, ACQUIRE);
+    sc_rt_mutex_unlock(m);
+    let rc = if rel_ns <= 0 {
+        2
+    } else {
+        sc_wasm_wait32(seq, s, rel_ns)
+    };
+    sc_rt_mutex_lock(m);
+    return if rc == 2 {
+        1
+    } else {
+        0
+    };
+}
+
+/// Wake one waiter parked on `c`.
+@platform(wasm)
+pub unsafe fn sc_rt_cond_signal(c: *mut void) {
+    if !wasm_threaded() {
+        return;
+    }
+    let seq = c as *mut i32;
+    let _ = atomic::add_i32(seq, 1, ACQ_REL);
+    let _ = sc_wasm_notify(seq, 1);
+}
 
 // Stackful coroutines need a second stack to switch to, and wasm's call stack is not addressable.
 

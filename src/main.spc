@@ -9,6 +9,7 @@ import ast::ast as *;
 import ast::parser as par;
 import fmt::builder as fbld;
 import driver_shim as shim;
+import std::cpu as scpu;
 import std::platform::fs;
 import std::platform::env;
 import std::platform::path;
@@ -3691,7 +3692,7 @@ OPTIONS:
     --sysroot=DIR          the target's C library tree: headers and libraries (default: discovered)
     --target=T             target: windows|macos|linux|ios|android|wasm
     --arch=A               instruction set: x86_64|aarch64|wasm32 (default: the target's)
-    --target-feature=L     CPU features: +name enables, -name disables (wasm32: simd128, relaxed-simd)
+    --target-feature=L     CPU features: +name enables, -name disables (wasm32: simd128, relaxed-simd, atomics)
     --target-cpu=C         CPU level whose features come first: native, or x86-64, x86-64-v2[+], x86-64-v3[+], x86-64-v4[+]
     -march=C, -mcpu=C      the same as --target-cpu=C
     --simd-width=W         vector width the planner prefers on AVX-512: 256 (default) or 512
@@ -4619,15 +4620,19 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         print_usage(stdio::stderr());
         return 1;
     }
-    // Resolve `jobs == 0` here before parallel frontier gates; WASI has no processes or threads
-    // and runs serially without a jobserver.
+    // Resolve `jobs == 0` here before parallel frontier gates; single-threaded WASI runs serially,
+    // while WASI with `+atomics` runs in-process worker threads without a cross-process jobserver.
     let jobs_wanted = if bo.jobs != 0 {
         bo.jobs
     } else {
         bsys::cpu_count()
     };
     let jobs = if PLATFORM == Platform::Wasm {
-        1u32
+        if (scpu::CpuFeatures { bits: TARGET_FEATURES }).has(scpu::Feature::Atomics) {
+            jobs_wanted.max(1u32)
+        } else {
+            1u32
+        }
     } else {
         unsafe shim::sc_jobserver_init(jobs_wanted as i32);
         (unsafe shim::sc_jobserver_claim(jobs_wanted as i32)) as u32

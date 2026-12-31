@@ -144,7 +144,15 @@ pub const fn on_windows() bool {
 // guest command (fmt/lint/clean of relative paths, project sweeps) or that runs `command` (a shell
 // line) must early-return under this.
 pub fn on_wasm() bool {
-    return contains_str(superc(), "wasm");
+    let p = unsafe str::from_cstr(superc());
+    let mut start: usize = 0;
+    for i in 0..p.len() {
+        let b = p.byte_at(i);
+        if b == b'/' || b == b'\\' {
+            start = i + 1;
+        }
+    }
+    return p.slice(start, p.len()).contains("wasm");
 }
 
 // Resolve an absolute compiler path so child processes can change directories.

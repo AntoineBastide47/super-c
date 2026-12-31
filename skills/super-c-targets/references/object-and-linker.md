@@ -19,7 +19,8 @@ Models: `src/target/macho.spc`, `src/target/elf.spc`, `src/target/coff.spc`,
   linker deduplicates copies.
 - Maps ISA relocations to format types, sorts the symbol table (locals first where required),
   writes unwind data (`.eh_frame`, Mach-O `__compact_unwind`, COFF `.pdata`/`.xdata`), places
-  TLS (`__thread_vars`, `.tdata`/`.tbss`, `.tls$`), and attaches DWARF 4 via
+  TLS (`__thread_vars`, `.tdata`/`.tbss`, `.tls$`, Wasm `SEG_TLS` with `__tls_base` and
+  `R_MEMORY_ADDR_TLS_SLEB` under `+atomics`), and attaches DWARF 4 via
   `src/codegen/dwarf.spc` (`attach`, with `DW_AT_calling_convention = DW_CC_nocall` on non-C-ABI
   functions via `OFunc.nocall`).
 - Pre-computes section offsets and table sizes before writing `out` once at final capacity
@@ -64,7 +65,11 @@ Every linker:
 5. Binds imports (stubs, GOT/IAT, dynamic relocations) and writes unwind tables, symbols,
    debug sections (unless stripped), and format metadata (Mach-O exports trie, chained fixups,
    ad-hoc SHA-256 signature; PE base relocations, `.pdata`, exports; Wasm command `_start` or
-   `-shared`/`--no-entry`/`--export=` reactor exports and `_initialize` when constructors exist).
+   `-shared`/`--no-entry`/`--export=` reactor exports and `_initialize` when constructors exist;
+   with `-Wl,--shared-memory`/`-Wl,--import-memory`/`-Wl,--max-memory=N`, Wasm imports shared
+   `env.memory` (`flags = 3`), emits passive data segments + `DataCount` + Start
+   `__wasm_init_memory`, synthesizes mutable `__tls_base` + `__tls_size`/`__tls_align`/`__wasm_init_tls`,
+   and exports `wasi_thread_start`).
 
 Output is strictly deterministic (no timestamps, fixed order). Extend
 `tests/codegen/link_test.spc` for new formats.

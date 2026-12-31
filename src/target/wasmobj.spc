@@ -22,6 +22,7 @@ pub(package) const F_EXPORTED: u32 = 0x20;
 pub(package) const F_EXPLICIT_NAME: u32 = 0x40;
 pub(package) const F_NO_STRIP: u32 = 0x80;
 
+pub(package) const SEG_TLS: u32 = 2;
 const SEG_RETAIN: u32 = 4;
 
 pub(package) const NONE: u32 = 0xFFFFFFFF;
@@ -60,13 +61,14 @@ pub(package) struct WFunc {
     pub(package) body: u32,
 }
 
-/// Active linear-memory data segment with alignment, raw bytes, relocations, and GC retain flag.
+/// Active linear-memory data segment with alignment, raw bytes, relocations, and GC/TLS flags.
 pub(package) struct WSeg {
     pub(package) name: String,
     pub(package) align_log2: u32,
     pub(package) bytes: Vector<u8>,
     pub(package) rels: Vector<WRel>,
     pub(package) retain: bool,
+    pub(package) tls: bool,
 }
 
 /// Relocatable WebAssembly object builder holding interned symbols, deduplicated types, functions, data, and feature flags.
@@ -80,6 +82,7 @@ pub(package) struct WObj {
     pub(package) relaxed_simd: bool,
     pub(package) nontrapping_fptoint: bool,
     pub(package) bulk: bool,
+    pub(package) atomics: bool,
     pub(package) tail_call: bool,
     pub(package) multivalue: bool,
     pub(package) debug: bool,
@@ -155,8 +158,9 @@ extend WObj {
 // Assigned Wasm index-space slots computed before serialization (imports precede defined functions).
 struct Spaces {
     pub(package) fidx: Vector<u32>, // `WSym` index -> Wasm function index (`NONE` for non-functions)
+    pub(package) gidx: Vector<u32>, // `WSym` index -> Wasm global index (`NONE` for non-globals)
+    pub(package) glist: Vector<u32>, // `K_GLOBAL` `WSym` indices in import order
     pub(package) nfimports: u32,
-    pub(package) sp_sym: u32, // `__stack_pointer` global symbol index, or `NONE`
     pub(package) table_sym: u32, // `__indirect_function_table` symbol index, or `NONE`
 }
 
@@ -166,15 +170,23 @@ struct Spaces {
 /// and `target_features` custom sections.
 pub(package) fn write(o: &WObj, out: &mut Vector<u8>) {
     // Assign function index space (imports first, then defined bodies) and locate special global/table symbols.
-    let mut sp = Spaces { fidx: Vector::<u32>::new(), nfimports: 0, sp_sym: NONE, table_sym: NONE };
+    let mut sp = Spaces {
+        fidx: Vector::<u32>::new(),
+        gidx: Vector::<u32>::new(),
+        glist: Vector::<u32>::new(),
+        nfimports: 0,
+        table_sym: NONE,
+    };
     for k in 0..o.syms.len() {
         sp.fidx.push(NONE);
+        sp.gidx.push(NONE);
         let s = o.syms[k];
         if s.kind == K_FUNC && s.def == NONE {
             sp.fidx[k] = sp.nfimports;
             sp.nfimports += 1;
         } else if s.kind == K_GLOBAL {
-            sp.sp_sym = k as u32;
+            sp.gidx[k] = sp.glist.len() as u32;
+            sp.glist.push(k as u32);
         } else if s.kind == K_TABLE {
             sp.table_sym = k as u32;
         }
@@ -194,13 +206,19 @@ pub(package) fn write(o: &WObj, out: &mut Vector<u8>) {
         sec.extend_copy(o.types.at(i));
     }
     let _ = put_section(out, 1, &mut sec, &mut nsec);
-    let nimp = 1 + (sp.table_sym != NONE) as u32 + (sp.sp_sym != NONE) as u32 + sp.nfimports;
+    let nimp = 1 + (sp.table_sym != NONE) as u32 + sp.glist.len() as u32 + sp.nfimports;
     ob::uleb(&mut sec, nimp);
     w::name(&mut sec, "env");
     w::name(&mut sec, "__linear_memory");
     sec.push(2);
-    sec.push(0);
-    ob::uleb(&mut sec, 0);
+    if o.atomics {
+        sec.push(3);
+        ob::uleb(&mut sec, 0);
+        ob::uleb(&mut sec, 65536);
+    } else {
+        sec.push(0);
+        ob::uleb(&mut sec, 0);
+    }
     if sp.table_sym != NONE {
         w::name(&mut sec, "env");
         w::name(&mut sec, "__indirect_function_table");
@@ -209,9 +227,9 @@ pub(package) fn write(o: &WObj, out: &mut Vector<u8>) {
         sec.push(0);
         ob::uleb(&mut sec, 0);
     }
-    if sp.sp_sym != NONE {
+    for gi in 0..sp.glist.len() {
         w::name(&mut sec, "env");
-        w::name(&mut sec, "__stack_pointer");
+        w::name(&mut sec, o.name_of(sp.glist[gi]));
         sec.push(3);
         sec.push(w::I32);
         sec.push(1);
@@ -370,6 +388,8 @@ pub(package) fn write(o: &WObj, out: &mut Vector<u8>) {
         }
         let idx = if s.kind == K_FUNC {
             sp.fidx[k]
+        } else if s.kind == K_GLOBAL {
+            sp.gidx[k]
         } else {
             0u32
         };
@@ -391,7 +411,7 @@ pub(package) fn write(o: &WObj, out: &mut Vector<u8>) {
             let g = o.segs.at(i);
             w::name(&mut sub, &g.name);
             ob::uleb(&mut sub, g.align_log2);
-            ob::uleb(&mut sub, ast::pick(g.retain, SEG_RETAIN, 0));
+            ob::uleb(&mut sub, ast::pick(g.retain, SEG_RETAIN, 0) | ast::pick(g.tls, SEG_TLS, 0));
         }
         w::section(&mut lk, 5, &sub);
     }
@@ -429,6 +449,9 @@ pub(package) fn write(o: &WObj, out: &mut Vector<u8>) {
     }
     if o.bulk {
         feats.push("bulk-memory");
+    }
+    if o.atomics {
+        feats.push("atomics");
     }
     if o.tail_call {
         feats.push("tail-call");
@@ -482,6 +505,8 @@ const fn fill_reloc(sec: &mut Vector<u8>, at: usize, r: WRel, sp: &Spaces) {
         w::patch_uleb5(sec, at, sp.fidx[r.sym as usize]);
     } else if r.kind == w::R_TYPE_INDEX_LEB {
         w::patch_uleb5(sec, at, r.sym);
+    } else if r.kind == w::R_GLOBAL_INDEX_LEB {
+        w::patch_uleb5(sec, at, sp.gidx[r.sym as usize]);
     }
 }
 

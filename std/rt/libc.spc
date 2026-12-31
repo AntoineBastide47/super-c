@@ -122,6 +122,34 @@ sc_wasm_trap:
 .functype sc_wasm_trap () -> ()
 unreachable
 end_function
+.weak sc_wasm_thread_spawn
+.type sc_wasm_thread_spawn,@function
+sc_wasm_thread_spawn:
+.functype sc_wasm_thread_spawn (i32) -> (i32)
+i32.const -1
+end_function
+.weak sc_wasm_wait32
+.type sc_wasm_wait32,@function
+sc_wasm_wait32:
+.functype sc_wasm_wait32 (i32, i32, i64) -> (i32)
+i32.const 0
+end_function
+.weak sc_wasm_notify
+.type sc_wasm_notify,@function
+sc_wasm_notify:
+.functype sc_wasm_notify (i32, i32) -> (i32)
+i32.const 0
+end_function
+.weak sc_wasm_fence
+.type sc_wasm_fence,@function
+sc_wasm_fence:
+.functype sc_wasm_fence () -> ()
+end_function
+.weak sc_wasm_thread_tls_cleanup
+.type sc_wasm_thread_tls_cleanup,@function
+sc_wasm_thread_tls_cleanup:
+.functype sc_wasm_thread_tls_cleanup () -> ()
+end_function
 )");
 
 extern "C" {
@@ -177,14 +205,131 @@ extern "C" {
     fn sc_wasi_proc_exit(code: i32);
     fn sc_wasi_random_get(buf: *mut u8, len: usize) u16;
     fn sc_wasi_sched_yield() u16;
+    fn sc_wasm_wait32(word: *mut i32, expected: i32, timeout_ns: i64) i32;
+    fn sc_wasm_notify(word: *mut i32, count: i32) i32;
+    fn sc_wasm_fence();
+    fn sc_wasm_thread_tls_cleanup();
     fn sc_wasm_memory_grow(pages: usize) isize;
     fn sc_wasm_memory_size() usize;
     @noreturn
     fn sc_wasm_trap();
     static mut __heap_base: u8;
+    static mut __tls_size: u8;
+    static mut __tls_align: u8;
     fn __wasm_call_ctors();
     @import("__main_argc_argv")
     fn c_main(argc: i32, argv: *mut *mut char) i32;
+    @import("__sc_atomic_load_i32")
+    fn atomic_load_i32(p: *const i32, mo: i32) i32;
+    @import("__sc_atomic_store_i32")
+    fn atomic_store_i32(p: *mut i32, v: i32, mo: i32);
+    @import("__sc_atomic_swap_i32")
+    fn atomic_swap_i32(p: *mut i32, v: i32, mo: i32) i32;
+    @import("__sc_atomic_cas_i32")
+    fn atomic_cas_i32(p: *mut i32, expected: i32, desired: i32, weak: bool, so: i32, fo: i32) bool;
+    @import("__sc_atomic_load_u64")
+    fn atomic_load_u64(p: *const u64, mo: i32) u64;
+    @import("__sc_atomic_cas_u64")
+    fn atomic_cas_u64(p: *mut u64, expected: u64, desired: u64, weak: bool, so: i32, fo: i32) bool;
+}
+
+const WASM_THREADED: bool = (TARGET_FEATURES[0] >> 61 & 1) != 0;
+
+const fn wasm_threaded() bool {
+    return WASM_THREADED;
+}
+
+const LOCK_SPIN_ITERS: i32 = 48;
+
+@noinline
+@cold
+fn lock_acquire_slow(word: *mut i32) {
+    let mut spins: i32 = 0;
+    while spins < LOCK_SPIN_ITERS {
+        let v = unsafe atomic_load_i32(word, 0);
+        if v == 0 {
+            if unsafe atomic_cas_i32(word, 0, 1, false, 1, 0) {
+                return;
+            }
+        } else if v == 2 {
+            break;
+        }
+        spins += 1;
+    }
+    loop {
+        if unsafe atomic_load_i32(word, 0) == 2 || unsafe atomic_cas_i32(word, 1, 2, false, 0, 0) {
+            let _ = unsafe sc_wasm_wait32(word, 2, -1);
+        }
+        if unsafe atomic_cas_i32(word, 0, 2, false, 1, 0) {
+            return;
+        }
+    }
+}
+
+@inline
+fn lock_acquire(word: *mut i32) {
+    if !wasm_threaded() {
+        return;
+    }
+    if unlikely(!unsafe atomic_cas_i32(word, 0, 1, false, 1, 0)) {
+        lock_acquire_slow(word);
+    }
+}
+
+@noinline
+@cold
+fn lock_release_slow(word: *mut i32) {
+    let _ = unsafe sc_wasm_notify(word, 1);
+}
+
+@inline
+fn lock_release(word: *mut i32) {
+    if !wasm_threaded() {
+        return;
+    }
+    if unlikely(unsafe atomic_swap_i32(word, 0, 2) == 2) {
+        lock_release_slow(word);
+    }
+}
+
+// Startup descriptor shared between `sc_runtime` and `wasi_thread_start` asm trampoline.
+struct WasmThreadDesc {
+    pub stack_top: usize,
+    pub tls_ptr: usize,
+    pub done: i32,
+    pub detached: i32,
+    pub entry: fn(*mut void) *mut void,
+    pub arg: *mut void,
+}
+
+@export("sc_wasi_thread_entry")
+pub fn wasi_thread_entry(_tid: i32, raw: *mut void) {
+    let d = raw as *mut WasmThreadDesc;
+    let f = unsafe (*d).entry;
+    let a = unsafe (*d).arg;
+    let _ = f(a);
+    unsafe sc_wasm_thread_tls_cleanup();
+    if unsafe ABS_BUF != null {
+        heap_free(unsafe ABS_BUF);
+        unsafe ABS_BUF = null;
+        unsafe ABS_CAP = 0;
+    }
+    tcache_drain_all();
+}
+
+@export("sc_wasm_tls_size")
+pub fn wasm_tls_size() usize {
+    return (unsafe &__tls_size) as usize;
+}
+
+@export("sc_wasm_tls_align")
+pub fn wasm_tls_align() usize {
+    return (unsafe &__tls_align) as usize;
+}
+
+@export("sc_wasm_sched_yield")
+pub fn wasm_sched_yield() {
+    let _ = unsafe sc_wasi_sched_yield();
 }
 
 // WASI `ciovec`/`iovec` ABI descriptor passed to `fd_read`/`fd_write`.
@@ -354,16 +499,19 @@ static mut AT_FIXED: [fn(); 32] = [noop_handler; 32];
 static mut AT_HEAP: *mut fn() = null;
 static mut AT_LEN: usize = 0;
 static mut AT_CAP: usize = 32;
+static mut AT_LOCK: i32 = 0;
 
 const fn noop_handler() {}
 
 /// Registers `f` to run in LIFO order during normal process termination via `exit`.
 @export("atexit")
 pub fn c_atexit(f: fn()) i32 {
+    lock_acquire(unsafe &mut AT_LOCK);
     if unsafe AT_LEN == unsafe AT_CAP {
         let cap = unsafe AT_CAP * 2;
         let p = heap_alloc(cap * sizeof(fn())) as *mut fn();
         if p == null {
+            lock_release(unsafe &mut AT_LOCK);
             return -1;
         }
         for i in 0..unsafe AT_LEN {
@@ -380,6 +528,7 @@ pub fn c_atexit(f: fn()) i32 {
         unsafe AT_FIXED[i] = f;
     }
     unsafe AT_LEN = i + 1;
+    lock_release(unsafe &mut AT_LOCK);
     return 0;
 }
 
@@ -394,6 +543,7 @@ fn at_slot(i: usize) fn() {
 @export("exit")
 @noreturn
 pub fn exit(code: i32) {
+    unsafe sc_wasm_thread_tls_cleanup();
     while unsafe AT_LEN > 0 {
         unsafe AT_LEN -= 1;
         let f = at_slot(unsafe AT_LEN);
@@ -666,9 +816,10 @@ extern "C" {
     pub type PThread;
 }
 
+@thread_local
 static mut MAIN_THREAD: u8 = 0;
 
-/// Returns the single-thread identifier handle under WASI.
+/// Returns the calling thread's unique identifier handle under WASI.
 @export("pthread_self")
 pub fn pthread_self() *mut PThread {
     return ((unsafe &mut MAIN_THREAD) as *mut u8) as *mut PThread;
@@ -704,6 +855,39 @@ static mut SL_MAP: [u32; FL_COUNT] = [0u32; FL_COUNT];
 static mut HEADS: [usize; FL_COUNT * SL_COUNT] = [0usize; FL_COUNT * SL_COUNT];
 static mut HEAP_END: usize = 0;
 static mut HEAP_TOP: usize = 0;
+static mut HEAP_ZERO_FROM: usize = 0;
+static mut HEAP_LOCK: i32 = 0;
+
+const TCACHE_BINS: usize = 32;
+const TCACHE_MAX_SIZE: usize = TCACHE_BINS * ALIGN;
+
+struct TCache {
+    pub heads: [usize; TCACHE_BINS],
+    pub counts: [u16; TCACHE_BINS],
+}
+
+@thread_local
+static mut TCACHE: TCache = TCache { heads: [0usize; TCACHE_BINS], counts: [0u16; TCACHE_BINS] };
+
+const fn tcache_cap(bin: usize) u16 {
+    if bin < 8 {
+        return 64;
+    }
+    if bin < 16 {
+        return 32;
+    }
+    return 16;
+}
+
+const fn tcache_batch(bin: usize) u16 {
+    if bin < 8 {
+        return 16;
+    }
+    if bin < 16 {
+        return 8;
+    }
+    return 4;
+}
 
 const fn word(a: usize) usize {
     return unsafe *(a as *const usize);
@@ -713,8 +897,27 @@ const fn set_word(a: usize, v: usize) {
     unsafe *addr_mut::<usize>(a) = v;
 }
 
+@inline
+fn set_hdr(a: usize, v: usize) {
+    if wasm_threaded() {
+        unsafe atomic_store_i32(addr_mut::<i32>(a), v as i32, 0);
+    } else {
+        set_word(a, v);
+    }
+}
+
 const fn bsize(b: usize) usize {
     return word(b) & SIZE_MASK;
+}
+
+@inline
+fn bsize_atomic(b: usize) usize {
+    let w = if wasm_threaded() {
+        (unsafe atomic_load_i32(b as *const i32, 0)) as usize
+    } else {
+        word(b)
+    };
+    return w & SIZE_MASK;
 }
 
 const fn floor_log2(x: usize) usize {
@@ -770,10 +973,10 @@ fn unlink_free(b: usize) {
 }
 
 fn put_free(b: usize, size: usize, prev_used: usize) {
-    set_word(b, size | prev_used);
+    set_hdr(b, size | prev_used);
     set_word(b + size - 4, size);
     let n = b + size;
-    set_word(n, word(n) & ~PREV_USED);
+    set_hdr(n, word(n) & ~PREV_USED);
     link_free(b);
 }
 
@@ -809,13 +1012,25 @@ fn find_free(size: usize) usize {
 fn take(b: usize, size: usize) {
     let have = bsize(b);
     let prev = word(b) & PREV_USED;
+    let end = b + size;
+    let z = unsafe HEAP_ZERO_FROM;
     if have - size >= MIN_BLOCK {
-        set_word(b, size | USED | prev);
-        put_free(b + size, have - size, PREV_USED);
+        set_hdr(b, size | USED | prev);
+        put_free(end, have - size, PREV_USED);
+        if z != 0 && z < unsafe HEAP_END && end + ALIGN > z {
+            unsafe HEAP_ZERO_FROM = if end + ALIGN < unsafe HEAP_END {
+                end + ALIGN
+            } else {
+                0usize
+            };
+        }
     } else {
-        set_word(b, have | USED | prev);
+        set_hdr(b, have | USED | prev);
         let n = b + have;
-        set_word(n, word(n) | PREV_USED);
+        set_hdr(n, word(n) | PREV_USED);
+        if z != 0 && z < unsafe HEAP_END && n > z {
+            unsafe HEAP_ZERO_FROM = 0usize;
+        }
     }
 }
 
@@ -824,7 +1039,7 @@ fn init_heap() {
     let top = unsafe sc_wasm_memory_size() * PAGE;
     unsafe HEAP_TOP = top;
     unsafe HEAP_END = base - HDR;
-    set_word(unsafe HEAP_END, USED | PREV_USED);
+    set_hdr(unsafe HEAP_END, USED | PREV_USED);
     if top >= base + MIN_BLOCK + ALIGN {
         extend_heap(top - HDR);
     }
@@ -845,17 +1060,26 @@ fn grow(size: usize) bool {
     if old < 0 {
         return false;
     }
+    let prev_top = unsafe HEAP_TOP;
     let start = old as usize * PAGE;
-    if start != unsafe HEAP_TOP {
+    let mut fresh_base = start;
+    if start != prev_top {
         let e = unsafe HEAP_END;
         let n = start + ALIGN - HDR;
-        set_word(e, n - e | USED | word(e) & PREV_USED);
-        set_word(n, USED | PREV_USED);
+        set_hdr(e, n - e | USED | word(e) & PREV_USED);
+        set_hdr(n, USED | PREV_USED);
         unsafe HEAP_END = n;
+        fresh_base = n;
     }
     let top = unsafe sc_wasm_memory_size() * PAGE;
     unsafe HEAP_TOP = top;
     extend_heap(top - HDR);
+    let z = fresh_base + ALIGN;
+    unsafe HEAP_ZERO_FROM = if z < unsafe HEAP_END {
+        z
+    } else {
+        0usize
+    };
     return true;
 }
 
@@ -870,7 +1094,7 @@ fn extend_heap(end: usize) {
     }
     let lim = (end + HDR & ~(ALIGN - 1)) - HDR;
     unsafe HEAP_END = lim;
-    set_word(lim, USED);
+    set_hdr(lim, USED);
     put_free(b, lim - b, prev);
 }
 
@@ -883,11 +1107,7 @@ const fn block_size(n: usize) usize {
     };
 }
 
-fn heap_alloc(n: usize) *mut void {
-    if n > 0x7FFF0000 {
-        return null;
-    }
-    let size = block_size(n);
+fn heap_alloc_size_unlocked(size: usize) *mut void {
     if unsafe HEAP_END == 0 {
         init_heap();
     }
@@ -905,7 +1125,44 @@ fn heap_alloc(n: usize) *mut void {
     return addr_mut::<void>(b + HDR);
 }
 
-fn heap_free(p: *mut void) {
+fn heap_alloc_zero_unlocked(size: usize, dirty: &mut usize) *mut void {
+    if unsafe HEAP_END == 0 {
+        init_heap();
+    }
+    let mut b = find_free(size);
+    if b == 0 {
+        if !grow(size) {
+            return null;
+        }
+        b = find_free(size);
+        if b == 0 {
+            return null;
+        }
+    }
+    let z = unsafe HEAP_ZERO_FROM;
+    let p = b + HDR;
+    let end = b + size;
+    if z != 0 && z < end {
+        *dirty = if z > p {
+            z - p
+        } else {
+            0usize
+        };
+    } else {
+        *dirty = size - HDR;
+    }
+    take(b, size);
+    return addr_mut::<void>(p);
+}
+
+fn heap_alloc_unlocked(n: usize) *mut void {
+    if n > 0x7FFF0000 {
+        return null;
+    }
+    return heap_alloc_size_unlocked(block_size(n));
+}
+
+fn heap_free_unlocked(p: *mut void) {
     if p == null {
         return;
     }
@@ -927,13 +1184,162 @@ fn heap_free(p: *mut void) {
     put_free(b, size, prev);
 }
 
+@noinline
+@cold
+fn tcache_refill(size: usize, bin: usize) *mut void {
+    lock_acquire(unsafe &mut HEAP_LOCK);
+    let first = heap_alloc_size_unlocked(size);
+    if first == null {
+        lock_release(unsafe &mut HEAP_LOCK);
+        return null;
+    }
+    let extra = tcache_batch(bin) - 1;
+    let mut head: usize = 0;
+    let mut got: u16 = 0;
+    while got < extra {
+        let b = find_free(size);
+        if b == 0 {
+            break;
+        }
+        take(b, size);
+        let p = b + HDR;
+        set_word(p, head);
+        head = p;
+        got += 1;
+    }
+    lock_release(unsafe &mut HEAP_LOCK);
+    if got != 0 {
+        unsafe TCACHE.heads[bin] = head;
+        unsafe TCACHE.counts[bin] = got;
+    }
+    return first;
+}
+
+@noinline
+@cold
+fn tcache_drain_bin(bin: usize, n: u16) {
+    let head = unsafe TCACHE.heads[bin];
+    let have = unsafe TCACHE.counts[bin];
+    let take_n = if n < have {
+        n
+    } else {
+        have
+    };
+    if take_n == 0 {
+        return;
+    }
+    let mut cur = head;
+    let mut i: u16 = 1;
+    while i < take_n {
+        cur = word(cur);
+        i += 1;
+    }
+    let rest = word(cur);
+    set_word(cur, 0);
+    unsafe TCACHE.heads[bin] = rest;
+    unsafe TCACHE.counts[bin] = have - take_n;
+    lock_acquire(unsafe &mut HEAP_LOCK);
+    let mut p = head;
+    while p != 0 {
+        let nxt = word(p);
+        heap_free_unlocked(addr_mut::<void>(p));
+        p = nxt;
+    }
+    lock_release(unsafe &mut HEAP_LOCK);
+}
+
+fn tcache_drain_all() {
+    if !wasm_threaded() {
+        return;
+    }
+    let mut any = false;
+    let mut i: usize = 0;
+    while i < TCACHE_BINS {
+        if unsafe TCACHE.heads[i] != 0 {
+            any = true;
+            break;
+        }
+        i += 1;
+    }
+    if !any {
+        return;
+    }
+    lock_acquire(unsafe &mut HEAP_LOCK);
+    i = 0;
+    while i < TCACHE_BINS {
+        let mut p = unsafe TCACHE.heads[i];
+        if p != 0 {
+            unsafe TCACHE.heads[i] = 0;
+            unsafe TCACHE.counts[i] = 0;
+            while p != 0 {
+                let nxt = word(p);
+                heap_free_unlocked(addr_mut::<void>(p));
+                p = nxt;
+            }
+        }
+        i += 1;
+    }
+    lock_release(unsafe &mut HEAP_LOCK);
+}
+
+fn heap_alloc(n: usize) *mut void {
+    if !wasm_threaded() {
+        return heap_alloc_unlocked(n);
+    }
+    if n > 0x7FFF0000 {
+        return null;
+    }
+    let size = block_size(n);
+    if likely(size <= TCACHE_MAX_SIZE) {
+        let bin = (size >> 4) - 1;
+        let p = unsafe TCACHE.heads[bin];
+        if likely(p != 0) {
+            unsafe TCACHE.heads[bin] = word(p);
+            unsafe TCACHE.counts[bin] -= 1;
+            return addr_mut::<void>(p);
+        }
+        return tcache_refill(size, bin);
+    }
+    lock_acquire(unsafe &mut HEAP_LOCK);
+    let p = heap_alloc_size_unlocked(size);
+    lock_release(unsafe &mut HEAP_LOCK);
+    return p;
+}
+
+fn heap_free(p: *mut void) {
+    if p == null {
+        return;
+    }
+    if !wasm_threaded() {
+        heap_free_unlocked(p);
+        return;
+    }
+    let size = bsize_atomic(p as usize - HDR);
+    if likely(size <= TCACHE_MAX_SIZE) {
+        let bin = (size >> 4) - 1;
+        let cnt = unsafe TCACHE.counts[bin];
+        let cap = tcache_cap(bin);
+        if unlikely(cnt >= cap) {
+            tcache_drain_bin(bin, cap >> 1);
+        }
+        let pa = p as usize;
+        set_word(pa, unsafe TCACHE.heads[bin]);
+        unsafe TCACHE.heads[bin] = pa;
+        unsafe TCACHE.counts[bin] += 1;
+        return;
+    }
+    lock_acquire(unsafe &mut HEAP_LOCK);
+    heap_free_unlocked(p);
+    lock_release(unsafe &mut HEAP_LOCK);
+}
+
 fn resize_in_place(p: *mut void, size: usize) bool {
     let b = p as usize - HDR;
     let have = bsize(b);
     if size <= have {
         if have - size >= MIN_BLOCK {
             let prev = word(b) & PREV_USED;
-            set_word(b, size | USED | prev);
+            set_hdr(b, size | USED | prev);
             let mut tail = have - size;
             let n = b + have;
             if (word(n) & USED) == 0 {
@@ -951,9 +1357,9 @@ fn resize_in_place(p: *mut void, size: usize) bool {
     unlink_free(n);
     let total = have + bsize(n);
     let prev = word(b) & PREV_USED;
-    set_word(b, total | USED | prev);
+    set_hdr(b, total | USED | prev);
     let nn = b + total;
-    set_word(nn, word(nn) | PREV_USED);
+    set_hdr(nn, word(nn) | PREV_USED);
     take(b, size);
     return true;
 }
@@ -982,6 +1388,26 @@ pub fn calloc(count: usize, n: usize) *mut void {
         return null;
     }
     let total = count * n;
+    let size = block_size(total);
+    if !wasm_threaded() || size > TCACHE_MAX_SIZE {
+        lock_acquire(unsafe &mut HEAP_LOCK);
+        let mut dirty: usize = 0;
+        let p = heap_alloc_zero_unlocked(size, &mut dirty);
+        lock_release(unsafe &mut HEAP_LOCK);
+        if p == null {
+            set_errno(ENOMEM);
+            return null;
+        }
+        if dirty >= total {
+            fill(p as *mut u8, 0, total);
+        } else {
+            if dirty > 0 {
+                fill(p as *mut u8, 0, dirty);
+            }
+            set_word(p as usize - HDR + size - 4, 0);
+        }
+        return p;
+    }
     let p = heap_alloc(total);
     if p == null {
         set_errno(ENOMEM);
@@ -1001,7 +1427,15 @@ pub fn realloc(p: *mut void, n: usize) *mut void {
         set_errno(ENOMEM);
         return null;
     }
-    if resize_in_place(p, block_size(n)) {
+    let want = block_size(n);
+    let have = bsize_atomic(p as usize - HDR);
+    if want <= have && have - want < MIN_BLOCK {
+        return p;
+    }
+    lock_acquire(unsafe &mut HEAP_LOCK);
+    let in_place = resize_in_place(p, want);
+    lock_release(unsafe &mut HEAP_LOCK);
+    if in_place {
         return p;
     }
     let q = heap_alloc(n);
@@ -1009,12 +1443,12 @@ pub fn realloc(p: *mut void, n: usize) *mut void {
         set_errno(ENOMEM);
         return null;
     }
-    let have = bsize(p as usize - HDR) - HDR;
+    let old_payload = have - HDR;
     copy(
         q as *mut u8,
         p as *const u8,
-        if have < n {
-            have
+        if old_payload < n {
+            old_payload
         } else {
             n
         },
@@ -1037,24 +1471,28 @@ pub fn aligned_alloc(align: usize, n: usize) *mut void {
         set_errno(ENOMEM);
         return null;
     }
-    let raw = heap_alloc(n + align + MIN_BLOCK);
+    lock_acquire(unsafe &mut HEAP_LOCK);
+    let raw = heap_alloc_unlocked(n + align + MIN_BLOCK);
     if raw == null {
+        lock_release(unsafe &mut HEAP_LOCK);
         set_errno(ENOMEM);
         return null;
     }
     let b = raw as usize - HDR;
     let p = raw as usize + align - 1 & ~(align - 1);
     if p == raw as usize {
+        lock_release(unsafe &mut HEAP_LOCK);
         return raw;
     }
     let nb = p - HDR;
     let lead = nb - b;
     let total = bsize(b);
     let prev = word(b) & PREV_USED;
-    set_word(nb, total - lead | USED | PREV_USED);
-    set_word(b, lead | USED | prev);
-    heap_free(raw);
+    set_hdr(nb, total - lead | USED | PREV_USED);
+    set_hdr(b, lead | USED | prev);
+    heap_free_unlocked(raw);
     let _ = resize_in_place(addr_mut::<void>(p), block_size(n));
+    lock_release(unsafe &mut HEAP_LOCK);
     return addr_mut::<void>(p);
 }
 
@@ -1081,10 +1519,12 @@ pub fn sbrk(inc: isize) *mut void {
     if inc % PAGE as isize != 0 || inc < 0 {
         abort();
     }
+    lock_acquire(unsafe &mut HEAP_LOCK);
     if unsafe HEAP_END == 0 {
         init_heap();
     }
     let old = unsafe sc_wasm_memory_grow(inc as usize / PAGE);
+    lock_release(unsafe &mut HEAP_LOCK);
     if old < 0 {
         set_errno(ENOMEM);
         return addr_mut::<void>(~0usize);
@@ -1449,19 +1889,29 @@ fn env_find(name: *const u8, nl: usize) usize {
     return n;
 }
 
+static mut ENV_LOCK: i32 = 0;
+
 /// Returns the value string of environment variable `name`, or `null` if unset.
 @export("getenv")
 pub fn getenv(name: *const char) *mut char {
     let nl = strnlen(name, 4096);
     let p = name as *const u8;
-    if unsafe ENV == null || nl == 0 || unsafe *chrnul(p, 61) != 0 {
+    if nl == 0 || unsafe *chrnul(p, 61) != 0 {
+        return null;
+    }
+    lock_acquire(unsafe &mut ENV_LOCK);
+    if unsafe ENV == null {
+        lock_release(unsafe &mut ENV_LOCK);
         return null;
     }
     let i = env_find(p, nl);
-    if i == unsafe ENV_LEN {
-        return null;
-    }
-    return unsafe (ENV[i] + (nl + 1));
+    let r = if i == unsafe ENV_LEN {
+        null
+    } else {
+        unsafe (ENV[i] + (nl + 1))
+    };
+    lock_release(unsafe &mut ENV_LOCK);
+    return r;
 }
 
 /// Sets environment variable `name` to `value` (updating if `overwrite != 0`), returning `0` or `-1`.
@@ -1473,13 +1923,16 @@ pub fn setenv(name: *const char, value: *const char, overwrite: i32) i32 {
         set_errno(EINVAL);
         return -1;
     }
+    lock_acquire(unsafe &mut ENV_LOCK);
     let i = env_find(p, nl);
     if i < unsafe ENV_LEN && overwrite == 0 {
+        lock_release(unsafe &mut ENV_LOCK);
         return 0;
     }
     let vl = strlen(value);
     let e = heap_alloc(nl + vl + 2) as *mut u8;
     if e == null {
+        lock_release(unsafe &mut ENV_LOCK);
         set_errno(ENOMEM);
         return -1;
     }
@@ -1492,6 +1945,7 @@ pub fn setenv(name: *const char, value: *const char, overwrite: i32) i32 {
         }
         unsafe ENV[i] = e as *mut char;
         unsafe ENV_OWN[i] = true;
+        lock_release(unsafe &mut ENV_LOCK);
         return 0;
     }
     if unsafe ENV_LEN + 1 >= unsafe ENV_CAP {
@@ -1502,6 +1956,7 @@ pub fn setenv(name: *const char, value: *const char, overwrite: i32) i32 {
             heap_free(env);
             heap_free(own);
             heap_free(e);
+            lock_release(unsafe &mut ENV_LOCK);
             set_errno(ENOMEM);
             return -1;
         }
@@ -1520,6 +1975,7 @@ pub fn setenv(name: *const char, value: *const char, overwrite: i32) i32 {
     unsafe ENV_OWN[n] = true;
     unsafe ENV[n + 1] = null;
     unsafe ENV_LEN = n + 1;
+    lock_release(unsafe &mut ENV_LOCK);
     return 0;
 }
 
@@ -1532,9 +1988,11 @@ pub fn unsetenv(name: *const char) i32 {
         set_errno(EINVAL);
         return -1;
     }
+    lock_acquire(unsafe &mut ENV_LOCK);
     let i = env_find(p, nl);
     let n = unsafe ENV_LEN;
     if i == n {
+        lock_release(unsafe &mut ENV_LOCK);
         return 0;
     }
     if unsafe ENV_OWN[i] {
@@ -1546,6 +2004,7 @@ pub fn unsetenv(name: *const char) i32 {
     }
     unsafe ENV[n - 1] = null;
     unsafe ENV_LEN = n - 1;
+    lock_release(unsafe &mut ENV_LOCK);
     return 0;
 }
 
@@ -1879,18 +2338,24 @@ pub const fn lldiv(n: i64, d: i64) lldiv_t {
 }
 
 static mut RAND_SEED: u64 = 0;
+static mut RAND_LOCK: i32 = 0;
 
 /// Seeds the C standard library pseudo-random number generator with `s`.
 @export("srand")
 pub fn srand(s: u32) {
+    lock_acquire(unsafe &mut RAND_LOCK);
     unsafe RAND_SEED = (s as u64).wrapping_sub(1);
+    lock_release(unsafe &mut RAND_LOCK);
 }
 
 /// Returns the next pseudo-random integer in `0..=RAND_MAX`.
 @export("rand")
 pub fn rand() i32 {
+    lock_acquire(unsafe &mut RAND_LOCK);
     unsafe RAND_SEED = unsafe RAND_SEED.wrapping_mul(6364136223846793005u64).wrapping_add(1);
-    return (unsafe RAND_SEED >> 33) as i32;
+    let r = (unsafe RAND_SEED >> 33) as i32;
+    lock_release(unsafe &mut RAND_LOCK);
+    return r;
 }
 
 extern "C" "time.h" {
@@ -1952,10 +2417,33 @@ pub fn clock() i64 {
     if unsafe sc_wasi_clock_time_get(CLOCK_MONOTONIC, 0, &mut ts) != 0 {
         return -1;
     }
-    if unsafe CLOCK_START == 0 {
-        unsafe CLOCK_START = ts;
+    let mut start = if wasm_threaded() {
+        unsafe atomic_load_u64(&CLOCK_START, 1)
+    } else {
+        unsafe CLOCK_START
+    };
+    if start == 0 {
+        let init = if ts == 0 {
+            1u64
+        } else {
+            ts
+        };
+        if wasm_threaded() {
+            if unsafe atomic_cas_u64(&mut CLOCK_START, 0, init, false, 4, 1) {
+                start = init;
+            } else {
+                start = unsafe atomic_load_u64(&CLOCK_START, 1);
+            }
+        } else {
+            unsafe CLOCK_START = init;
+            start = init;
+        }
     }
-    return (ts - unsafe CLOCK_START) as i64;
+    return if ts >= start {
+        (ts - start) as i64
+    } else {
+        0i64
+    };
 }
 
 /// Returns the difference `a - b` between two Unix timestamps in seconds as `f64`.
@@ -2017,6 +2505,7 @@ const DAYS_PER_100Y: i64 = 365 * 100 + 24;
 const DAYS_PER_4Y: i64 = 365 * 4 + 1;
 const UTC: str<'static> = "UTC";
 
+@thread_local
 static mut GM_TM: tm = tm {
     tm_sec: 0,
     tm_min: 0,
@@ -2031,6 +2520,7 @@ static mut GM_TM: tm = tm {
     zone: null,
     nsec: 0,
 };
+@thread_local
 static mut LOCAL_TM: tm = tm {
     tm_sec: 0,
     tm_min: 0,
@@ -2591,17 +3081,24 @@ struct Preopen {
 
 static mut PRE: *mut Preopen = null;
 static mut PRE_LEN: usize = 0;
-static mut PRE_DONE: bool = false;
+static mut PRE_STATE: i32 = 0;
 static mut CWD: *mut u8 = null;
 static mut CWD_OWN: bool = false;
+static mut FS_LOCK: i32 = 0;
+@thread_local
 static mut ABS_BUF: *mut u8 = null;
+@thread_local
 static mut ABS_CAP: usize = 0;
 
 fn preopens_init() {
-    if unsafe PRE_DONE {
+    if unsafe atomic_load_i32(&PRE_STATE, 1) == 2 {
         return;
     }
-    unsafe PRE_DONE = true;
+    lock_acquire(unsafe &mut FS_LOCK);
+    if unsafe atomic_load_i32(&PRE_STATE, 0) == 2 {
+        lock_release(unsafe &mut FS_LOCK);
+        return;
+    }
     let mut cap: usize = 0;
     let mut fd: i32 = 3;
     while fd > 0 {
@@ -2657,7 +3154,10 @@ fn preopens_init() {
         }
         fd += 1;
     }
-    if unsafe CWD == null {
+    let need_pwd = unsafe CWD == null;
+    unsafe atomic_store_i32(&mut PRE_STATE, 2, 2);
+    lock_release(unsafe &mut FS_LOCK);
+    if need_pwd {
         let pwd = getenv("PWD".ptr() as *const char);
         if pwd != null && unsafe *(pwd as *const u8) == 47 {
             let saved = unsafe ERRNO;
@@ -2684,30 +3184,7 @@ const fn prefix_matches(pre: *const u8, pl: usize, path: *const u8) bool {
     return last == 47 || last == 0;
 }
 
-fn make_absolute(path: *const u8) *const u8 {
-    if unsafe path[0] == 47 {
-        return path;
-    }
-    let cwd = if unsafe CWD == null {
-        "/".ptr()
-    } else {
-        (unsafe CWD) as *const u8
-    };
-    let mut p = path;
-    if unsafe p[0] == 0 || unsafe p[0] == 46 && unsafe p[1] == 0 || unsafe p[0] == 46 && unsafe p[1] == 47 && unsafe p[2] == 0 {
-        return cwd;
-    }
-    if unsafe p[0] == 46 && unsafe p[1] == 47 {
-        p = unsafe (p + 2);
-    }
-    let cl = strlen(cwd as *const char);
-    let pl = strlen(p as *const char);
-    let slash = if unsafe cwd[cl - 1] == 47 {
-        0usize
-    } else {
-        1usize
-    };
-    let need = cl + slash + pl + 1;
+fn ensure_abs_buf(need: usize) *mut u8 {
     if need > unsafe ABS_CAP {
         let mut cap = if unsafe ABS_CAP == 0 {
             256usize
@@ -2725,12 +3202,51 @@ fn make_absolute(path: *const u8) *const u8 {
         unsafe ABS_BUF = nb;
         unsafe ABS_CAP = cap;
     }
-    let b = unsafe ABS_BUF;
+    return unsafe ABS_BUF;
+}
+
+fn make_absolute(path: *const u8) *const u8 {
+    if unsafe path[0] == 47 {
+        return path;
+    }
+    lock_acquire(unsafe &mut FS_LOCK);
+    let cwd = if unsafe CWD == null {
+        "/".ptr()
+    } else {
+        (unsafe CWD) as *const u8
+    };
+    let mut p = path;
+    if unsafe p[0] == 0 || unsafe p[0] == 46 && unsafe p[1] == 0 || unsafe p[0] == 46 && unsafe p[1] == 47 && unsafe p[2] == 0 {
+        let cl = strlen(cwd as *const char);
+        let b = ensure_abs_buf(cl + 1);
+        if b != null {
+            copy(b, cwd, cl + 1);
+        }
+        lock_release(unsafe &mut FS_LOCK);
+        return b;
+    }
+    if unsafe p[0] == 46 && unsafe p[1] == 47 {
+        p = unsafe (p + 2);
+    }
+    let cl = strlen(cwd as *const char);
+    let pl = strlen(p as *const char);
+    let slash = if unsafe cwd[cl - 1] == 47 {
+        0usize
+    } else {
+        1usize
+    };
+    let need = cl + slash + pl + 1;
+    let b = ensure_abs_buf(need);
+    if b == null {
+        lock_release(unsafe &mut FS_LOCK);
+        return null;
+    }
     copy(b, cwd, cl);
     if slash == 1 {
         unsafe b[cl] = 47;
     }
     copy(unsafe (b + (cl + slash)), p, pl + 1);
+    lock_release(unsafe &mut FS_LOCK);
     return b;
 }
 
@@ -2794,6 +3310,7 @@ fn dup_path(p: *const u8) *mut u8 {
 @export("getcwd")
 pub fn getcwd(buf: *mut char, size: usize) *mut char {
     preopens_init();
+    lock_acquire(unsafe &mut FS_LOCK);
     let cwd = if unsafe CWD == null {
         "/".ptr()
     } else {
@@ -2801,6 +3318,7 @@ pub fn getcwd(buf: *mut char, size: usize) *mut char {
     };
     if buf == null {
         let d = strdup(cwd as *const char);
+        lock_release(unsafe &mut FS_LOCK);
         if d == null {
             set_errno(ENOMEM);
         }
@@ -2808,10 +3326,12 @@ pub fn getcwd(buf: *mut char, size: usize) *mut char {
     }
     let n = strlen(cwd as *const char);
     if size < n + 1 {
+        lock_release(unsafe &mut FS_LOCK);
         set_errno(ERANGE);
         return null;
     }
     copy(buf as *mut u8, cwd, n + 1);
+    lock_release(unsafe &mut FS_LOCK);
     return buf;
 }
 
@@ -2860,11 +3380,13 @@ pub fn chdir(path: *const char) i32 {
     }
     copy(unsafe (c + (1 + pl + mid as usize)), rel, rl);
     unsafe c[n] = 0;
+    lock_acquire(unsafe &mut FS_LOCK);
     if unsafe CWD_OWN {
         heap_free(unsafe CWD);
     }
     unsafe CWD = c;
     unsafe CWD_OWN = true;
+    lock_release(unsafe &mut FS_LOCK);
     return 0;
 }
 
@@ -4094,6 +4616,8 @@ struct Stream {
     pub rend: usize,
     // Buffered pending write bytes `buf[0..wlen]`.
     pub wlen: usize,
+    // Per-stream futex lock; strict lock order is `STDIO_LOCK` -> `stream.lock` (-> `STD_OUT.lock`).
+    pub lock: i32,
     pub next: *mut Stream,
 }
 
@@ -4117,6 +4641,7 @@ static mut STD_IN: Stream = Stream {
     rpos: 0,
     rend: 0,
     wlen: 0,
+    lock: 0,
     next: null,
 };
 static mut STD_OUT: Stream = Stream {
@@ -4127,6 +4652,7 @@ static mut STD_OUT: Stream = Stream {
     rpos: 0,
     rend: 0,
     wlen: 0,
+    lock: 0,
     next: null,
 };
 static mut STD_ERR: Stream = Stream {
@@ -4137,9 +4663,11 @@ static mut STD_ERR: Stream = Stream {
     rpos: 0,
     rend: 0,
     wlen: 0,
+    lock: 0,
     next: null,
 };
 static mut OPEN: *mut Stream = null;
+static mut STDIO_LOCK: i32 = 0;
 
 /// Returns the `FILE` stream corresponding to standard descriptor `fd` (`0`, `1`, or `2`).
 @export("sc_stdio_stream")
@@ -4248,8 +4776,12 @@ fn fill_input(f: &mut Stream, keep: usize) bool {
         set_errno(EBADF);
         return false;
     }
-    if f.fd == 0 && unsafe STD_OUT.wlen != 0 {
-        let _ = flush_out(unsafe &mut STD_OUT);
+    if f.fd == 0 && f as *mut Stream != (unsafe &mut STD_OUT) as *mut Stream {
+        lock_acquire(unsafe &mut STD_OUT.lock);
+        if unsafe STD_OUT.wlen != 0 {
+            let _ = flush_out(unsafe &mut STD_OUT);
+        }
+        lock_release(unsafe &mut STD_OUT.lock);
     }
     if !flush_out(f) {
         return false;
@@ -4340,8 +4872,20 @@ fn new_stream(fd: i32, fl: i32) *mut Stream {
     if (fl & O_WRONLY) != 0 {
         flags |= F_WRITE;
     }
-    unsafe *f = Stream { fd: fd, flags: flags, buf: null, cap: 0, rpos: 0, rend: 0, wlen: 0, next: unsafe OPEN };
+    lock_acquire(unsafe &mut STDIO_LOCK);
+    unsafe *f = Stream {
+        fd: fd,
+        flags: flags,
+        buf: null,
+        cap: 0,
+        rpos: 0,
+        rend: 0,
+        wlen: 0,
+        lock: 0,
+        next: unsafe OPEN,
+    };
     unsafe OPEN = f;
+    lock_release(unsafe &mut STDIO_LOCK);
     return f;
 }
 
@@ -4377,8 +4921,10 @@ pub fn fdopen(fd: i32, mode: *const char) *mut FILE {
 @export("freopen")
 pub fn freopen(path: *const char, mode: *const char, f: *mut FILE) *mut FILE {
     let s = st(f);
+    lock_acquire(&mut s.lock);
     let _ = flush_out(s);
     if path == null {
+        lock_release(&mut s.lock);
         set_errno(EBADF);
         let _ = fclose(f);
         return null;
@@ -4390,10 +4936,12 @@ pub fn freopen(path: *const char, mode: *const char, f: *mut FILE) *mut FILE {
         open(path, fl)
     };
     if fd < 0 {
+        lock_release(&mut s.lock);
         let _ = fclose(f);
         return null;
     }
     if unsafe sc_wasi_fd_renumber(fd, s.fd) != 0 {
+        lock_release(&mut s.lock);
         let _ = close(fd);
         let _ = fclose(f);
         return null;
@@ -4410,13 +4958,17 @@ pub fn freopen(path: *const char, mode: *const char, f: *mut FILE) *mut FILE {
     s.rpos = 0;
     s.rend = 0;
     s.wlen = 0;
+    lock_release(&mut s.lock);
     return f;
 }
 
 /// Flushes and closes buffered stream `f`, releasing its resources.
 @export("fclose")
 pub fn fclose(f: *mut FILE) i32 {
+    let me = f as *mut Stream;
+    lock_acquire(unsafe &mut STDIO_LOCK);
     let s = st(f);
+    lock_acquire(&mut s.lock);
     let mut r: i32 = 0;
     if !flush_out(s) {
         r = EOF;
@@ -4426,9 +4978,10 @@ pub fn fclose(f: *mut FILE) i32 {
     }
     if (s.flags & F_STD) != 0 {
         s.flags &= ~(F_READ | F_WRITE);
+        lock_release(&mut s.lock);
+        lock_release(unsafe &mut STDIO_LOCK);
         return r;
     }
-    let me = f as *mut Stream;
     if unsafe OPEN == me {
         unsafe OPEN = s.next;
     } else {
@@ -4440,18 +4993,31 @@ pub fn fclose(f: *mut FILE) i32 {
             unsafe (*p).next = s.next;
         }
     }
-    heap_free(s.buf);
+    let buf = s.buf;
+    lock_release(&mut s.lock);
+    lock_release(unsafe &mut STDIO_LOCK);
+    heap_free(buf);
     heap_free(me);
     return r;
 }
 
 fn flush_all() bool {
-    let mut ok = flush_out(unsafe &mut STD_OUT) && flush_out(unsafe &mut STD_ERR);
+    lock_acquire(unsafe &mut STDIO_LOCK);
+    lock_acquire(unsafe &mut STD_OUT.lock);
+    let ok_out = flush_out(unsafe &mut STD_OUT);
+    lock_release(unsafe &mut STD_OUT.lock);
+    lock_acquire(unsafe &mut STD_ERR.lock);
+    let ok_err = flush_out(unsafe &mut STD_ERR);
+    lock_release(unsafe &mut STD_ERR.lock);
+    let mut ok = ok_out && ok_err;
     let mut p = unsafe OPEN;
     while p != null {
+        lock_acquire(&mut unsafe (*p).lock);
         ok = flush_out(unsafe &mut *p) && ok;
+        lock_release(&mut unsafe (*p).lock);
         p = unsafe (*p).next;
     }
+    lock_release(unsafe &mut STDIO_LOCK);
     return ok;
 }
 
@@ -4466,12 +5032,15 @@ pub fn fflush(f: *mut FILE) i32 {
         };
     }
     let s = st(f);
+    lock_acquire(&mut s.lock);
     if !flush_out(s) {
+        lock_release(&mut s.lock);
         return EOF;
     }
     if s.rend != 0 {
         drop_input(s);
     }
+    lock_release(&mut s.lock);
     return 0;
 }
 
@@ -4479,6 +5048,7 @@ pub fn fflush(f: *mut FILE) i32 {
 @export("setvbuf")
 pub fn setvbuf(f: *mut FILE, _buf: *mut char, mode: i32, _size: usize) i32 {
     let s = st(f);
+    lock_acquire(&mut s.lock);
     let _ = flush_out(s);
     s.flags = s.flags & ~(F_LINE | F_NOBUF) | F_SET;
     if mode == 1 {
@@ -4486,19 +5056,22 @@ pub fn setvbuf(f: *mut FILE, _buf: *mut char, mode: i32, _size: usize) i32 {
     } else if mode == 2 {
         s.flags |= F_NOBUF;
     } else if mode != 0 {
+        lock_release(&mut s.lock);
         return -1;
     }
+    lock_release(&mut s.lock);
     return 0;
 }
 
 /// Reads up to `count` items of `size` bytes from stream `f` into `p`.
 @export("fread")
 pub fn fread(p: *mut void, size: usize, count: usize, f: *mut FILE) usize {
-    let s = st(f);
     let total = size * count;
     if total == 0 {
         return 0;
     }
+    let s = st(f);
+    lock_acquire(&mut s.lock);
     let d = p as *mut u8;
     let mut got: usize = 0;
     while got < total {
@@ -4538,6 +5111,7 @@ pub fn fread(p: *mut void, size: usize, count: usize, f: *mut FILE) usize {
             break;
         }
     }
+    lock_release(&mut s.lock);
     return got / size;
 }
 
@@ -4548,7 +5122,10 @@ pub fn fwrite(p: *const void, size: usize, count: usize, f: *mut FILE) usize {
     if total == 0 {
         return 0;
     }
-    let n = put_bytes(st(f), p as *const u8, total);
+    let s = st(f);
+    lock_acquire(&mut s.lock);
+    let n = put_bytes(s, p as *const u8, total);
+    lock_release(&mut s.lock);
     return if n == total {
         count
     } else {
@@ -4559,26 +5136,37 @@ pub fn fwrite(p: *const void, size: usize, count: usize, f: *mut FILE) usize {
 /// Reads and returns the next unsigned byte from stream `f`, or `EOF`.
 @export("fgetc")
 pub fn fgetc(f: *mut FILE) i32 {
-    return get_byte(st(f));
+    let s = st(f);
+    lock_acquire(&mut s.lock);
+    let r = get_byte(s);
+    lock_release(&mut s.lock);
+    return r;
 }
 
 /// Reads and returns the next unsigned byte from stream `f`, or `EOF`.
 @export("getc")
 pub fn getc(f: *mut FILE) i32 {
-    return get_byte(st(f));
+    return fgetc(f);
 }
 
 /// Reads and returns the next unsigned byte from `stdin`, or `EOF`.
 @export("getchar")
 pub fn getchar() i32 {
-    return get_byte(unsafe &mut STD_IN);
+    lock_acquire(unsafe &mut STD_IN.lock);
+    let r = get_byte(unsafe &mut STD_IN);
+    lock_release(unsafe &mut STD_IN.lock);
+    return r;
 }
 
 /// Writes byte `c` to stream `f`, returning the written byte or `EOF`.
 @export("fputc")
 pub fn fputc(c: i32, f: *mut FILE) i32 {
     let b = c as u8;
-    if put_bytes(st(f), &b, 1) != 1 {
+    let s = st(f);
+    lock_acquire(&mut s.lock);
+    let ok = put_bytes(s, &b, 1) == 1;
+    lock_release(&mut s.lock);
+    if !ok {
         return EOF;
     }
     return b;
@@ -4594,7 +5182,10 @@ pub fn putc(c: i32, f: *mut FILE) i32 {
 @export("putchar")
 pub fn putchar(c: i32) i32 {
     let b = c as u8;
-    if put_bytes(unsafe &mut STD_OUT, &b, 1) != 1 {
+    lock_acquire(unsafe &mut STD_OUT.lock);
+    let ok = put_bytes(unsafe &mut STD_OUT, &b, 1) == 1;
+    lock_release(unsafe &mut STD_OUT.lock);
+    if !ok {
         return EOF;
     }
     return b;
@@ -4604,7 +5195,11 @@ pub fn putchar(c: i32) i32 {
 @export("fputs")
 pub fn fputs(s: *const char, f: *mut FILE) i32 {
     let n = strlen(s);
-    if put_bytes(st(f), s as *const u8, n) != n {
+    let stream = st(f);
+    lock_acquire(&mut stream.lock);
+    let ok = put_bytes(stream, s as *const u8, n) == n;
+    lock_release(&mut stream.lock);
+    if !ok {
         return EOF;
     }
     return 0;
@@ -4614,9 +5209,12 @@ pub fn fputs(s: *const char, f: *mut FILE) i32 {
 @export("puts")
 pub fn puts(s: *const char) i32 {
     let n = strlen(s);
-    let out = unsafe &mut STD_OUT;
     let nl: u8 = 10;
-    if put_bytes(out, s as *const u8, n) != n || put_bytes(out, &nl, 1) != 1 {
+    let out = unsafe &mut STD_OUT;
+    lock_acquire(&mut out.lock);
+    let ok = put_bytes(out, s as *const u8, n) == n && put_bytes(out, &nl, 1) == 1;
+    lock_release(&mut out.lock);
+    if !ok {
         return EOF;
     }
     return 0;
@@ -4625,17 +5223,19 @@ pub fn puts(s: *const char) i32 {
 /// Reads at most `size - 1` bytes up to newline or EOF from `f` into `buf`.
 @export("fgets")
 pub fn fgets(buf: *mut char, size: i32, f: *mut FILE) *mut char {
-    let s = st(f);
     let b = buf as *mut u8;
     if size < 1 {
         return null;
     }
     let max = (size - 1) as usize;
     let mut n: usize = 0;
+    let s = st(f);
+    lock_acquire(&mut s.lock);
     while n < max {
         let c = get_byte(s);
         if c == EOF {
             if n == 0 || (s.flags & F_ERR) != 0 {
+                lock_release(&mut s.lock);
                 return null;
             }
             break;
@@ -4646,6 +5246,7 @@ pub fn fgets(buf: *mut char, size: i32, f: *mut FILE) *mut char {
             break;
         }
     }
+    lock_release(&mut s.lock);
     unsafe b[n] = 0;
     return buf;
 }
@@ -4678,7 +5279,9 @@ pub const fn fileno(f: *mut FILE) i32 {
 @export("fseek")
 pub fn fseek(f: *mut FILE, offset: isize, whence: i32) i32 {
     let s = st(f);
+    lock_acquire(&mut s.lock);
     if !flush_out(s) {
+        lock_release(&mut s.lock);
         return -1;
     }
     let mut off = offset as i64;
@@ -4688,9 +5291,11 @@ pub fn fseek(f: *mut FILE, offset: isize, whence: i32) i32 {
     s.rpos = 0;
     s.rend = 0;
     if lseek(s.fd, off, whence) < 0 {
+        lock_release(&mut s.lock);
         return -1;
     }
     s.flags &= ~F_EOF;
+    lock_release(&mut s.lock);
     return 0;
 }
 
@@ -4698,11 +5303,14 @@ pub fn fseek(f: *mut FILE, offset: isize, whence: i32) i32 {
 @export("ftell")
 pub fn ftell(f: *mut FILE) isize {
     let s = st(f);
+    lock_acquire(&mut s.lock);
     let at = lseek(s.fd, 0, 1);
     if at < 0 {
+        lock_release(&mut s.lock);
         return -1;
     }
     let pos = at + s.wlen as i64 - (s.rend - s.rpos) as i64;
+    lock_release(&mut s.lock);
     if pos > 0x7FFFFFFF {
         set_errno(EOVERFLOW);
         return -1;
@@ -4714,22 +5322,27 @@ pub fn ftell(f: *mut FILE) isize {
 @export("rewind")
 pub fn rewind(f: *mut FILE) {
     let _ = fseek(f, 0, 0);
-    st(f).flags &= ~F_ERR;
+    let s = st(f);
+    lock_acquire(&mut s.lock);
+    s.flags &= ~F_ERR;
+    lock_release(&mut s.lock);
 }
 
 /// Writes `prefix` (if non-empty) and the `strerror(errno)` message to `stderr`.
 @export("perror")
 pub fn perror(prefix: *const char) {
     let e = unsafe ERRNO;
+    let m = strerror(e);
+    let nl: u8 = 10;
     let err = unsafe &mut STD_ERR;
+    lock_acquire(&mut err.lock);
     if prefix != null && unsafe *prefix != 0 as char {
         let _ = put_bytes(err, prefix as *const u8, strlen(prefix));
         let _ = put_bytes(err, ": ".ptr(), 2);
     }
-    let m = strerror(e);
     let _ = put_bytes(err, m as *const u8, strlen(m));
-    let nl: u8 = 10;
     let _ = put_bytes(err, &nl, 1);
+    lock_release(&mut err.lock);
 }
 
 extern "C" "locale.h" {
@@ -6601,8 +7214,38 @@ fn vformat(o: &mut Out, fmt: *const char, ap: va_list) i32 {
 /// Formats `ap` according to `fmt` and writes the result to stream `f`.
 @export("vfprintf")
 pub fn vfprintf(f: *mut FILE, fmt: *const char, ap: va_list) i32 {
+    let s = st(f);
+    if wasm_threaded() {
+        let mut sbuf = [0u8; 256];
+        let mut o = Out { f: null, buf: &mut sbuf[0], cap: 256, len: 0 };
+        let r = vformat(&mut o, fmt, ap);
+        if r < 0 {
+            return r;
+        }
+        if o.len <= 256 {
+            lock_acquire(&mut s.lock);
+            let olderr = s.flags & F_ERR;
+            s.flags &= ~F_ERR;
+            let mut ret = r;
+            if o.len > 0 {
+                let _ = put_bytes(s, &sbuf[0], o.len);
+            } else if (s.flags & F_WRITE) == 0 {
+                s.flags |= F_ERR;
+                set_errno(EBADF);
+            }
+            if (s.flags & F_ERR) != 0 {
+                ret = -1;
+            }
+            s.flags |= olderr;
+            lock_release(&mut s.lock);
+            return ret;
+        }
+    }
+    lock_acquire(&mut s.lock);
     let mut o = Out { f: f as *mut Stream, buf: null, cap: 0, len: 0 };
-    return vformat(&mut o, fmt, ap);
+    let r = vformat(&mut o, fmt, ap);
+    lock_release(&mut s.lock);
+    return r;
 }
 
 /// Formats variadic arguments according to `fmt` and writes the result to stream `f`.
@@ -7158,12 +7801,16 @@ fn vscan(f: &mut Scan, fmt: *const char, ap0: va_list) i32 {
 
 fn vscan_stream(f: *mut FILE, fmt: *const char, ap: va_list) i32 {
     let s = st(f);
+    lock_acquire(&mut s.lock);
     if (s.flags & F_READ) == 0 {
         s.flags |= F_ERR;
+        lock_release(&mut s.lock);
         return -1;
     }
     let mut c = scan_of(2, null, s);
-    return vscan(&mut c, fmt, ap);
+    let r = vscan(&mut c, fmt, ap);
+    lock_release(&mut s.lock);
+    return r;
 }
 
 /// Parses formatted input from string `s` according to `fmt` into pointer arguments.

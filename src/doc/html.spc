@@ -5472,8 +5472,9 @@ const fn search_js() str<'static> {
 
   function acquireWorker(wurl, onMsg) {
     var absUrl = resolveAbsUrl(wurl);
+    var preferDedicated = typeof window !== 'undefined' && window.crossOriginIsolated;
     try {
-      if (typeof SharedWorker === 'function') {
+      if (!preferDedicated && typeof SharedWorker === 'function') {
         if (!keepAlivePorts[absUrl]) {
           var ka = new SharedWorker(absUrl);
           ka.port.start();

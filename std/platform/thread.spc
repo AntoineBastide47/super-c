@@ -2,7 +2,10 @@
 // over the `sc_runtime` substrate. On single-threaded WASI, `spawn` returns `Unsupported` and
 // `TlsKey` stores a single pointer slot.
 
+import atomic;
 import sc_runtime;
+@platform(wasm)
+import stdlib;
 import std::platform::error;
 
 @platform(macos | ios | linux | android)
@@ -42,12 +45,32 @@ pub struct TlsKey {
     slot: KeySlot,
 }
 
+@platform(wasm)
+struct WasmTlsSlot {
+    pub idx: u32,
+    pub gen: u32,
+}
+
+@platform(wasm)
+struct WasmTlsTable {
+    pub vals: [*mut void; 256],
+    pub gens: [u32; 256],
+}
+
+@platform(wasm)
+const WASM_TLS_MAX: usize = 256;
+@platform(wasm)
+static mut WASM_TLS_STATE: [i32; 256] = [0i32; 256];
+@platform(wasm)
+@thread_local
+static mut WASM_TLS_TABLE: *mut WasmTlsTable = null;
+
 @platform(macos | ios | linux | android)
 type KeySlot = pthread_key_t;
 @platform(windows)
 type KeySlot = u32;
 @platform(wasm)
-type KeySlot = *mut void;
+type KeySlot = WasmTlsSlot;
 
 // Function-pointer to `*mut void` bit-cast overlay for passing `pthread_key_create` destructors across FFI.
 @platform(macos | ios | linux | android)
@@ -73,14 +96,31 @@ pub unsafe fn spawn(entry: fn(*mut void) *mut void, arg: *mut void) Result<Threa
     }
     return Ok(Thread::adopt(h));
 }
-/// Always returns `Unsupported` on single-threaded WASI.
+@platform(wasm)
+const WASM_THREADED: bool = (TARGET_FEATURES[0] >> 61 & 1) != 0;
+
+@platform(wasm)
+const fn wasm_threaded() bool {
+    return WASM_THREADED;
+}
+
+/// Starts a WASI thread when compiled with `+atomics`, or returns `Unsupported` on single-threaded WASI.
 ///
 /// Safety: Matches the cross-platform `spawn` contract.
 @platform(wasm)
-pub unsafe fn spawn(_entry: fn(*mut void) *mut void, _arg: *mut void) Result<Thread, IoError>
-    requires pre_of(_entry, _arg)
+pub unsafe fn spawn(entry: fn(*mut void) *mut void, arg: *mut void) Result<Thread, IoError>
+    requires pre_of(entry, arg)
+    panics if true
 {
-    return Err(error::unsupported(IoOp::ThreadCreate));
+    if !wasm_threaded() {
+        return Err(error::unsupported(IoOp::ThreadCreate));
+    }
+    let mut h: *mut void = null;
+    let rc = sc_runtime::sc_rt_thread_create(&mut h, entry, arg);
+    if rc != 0 {
+        return Err(thread_error(rc, IoOp::ThreadCreate));
+    }
+    return Ok(Thread::adopt(h));
 }
 
 @platform(!windows)
@@ -121,7 +161,6 @@ pub unsafe fn unpark_all(word: *mut i32) {
 }
 
 extend Thread {
-    @platform(!wasm)
     fn adopt(handle: *mut void) Thread {
         return Thread { handle: handle };
     }
@@ -172,10 +211,26 @@ extend TlsKey {
         }
         return Ok(TlsKey { slot: i });
     }
-    /// Creates a single-thread pointer slot on WASI.
+    /// Allocates a thread-local slot on WASI backed by per-thread TLS storage.
     @platform(wasm)
     pub fn new() Result<TlsKey, IoError> {
-        return Ok(TlsKey { slot: null });
+        for i in 0..WASM_TLS_MAX {
+            loop {
+                let st = unsafe atomic::load_i32(&WASM_TLS_STATE[i], 1);
+                if (st & 1) != 0 {
+                    break;
+                }
+                let mut g = (st as u32 >> 1) + 1;
+                if g == 0 || g >= 0x40000000 {
+                    g = 1;
+                }
+                let next = (g << 1 | 1) as i32;
+                if unsafe atomic::cas_i32(&mut WASM_TLS_STATE[i], st, next, false, 3, 0) {
+                    return Ok(TlsKey { slot: WasmTlsSlot { idx: i as u32, gen: g } });
+                }
+            }
+        }
+        return Err(IoError::new(IoErrorKind::LimitExceeded, IoOp::ThreadLocal));
     }
 
     /// Returns the calling thread's pointer value in this slot.
@@ -188,10 +243,18 @@ extend TlsKey {
     pub fn get(self: &TlsKey) *mut void {
         return unsafe TlsGetValue(self.slot);
     }
-    /// Returns the stored pointer value on WASI.
+    /// Returns the calling thread's pointer value in this slot on WASI.
     @platform(wasm)
     pub fn get(self: &TlsKey) *mut void {
-        return self.slot;
+        let t = unsafe WASM_TLS_TABLE;
+        if t == null {
+            return null;
+        }
+        let i = self.slot.idx as usize;
+        if unsafe (*t).gens[i] != self.slot.gen {
+            return null;
+        }
+        return unsafe (*t).vals[i];
     }
 
     /// Sets the calling thread's pointer value in this slot.
@@ -215,10 +278,22 @@ extend TlsKey {
         }
         return Ok(Unit {});
     }
-    /// Stores `value` in the WASI pointer slot.
+    /// Sets the calling thread's pointer value in this slot on WASI.
+    ///
+    /// Errors: Returns `OutOfMemory` if allocating the calling thread's TLS table fails.
     @platform(wasm)
     pub fn set(self: &mut TlsKey, value: *mut void) Result<Unit, IoError> {
-        self.slot = value;
+        let mut t = unsafe WASM_TLS_TABLE;
+        if t == null {
+            t = (unsafe stdlib::calloc(1, sizeof(WasmTlsTable))) as *mut WasmTlsTable;
+            if t == null {
+                return Err(IoError::new(IoErrorKind::OutOfMemory, IoOp::ThreadLocal));
+            }
+            unsafe WASM_TLS_TABLE = t;
+        }
+        let i = self.slot.idx as usize;
+        unsafe (*t).gens[i] = self.slot.gen;
+        unsafe (*t).vals[i] = value;
         return Ok(Unit {});
     }
 }
@@ -233,5 +308,20 @@ extend TlsKey as Free {
         let _ = unsafe TlsFree(self.slot);
     }
     @platform(wasm)
-    pub fn free(self: &mut TlsKey) {}
+    pub fn free(self: &mut TlsKey) {
+        let i = self.slot.idx as usize;
+        let cleared = (self.slot.gen << 1) as i32;
+        unsafe atomic::store_i32(&mut WASM_TLS_STATE[i], cleared, 2);
+    }
+}
+
+/// Releases the calling thread's lazy [`TlsKey`] backing table on WASI thread exit.
+@platform(wasm)
+@export("sc_wasm_thread_tls_cleanup")
+pub fn wasm_thread_tls_cleanup() {
+    let t = unsafe WASM_TLS_TABLE;
+    if t != null {
+        unsafe WASM_TLS_TABLE = null;
+        unsafe stdlib::free(t);
+    }
 }

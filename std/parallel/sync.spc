@@ -150,13 +150,21 @@ struct LotBucket {
     pub tail: *mut LotNode,
 }
 
+@platform(!wasm)
 const MUTEX_SPIN: i32 = 256;
+
+@platform(wasm)
+const MUTEX_SPIN: i32 = 32;
 
 const MUTEX_LOSSES: i32 = 64;
 
 const TRY_ATTEMPTS: i32 = 8;
 
+@platform(!wasm)
 const MUTEX_SPIN_QUEUED: i32 = 128;
+
+@platform(wasm)
+const MUTEX_SPIN_QUEUED: i32 = 16;
 
 spec fn raw_mutex_state(w: i32) bool {
     return w == 0 || w == 1 || w == 2 || w == 3;
@@ -1632,7 +1640,11 @@ extend Once as Free {
     }
 }
 
+@platform(!wasm)
 const WG_OS_SPINS: i32 = 64;
+
+@platform(wasm)
+const WG_OS_SPINS: i32 = 16;
 
 // Shared `Arc`-owned core of `WaitGroup`: lock-free atomic `count` paired with a gated `Condvar`
 // woken only when `count` hits 0 while `waiters > 0`.

@@ -63,7 +63,8 @@ inline (no per-lock heap allocation).
 OS-thread parking uses native futex primitives directly on the waiter's 4-byte wake word
 (`os_sync_wait_on_address` / `os_sync_wake_by_address_*` on macOS/iOS, `SYS_futex`
 `FUTEX_WAIT_PRIVATE` / `FUTEX_WAKE_PRIVATE` on Linux/Android, `WaitOnAddress` /
-`WakeByAddress*` on Windows), retaining no per-thread heap parker. `MutexBucket` entries are
+`WakeByAddress*` on Windows, `memory.atomic.wait32` / `memory.atomic.notify` on Wasm with
+`+atomics`), retaining no per-thread heap parker. `MutexBucket` entries are
 128-byte aligned to avoid false sharing across hash buckets. Wait records live in the parking
 frame; `sc_rt_parked()` counts threads parked in kernel waits on POSIX (zero on Windows and
 wasm). `Condvar::wait_raw_ex_unlock` lets lock-free callers (such as bounded `Channel<T>`)

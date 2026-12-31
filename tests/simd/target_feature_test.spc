@@ -62,10 +62,16 @@ fn feature_lists_apply_in_order_and_close() {
     assert_eq(err.as_str(), "target feature 'simd128' is part of every wasm32 build");
     err.clear();
     assert(!cf::apply("+simd128,+neon", 3, 2, true, &mut s, &mut err), "another instruction set's feature");
-    assert_eq(err.as_str(), "no target feature 'neon' for wasm32; the wasm32 features are: simd128, relaxed-simd");
+    assert_eq(
+        err.as_str(),
+        "no target feature 'neon' for wasm32; the wasm32 features are: simd128, relaxed-simd, atomics",
+    );
     err.clear();
     assert(!cf::apply("+bogus", 3, 2, true, &mut s, &mut err), "an unknown feature");
-    assert_eq(err.as_str(), "unknown target feature 'bogus' for wasm32; the wasm32 features are: simd128, relaxed-simd");
+    assert_eq(
+        err.as_str(),
+        "unknown target feature 'bogus' for wasm32; the wasm32 features are: simd128, relaxed-simd, atomics",
+    );
     assert(cf::has(tgt::baseline(2, 0), 2) && cf::has(tgt::baseline(2, 1), 3), "sse2 and neon are the baselines");
     err.clear();
     assert(!cf::apply("-sse2", 2, 0, true, &mut s, &mut err), "a baseline feature stays");
@@ -228,7 +234,9 @@ fn manifest_and_command_line_features() {
     p.mkfile("main.spc", "fn main() i32 {\n    return 0;\n}\n");
     let r = p.compile_flags("--target=wasm --target-feature=+simd128,+avx3", "main.spc");
     assert(
-        !r.ok() && r.out_has("unknown target feature 'avx3' for wasm32; the wasm32 features are: simd128, relaxed-simd"),
+        !r.ok() && r.out_has(
+            "unknown target feature 'avx3' for wasm32; the wasm32 features are: simd128, relaxed-simd, atomics",
+        ),
         "the CLI error",
     );
     // A manifest list names features of every instruction set it builds for: another's apply to

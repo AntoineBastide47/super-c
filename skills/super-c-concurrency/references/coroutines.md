@@ -18,7 +18,10 @@ Each task is a stackful coroutine on its own guard-paged stack (256 KiB via
 `runtime::stack_size` reads it). Context switching is hand-written assembly: module-level `asm` items of
 `ffi/sc_runtime.spc` per object format (Mach-O, ELF and COFF) on x86-64 and aarch64, which save the
 callee-saved registers, the FP control state and, on Windows, the TEB stack fields. Windows on
-arm64 runs each context on an OS fiber instead (`FiberCtx`, a heap context).
+arm64 runs each context on an OS fiber instead (`FiberCtx`, a heap context). On Wasm with
+`+atomics`, the pool spawns WASI threads (`wasi:thread-spawn`) and runs `launch` tasks directly
+on worker shadow stacks without `sc_rt_ctx_switch`, while sync primitives park via Wasm atomic
+wait/notify (`current()` returns `null`).
 
 Each coroutine also owns its `std::alloc::Stack` region (`Coroutine.stk`): the worker makes it current
 around the switch (`sc_rt_stk_enter`, `sc_rt_stk_leave`) and releases it when the body returns. Off a

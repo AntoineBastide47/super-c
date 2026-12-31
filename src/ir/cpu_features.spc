@@ -25,9 +25,10 @@ pub(package) struct CpuFeature {
     pub(package) level: u8,
 }
 
-pub(package) const FEATURE_COUNT: usize = 61;
+pub(package) const FEATURE_COUNT: usize = 62;
 pub(package) const F_SIMD128: usize = 0;
 pub(package) const F_RELAXED_SIMD: usize = 1;
+pub(package) const F_ATOMICS: usize = 61;
 pub(package) const F_SSE2: usize = 2;
 pub(package) const F_NEON: usize = 3;
 pub(package) const F_DOTPROD: usize = 5;
@@ -325,6 +326,14 @@ pub(package) const CPU_FEATURES: [CpuFeature; FEATURE_COUNT] = [
         arch: 0,
         implies: x(1u64 << 31),
         c_flag: "-mavx512ifma",
+        level: 0,
+    },
+    CpuFeature {
+        name: "atomics",
+        variant: "Atomics",
+        arch: 2,
+        implies: NONE,
+        c_flag: "-matomics -mbulk-memory",
         level: 0,
     },
 ];

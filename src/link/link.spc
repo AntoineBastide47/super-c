@@ -41,6 +41,9 @@ struct Cmd {
     pub(package) stack: u64, // native stack size override (0 = format default)
     pub(package) wasm_stack: u64, // Wasm linear-memory stack size (0 = default)
     pub(package) stack_first: bool, // place Wasm stack below static data for overflow trapping
+    pub(package) shared_memory: bool, // Wasm shared linear memory (`--shared-memory`)
+    pub(package) import_memory: bool, // import `env.memory` (`--import-memory`)
+    pub(package) max_memory: u64, // Wasm linear-memory max bytes (`--max-memory=N`, 0 = default)
     pub(package) no_entry: bool,
     pub(package) gc: bool, // enable section garbage collection (`--gc-sections` / `-dead_strip`)
     pub(package) fold: bool, // enable identical code folding (`--icf`)
@@ -81,6 +84,9 @@ pub(package) fn link_args(
         stack: 0,
         wasm_stack: 0,
         stack_first: false,
+        shared_memory: false,
+        import_memory: false,
+        max_memory: 0,
         no_entry: false,
         gc: false,
         fold: false,
@@ -180,6 +186,17 @@ fn parse(args: &Vector<String>, c: &mut Cmd, why: &mut String) i32 {
             }
         } else if a == "-Wl,--stack-first" {
             c.stack_first = true;
+        } else if a == "-Wl,--shared-memory" {
+            c.shared_memory = true;
+        } else if a == "-Wl,--import-memory" {
+            c.import_memory = true;
+        } else if a.starts_with("-Wl,--max-memory=") {
+            let v = lu::parse_dec(a.slice(17, a.len()));
+            if v.is_none() {
+                why.format_into("flag '{}'", a);
+                return NOT_SERVED;
+            }
+            c.max_memory = v.unwrap();
         } else if a == "-Wl,--no-entry" {
             c.no_entry = true;
         } else if a == "-Wl,--export-dynamic" {
@@ -364,6 +381,9 @@ fn wasm(c: &mut Cmd, why: &mut String) i32 {
         libs: libs,
         stack: c.wasm_stack,
         stack_first: c.stack_first,
+        shared_memory: c.shared_memory,
+        import_memory: c.import_memory,
+        max_memory: c.max_memory,
         shared: c.shared,
         no_entry: c.no_entry,
         strip: c.strip,

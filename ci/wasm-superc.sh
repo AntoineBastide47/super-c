@@ -58,6 +58,16 @@ fi
 # and the WASI variables, passed whole (each may hold spaces). Pass the host working directory in PWD
 # so WASI libc anchors relative paths (such as `inspect ... main.spc`) against the caller's cwd.
 CWD_DIR="$(pwd -P)"
+USE_THREADS="${SC_WASM_THREADS:-}"
+if [ -z "$USE_THREADS" ] && LC_ALL=C grep -aqF "$(printf '\004wasi\014thread-spawn')" "$WASM" 2>/dev/null; then
+  USE_THREADS=1
+fi
+if [ "$USE_THREADS" = "1" ]; then
+  exec node --no-warnings "$R/ci/wasm-run-threads.mjs" --dir=/ --argv0 "$WASM" $ENVF --env "PWD=$CWD_DIR" --env "PATH=$PATH" ${CC:+--env "CC=$CC"} \
+    ${SDKROOT:+--env "SDKROOT=$SDKROOT"} \
+    ${WASI_SDK_PATH:+--env "WASI_SDK_PATH=$WASI_SDK_PATH"} ${WASI_SYSROOT:+--env "WASI_SYSROOT=$WASI_SYSROOT"} \
+    -- "$WASM" "$@" $PIN
+fi
 exec wasmtime run $PRE --dir=/ --argv0 "$WASM" $ENVF --env "PWD=$CWD_DIR" --env "PATH=$PATH" ${CC:+--env "CC=$CC"} \
   ${SDKROOT:+--env "SDKROOT=$SDKROOT"} \
   ${WASI_SDK_PATH:+--env "WASI_SDK_PATH=$WASI_SDK_PATH"} ${WASI_SYSROOT:+--env "WASI_SYSROOT=$WASI_SYSROOT"} \

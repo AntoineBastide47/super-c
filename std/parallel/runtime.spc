@@ -334,11 +334,28 @@ const STEAL_MAX: usize = 32;
 const CLAIM_RETRY: i32 = 4;
 const Y_MAX: i32 = 32;
 const STASH_MAX: i32 = 16;
+const WASM_STASH_MAX: i32 = 64;
+const WASM_POOL_CAP: i32 = 4096;
+
+@platform(!wasm)
 const SPIN_MAX: i32 = 2048;
+@platform(!wasm)
 const SPIN_IDLE: i32 = 512;
+@platform(!wasm)
 const SPIN_WOKE_IDLE: i32 = 32;
-const RN_STEAL_SPINS: i32 = 16;
+@platform(!wasm)
 const SPIN_MIN: i32 = 64;
+
+@platform(wasm)
+const SPIN_MAX: i32 = 128;
+@platform(wasm)
+const SPIN_IDLE: i32 = 32;
+@platform(wasm)
+const SPIN_WOKE_IDLE: i32 = 16;
+@platform(wasm)
+const SPIN_MIN: i32 = 16;
+
+const RN_STEAL_SPINS: i32 = 16;
 const YQ_EVERY: u32 = 16;
 const INJ_EVERY: u32 = 61;
 const ID_BLOCK: u64 = 64;
@@ -347,8 +364,16 @@ const RT_STATS: bool = false;
 const RT_HOOKS: bool = false;
 const LINE: usize = mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE;
 
-@arch(x86_64 | aarch64)
+@platform(wasm)
+const WORKER_PAD_WORDS: usize = 7;
+
+@platform(!wasm)
+const WORKER_PAD_WORDS: usize = 1;
+
+@arch(x86_64 | aarch64 | wasm32)
 static_assert(sizeof(Worker) % LINE == 0, "Worker must be whole cache lines: adjust its padding");
+@arch(x86_64 | aarch64 | wasm32)
+static_assert(sizeof(Parker) % LINE == 0, "Parker must be whole cache lines: adjust its padding");
 
 /// Returns whether scheduler statistics collection is compiled in.
 pub const fn sched_stats_on() bool {
@@ -483,8 +508,8 @@ pub struct Worker {
     pub ylen: i32,
     /// Atomic LIFO single-slot next-to-run pointer (`*mut Runnable` address).
     pub runnext: usize,
-    /// Padding to separate hot deque fields from completion counters.
-    pub pad: u64,
+    /// Padding to separate hot deque/`runnext` fields from completion counters.
+    pub pad: Array<u64, WORKER_PAD_WORDS>,
     /// Atomic count of tasks completed on this worker.
     pub done: u64,
     /// Atomic count of cancelled tasks completed on this worker.
@@ -2553,6 +2578,9 @@ fn coroutine_start(arg: *mut void) {
 }
 
 fn block_bytes() usize {
+    if direct_wasm_launch() {
+        return sizeof(WasmLaunchNode);
+    }
     return unsafe G_STACK_SIZE + platform::page_size() + co_bytes();
 }
 
@@ -2625,6 +2653,9 @@ const TRIM_BATCH: i32 = 32;
 const TRIM_INTERVAL_NS: u64 = 10000000;
 
 fn pool_trim(s: *mut Scheduler) {
+    if direct_wasm_launch() {
+        return;
+    }
     let base = unsafe (*s).shards;
     let mut any = false;
     for k in 0..POOL_SHARDS {
@@ -2683,6 +2714,11 @@ fn pool_trim(s: *mut Scheduler) {
 }
 
 fn release_block(co: *mut Coroutine) {
+    if direct_wasm_launch() {
+        let node = co as *mut WasmLaunchNode;
+        unsafe stdlib::free(node);
+        return;
+    }
     let b = reg_take(co);
     release_parts(co);
     if b != null {
@@ -2854,6 +2890,26 @@ fn stash_flush(s: *mut Scheduler, w: *mut Worker) {
     pool_put_chain(s, w, head);
 }
 
+@platform(wasm)
+const WASM_THREADED: bool = (TARGET_FEATURES[0] >> 61 & 1) != 0;
+
+@platform(wasm)
+const fn direct_wasm_launch() bool {
+    return WASM_THREADED;
+}
+
+@platform(!wasm)
+const fn direct_wasm_launch() bool {
+    return false;
+}
+
+// Compact direct-execution task block used on threaded Wasm (`run` at offset 0).
+@ordered
+struct WasmLaunchNode {
+    pub run: Runnable,
+    pub env_mem: Array<u64, 6>,
+}
+
 // OS worker-thread entry point (`arg = *mut Worker`): pins to NUMA node when available, initializes
 // the worker's scheduler context, then runs `dequeue_runnable` -> dispatch/context-switch ->
 // completion cleanup or park-commit + cancellable-park race re-check until shutdown.
@@ -2893,6 +2949,19 @@ fn worker_main(arg: *mut void) *mut void {
             je(env);
             unsafe __sc_set_task_id(0);
             unsafe sc_runtime::sc_rt_tls_set(null);
+            unsafe atomic::store_u64(&mut (*w).done, (*w).done + 1, 2);
+            continue;
+        }
+        if direct_wasm_launch() {
+            let je = unsafe (*r).entry;
+            let env = unsafe (*r).env;
+            let id = unsafe (*r).id;
+            unsafe sc_runtime::sc_rt_tls_set(r);
+            unsafe __sc_set_task_id(id);
+            je(env);
+            unsafe __sc_set_task_id(0);
+            unsafe sc_runtime::sc_rt_tls_set(null);
+            free_coroutine(s, r as *mut Coroutine);
             unsafe atomic::store_u64(&mut (*w).done, (*w).done + 1, 2);
             continue;
         }
@@ -3028,16 +3097,24 @@ fn release_arrays(s: *mut Scheduler) {
 }
 
 fn stash_cap(nw: usize) i32 {
-    let per = unsafe G_POOL_BUDGET / block_bytes() / (nw + 1);
-    return if per < STASH_MAX as usize {
-        per as i32
+    let cap_max = if direct_wasm_launch() {
+        WASM_STASH_MAX
     } else {
         STASH_MAX
+    };
+    let per = unsafe G_POOL_BUDGET / block_bytes() / (nw + 1);
+    return if per < cap_max as usize {
+        per as i32
+    } else {
+        cap_max
     };
 }
 
 fn pool_cap(nw: usize, stash: i32) i32 {
     let n = unsafe G_POOL_BUDGET / block_bytes() - nw * stash as usize;
+    if direct_wasm_launch() && n > WASM_POOL_CAP as usize {
+        return WASM_POOL_CAP;
+    }
     if n > 2147483647 {
         return 2147483647;
     }
@@ -3160,7 +3237,7 @@ fn build_scheduler() *mut Scheduler
             ytail: null,
             ylen: 0,
             runnext: 0,
-            pad: 0,
+            pad: Array::<u64, WORKER_PAD_WORDS>::new(),
             done: 0,
             cancelled: 0,
             spawned: 0,
@@ -3170,6 +3247,7 @@ fn build_scheduler() *mut Scheduler
         };
     }
     // Spawn OS worker threads; tolerate partial thread-creation failure as long as >= 1 worker starts.
+    unsafe sc_runtime::sc_rt_stack_note_size(G_STACK_SIZE);
     unsafe __sc_set_preempt_hook(preempt_yield);
     unsafe __sc_set_cancel_hook(cancel_safepoint_tick);
     let mut started: usize = 0;
@@ -3287,6 +3365,32 @@ pub unsafe fn spawn_coroutine_env(entry: fn(*mut void) void, env: *mut void, inl
     requires inline_len == 0 && pre_of(entry, env) || inline_len != 0 && pre_any(entry)
     panics if true
 {
+    if direct_wasm_launch() {
+        let s = ensure_started();
+        let w = my_worker(s);
+        let mut node = take_block_w(s, w) as *mut WasmLaunchNode;
+        if node == null {
+            if sched_stats_on() && w != null {
+                stat_bump(&mut (*w).st.block_allocs, 1);
+            }
+            node = stdlib::malloc(sizeof(WasmLaunchNode)) as *mut WasmLaunchNode;
+            if node == null {
+                panic("scheduler: cannot allocate a wasm task block");
+            }
+        }
+        let mut envp = env;
+        if inline_len != 0 {
+            envp = &mut (*node).env_mem[0];
+            let _ = cstring::memcpy(envp, inline_src, inline_len);
+        }
+        let tid = next_task_id_w(w);
+        (*node).run = Runnable { next: null, entry: entry, env: envp, id: tid, kind: RK_COROUTINE, pad: 0 };
+        if unlikely(tracing()) {
+            trace("spawn coroutine", tid);
+        }
+        enqueue_run_w(s, w, node as *mut Runnable);
+        return;
+    }
     let s = ensure_started();
     let w = my_worker(s);
     let mut co = take_block_w(s, w);
@@ -3515,6 +3619,9 @@ pub fn submit<F: fn move() + Send + 'static>(f: F) {
 
 /// Returns the currently executing [`Coroutine`] on this worker, or `null` on a plain thread or job.
 pub fn current() *mut Coroutine {
+    if direct_wasm_launch() {
+        return null;
+    }
     let t = (unsafe sc_runtime::sc_rt_tls_get()) as *mut Runnable;
     if t != null && unsafe (*t).kind != RK_COROUTINE {
         return null;
@@ -4306,10 +4413,13 @@ fn preempt_yield() {
     yield_now();
 }
 
-/// Cooperatively yields the current coroutine to the scheduler (no-op off a worker thread).
+/// Cooperatively yields the current coroutine to the scheduler (or OS thread on threaded Wasm).
 pub fn yield_now() {
     let co = current();
     if co == null {
+        if direct_wasm_launch() {
+            sc_runtime::sc_rt_thread_yield();
+        }
         return;
     }
     let t = unsafe park_begin(co);

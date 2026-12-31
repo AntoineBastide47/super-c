@@ -1927,6 +1927,7 @@ fn main() i32 {
             bytes: flag_bytes,
             rels: Vector::<wo::WRel>::new(),
             retain: false,
+            tls: false,
         },
     );
     // ctor: flag = 77
@@ -2002,6 +2003,7 @@ fn main() i32 {
             bytes: init_bytes,
             rels: init_rels,
             retain: true,
+            tls: false,
         },
     );
     let mut obj_bytes = Vector::<u8>::new();
@@ -2049,4 +2051,245 @@ fn lu_write_creates_missing_parent_directories() {
     assert(lu::write(&out, second[0..2], 0o644), "lu::write overwrites existing file");
     let got2 = lu::read(&out).unwrap();
     assert_eq(got2.as_slice(), second[0..2]);
+}
+
+// End-to-end Wasm multithreading test: verifies shared imported memory (flags=3), passive data
+// segments + DataCount before Code + Start (__wasm_init_memory), mutable __tls_base,
+// wasi_thread_start export, and real multi-thread execution (thread::spawn, Atomic, Mutex,
+// Condvar, @thread_local .tdata/.tbss, TlsKey, launch, parallel_for) via ci/wasm-run-threads.mjs.
+@test
+fn wasm_threads_shared_memory_tls_and_parallel_execution() {
+    if cli::on_wasm() {
+        return;
+    }
+    let runner = fs::realpath("ci/wasm-run-threads.mjs").unwrap();
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(
+import std::parallel::thread as th;
+import std::parallel::atomics as atm;
+import std::parallel::sync as psy;
+import std::parallel::data;
+import std::cpu::topology;
+import std::platform::thread as pth;
+import std::mem::ptr;
+
+@thread_local
+static mut TL_INIT: i32 = 1234;
+@thread_local
+static mut TL_ZERO: i32 = 0;
+
+fn main() i32 {
+    let ncpu = topology::logical_cores();
+    let sum = atm::Atomic::<i32>::new(0);
+    let mu = psy::Mutex::<i32>::new(0);
+    let cv_mu = psy::Mutex::<i32>::new(0);
+    let cv = psy::Condvar::new();
+    let key = pth::TlsKey::new().unwrap();
+    let sum_ptr = (&sum as *const atm::Atomic<i32>) as usize;
+    let mu_ptr = (&mu as *const psy::Mutex<i32>) as usize;
+    let cv_mu_ptr = (&cv_mu as *const psy::Mutex<i32>) as usize;
+    let cv_ptr = (&cv as *const psy::Condvar) as usize;
+    let key_ptr = (&key as *const pth::TlsKey) as usize;
+    let mut hs = Vector::<th::JoinHandle<i32>>::new();
+    for i in 0..4i32 {
+        let idx = i;
+        hs.push(th::spawn(|| {
+            let s = unsafe &*(sum_ptr as *const atm::Atomic<i32>);
+            let m = unsafe &*(mu_ptr as *const psy::Mutex<i32>);
+            let k = unsafe &mut *ptr::from_addr_mut::<pth::TlsKey>(key_ptr);
+            let before = unsafe TL_INIT;
+            unsafe TL_INIT = before + idx + 1;
+            unsafe TL_ZERO = idx + 100;
+            let _ = k.set(ptr::from_addr_mut::<void>(idx as usize + 500));
+            let _ = s.fetch_add(10, atm::MemoryOrder::SeqCst);
+            {
+                let mut g = m.lock();
+                *g += idx + 1;
+            }
+            let kv = k.get() as usize as i32;
+            return (unsafe TL_INIT) + (unsafe TL_ZERO) + kv;
+        }));
+    }
+    let mut tsum: i32 = 0;
+    while let Some(h) = hs.pop() {
+        tsum += h.join();
+    }
+    if unsafe TL_INIT != 1234 || unsafe TL_ZERO != 0 {
+        return 1;
+    }
+    if sum.load(atm::MemoryOrder::SeqCst) != 40 {
+        return 2;
+    }
+    {
+        let g = mu.lock();
+        if *g != 10 {
+            return 3;
+        }
+    }
+    // Condvar handoff across threads
+    let h_cv = th::spawn(|| {
+        let cm = unsafe &*(cv_mu_ptr as *const psy::Mutex<i32>);
+        let c = unsafe &*(cv_ptr as *const psy::Condvar);
+        let mut g = cm.lock();
+        *g = 1;
+        c.notify_one();
+    });
+    {
+        let g = cv_mu.lock();
+        while *g == 0 {
+            let _ = cv.wait(&g);
+        }
+    }
+    h_cv.join();
+    // launch + WaitGroup
+    let wg = psy::WaitGroup::new();
+    let lsum = atm::Atomic::<i32>::new(0);
+    let lsum_ptr = (&lsum as *const atm::Atomic<i32>) as usize;
+    wg.add(8);
+    for i in 0..8i32 {
+        let wgc = wg.clone();
+        let v = i + 1;
+        launch || {
+            let ls = unsafe &*(lsum_ptr as *const atm::Atomic<i32>);
+            let _ = ls.fetch_add(v, atm::MemoryOrder::SeqCst);
+            wgc.done();
+        };
+    }
+    wg.wait();
+    if lsum.load(atm::MemoryOrder::SeqCst) != 36 {
+        return 4;
+    }
+    // parallel range (RK_JOB)
+    let psum = atm::Atomic::<i64>::new(0);
+    let psum_ptr = (&psum as *const atm::Atomic<i64>) as usize;
+    data::range(0usize..100usize, |i: usize| {
+        let ps = unsafe &*(psum_ptr as *const atm::Atomic<i64>);
+        let _ = ps.fetch_add(i as i64, atm::MemoryOrder::Relaxed);
+    });
+    if psum.load(atm::MemoryOrder::SeqCst) != 4950 {
+        return 5;
+    }
+    println("OK ncpu={} tsum={} lsum={} psum={}", ncpu, tsum, lsum.load(atm::MemoryOrder::SeqCst), psum.load(atm::MemoryOrder::SeqCst));
+    return 0;
+}
+)",
+    );
+    let out = format("{}/mt.wasm", p.dir());
+    let a = format("build main.spc --target=wasm --target-feature=+atomics -o \"{}\"", out.as_str());
+    let r = cli::superc_in(p.dir(), &a);
+    assert(r.ok(), r.text());
+
+    // Inspect binary sections: shared imported memory, Start, DataCount before Code, passive data, wasi_thread_start export.
+    let raw = lu::read(&out).unwrap();
+    let b = raw.as_slice();
+    let info = inspect_wasm(&raw);
+    assert(has_export(&info, "memory"), "exports memory");
+    assert(has_export(&info, "_start"), "exports _start");
+    assert(has_export(&info, "wasi_thread_start"), "exports wasi_thread_start");
+    let mut pos: usize = 8;
+    let mut has_mem_sec = false;
+    let mut has_shared_mem_imp = false;
+    let mut has_start_sec = false;
+    let mut datacount_pos: usize = usize::MAX;
+    let mut code_pos: usize = usize::MAX;
+    let mut has_mut_tls_base = false;
+    let mut has_passive_data = false;
+    while pos < b.len() {
+        let id = b[pos];
+        pos += 1;
+        let slen = lu::read_uleb(b, &mut pos) as usize;
+        let end = pos + slen;
+        if id == 2 {
+            let mut q = pos;
+            let cnt = lu::read_uleb(b, &mut q);
+            for _ in 0..cnt {
+                let ml = lu::read_uleb(b, &mut q) as usize;
+                q += ml;
+                let nl = lu::read_uleb(b, &mut q) as usize;
+                q += nl;
+                let kind = b[q];
+                q += 1;
+                if kind == 0 {
+                    let _ = lu::read_uleb(b, &mut q);
+                } else if kind == 1 {
+                    q += 1;
+                    let fl = lu::read_uleb(b, &mut q);
+                    let _ = lu::read_uleb(b, &mut q);
+                    if (fl & 1) != 0 {
+                        let _ = lu::read_uleb(b, &mut q);
+                    }
+                } else if kind == 2 {
+                    let fl = lu::read_uleb(b, &mut q);
+                    let _ = lu::read_uleb(b, &mut q);
+                    if (fl & 1) != 0 {
+                        let _ = lu::read_uleb(b, &mut q);
+                    }
+                    if fl == 3 {
+                        has_shared_mem_imp = true;
+                    }
+                } else {
+                    q += 2;
+                }
+            }
+        } else if id == 5 {
+            has_mem_sec = true;
+        } else if id == 6 {
+            let mut q = pos;
+            let cnt = lu::read_uleb(b, &mut q);
+            if cnt >= 2 {
+                // Skip global 0 (__stack_pointer): type(1) mut(1) expr..0x0B
+                q += 2;
+                while q < end && b[q] != 0x0B {
+                    q += 1;
+                }
+                q += 1;
+                if q + 1 < end && b[q] == tw::I32 && b[q + 1] == 1 {
+                    has_mut_tls_base = true;
+                }
+            }
+        } else if id == 8 {
+            has_start_sec = true;
+        } else if id == 12 {
+            datacount_pos = pos;
+        } else if id == 10 {
+            code_pos = pos;
+        } else if id == 11 {
+            let mut q = pos;
+            let cnt = lu::read_uleb(b, &mut q);
+            if cnt > 0 && b[q] == 1 {
+                has_passive_data = true;
+            }
+        }
+        pos = end;
+    }
+    assert(!has_mem_sec, "imported shared memory omits section 5");
+    assert(has_shared_mem_imp, "section 2 imports shared memory with flags=3");
+    assert(has_mut_tls_base, "global 1 (__tls_base) is mutable i32");
+    assert(has_start_sec, "section 8 (Start) is emitted");
+    assert(datacount_pos < code_pos, "section 12 (DataCount) precedes section 10 (Code)");
+    assert(has_passive_data, "section 11 uses passive data segments");
+
+    // Run on Node.js worker_threads if node is installed.
+    let mut has_node_cmd = String::from_str("which node >/dev/null 2>&1");
+    if cli::run_with(has_node_cmd.cstr(), null, null, null, "") == 0 {
+        let mut ncmd = format("node --no-warnings \"{}\" --ncpu=4 \"{}\"", runner.as_str(), out.as_str());
+        let mut out_path = format("{}/node.out", p.dir());
+        let mut err_path = format("{}/node.err", p.dir());
+        let rc = cli::run_with(ncmd.cstr(), null, out_path.cstr(), err_path.cstr(), "");
+        let stdout = cli::read_text(&out_path);
+        let stderr = cli::read_text(&err_path);
+        assert(rc == 0, stderr.as_str());
+        assert_eq(stdout.as_str(), "OK ncpu=4 tsum=7358 lsum=36 psum=4950\n");
+    }
+
+    // Non-atomic build stays single-threaded (no shared memory, no Start, no wasi_thread_start).
+    p.mkfile("st.spc", "fn main() i32 { return 0; }\n");
+    let st_out = format("{}/st.wasm", p.dir());
+    let sa = format("build st.spc --target=wasm -o \"{}\"", st_out.as_str());
+    assert(cli::superc_in(p.dir(), &sa).ok(), "single-threaded wasm build");
+    let sraw = lu::read(&st_out).unwrap();
+    let sinfo = inspect_wasm(&sraw);
+    assert(!has_export(&sinfo, "wasi_thread_start"), "non-atomic wasm omits wasi_thread_start");
 }

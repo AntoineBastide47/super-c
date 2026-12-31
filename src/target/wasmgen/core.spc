@@ -85,6 +85,7 @@ pub(package) struct Gen {
     pub(module) locals: Vector<u8>,
     pub(module) local_of: Vector<u32>, // LIR value index -> assigned Wasm local index, or `NONE`
     pub(module) simd: bool,
+    pub(module) atomics: bool,
     pub(module) vreg: Vector<bool>,
     pub(module) home: Vector<u32>, // LIR value index -> shadow-stack frame offset, or `NONE`
     pub(module) remat: Vector<bool>,
@@ -142,6 +143,9 @@ pub(package) struct Gen {
     pub(module) pkg_mv: Vector<bool>,
     pub(module) itpl: Vector<str<'static>>,
     pub(module) sp_sym: u32,
+    pub(module) tls_sym: u32,
+    pub(module) tls_local: u32,
+    pub(module) fence_active: bool,
     pub(module) table_sym: u32,
     pub(module) local: bool,
     pub(module) msg_sym: Map<String, u32>,
@@ -328,6 +332,10 @@ extend Gen {
         if pkg.wasm_mv.len() != pkg.syms.len() {
             compute_pkg_mv(pkg, &mut pkg_mv);
         }
+        if pkg.cpu.atomics {
+            o.atomics = true;
+            o.bulk = true;
+        }
         return Gen {
             pkg: pkg,
             o: o,
@@ -344,6 +352,7 @@ extend Gen {
             me: wa::WSig::new(),
             cs: wa::WSig::new(),
             simd: pkg.cpu.vector >= 16,
+            atomics: pkg.cpu.atomics,
             lazy: (NONE, NONE, NONE, NONE),
             free: free,
             scratch: scratch,
@@ -366,6 +375,9 @@ extend Gen {
             canary: NONE,
             pkg_mv: pkg_mv,
             sp_sym: NONE,
+            tls_sym: NONE,
+            tls_local: NONE,
+            fence_active: false,
             table_sym: NONE,
             cg_verify: cgv::enabled(),
             vscratch: cgv::Scratch::new(),
@@ -379,9 +391,17 @@ extend Gen {
         self.o = o;
         self.vregs = pkg.vec_regs;
         self.simd = pkg.cpu.vector >= 16;
+        self.atomics = pkg.cpu.atomics;
+        if self.atomics {
+            o.atomics = true;
+            o.bulk = true;
+        }
         self.bp = null;
         self.local = false;
         self.sp_sym = NONE;
+        self.tls_sym = NONE;
+        self.tls_local = NONE;
+        self.fence_active = false;
         self.table_sym = NONE;
         self.msg_sym.clear();
         self.msg_key.clear();
@@ -485,6 +505,19 @@ extend Gen {
         self.c.uleb5(0);
     }
 
+    pub(module) fn tls_base(self: &mut Self) {
+        if self.tls_local != NONE {
+            self.c.local(w::LOCAL_GET, self.tls_local);
+            return;
+        }
+        if self.tls_sym == NONE {
+            self.tls_sym = self.obj().sym("__tls_base", wo::K_GLOBAL);
+        }
+        self.c.op(w::GLOBAL_GET);
+        self.reloc(w::R_GLOBAL_INDEX_LEB, self.tls_sym, 0);
+        self.c.uleb5(0);
+    }
+
     pub(module) fn call_sym(self: &mut Self, k: u32, ty: u32) {
         self.obj().import_type(k, ty);
         self.c.op(w::CALL);
@@ -528,6 +561,7 @@ extend Gen {
             bytes: Vector::<u8>::with_capacity(text.len() + 1),
             rels: Vector::<wo::WRel>::new(),
             retain: false,
+            tls: false,
         };
         for j in 0..text.len() {
             g.bytes.push(text.byte_at(j));
@@ -554,6 +588,7 @@ extend Gen {
             bytes: Vector::<u8>::with_capacity((16 * rows) as usize),
             rels: Vector::<wo::WRel>::new(),
             retain: false,
+            tls: false,
         };
         for r in 0..rows {
             let mut row: [u8; 16] = [0xFF; 16];
@@ -658,6 +693,8 @@ extend Gen {
         self.leaf_frame = false;
         self.shared_epilogue = false;
         self.ret_br_at = NONE;
+        self.tls_local = NONE;
+        self.fence_active = false;
         self.v128_dummy = NONE;
         self.col_on = false;
         self.ret_end = NONE;
@@ -676,11 +713,18 @@ extend Gen {
         self.not_truth.truncate(0);
         self.remat.truncate(0);
         for k in 0..b.insts.len() {
-            let op = b.insts[k].op;
+            let t = b.insts[k];
+            let op = t.op;
             let count = self.simd && op == O_WCONST && self.lv.uses[k] != 0;
-            self.remat.push(
-                op == O_ICONST || op == O_FCONST || op == O_SYMADDR || op == O_SLOTADDR || op == O_RETADDR || count,
-            );
+            let mut rem = op == O_ICONST || op == O_FCONST || op == O_SYMADDR || op == O_SLOTADDR || op == O_RETADDR || count;
+            // Cache multi-use or cross-block TLS addresses (`__tls_base + R_MEMORY_ADDR_TLS_SLEB`) in a local
+            // so loops and repeated TLS accesses avoid re-reading `__tls_base` and re-adding the TLS offset
+            // while preserving standard `wasm-ld` `R_MEMORY_ADDR_TLS_SLEB` relocations.
+            if rem && op == O_SYMADDR && self.atomics && self.p().syms[b.syms[t.a as usize] as usize].kind == SK_TLS {
+                let d = self.lv.def_blk[k];
+                rem = self.lv.uses[k] <= 1 && d != NONE && self.lv.pos[d as usize] != NONE && self.lv.end[k] == self.lv.pos[d as usize];
+            }
+            self.remat.push(rem);
         }
         if self.simd {
             for k in 0..b.insts.len() {
@@ -2463,7 +2507,7 @@ extend Gen {
                     let ti = b.insts[k];
                     let op = ti.op;
                     let ty = ti.ty;
-                    if op == O_CALL || op == O_CALLIND || op == O_PANIC || op == O_ASM || op == O_FMA || ty == T_I128 && (op == O_MUL || op >= O_SDIV && op <= O_UREM || op == O_FPTOSI || op == O_FPTOUI) || (op == O_SITOFP || op == O_UITOFP) && ti.a != VNONE && b.type_of(
+                    if op == O_CALL && self.wasm_atomic_builtin(ti) == 0 || op == O_CALLIND || op == O_PANIC || op == O_ASM || op == O_FMA || ty == T_I128 && (op == O_MUL || op >= O_SDIV && op <= O_UREM || op == O_FPTOSI || op == O_FPTOUI) || (op == O_SITOFP || op == O_UITOFP) && ti.a != VNONE && b.type_of(
                         ti.a,
                     ) == T_I128 {
                         leaf = false;
@@ -2577,6 +2621,34 @@ extend Gen {
             self.c.i32_const(self.res_slot as i32);
             self.c.op(w::I32_ADD);
             self.c.local(w::LOCAL_SET, self.local_of[rx]);
+        }
+        // Cache `__tls_base` in a local when >= 2 non-cold TLS symbol addresses are computed in this function.
+        if self.atomics {
+            let mut n_tls: u32 = 0;
+            for bk_i in 0..b.blocks.len() {
+                if self.fails[bk_i] {
+                    continue;
+                }
+                let bk = b.blocks[bk_i];
+                for k in bk.start..bk.start + bk.len {
+                    let ti = b.insts[k as usize];
+                    if ti.op == O_SYMADDR && self.lv.uses[k as usize] != 0 && self.p().syms[b.syms[ti.a as usize] as usize].kind == SK_TLS {
+                        n_tls += 1;
+                        if n_tls >= 2 {
+                            break;
+                        }
+                    }
+                }
+                if n_tls >= 2 {
+                    break;
+                }
+            }
+            if n_tls >= 2 {
+                let tl = self.new_local(w::I32);
+                self.tls_base();
+                self.c.local(w::LOCAL_SET, tl);
+                self.tls_local = tl;
+            }
         }
     }
 
@@ -2830,6 +2902,7 @@ extend Gen {
     fn block_code(self: &mut Self, x: u32) bool {
         let blk = self.b().blocks[x as usize];
         let dbg = self.p().debug;
+        self.fence_active = false;
         if self.cold_entry.len() != 0 && self.cold_entry[x as usize] {
             self.open_frame();
         }

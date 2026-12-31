@@ -9458,7 +9458,22 @@ fn cemit_assemble(
             } else {
                 t as u64
             };
-            let mut nsh = shard_rule(p, t, is_inst) as usize;
+            let mut has_top_asm = false;
+            if !is_inst && p.modules[t].has_ast {
+                let a9 = p.module_ast_const(t as ModuleId);
+                let its9 = a9.at_const(a9.root).as_data.program.items;
+                for i9 in 0..its9.len {
+                    if a9.at_const(a9.list(its9)[i9 as usize]).kind == NodeKind::NODE_ASM {
+                        has_top_asm = true;
+                        break;
+                    }
+                }
+            }
+            let mut nsh = if has_top_asm {
+                1usize
+            } else {
+                shard_rule(p, t, is_inst) as usize
+            };
             if nsh == 0 {
                 let mut bytes: usize = 0;
                 for k in 0..cks.len() {
@@ -11230,7 +11245,7 @@ fn c_build_files(p: &loader::Package, root: str, members: &Vector<String>, keep:
         ms.insert(members.at(i).clone());
     }
     let mut stems = Vector::<String>::new();
-    for m in [p.rt_libc, p.rt_libm] {
+    for m in [p.rt_libc, p.rt_libc_threads, p.rt_libm] {
         if m >= 0 {
             stems.push(build_out_path(root, &p.modules.at(m as usize).path, ""));
         }

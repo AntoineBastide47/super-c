@@ -1860,7 +1860,7 @@ unsafe fn lk_calloc(count: usize, n: usize) *mut void {
                 }
                 return p;
             }
-            return large_alloc(total, 16);
+            return large_calloc(total);
         }
         if count != 0 && n != 0 && n <= ~0usize / count {
             let total = count * n;
@@ -1871,7 +1871,7 @@ unsafe fn lk_calloc(count: usize, n: usize) *mut void {
                 }
                 return p;
             }
-            return large_alloc(total, 16);
+            return large_calloc(total);
         }
         return c_calloc(count, n);
     }
@@ -1880,7 +1880,7 @@ unsafe fn lk_calloc(count: usize, n: usize) *mut void {
     }
     let site = return_address();
     let p = if !lk_held() && count != 0 && n != 0 && n <= ~0usize / count && count * n > MED_MAX_BLOCK {
-        large_alloc(count * n, 16)
+        large_calloc(count * n)
     } else {
         c_calloc(count, n)
     };
@@ -4602,6 +4602,16 @@ fn large_alloc(n: usize, align: usize) *mut void {
     slab_unlock(unsafe &mut LARGE_LOCK);
     large_os_free(p, map_len);
     return null;
+}
+
+@platform(macos | ios | linux | android | windows)
+fn large_calloc(n: usize) *mut void {
+    return large_alloc(n, 16);
+}
+
+@platform(wasm)
+fn large_calloc(n: usize) *mut void {
+    return unsafe c_calloc(1, n);
 }
 
 @platform(wasm)

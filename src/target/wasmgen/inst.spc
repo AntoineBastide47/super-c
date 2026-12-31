@@ -94,17 +94,25 @@ extend Gen {
         } else if op == O_SYMADDR {
             let ps = self.p().syms[self.b().syms[t.a as usize] as usize];
             let k = self.osym_of(t.a);
-            self.c.op(w::I32_CONST);
-            if ps.kind == SK_FUNC {
-                if t.b != 0 {
-                    let _ = self.refuse("an offset into a function's address");
-                }
-                self.fn_type_known(self.b().syms[t.a as usize], k);
-                self.reloc(w::R_TABLE_INDEX_SLEB, k, 0);
+            if ps.kind == SK_TLS && self.atomics {
+                self.tls_base();
+                self.c.op(w::I32_CONST);
+                self.reloc(w::R_MEMORY_ADDR_TLS_SLEB, k, t.b as i32);
+                self.c.sleb5(0);
+                self.c.op(w::I32_ADD);
             } else {
-                self.reloc(w::R_MEMORY_ADDR_SLEB, k, t.b as i32);
+                self.c.op(w::I32_CONST);
+                if ps.kind == SK_FUNC {
+                    if t.b != 0 {
+                        let _ = self.refuse("an offset into a function's address");
+                    }
+                    self.fn_type_known(self.b().syms[t.a as usize], k);
+                    self.reloc(w::R_TABLE_INDEX_SLEB, k, 0);
+                } else {
+                    self.reloc(w::R_MEMORY_ADDR_SLEB, k, t.b as i32);
+                }
+                self.c.sleb5(0);
             }
-            self.c.sleb5(0);
         } else if op == O_SLOTADDR {
             self.c.local(w::LOCAL_GET, self.fp);
             let off = self.slot_off[t.a as usize];
@@ -557,7 +565,17 @@ extend Gen {
         let b = self.b();
         let t = b.insts[i as usize];
         let op = t.op;
+        if wasm_is_mem_or_sync(op) && op != O_FENCE && self.wasm_atomic_builtin(t) != 3 {
+            self.fence_active = false;
+        }
         if self.remat[i as usize] || self.lv.pfold[i as usize] {
+            return true;
+        }
+        if op == O_SYMADDR {
+            if self.local_of[i as usize] != NONE {
+                self.remat_value(i);
+                self.put(i);
+            }
             return true;
         }
         if op == O_WCONST {
@@ -653,15 +671,25 @@ extend Gen {
             return true;
         }
         if op == O_LOAD || op == O_ALOAD {
+            if op == O_ALOAD && self.atomics {
+                return self.atomic_load(i, t);
+            }
             return self.load(i, t);
         }
         if op == O_STORE || op == O_ASTORE {
+            if op == O_ASTORE && self.atomics {
+                return self.atomic_store(t);
+            }
             return self.store(t);
         }
         if op == O_ARMW || op == O_ACAS {
             return self.atomic(i, t);
         }
-        if op == O_FENCE || op == O_VAEND {
+        if op == O_FENCE {
+            self.emit_fence(i, t.aux);
+            return true;
+        }
+        if op == O_VAEND {
             return true;
         }
         if op == O_SYS {
@@ -2358,6 +2386,45 @@ extend Gen {
         return true;
     }
 
+    fn atomic_load(self: &mut Self, i: u32, t: Inst) bool {
+        let (sub, al) = if t.ty == T_I8 {
+            (w::I32_ATOMIC_LOAD8_U, 0u32)
+        } else if t.ty == T_I16 {
+            (w::I32_ATOMIC_LOAD16_U, 1u32)
+        } else if t.ty == T_I32 || t.ty == T_PTR {
+            (w::I32_ATOMIC_LOAD, 2u32)
+        } else if t.ty == T_I64 {
+            (w::I64_ATOMIC_LOAD, 3u32)
+        } else {
+            return self.refuse("unsupported atomic load type on wasm32");
+        };
+        let mo = self.addr_push(t.a, t.c as i32);
+        self.c.atomic(sub);
+        self.c.memarg(al, mo);
+        self.put(i);
+        return true;
+    }
+
+    fn atomic_store(self: &mut Self, t: Inst) bool {
+        let vt = self.vt(t.b);
+        let (sub, al) = if vt == T_I8 {
+            (w::I32_ATOMIC_STORE8, 0u32)
+        } else if vt == T_I16 {
+            (w::I32_ATOMIC_STORE16, 1u32)
+        } else if vt == T_I32 || vt == T_PTR {
+            (w::I32_ATOMIC_STORE, 2u32)
+        } else if vt == T_I64 {
+            (w::I64_ATOMIC_STORE, 3u32)
+        } else {
+            return self.refuse("unsupported atomic store type on wasm32");
+        };
+        let mo = self.addr_push(t.a, t.c as i32);
+        self.get(t.b);
+        self.c.atomic(sub);
+        self.c.memarg(al, mo);
+        return true;
+    }
+
     fn atomic(self: &mut Self, i: u32, t: Inst) bool {
         let ty = if t.op == O_ACAS {
             self.vt(t.b)
@@ -2372,6 +2439,69 @@ extend Gen {
             0
         };
         let used = self.lv.uses[i as usize] != 0;
+        if self.atomics {
+            let (delta, al) = if ty == T_I8 {
+                (2u32, 0u32)
+            } else if ty == T_I16 {
+                (3u32, 1u32)
+            } else if ty == T_I32 || ty == T_PTR {
+                (0u32, 2u32)
+            } else if ty == T_I64 {
+                (1u32, 3u32)
+            } else {
+                return self.refuse("unsupported atomic operation type on wasm32");
+            };
+            if t.op == O_ACAS {
+                let mo = self.addr_push(t.a, 0);
+                let exp = if used {
+                    let e = self.tmp(wt);
+                    self.get(t.b);
+                    if ty == T_I8 || ty == T_I16 {
+                        self.canon(ty);
+                    }
+                    self.c.local(w::LOCAL_TEE, e);
+                    e
+                } else {
+                    self.get(t.b);
+                    NONE
+                };
+                self.get(t.c);
+                self.c.atomic(w::I32_ATOMIC_RMW_CMPXCHG + delta);
+                self.c.memarg(al, mo);
+                if used {
+                    self.c.local(w::LOCAL_GET, exp);
+                    self.c.op(ast::pick(wide, w::I64_EQ, w::I32_EQ));
+                    self.put(i);
+                } else {
+                    self.c.op(w::DROP);
+                }
+                return true;
+            }
+            let r = t.aux >> 4;
+            let base = if r == RMW_ADD {
+                w::I32_ATOMIC_RMW_ADD
+            } else if r == RMW_SUB {
+                w::I32_ATOMIC_RMW_SUB
+            } else if r == RMW_AND {
+                w::I32_ATOMIC_RMW_AND
+            } else if r == RMW_OR {
+                w::I32_ATOMIC_RMW_OR
+            } else if r == RMW_XOR {
+                w::I32_ATOMIC_RMW_XOR
+            } else {
+                w::I32_ATOMIC_RMW_XCHG
+            };
+            let mo = self.addr_push(t.a, off);
+            self.get(t.b);
+            self.c.atomic(base + delta);
+            self.c.memarg(al, mo);
+            if used {
+                self.put(i);
+            } else {
+                self.c.op(w::DROP);
+            }
+            return true;
+        }
         let a = self.tmp(w::I32);
         self.addr_into(t.a, off, a);
         if t.op == O_ACAS {
@@ -2827,6 +2957,9 @@ extend Gen {
                     continue;
                 }
                 if t.op == O_CALL || t.op == O_CALLIND {
+                    if t.op == O_CALL && self.wasm_atomic_builtin(t) != 0 {
+                        continue;
+                    }
                     let tpl = if t.op == O_CALL {
                         self.intrinsic(t.a)
                     } else {
@@ -2999,10 +3132,164 @@ extend Gen {
         return self.asm_text(&body);
     }
 
+    // Recognize direct calls to Wasm atomic primitives (`sc_wasm_wait32`, `sc_wasm_notify`, `sc_wasm_fence`)
+    // when `+atomics` is enabled so they lower inline without a call or spurious symbol import.
+    pub(module) const fn wasm_atomic_builtin(self: &Self, t: Inst) u8 {
+        if !self.atomics || t.op != O_CALL || t.b == NONE {
+            return 0;
+        }
+        let b = self.b();
+        let ps = b.syms[t.a as usize];
+        let y = self.p().syms[ps as usize];
+        if y.kind != SK_FUNC || self.p().defines(ps) {
+            return 0;
+        }
+        let nm0 = self.p().spell(y.name);
+        let nm = if nm0.starts_with("__sc_x_") {
+            nm0.slice(7, nm0.len())
+        } else {
+            nm0
+        };
+        let sig = t.b as usize;
+        let np = b.pool[sig];
+        let nf = b.pool[sig + 1];
+        if (nf & SIG_VARIADIC) != 0 || (nf & ~SIG_FLAGS) != np {
+            return 0;
+        }
+        let rt = b.pool[sig + 2];
+        if nm == "sc_wasm_wait32" {
+            if np == 3 && rt == T_I32 as u32 {
+                let p0 = b.pool[sig + 3];
+                let p1 = b.pool[sig + 4];
+                let p2 = b.pool[sig + 5];
+                if (p0 == T_PTR as u32 || p0 == T_I32 as u32) && p1 == T_I32 as u32 && p2 == T_I64 as u32 {
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        if nm == "sc_wasm_notify" {
+            if np == 2 && rt == T_I32 as u32 {
+                let p0 = b.pool[sig + 3];
+                let p1 = b.pool[sig + 4];
+                if (p0 == T_PTR as u32 || p0 == T_I32 as u32) && p1 == T_I32 as u32 {
+                    return 2;
+                }
+            }
+            return 0;
+        }
+        if nm == "sc_wasm_fence" {
+            if np == 0 && rt == T_NONE as u32 {
+                return 3;
+            }
+            return 0;
+        }
+        return 0;
+    }
+
+    // Emit `atomic.fence 0` unless redundant within the current basic block:
+    // every Wasm `*.atomic.*` op is sequentially consistent (`seq_cst`), so fences adjacent to RMW/CAS/wait/notify,
+    // acquire fences immediately after atomic loads, release fences immediately before atomic stores,
+    // fences strictly between two atomic ops, relaxed fences, and back-to-back fences can be elided safely.
+    fn emit_fence(self: &mut Self, i: u32, mo: u16) {
+        if !self.atomics || mo == MO_RELAXED {
+            return;
+        }
+        if self.fence_active || self.redundant_fence(i, mo) {
+            return;
+        }
+        self.c.atomic(w::ATOMIC_FENCE);
+        self.c.byte(0);
+        self.fence_active = true;
+    }
+
+    const fn redundant_fence(self: &Self, i: u32, mo: u16) bool {
+        let b = self.b();
+        let blk = b.blocks[self.lv.def_blk[i as usize] as usize];
+        let mut prev_load = false;
+        let mut prev_store = false;
+        let mut prev_rmw = false;
+        let mut j = i;
+        while j > blk.start {
+            j -= 1;
+            let tj = b.insts[j as usize];
+            if !wasm_is_mem_or_sync(tj.op) {
+                continue;
+            }
+            let bi = self.wasm_atomic_builtin(tj);
+            if tj.op == O_FENCE || bi == 3 {
+                continue;
+            }
+            if tj.op == O_ALOAD {
+                prev_load = true;
+            } else if tj.op == O_ASTORE {
+                prev_store = true;
+            } else if tj.op == O_ARMW || tj.op == O_ACAS || bi == 1 || bi == 2 {
+                prev_rmw = true;
+            }
+            break;
+        }
+        let mut next_load = false;
+        let mut next_store = false;
+        let mut next_rmw = false;
+        let end = blk.start + blk.len - 1;
+        let mut k = i + 1;
+        while k < end {
+            let tk = b.insts[k as usize];
+            k += 1;
+            if !wasm_is_mem_or_sync(tk.op) {
+                continue;
+            }
+            let bi = self.wasm_atomic_builtin(tk);
+            if tk.op == O_FENCE || bi == 3 {
+                continue;
+            }
+            if tk.op == O_ALOAD {
+                next_load = true;
+            } else if tk.op == O_ASTORE {
+                next_store = true;
+            } else if tk.op == O_ARMW || tk.op == O_ACAS || bi == 1 || bi == 2 {
+                next_rmw = true;
+            }
+            break;
+        }
+        if prev_rmw || next_rmw {
+            return true;
+        }
+        if mo == MO_ACQUIRE && prev_load {
+            return true;
+        }
+        if mo == MO_RELEASE && next_store {
+            return true;
+        }
+        return (prev_load || prev_store) && (next_load || next_store);
+    }
+
     // Lower a direct (`O_CALL`), indirect (`O_CALLIND`), or inline-intrinsic call under `wasmabi`:
     // stages by-ref and variadic arguments onto the shadow stack, validates `@tail_call` eligibility
     // for `return_call`/`return_call_indirect`, marshals fixed arguments, and stores scalar/multi-value results.
     fn call(self: &mut Self, i: u32, t: Inst) bool {
+        let at_bi = self.wasm_atomic_builtin(t);
+        if at_bi != 0 {
+            let b = self.b();
+            if at_bi == 1 {
+                self.get(b.pool[t.c as usize]);
+                self.get(b.pool[(t.c + 1) as usize]);
+                self.get(b.pool[(t.c + 2) as usize]);
+                self.c.atomic(w::MEMORY_ATOMIC_WAIT32);
+                self.c.memarg(2, 0);
+                self.put(i);
+            } else if at_bi == 2 {
+                self.get(b.pool[t.c as usize]);
+                self.get(b.pool[(t.c + 1) as usize]);
+                self.c.atomic(w::MEMORY_ATOMIC_NOTIFY);
+                self.c.memarg(2, 0);
+                self.put(i);
+            } else {
+                self.emit_fence(i, MO_SEQ_CST);
+            }
+            return true;
+        }
         let b = self.b();
         let sig = t.b;
         let tpl = if t.op == O_CALL {
@@ -3262,6 +3549,10 @@ extend Gen {
     }
 }
 
+const fn wasm_is_mem_or_sync(op: u8) bool {
+    return op == O_LOAD || op == O_STORE || op == O_MEMCPY || op == O_MEMSET || op == O_CALL || op == O_CALLIND || op == O_ASM || op == O_SYS || op == O_VASTART || op == O_VAARG || op >= O_ALOAD && op <= O_FENCE;
+}
+
 const fn reads_arg(tpl: str, k: u32) bool {
     let mut it = tpl.split("\n");
     loop {
@@ -3287,8 +3578,15 @@ extend Gen {
             zero = zero && p.bytes[(d.bytes + j) as usize] == 0;
         }
         let nm = p.spell(ps.name);
+        let is_tls = ps.kind == SK_TLS && self.atomics;
         let name = if ps.sect != NONE {
             String::from_str(p.spell(ps.sect))
+        } else if is_tls {
+            if zero {
+                format(".tbss.{}", nm)
+            } else {
+                format(".tdata.{}", nm)
+            }
         } else if zero && !d.readonly {
             format(".bss.{}", nm)
         } else if d.readonly && d.nrelocs == 0 {
@@ -3302,6 +3600,7 @@ extend Gen {
             bytes: Vector::<u8>::with_capacity(d.size as usize),
             rels: Vector::<wo::WRel>::new(),
             retain: ps.used && !ps.no_retain,
+            tls: is_tls,
         };
         let bs = p.data_bytes(&d);
         g.bytes.extend_from_slice(bs);

@@ -162,8 +162,9 @@ keys (last wins). Both key the emit stamp and native object keys. `-march=C` and
 - **Unity & pack C units (`--emit-c`):** small trees (< 2 MiB) compile via `__sc_unity.c`; larger
   trees pack small units (< 64 KiB) into ~256 KiB `__sc_pack<k>.c` files.
 - **Wasm C library (`--target=wasm`):** links `std::rt::libc`, `std::rt::libm`, and
-  `std::rt::builtins` over WASI preview 1 (no toolchain libc; sysroot headers still checked). No
-  `%Lf`, `fork`, `execvp`, `pipe`, `dup`, or `pthread_create`.
+  `std::rt::builtins` over WASI preview 1 (plus `std::rt::libc_threads` when `+atomics` is
+  enabled; no toolchain libc, sysroot headers still checked). No `%Lf`, `fork`, `execvp`, `pipe`,
+  `dup`, or `pthread_create`.
 
 ## CPU Features
 
@@ -172,7 +173,7 @@ Source of truth: `src/ir/cpu_features.spc` (`CPU_FEATURES` / `std::cpu::Feature`
   `avx`, `avx2`, `fma`, `bmi1`/`bmi2`, `avx512*`, `aes`, `sha`, `sha512`, `avx10.1`/`10.2`.
 - **aarch64:** baseline `neon` (wider on macOS/iOS); `fp16`, `dotprod`, `rdm`, `i8mm`, `bf16`,
   `aes`, `sha2`/`sha3`/`sha512`, `crc`, `lse`, `rcpc`, `cssc`, `sve`/`sve2`, `sme`/`sme2`.
-- **wasm32:** `simd128`, `relaxed-simd`.
+- **wasm32:** `simd128`, `relaxed-simd`, `atomics` (enables Wasm Threads + `wasi-threads` shared memory and multi-worker `--jobs=N`).
 - **`native`:** detects host ISA features via `std::cpu::detect` (filtered by target `never` mask; rejected on cross-ISA targets in strict mode and in `--simd-dispatch`).
 
 Order: target baseline -> `target-cpu` / `--target-cpu=L` -> `target-features` (profile replaces

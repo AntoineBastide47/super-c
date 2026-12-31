@@ -23,6 +23,9 @@ pub(package) struct Opts {
     pub(package) strip: bool,
     pub(package) gc: bool, /// reachability GC with signature-gated `call_indirect` pruning
     pub(package) fold: bool, /// fold identical non-address-taken bodies (`--icf=safe`)
+    pub(package) shared_memory: bool, /// emit shared linear memory, passive data, and TLS init
+    pub(package) import_memory: bool, /// import linear memory from `env.memory`
+    pub(package) max_memory: u64, /// max linear memory bytes (0 = 2 GiB default when shared)
     pub(package) exports: Option<Set<String>>, /// explicit export set (`None` exports all globals in reactor mode)
     pub(package) mem: *mut lu::Mem,
 }
@@ -77,8 +80,9 @@ struct ISeg {
     pub(package) align: u32, // log2 alignment from Linking.md segment-info subsection
     pub(package) at: usize, // payload start byte offset in shared input blob
     pub(package) len: usize,
-    pub(package) addr: u32, // assigned linear-memory address, or `lu::NONE` if dead
+    pub(package) addr: u32, // assigned linear-memory address (or TLS offset when `tls`), or `lu::NONE` if dead
     pub(package) live: bool,
+    pub(package) tls: bool,
 }
 
 // Input symbol from the Linking.md v2 symbol-table subsection (`K_*` kind and `F_*` flags).
@@ -145,10 +149,20 @@ struct L {
     pub(package) live_ty: Vector<bool>, // signatures reachable by a live `call_indirect`
     pub(package) has_indirect: bool,
     pub(package) need_ctor: bool,
+    pub(package) need_tls_init: bool,
+    pub(package) shared_memory: bool,
     pub(package) ctors: Vector<u32>, // sorted output function indices invoked by `__wasm_call_ctors`
     pub(package) inits: Vector<(u32, u32)>, // `(priority, sym_idx)` from Linking.md init-func subsections
     pub(package) ctor_fn: u32, // output index of synthesized `__wasm_call_ctors`, or `lu::NONE`
     pub(package) ctor_ty: u32, // `() -> ()` type index for `__wasm_call_ctors`, or `lu::NONE`
+    pub(package) tls_init_fn: u32, // output index of synthesized `__wasm_init_tls`, or `lu::NONE`
+    pub(package) tls_init_ty: u32, // `(i32) -> ()` type index for `__wasm_init_tls`, or `lu::NONE`
+    pub(package) mem_init_fn: u32, // output index of synthesized `__wasm_init_memory`, or `lu::NONE`
+    pub(package) mem_init_ty: u32, // `() -> ()` type index for `__wasm_init_memory`, or `lu::NONE`
+    pub(package) init_flag_addr: u32, // atomic once-guard word for `__wasm_init_memory`
+    pub(package) tls_size: u32, // total TLS block size in bytes (aligned to `tls_align`)
+    pub(package) tls_align: u32, // required TLS block alignment in bytes
+    pub(package) main_tls_addr: u32, // linear-memory address of main thread TLS block
     pub(package) sp: u32, // initial `__stack_pointer` global value
     pub(package) heap_base: u32, // `__heap_base` address (determines initial linear memory pages)
     pub(package) data_end: u32,
@@ -159,7 +173,17 @@ struct L {
 /// Link relocatable Wasm objects and archives described by `o` into `o.out`.
 /// Returns false with the failure reason in `err`.
 pub(package) fn link(o: &Opts, err: &mut String) bool {
-    let mut l = L { st: lu::SymTab::<GSym>::new(), ctor_fn: lu::NONE, ctor_ty: lu::NONE };
+    let mut l = L {
+        st: lu::SymTab::<GSym>::new(),
+        shared_memory: o.shared_memory,
+        ctor_fn: lu::NONE,
+        ctor_ty: lu::NONE,
+        tls_init_fn: lu::NONE,
+        tls_init_ty: lu::NONE,
+        mem_init_fn: lu::NONE,
+        mem_init_ty: lu::NONE,
+        tls_align: 1,
+    };
     let _ = l.st.names.intern("");
     let mut blob = Vector::<u8>::new();
     let ok = run(&mut l, o, &mut blob);
@@ -405,7 +429,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                 let _ = sleb(b, &mut q);
                 q += 1;
                 let sz = lu::read_uleb(b, &mut q) as usize;
-                l.segs.push(ISeg { name: 0, align: 0, at: q, len: sz, addr: 0, live: true });
+                l.segs.push(ISeg { name: 0, align: 0, at: q, len: sz, addr: 0, live: true, tls: false });
                 f.nseg += 1;
                 q += sz;
             }
@@ -463,10 +487,12 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
             for k in 0..n as u32 {
                 let nmv = l.st.names.intern(rd_name(b, &mut q));
                 let al = lu::read_uleb(b, &mut q) as u32;
-                let _ = lu::read_uleb(b, &mut q);
+                let fl = lu::read_uleb(b, &mut q) as u32;
                 let sg = l.segs.index_mut((f.seg0 + k) as usize);
                 sg.name = nmv;
                 sg.align = al;
+                let sn = l.st.spell(nmv);
+                sg.tls = (fl & SEG_TLS) != 0 || sn.starts_with(".tdata") || sn.starts_with(".tbss");
             }
         } else if sub == 6 {
             let n = lu::read_uleb(b, &mut q);
@@ -542,7 +568,7 @@ fn mark_synth(l: &mut L) {
             continue;
         }
         let s = l.st.spell(gy.name);
-        if s == "__heap_base" || s == "__data_end" || s == "__wasm_call_ctors" || s == "__stack_pointer" || s == "__indirect_function_table" || s == "__dso_handle" || s == "__tls_base" {
+        if s == "__heap_base" || s == "__data_end" || s == "__wasm_call_ctors" || s == "__stack_pointer" || s == "__indirect_function_table" || s == "__dso_handle" || s == "__tls_base" || s == "__tls_size" || s == "__tls_align" || s == "__wasm_init_tls" {
             l.st.gs.index_mut(g).kind = lu::G_SYNTH;
         }
     }
@@ -637,6 +663,7 @@ fn prune_imports(l: &mut L, o: &Opts, b: []u8) {
     let mut imp_live = Vector::<bool>::new();
     imp_live.resize_default(l.oimps.len());
     l.need_ctor = false;
+    l.need_tls_init = false;
     let ctor_ty_idx = find_void_type(l);
     for fi in 0..l.files.len() {
         let f = l.files[fi];
@@ -683,6 +710,8 @@ fn prune_imports(l: &mut L, o: &Opts, b: []u8) {
                     if direct || ctor_ty_idx != lu::NONE && ctor_ty_idx as usize < l.live_ty.len() && l.live_ty[ctor_ty_idx as usize] {
                         l.need_ctor = true;
                     }
+                } else if gy.kind == lu::G_SYNTH && l.st.spell(gy.name) == "__wasm_init_tls" {
+                    l.need_tls_init = true;
                 }
             }
         }
@@ -873,6 +902,7 @@ fn assign_functions(l: &mut L, o: &Opts, b: []u8) {
     }
     if l.need_ctor {
         l.ctor_fn = nx;
+        nx += 1;
         l.ctor_ty = type_index(l, [0u8, 0]);
         while l.live_ty.len() < l.types.len() {
             l.live_ty.push(false);
@@ -886,6 +916,34 @@ fn assign_functions(l: &mut L, o: &Opts, b: []u8) {
     } else {
         l.ctor_fn = lu::NONE;
         l.ctor_ty = lu::NONE;
+    }
+    if l.need_tls_init || o.shared_memory {
+        l.tls_init_fn = nx;
+        nx += 1;
+        l.tls_init_ty = type_index(l, [1u8, w::I32, 0]);
+        while l.live_ty.len() < l.types.len() {
+            l.live_ty.push(false);
+        }
+        for g in 0..l.st.gs.len() {
+            let gy = l.st.gs[g];
+            if gy.kind == lu::G_SYNTH && l.st.spell(gy.name) == "__wasm_init_tls" {
+                l.st.gs.index_mut(g).index = l.tls_init_fn;
+            }
+        }
+    } else {
+        l.tls_init_fn = lu::NONE;
+        l.tls_init_ty = lu::NONE;
+    }
+    if o.shared_memory {
+        l.mem_init_fn = nx;
+        nx += 1;
+        l.mem_init_ty = type_index(l, [0u8, 0]);
+        while l.live_ty.len() < l.types.len() {
+            l.live_ty.push(false);
+        }
+    } else {
+        l.mem_init_fn = lu::NONE;
+        l.mem_init_ty = lu::NONE;
     }
 }
 
@@ -933,8 +991,12 @@ const fn target_type(l: &L, k: u32) u32 {
         }
         return sym_type(l, k);
     }
-    if l.ctor_ty != lu::NONE {
+    let sn = l.st.spell(gy.name);
+    if sn == "__wasm_call_ctors" && l.ctor_ty != lu::NONE {
         return l.ctor_ty;
+    }
+    if sn == "__wasm_init_tls" && l.tls_init_ty != lu::NONE {
+        return l.tls_init_ty;
     }
     return sym_type(l, k);
 }
@@ -1043,6 +1105,12 @@ fn collect(l: &mut L, o: &Opts, b: []u8, fold: bool) {
         let sg = l.st.find("_start");
         if sg != lu::NONE && l.st.gs[sg as usize].kind == lu::G_DEF {
             gc.root(item_of(l, l.st.gs[sg as usize].sym));
+        }
+        if o.shared_memory {
+            let ts = l.st.find("wasi_thread_start");
+            if ts != lu::NONE && l.st.gs[ts as usize].kind == lu::G_DEF {
+                gc.root(item_of(l, l.st.gs[ts as usize].sym));
+            }
         }
         for k in 0..l.syms.len() {
             if (l.syms[k].flags & F_UNDEFINED) == 0 && (l.syms[k].flags & (F_NO_STRIP | F_EXPORTED)) != 0 {
@@ -1300,7 +1368,7 @@ fn layout_memory(l: &mut L, o: &Opts) {
     for rank in 0..3u32 {
         for s in 0..l.segs.len() {
             let sg = l.segs[s];
-            if sg.addr == lu::NONE || seg_rank(l.st.spell(sg.name)) != rank {
+            if sg.addr == lu::NONE || o.shared_memory && sg.tls || seg_rank(l.st.spell(sg.name)) != rank {
                 continue;
             }
             let al = 1u32 << sg.align;
@@ -1310,6 +1378,42 @@ fn layout_memory(l: &mut L, o: &Opts) {
         }
     }
     l.data_end = at;
+    l.tls_size = 0;
+    l.tls_align = 1;
+    l.init_flag_addr = 0;
+    l.main_tls_addr = 0;
+    if o.shared_memory {
+        let mut tls_at: u32 = 0;
+        let mut tls_al: u32 = 1;
+        for pass in 0..2u32 {
+            for s in 0..l.segs.len() {
+                let sg = l.segs[s];
+                if sg.addr == lu::NONE || !sg.tls {
+                    continue;
+                }
+                let is_tbss = l.st.spell(sg.name).starts_with(".tbss");
+                if pass == 0 && is_tbss || pass == 1 && !is_tbss {
+                    continue;
+                }
+                let al = 1u32 << sg.align;
+                if al > tls_al {
+                    tls_al = al;
+                }
+                tls_at = tls_at + al - 1 & ~(al - 1);
+                l.segs.index_mut(s).addr = tls_at;
+                tls_at += sg.len as u32;
+            }
+        }
+        l.tls_align = tls_al;
+        l.tls_size = tls_at + tls_al - 1 & ~(tls_al - 1);
+        at = at + 3 & ~3u32;
+        l.init_flag_addr = at;
+        at += 4;
+        let ma = ast::pick(l.tls_align < 16, 16u32, l.tls_align);
+        at = at + ma - 1 & ~(ma - 1);
+        l.main_tls_addr = at;
+        at += l.tls_size;
+    }
     if !o.stack_first {
         at = (at + 15 & ~15u32) + stack;
         l.sp = at;
@@ -1327,7 +1431,13 @@ const fn data_addr(l: &L, k: u32) u32 {
             if s == "__heap_base" {
                 return l.heap_base;
             }
-            return ast::pick(s == "__data_end", l.data_end, 0);
+            if s == "__data_end" {
+                return l.data_end;
+            }
+            if s == "__tls_size" {
+                return l.tls_size;
+            }
+            return ast::pick(s == "__tls_align", l.tls_align, 0);
         }
         if gy.kind != lu::G_DEF {
             return 0;
@@ -1426,6 +1536,7 @@ fn table_slot(l: &mut L, k: u32) u32 {
 const P_CODE: u8 = 0;
 const P_DATA: u8 = 1;
 const P_DEBUG: u8 = 2;
+const P_TLS_DATA: u8 = 3;
 
 const fn rel_pos(l: &L, mode: u8, base: usize, tsat: usize, src: usize) usize {
     if mode == P_CODE {
@@ -1433,6 +1544,9 @@ const fn rel_pos(l: &L, mode: u8, base: usize, tsat: usize, src: usize) usize {
     }
     if mode == P_DATA {
         return data_pos(l, src);
+    }
+    if mode == P_TLS_DATA {
+        return tls_data_pos(l, src);
     }
     return base + (src - tsat);
 }
@@ -1490,11 +1604,11 @@ fn apply_rels(l: &mut L, f: IFile, b: []u8, sc: ISec, out: &mut Vector<u8>, mode
             } else {
                 lu::p32(out, p, s);
             }
-        } else if ty == w::R_MEMORY_ADDR_LEB || ty == w::R_MEMORY_ADDR_SLEB || ty == w::R_MEMORY_ADDR_I32 {
+        } else if ty == w::R_MEMORY_ADDR_LEB || ty == w::R_MEMORY_ADDR_SLEB || ty == w::R_MEMORY_ADDR_I32 || ty == w::R_MEMORY_ADDR_TLS_SLEB {
             let a = (data_addr(l, f.sym0 + k) as i64 + addend) as u32;
             if ty == w::R_MEMORY_ADDR_LEB {
                 w::patch_uleb5(out, p, a);
-            } else if ty == w::R_MEMORY_ADDR_SLEB {
+            } else if ty == w::R_MEMORY_ADDR_SLEB || ty == w::R_MEMORY_ADDR_TLS_SLEB {
                 w::patch_sleb5(out, p, a as i32);
             } else {
                 lu::p32(out, p, a);
@@ -1532,10 +1646,18 @@ const fn func_at(l: &L, src: usize) usize {
 
 const fn data_pos(l: &L, src: usize) usize {
     let sg = l.segs[seg_of(l, src)];
-    if sg.addr == lu::NONE {
+    if sg.addr == lu::NONE || l.shared_memory && sg.tls {
         return usize::MAX;
     }
     return (sg.addr - l.data_lo) as usize + (src - sg.at);
+}
+
+const fn tls_data_pos(l: &L, src: usize) usize {
+    let sg = l.segs[seg_of(l, src)];
+    if sg.addr == lu::NONE || !sg.tls {
+        return usize::MAX;
+    }
+    return sg.addr as usize + (src - sg.at);
 }
 
 const fn seg_of(l: &L, src: usize) usize {
@@ -1597,13 +1719,13 @@ fn emit_code_rel(l: &mut L, r: WRel, out: &mut Vector<u8>) i32 {
         lu::w32s(out, [s]);
         return 4;
     }
-    if ty == w::R_MEMORY_ADDR_LEB || ty == w::R_MEMORY_ADDR_SLEB || ty == w::R_MEMORY_ADDR_I32 {
+    if ty == w::R_MEMORY_ADDR_LEB || ty == w::R_MEMORY_ADDR_SLEB || ty == w::R_MEMORY_ADDR_I32 || ty == w::R_MEMORY_ADDR_TLS_SLEB {
         let a = (data_addr(l, f.sym0 + k) as i64 + r.addend) as u32;
         if ty == w::R_MEMORY_ADDR_LEB {
             ob::uleb(out, a);
             return 5;
         }
-        if ty == w::R_MEMORY_ADDR_SLEB {
+        if ty == w::R_MEMORY_ADDR_SLEB || ty == w::R_MEMORY_ADDR_TLS_SLEB {
             ob::sleb(out, a as i32);
             return 5;
         }
@@ -1622,7 +1744,11 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
     // expect verbatim input body layout).
     let shrink_code = !has_debug_secs(l, o);
     let nlive = l.func_order.len() as u64;
-    let nfuncs = nlive + ast::pick(l.need_ctor, 1u64, 0u64);
+    let nfuncs = nlive + ast::pick(l.need_ctor, 1u64, 0u64) + ast::pick(l.tls_init_fn != lu::NONE, 1u64, 0u64) + ast::pick(
+        l.mem_init_fn != lu::NONE,
+        1u64,
+        0u64,
+    );
     let mut code = Vector::<u8>::new();
     ob::uleb(&mut code, nfuncs);
     // Emit code bodies: stream-rewrite padded LEB128 relocations and peephole when DWARF is absent.
@@ -1721,16 +1847,25 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         ob::uleb(&mut code, cb.len() as u64);
         code.extend_from_slice(&cb);
     }
-    // Materialize linear-memory data segments, concatenate retained `.debug_*` sections, and apply relocations.
+    // Materialize linear-memory data segments, TLS template image, and retained `.debug_*` sections, then apply relocations.
     let mut mem = Vector::<u8>::new();
     mem.resize_default((l.data_end - l.data_lo) as usize);
+    let mut tls_mem = Vector::<u8>::new();
+    if o.shared_memory && l.tls_size != 0 {
+        tls_mem.resize_default(l.tls_size as usize);
+    }
     for s in 0..l.segs.len() {
         let sg = l.segs[s];
         if sg.addr == lu::NONE {
             continue;
         }
-        let at = (sg.addr - l.data_lo) as usize;
-        mem[at..at + sg.len].copy_from_slice(b[sg.at..sg.at + sg.len]);
+        if o.shared_memory && sg.tls {
+            let at = sg.addr as usize;
+            tls_mem[at..at + sg.len].copy_from_slice(b[sg.at..sg.at + sg.len]);
+        } else {
+            let at = (sg.addr - l.data_lo) as usize;
+            mem[at..at + sg.len].copy_from_slice(b[sg.at..sg.at + sg.len]);
+        }
     }
     let mut dnames = Vector::<u32>::new();
     let mut dbg = Vector::<Vector<u8>>::new();
@@ -1771,6 +1906,9 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
                 }
             } else if ts.id == 11 {
                 ok = apply_rels(l, f, b, sc, &mut mem, P_DATA, 0);
+                if ok && o.shared_memory && l.tls_size != 0 {
+                    ok = apply_rels(l, f, b, sc, &mut tls_mem, P_TLS_DATA, 0);
+                }
             } else {
                 for i in 0..dnames.len() {
                     if dnames[i] == ts.name {
@@ -1782,6 +1920,117 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
                 return false;
             }
         }
+    }
+    // Split linear memory into non-zero data runs, skipping zero stretches >= 32 bytes (or >= 128 bytes
+    // under shared memory so fewer passive `memory.init` + `data.drop` pairs execute on worker startup).
+    let gap_lim: usize = ast::pick(o.shared_memory, 128usize, 32usize);
+    let mut runs = Vector::<(u32, u32)>::new();
+    let mut i: usize = 0;
+    let n = mem.len();
+    while i < n {
+        while i < n && mem[i] == 0 {
+            i += 1;
+        }
+        if i == n {
+            break;
+        }
+        let st = i;
+        let mut z: usize = 0;
+        while i < n && z < gap_lim {
+            z = ast::pick(mem[i] == 0, z + 1, 0);
+            i += 1;
+        }
+        runs.push((st as u32, (i - z) as u32));
+    }
+    let mut tls_init_len: u32 = 0;
+    if o.shared_memory && tls_mem.len() != 0 {
+        let mut te = tls_mem.len();
+        while te > 0 && tls_mem[te - 1] == 0 {
+            te -= 1;
+        }
+        tls_init_len = te as u32;
+    }
+    let tls_seg_idx = runs.len() as u32;
+    let n_data_segs = runs.len() + ast::pick(tls_init_len != 0, 1usize, 0usize);
+    if l.tls_init_fn != lu::NONE {
+        let mut tb = Vector::<u8>::new();
+        tb.push(0); // 0 local decls
+        if o.shared_memory {
+            tb.extend_from_slice([w::LOCAL_GET, 0, w::GLOBAL_SET, 1]);
+        }
+        if tls_init_len != 0 {
+            tb.extend_from_slice([w::LOCAL_GET, 0, w::I32_CONST, 0, w::I32_CONST]);
+            ob::sleb(&mut tb, tls_init_len as i32);
+            tb.extend_from_slice([0xFCu8, 8]);
+            ob::uleb(&mut tb, tls_seg_idx);
+            tb.push(0);
+        }
+        if l.tls_size > tls_init_len {
+            tb.extend_from_slice([w::LOCAL_GET, 0]);
+            if tls_init_len != 0 {
+                tb.push(w::I32_CONST);
+                ob::sleb(&mut tb, tls_init_len as i32);
+                tb.push(w::I32_ADD);
+            }
+            tb.extend_from_slice([w::I32_CONST, 0, w::I32_CONST]);
+            ob::sleb(&mut tb, (l.tls_size - tls_init_len) as i32);
+            tb.extend_from_slice([0xFCu8, 11, 0]);
+        }
+        tb.push(w::END);
+        ob::uleb(&mut code, tb.len() as u64);
+        code.extend_from_slice(&tb);
+    }
+    if l.mem_init_fn != lu::NONE {
+        let mut mb = Vector::<u8>::new();
+        mb.push(0); // 0 local decls
+        mb.extend_from_slice([w::BLOCK, 0x40, w::BLOCK, 0x40, w::BLOCK, 0x40]);
+        mb.push(w::I32_CONST);
+        ob::sleb(&mut mb, l.init_flag_addr as i32);
+        mb.extend_from_slice([w::I32_CONST, 0, w::I32_CONST, 1, w::ATOMIC, w::I32_ATOMIC_RMW_CMPXCHG as u8, 2, 0]);
+        mb.extend_from_slice([w::BR_TABLE, 2, 0, 1, 2]);
+        mb.push(w::END); // $init
+        for r in 0..runs.len() {
+            let (a, e) = runs[r];
+            mb.push(w::I32_CONST);
+            ob::sleb(&mut mb, (l.data_lo + a) as i32);
+            mb.extend_from_slice([w::I32_CONST, 0, w::I32_CONST]);
+            ob::sleb(&mut mb, (e - a) as i32);
+            mb.extend_from_slice([0xFCu8, 8]);
+            ob::uleb(&mut mb, r as u64);
+            mb.push(0);
+        }
+        if l.tls_init_fn != lu::NONE {
+            mb.push(w::I32_CONST);
+            ob::sleb(&mut mb, l.main_tls_addr as i32);
+            mb.push(w::CALL);
+            ob::uleb(&mut mb, l.tls_init_fn);
+        }
+        mb.push(w::I32_CONST);
+        ob::sleb(&mut mb, l.init_flag_addr as i32);
+        mb.extend_from_slice([w::I32_CONST, 2, w::ATOMIC, w::I32_ATOMIC_STORE as u8, 2, 0]);
+        mb.push(w::I32_CONST);
+        ob::sleb(&mut mb, l.init_flag_addr as i32);
+        mb.extend_from_slice([w::I32_CONST, 0x7F, w::ATOMIC, w::MEMORY_ATOMIC_NOTIFY as u8, 2, 0, w::DROP]);
+        mb.extend_from_slice([w::BR, 1]);
+        mb.push(w::END); // $wait
+        mb.extend_from_slice([w::LOOP, w::BLOCK_EMPTY]);
+        mb.push(w::I32_CONST);
+        ob::sleb(&mut mb, l.init_flag_addr as i32);
+        mb.extend_from_slice(
+            [w::I32_CONST, 1, w::I64_CONST, 0x7F, w::ATOMIC, w::MEMORY_ATOMIC_WAIT32 as u8, 2, 0, w::DROP],
+        );
+        mb.push(w::I32_CONST);
+        ob::sleb(&mut mb, l.init_flag_addr as i32);
+        mb.extend_from_slice([w::ATOMIC, w::I32_ATOMIC_LOAD as u8, 2, 0, w::I32_CONST, 1, w::I32_EQ, w::BR_IF, 0]);
+        mb.push(w::END); // $wait_loop
+        mb.push(w::END); // $done
+        for r in 0..runs.len() {
+            mb.extend_from_slice([0xFCu8, 9]);
+            ob::uleb(&mut mb, r as u64);
+        }
+        mb.push(w::END);
+        ob::uleb(&mut code, mb.len() as u64);
+        code.extend_from_slice(&mb);
     }
     // Gather sorted function exports for command (`_start`) or reactor (`_initialize`) mode.
     let reactor = o.shared || o.no_entry;
@@ -1804,7 +2053,8 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
             }
             let listed = o.exports.is_some() && lu::listed(&o.exports, nm);
             let exported_fn = gy.kind == lu::G_DEF && l.syms[gy.sym as usize].kind == K_FUNC && (l.syms[gy.sym as usize].flags & F_EXPORTED) != 0;
-            if listed || exported_fn {
+            let thread_start = o.shared_memory && nm == "wasi_thread_start" && gy.kind == lu::G_DEF && l.syms[gy.sym as usize].kind == K_FUNC;
+            if listed || exported_fn || thread_start {
                 exp_fns.push((String::from_str(nm), gy.index));
             }
         }
@@ -1837,7 +2087,7 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         }
     }
     exp_fns.sort_by(|a: &(String, u32), b: &(String, u32)| a.0.cmp(&b.0));
-    // Write Wasm binary header and standard sections 1..11 in required spec order.
+    // Write Wasm binary header and standard sections 1..12 in required spec order.
     m.extend_from_slice([0x00u8, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
     let mut s = Vector::<u8>::new();
     if l.types.len() != 0 {
@@ -1848,8 +2098,29 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         }
         emit_sec(m, 1, &mut s);
     }
-    if l.oimps.len() != 0 {
-        ob::uleb(&mut s, l.oimps.len() as u64);
+    let init_pages = (l.heap_base as u64 + 65535) / 65536;
+    let raw_max = ast::pick(o.max_memory != 0, (o.max_memory + 65535) / 65536, 32768u64);
+    let max_pages = ast::pick(raw_max < init_pages, init_pages, raw_max);
+    let nimp = l.oimps.len() as u64 + ast::pick(o.import_memory, 1u64, 0u64);
+    if nimp != 0 {
+        ob::uleb(&mut s, nimp);
+        if o.import_memory {
+            w::name(&mut s, "env");
+            w::name(&mut s, "memory");
+            s.push(2);
+            if o.shared_memory {
+                s.push(3);
+                ob::uleb(&mut s, init_pages);
+                ob::uleb(&mut s, max_pages);
+            } else if o.max_memory != 0 {
+                s.push(1);
+                ob::uleb(&mut s, init_pages);
+                ob::uleb(&mut s, max_pages);
+            } else {
+                s.push(0);
+                ob::uleb(&mut s, init_pages);
+            }
+        }
         for i in 0..l.oimps.len() {
             let im = l.oimps[i];
             w::name(&mut s, l.st.spell(im.module));
@@ -1867,6 +2138,12 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         if l.need_ctor {
             ob::uleb(&mut s, l.ctor_ty);
         }
+        if l.tls_init_fn != lu::NONE {
+            ob::uleb(&mut s, l.tls_init_ty);
+        }
+        if l.mem_init_fn != lu::NONE {
+            ob::uleb(&mut s, l.mem_init_ty);
+        }
         emit_sec(m, 3, &mut s);
     }
     if l.table.len() != 0 || l.has_indirect {
@@ -1876,22 +2153,37 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         ob::uleb(&mut s, nslots);
         emit_sec(m, 4, &mut s);
     }
-    s.extend_from_slice([1u8, 0]);
-    ob::uleb(&mut s, (l.heap_base as u64 + 65535) / 65536);
-    emit_sec(m, 5, &mut s);
-    let tls = l.st.find("__tls_base") != lu::NONE;
+    if !o.import_memory {
+        if o.shared_memory {
+            s.extend_from_slice([1u8, 3]);
+            ob::uleb(&mut s, init_pages);
+            ob::uleb(&mut s, max_pages);
+        } else if o.max_memory != 0 {
+            s.extend_from_slice([1u8, 1]);
+            ob::uleb(&mut s, init_pages);
+            ob::uleb(&mut s, max_pages);
+        } else {
+            s.extend_from_slice([1u8, 0]);
+            ob::uleb(&mut s, init_pages);
+        }
+        emit_sec(m, 5, &mut s);
+    }
+    let tls = o.shared_memory || l.st.find("__tls_base") != lu::NONE;
     s.extend_from_slice([ast::pick(tls, 2u8, 1u8), w::I32, 1, w::I32_CONST]);
     ob::sleb(&mut s, l.sp);
     s.push(w::END);
     if tls {
-        let mut at: u32 = 0;
-        for i in 0..l.segs.len() {
-            let sg = l.segs[i];
-            if sg.addr != lu::NONE && l.st.spell(sg.name).starts_with(".tdata") && (at == 0 || sg.addr < at) {
-                at = sg.addr;
+        let mut at: u32 = l.main_tls_addr;
+        if !o.shared_memory {
+            at = 0;
+            for i in 0..l.segs.len() {
+                let sg = l.segs[i];
+                if sg.addr != lu::NONE && l.st.spell(sg.name).starts_with(".tdata") && (at == 0 || sg.addr < at) {
+                    at = sg.addr;
+                }
             }
         }
-        s.extend_from_slice([w::I32, 0, w::I32_CONST]);
+        s.extend_from_slice([w::I32, ast::pick(o.shared_memory, 1u8, 0u8), w::I32_CONST]);
         ob::sleb(&mut s, at);
         s.push(w::END);
     }
@@ -1905,6 +2197,10 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         ob::uleb(&mut s, exp_fns.at(i).1);
     }
     emit_sec(m, 7, &mut s);
+    if l.mem_init_fn != lu::NONE {
+        ob::uleb(&mut s, l.mem_init_fn);
+        emit_sec(m, 8, &mut s);
+    }
     if l.table.len() != 0 {
         s.extend_from_slice([1u8, 0, w::I32_CONST, 1, w::END]);
         ob::uleb(&mut s, l.table.len() as u64);
@@ -1913,37 +2209,38 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         }
         emit_sec(m, 9, &mut s);
     }
+    if o.shared_memory && n_data_segs != 0 {
+        ob::uleb(&mut s, n_data_segs as u64);
+        emit_sec(m, 12, &mut s);
+    }
     if nfuncs != 0 {
         w::section(m, 10, &code);
     }
-    // Split linear memory into active data runs, skipping zero stretches >= 32 bytes to keep `.wasm` compact.
-    let mut runs = Vector::<(u32, u32)>::new();
-    let mut i: usize = 0;
-    let n = mem.len();
-    while i < n {
-        while i < n && mem[i] == 0 {
-            i += 1;
+    if !o.shared_memory {
+        if runs.len() != 0 {
+            ob::uleb(&mut s, runs.len() as u64);
+            for r in 0..runs.len() {
+                let (a, e) = runs[r];
+                s.extend_from_slice([0u8, w::I32_CONST]);
+                ob::sleb(&mut s, l.data_lo + a);
+                s.push(w::END);
+                ob::uleb(&mut s, e - a);
+                s.extend_from_slice(mem[a as usize..e as usize]);
+            }
+            emit_sec(m, 11, &mut s);
         }
-        if i == n {
-            break;
-        }
-        let st = i;
-        let mut z: usize = 0;
-        while i < n && z < 32 {
-            z = ast::pick(mem[i] == 0, z + 1, 0);
-            i += 1;
-        }
-        runs.push((st as u32, (i - z) as u32));
-    }
-    if runs.len() != 0 {
-        ob::uleb(&mut s, runs.len() as u64);
+    } else if n_data_segs != 0 {
+        ob::uleb(&mut s, n_data_segs as u64);
         for r in 0..runs.len() {
             let (a, e) = runs[r];
-            s.extend_from_slice([0u8, w::I32_CONST]);
-            ob::sleb(&mut s, l.data_lo + a);
-            s.push(w::END);
+            s.push(1); // passive data segment
             ob::uleb(&mut s, e - a);
             s.extend_from_slice(mem[a as usize..e as usize]);
+        }
+        if tls_init_len != 0 {
+            s.push(1); // passive TLS template segment
+            ob::uleb(&mut s, tls_init_len);
+            s.extend_from_slice(tls_mem[0..tls_init_len as usize]);
         }
         emit_sec(m, 11, &mut s);
     }
@@ -2305,6 +2602,26 @@ fn decode_wasm_insts(b: []u8, start: usize, out: &mut Vector<WInst>) bool {
                 }
                 p += 1;
             }
+        } else if op == 0xFE {
+            let mut sub: u64 = 0;
+            if !try_uleb(b, &mut p, &mut sub) {
+                return false;
+            }
+            imm = sub as i64;
+            if sub == 0x03 {
+                if p >= b.len() {
+                    return false;
+                }
+                p += 1;
+            } else if sub <= 0x02 || sub >= 0x10 && sub <= 0x4E {
+                let mut al: u64 = 0;
+                let mut off: u64 = 0;
+                if !try_uleb(b, &mut p, &mut al) || !try_uleb(b, &mut p, &mut off) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
         } else {
             return false;
         }
@@ -2351,6 +2668,10 @@ fn peephole_pass(inp: &Vector<WInst>, out: &mut Vector<WInst>) bool {
             continue;
         }
         let n = out.len();
+        if cur.op == w::ATOMIC && cur.imm == w::ATOMIC_FENCE as i64 && n >= 1 && out[n - 1].op == w::ATOMIC && out[n - 1].imm == w::ATOMIC_FENCE as i64 {
+            changed = true;
+            continue;
+        }
         if cur.op == w::LOCAL_GET && n >= 1 && out[n - 1].op == w::LOCAL_SET && out[n - 1].imm == cur.imm {
             out.index_mut(n - 1).op = w::LOCAL_TEE;
             out.index_mut(n - 1).len = 0;

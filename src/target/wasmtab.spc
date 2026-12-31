@@ -42,13 +42,14 @@ extend K {
     pub(package) const MEMLANE: u8 = 18;
     pub(package) const SEG: u8 = 19;
     pub(package) const SEGMEM: u8 = 20;
+    pub(package) const ZBYTE: u8 = 21;
 }
 
 const fn r(mn: str<'static>, pfx: u8, code: u32, imm: u8, al: u8) Row {
     return Row { mn: mn, pfx: pfx, code: code, imm: imm, al: al };
 }
 
-pub(package) const ROWS: [Row; 454] = [
+pub(package) const ROWS: [Row; 521] = [
     r("unreachable", 0x00, 0x0, K::NONE, 0),
     r("nop", 0x00, 0x1, K::NONE, 0),
     r("block", 0x00, 0x2, K::BT, 0),
@@ -503,6 +504,73 @@ pub(package) const ROWS: [Row; 454] = [
     r("i16x8.relaxed_q15mulr_s", 0xFD, 0x111, K::NONE, 0),
     r("i16x8.relaxed_dot_i8x16_i7x16_s", 0xFD, 0x112, K::NONE, 0),
     r("i32x4.relaxed_dot_i8x16_i7x16_add_s", 0xFD, 0x113, K::NONE, 0),
+    r("memory.atomic.notify", 0xFE, 0x00, K::MEM, 2),
+    r("memory.atomic.wait32", 0xFE, 0x01, K::MEM, 2),
+    r("memory.atomic.wait64", 0xFE, 0x02, K::MEM, 3),
+    r("atomic.fence", 0xFE, 0x03, K::ZBYTE, 0),
+    r("i32.atomic.load", 0xFE, 0x10, K::MEM, 2),
+    r("i64.atomic.load", 0xFE, 0x11, K::MEM, 3),
+    r("i32.atomic.load8_u", 0xFE, 0x12, K::MEM, 0),
+    r("i32.atomic.load16_u", 0xFE, 0x13, K::MEM, 1),
+    r("i64.atomic.load8_u", 0xFE, 0x14, K::MEM, 0),
+    r("i64.atomic.load16_u", 0xFE, 0x15, K::MEM, 1),
+    r("i64.atomic.load32_u", 0xFE, 0x16, K::MEM, 2),
+    r("i32.atomic.store", 0xFE, 0x17, K::MEM, 2),
+    r("i64.atomic.store", 0xFE, 0x18, K::MEM, 3),
+    r("i32.atomic.store8", 0xFE, 0x19, K::MEM, 0),
+    r("i32.atomic.store16", 0xFE, 0x1A, K::MEM, 1),
+    r("i64.atomic.store8", 0xFE, 0x1B, K::MEM, 0),
+    r("i64.atomic.store16", 0xFE, 0x1C, K::MEM, 1),
+    r("i64.atomic.store32", 0xFE, 0x1D, K::MEM, 2),
+    r("i32.atomic.rmw.add", 0xFE, 0x1E, K::MEM, 2),
+    r("i64.atomic.rmw.add", 0xFE, 0x1F, K::MEM, 3),
+    r("i32.atomic.rmw8.add_u", 0xFE, 0x20, K::MEM, 0),
+    r("i32.atomic.rmw16.add_u", 0xFE, 0x21, K::MEM, 1),
+    r("i64.atomic.rmw8.add_u", 0xFE, 0x22, K::MEM, 0),
+    r("i64.atomic.rmw16.add_u", 0xFE, 0x23, K::MEM, 1),
+    r("i64.atomic.rmw32.add_u", 0xFE, 0x24, K::MEM, 2),
+    r("i32.atomic.rmw.sub", 0xFE, 0x25, K::MEM, 2),
+    r("i64.atomic.rmw.sub", 0xFE, 0x26, K::MEM, 3),
+    r("i32.atomic.rmw8.sub_u", 0xFE, 0x27, K::MEM, 0),
+    r("i32.atomic.rmw16.sub_u", 0xFE, 0x28, K::MEM, 1),
+    r("i64.atomic.rmw8.sub_u", 0xFE, 0x29, K::MEM, 0),
+    r("i64.atomic.rmw16.sub_u", 0xFE, 0x2A, K::MEM, 1),
+    r("i64.atomic.rmw32.sub_u", 0xFE, 0x2B, K::MEM, 2),
+    r("i32.atomic.rmw.and", 0xFE, 0x2C, K::MEM, 2),
+    r("i64.atomic.rmw.and", 0xFE, 0x2D, K::MEM, 3),
+    r("i32.atomic.rmw8.and_u", 0xFE, 0x2E, K::MEM, 0),
+    r("i32.atomic.rmw16.and_u", 0xFE, 0x2F, K::MEM, 1),
+    r("i64.atomic.rmw8.and_u", 0xFE, 0x30, K::MEM, 0),
+    r("i64.atomic.rmw16.and_u", 0xFE, 0x31, K::MEM, 1),
+    r("i64.atomic.rmw32.and_u", 0xFE, 0x32, K::MEM, 2),
+    r("i32.atomic.rmw.or", 0xFE, 0x33, K::MEM, 2),
+    r("i64.atomic.rmw.or", 0xFE, 0x34, K::MEM, 3),
+    r("i32.atomic.rmw8.or_u", 0xFE, 0x35, K::MEM, 0),
+    r("i32.atomic.rmw16.or_u", 0xFE, 0x36, K::MEM, 1),
+    r("i64.atomic.rmw8.or_u", 0xFE, 0x37, K::MEM, 0),
+    r("i64.atomic.rmw16.or_u", 0xFE, 0x38, K::MEM, 1),
+    r("i64.atomic.rmw32.or_u", 0xFE, 0x39, K::MEM, 2),
+    r("i32.atomic.rmw.xor", 0xFE, 0x3A, K::MEM, 2),
+    r("i64.atomic.rmw.xor", 0xFE, 0x3B, K::MEM, 3),
+    r("i32.atomic.rmw8.xor_u", 0xFE, 0x3C, K::MEM, 0),
+    r("i32.atomic.rmw16.xor_u", 0xFE, 0x3D, K::MEM, 1),
+    r("i64.atomic.rmw8.xor_u", 0xFE, 0x3E, K::MEM, 0),
+    r("i64.atomic.rmw16.xor_u", 0xFE, 0x3F, K::MEM, 1),
+    r("i64.atomic.rmw32.xor_u", 0xFE, 0x40, K::MEM, 2),
+    r("i32.atomic.rmw.xchg", 0xFE, 0x41, K::MEM, 2),
+    r("i64.atomic.rmw.xchg", 0xFE, 0x42, K::MEM, 3),
+    r("i32.atomic.rmw8.xchg_u", 0xFE, 0x43, K::MEM, 0),
+    r("i32.atomic.rmw16.xchg_u", 0xFE, 0x44, K::MEM, 1),
+    r("i64.atomic.rmw8.xchg_u", 0xFE, 0x45, K::MEM, 0),
+    r("i64.atomic.rmw16.xchg_u", 0xFE, 0x46, K::MEM, 1),
+    r("i64.atomic.rmw32.xchg_u", 0xFE, 0x47, K::MEM, 2),
+    r("i32.atomic.rmw.cmpxchg", 0xFE, 0x48, K::MEM, 2),
+    r("i64.atomic.rmw.cmpxchg", 0xFE, 0x49, K::MEM, 3),
+    r("i32.atomic.rmw8.cmpxchg_u", 0xFE, 0x4A, K::MEM, 0),
+    r("i32.atomic.rmw16.cmpxchg_u", 0xFE, 0x4B, K::MEM, 1),
+    r("i64.atomic.rmw8.cmpxchg_u", 0xFE, 0x4C, K::MEM, 0),
+    r("i64.atomic.rmw16.cmpxchg_u", 0xFE, 0x4D, K::MEM, 1),
+    r("i64.atomic.rmw32.cmpxchg_u", 0xFE, 0x4E, K::MEM, 2),
 ];
 
 /// Decoded or unencoded wasm instruction: `a` holds index/depth/block-type/scalar/align, `b` holds memarg offset or table index, `lo`/`hi` hold 16-byte payloads (or lane in `lo`), and `wide` marks 5-byte padded LEB fields (bit 0 = `a`, bit 1 = `b`).
@@ -633,7 +701,7 @@ pub(package) fn encode(n: &Ins, out: &mut Vector<u8>, f: &mut Field, f2: &mut Fi
                 out.push((n.a as u64 >> 8 * k & 0xFF) as u8);
             }
         },
-        K::MEMIDX | K::MEMIDX2 => {
+        K::MEMIDX | K::MEMIDX2 | K::ZBYTE => {
             out.push(0);
             if r.imm == K::MEMIDX2 {
                 out.push(0);
@@ -724,7 +792,7 @@ pub(package) fn decode(b: []u8, at: usize, end: usize, n: &mut Ins) u32 {
     p += 1;
     let mut code: u64 = pfx;
     let mut pad = false;
-    if pfx == 0xFC || pfx == 0xFD {
+    if pfx == 0xFC || pfx == 0xFD || pfx == 0xFE {
         if !get_leb(b, &mut p, end, false, &mut code, &mut pad) || pad {
             return 0;
         }
@@ -732,7 +800,7 @@ pub(package) fn decode(b: []u8, at: usize, end: usize, n: &mut Ins) u32 {
     let rows: []Row = ROWS;
     for ri in 0..rows.len() {
         let r = rows[ri];
-        let rp: u8 = ast::pick(pfx == 0xFC || pfx == 0xFD, pfx, 0u8);
+        let rp: u8 = ast::pick(pfx == 0xFC || pfx == 0xFD || pfx == 0xFE, pfx, 0u8);
         if r.pfx != rp || r.code as u64 != code {
             continue;
         }
@@ -799,8 +867,8 @@ pub(package) fn decode(b: []u8, at: usize, end: usize, n: &mut Ins) u32 {
                     q += nb;
                 }
             },
-            K::MEMIDX | K::MEMIDX2 => {
-                let nb: usize = ast::pick(r.imm == K::MEMIDX, 1, 2);
+            K::MEMIDX | K::MEMIDX2 | K::ZBYTE => {
+                let nb: usize = ast::pick(r.imm == K::MEMIDX2, 2, 1);
                 ok = q + nb <= end && b[q] == 0 && (nb == 1 || b[q + 1] == 0);
                 q += nb;
             },

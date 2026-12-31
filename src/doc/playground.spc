@@ -3375,11 +3375,12 @@ pub(package) const fn play_js() str<'static> {
         setStatus('Error', 'status-err');
       }
     }
+    var preferDedicated = typeof window !== 'undefined' && window.crossOriginIsolated;
     try {
       if (SC_CODE && typeof SC_CODE.acquireWorker === 'function') {
         workerHandle = SC_CODE.acquireWorker(workerUrl, onWorkerMessage);
         workerPort = workerHandle;
-      } else if (typeof SharedWorker === 'function') {
+      } else if (!preferDedicated && typeof SharedWorker === 'function') {
         worker = new SharedWorker(workerUrl);
         workerPort = worker.port;
         workerPort.onmessage = onWorkerMessage;
@@ -4562,12 +4563,401 @@ pub(package) const fn play_worker_js() str<'static> {
     this.code = code;
   }
 
+  function isSharedBuf(buf) {
+    return typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer;
+  }
+
+  function readUlebJs(bytes, st) {
+    var r = 0;
+    var sh = 0;
+    for (;;) {
+      var b = bytes[st.p++];
+      r |= (b & 0x7f) << sh;
+      if ((b & 0x80) === 0) return r >>> 0;
+      sh += 7;
+    }
+  }
+
+  function parseMemoryImport(bytes) {
+    if (!bytes || bytes.length < 8) return null;
+    var st = { p: 8 };
+    while (st.p < bytes.length) {
+      var id = bytes[st.p++];
+      var len = readUlebJs(bytes, st);
+      var end = st.p + len;
+      if (id === 2) {
+        var count = readUlebJs(bytes, st);
+        for (var i = 0; i < count; i++) {
+          var mlen = readUlebJs(bytes, st);
+          var mod = DECODER.decode(bytes.subarray(st.p, st.p + mlen));
+          st.p += mlen;
+          var nlen = readUlebJs(bytes, st);
+          var name = DECODER.decode(bytes.subarray(st.p, st.p + nlen));
+          st.p += nlen;
+          var kind = bytes[st.p++];
+          if (kind === 0) {
+            readUlebJs(bytes, st);
+          } else if (kind === 1) {
+            st.p++;
+            var tfl = readUlebJs(bytes, st);
+            readUlebJs(bytes, st);
+            if (tfl & 1) readUlebJs(bytes, st);
+          } else if (kind === 2) {
+            var mfl = readUlebJs(bytes, st);
+            var initial = readUlebJs(bytes, st);
+            var maximum = (mfl & 1) ? readUlebJs(bytes, st) : undefined;
+            var shared = (mfl & 2) !== 0;
+            if (mod === 'env' && name === 'memory') {
+              return { initial: initial, maximum: maximum, shared: shared };
+            }
+          } else if (kind === 3) {
+            st.p += 2;
+          }
+        }
+        return null;
+      }
+      st.p = end;
+    }
+    return null;
+  }
+
+  function moduleHasThreadSpawn(mod) {
+    if (!mod || typeof WebAssembly.Module.imports !== 'function') return false;
+    var imps = WebAssembly.Module.imports(mod);
+    for (var i = 0; i < imps.length; i++) {
+      if (imps[i].module === 'wasi' && imps[i].name === 'thread-spawn') return true;
+    }
+    return false;
+  }
+
+  function moduleImportsMemory(mod) {
+    if (!mod || typeof WebAssembly.Module.imports !== 'function') return false;
+    var imps = WebAssembly.Module.imports(mod);
+    for (var i = 0; i < imps.length; i++) {
+      if (imps[i].module === 'env' && imps[i].name === 'memory') return true;
+    }
+    return false;
+  }
+
+  function snapshotMemFs(fs) {
+    var out = [];
+    fs.nodes.forEach(function (node, path) {
+      if (node.kind === 'file') {
+        out.push([path, 1, node.data, node.ino, node.mtime]);
+      } else {
+        out.push([path, 0, null, node.ino, node.mtime]);
+      }
+    });
+    return out;
+  }
+
+  var POOL_MAX = 32;
+  var POOL_HDR = 4;
+  var POOL_STRIDE = 4;
+  var SLOT_UNINIT = 0;
+  var SLOT_IDLE = 1;
+  var SLOT_CLAIMING = 2;
+  var SLOT_BUSY = 3;
+  var SLOT_REBIND = 4;
+  var SLOT_DEAD = 5;
+  var IO_BUF_BYTES = 1048576;
+
+  var THREAD_WORKER_SRC = [
+    '(function(){',
+    '  var DEC = new TextDecoder();',
+    '  var ENC = new TextEncoder();',
+    '  var POOL_MAX = 32, POOL_HDR = 4, POOL_STRIDE = 4;',
+    '  var SLOT_IDLE = 1, SLOT_CLAIMING = 2, SLOT_BUSY = 3, SLOT_REBIND = 4, SLOT_DEAD = 5;',
+    '  var cachedMod = null, cachedMemory = null, cachedInst = null;',
+    '  var poolBuf = null, pool = null, workerUrl = null;',
+    '  var currentRunId = 0, currentArgs = [], currentEnvList = [], currentFsSnap = [], currentIoBuf = null;',
+    '  var ioHdr = null, ioBytes = null;',
+    '  var encArgs = [], encEnv = [];',
+    '  var nodes = new Map(), fds = new Map(), nextFd = 4, currentTid = 0;',
+    '  function dv() { return new DataView(cachedMemory.buffer); }',
+    '  function u8() { return new Uint8Array(cachedMemory.buffer); }',
+    '  function rstr(p, l) { return DEC.decode(u8().slice(p, p + l)); }',
+    '  function norm(p) {',
+    '    var parts = p.split("/"), st = [];',
+    '    for (var i = 0; i < parts.length; i++) {',
+    '      var s = parts[i]; if (!s || s === ".") continue;',
+    '      if (s === "..") { if (st.length) st.pop(); } else st.push(s);',
+    '    }',
+    '    return "/" + st.join("/");',
+    '  }',
+    '  function resolve(dirfd, p, l) {',
+    '    var e = fds.get(dirfd); if (!e || !e.path) return null;',
+    '    var rel = rstr(p, l);',
+    '    return norm((e.path === "/" ? "/" : e.path + "/") + rel);',
+    '  }',
+    '  function wstat(ptr, n) {',
+    '    var v = dv();',
+    '    v.setBigUint64(ptr + 0, 1n, true); v.setBigUint64(ptr + 8, BigInt(n.ino || 1), true);',
+    '    v.setUint8(ptr + 16, n.kind === "dir" ? 3 : 4); v.setBigUint64(ptr + 24, 1n, true);',
+    '    v.setBigUint64(ptr + 32, BigInt(n.kind === "file" ? n.data.length : 0), true);',
+    '    v.setBigUint64(ptr + 40, BigInt(n.mtime || 0), true);',
+    '    v.setBigUint64(ptr + 48, BigInt(n.mtime || 0), true);',
+    '    v.setBigUint64(ptr + 56, BigInt(n.mtime || 0), true);',
+    '  }',
+    '  function writeSharedStdio(fd, bytes) {',
+    '    if (!ioHdr || !ioBytes || !bytes || bytes.length === 0) return;',
+    '    while (Atomics.compareExchange(ioHdr, 0, 0, 1) !== 0) {}',
+    '    try {',
+    '      var tail = Atomics.load(ioHdr, 1);',
+    '      var need = 5 + bytes.length;',
+    '      if (tail + need <= ioBytes.length) {',
+    '        ioBytes[tail] = fd & 0xff;',
+    '        ioBytes[tail + 1] = bytes.length & 0xff;',
+    '        ioBytes[tail + 2] = (bytes.length >>> 8) & 0xff;',
+    '        ioBytes[tail + 3] = (bytes.length >>> 16) & 0xff;',
+    '        ioBytes[tail + 4] = (bytes.length >>> 24) & 0xff;',
+    '        ioBytes.set(bytes, tail + 5);',
+    '        Atomics.store(ioHdr, 1, tail + need);',
+    '      } else {',
+    '        var avail = ioBytes.length - tail - 5;',
+    '        if (avail > 0) {',
+    '          ioBytes[tail] = fd & 0xff;',
+    '          ioBytes[tail + 1] = avail & 0xff;',
+    '          ioBytes[tail + 2] = (avail >>> 8) & 0xff;',
+    '          ioBytes[tail + 3] = (avail >>> 16) & 0xff;',
+    '          ioBytes[tail + 4] = (avail >>> 24) & 0xff;',
+    '          ioBytes.set(bytes.subarray(0, avail), tail + 5);',
+    '          Atomics.store(ioHdr, 1, tail + 5 + avail);',
+    '          Atomics.add(ioHdr, 2, bytes.length - avail);',
+    '        } else {',
+    '          Atomics.add(ioHdr, 2, bytes.length);',
+    '        }',
+    '      }',
+    '    } finally {',
+    '      Atomics.store(ioHdr, 0, 0);',
+    '    }',
+    '  }',
+    '  function nestedThreadSpawn(startArg) {',
+    '    if (!pool) return -1;',
+    '    var tid = Atomics.add(pool, 0, 1) + 1;',
+    '    var arg32 = startArg | 0;',
+    '    var created = Math.min(Atomics.load(pool, 1), POOL_MAX);',
+    '    for (var s = 0; s < created; s++) {',
+    '      var b = POOL_HDR + s * POOL_STRIDE;',
+    '      if (Atomics.load(pool, b + 3) === currentRunId && Atomics.compareExchange(pool, b, SLOT_IDLE, SLOT_CLAIMING) === SLOT_IDLE) {',
+    '        if (Atomics.load(pool, b + 3) === currentRunId) {',
+    '          Atomics.store(pool, b + 1, tid);',
+    '          Atomics.store(pool, b + 2, arg32);',
+    '          Atomics.store(pool, b, SLOT_BUSY);',
+    '          Atomics.notify(pool, b, 1);',
+    '          return tid;',
+    '        }',
+    '        Atomics.store(pool, b, SLOT_IDLE);',
+    '        Atomics.notify(pool, b, 1);',
+    '      }',
+    '    }',
+    '    if (workerUrl && typeof Worker !== "undefined") {',
+    '      try {',
+    '        var nw = new Worker(workerUrl);',
+    '        nw.postMessage({',
+    '          type: "oneshot", poolBuf: poolBuf, workerUrl: workerUrl, runId: currentRunId,',
+    '          mod: cachedMod, memory: cachedMemory, tid: tid, startArg: arg32,',
+    '          args: currentArgs, envList: currentEnvList, fsSnap: currentFsSnap, ioBuf: currentIoBuf',
+    '        });',
+    '        return tid;',
+    '      } catch (_) {}',
+    '    }',
+    '    return -1;',
+    '  }',
+    '  var wasi = {',
+    '    args_sizes_get: function(ap, sp) { var v = dv(); v.setUint32(ap, encArgs.length, true); var tot = 0; for (var i=0;i<encArgs.length;i++) tot += encArgs[i].length; v.setUint32(sp, tot, true); return 0; },',
+    '    args_get: function(ap, bp) { var v = dv(), m = u8(), o = bp; for (var i=0;i<encArgs.length;i++) { v.setUint32(ap+i*4, o, true); m.set(encArgs[i], o); o += encArgs[i].length; } return 0; },',
+    '    environ_sizes_get: function(cp, sp) { var v = dv(); v.setUint32(cp, encEnv.length, true); var tot = 0; for (var i=0;i<encEnv.length;i++) tot += encEnv[i].length; v.setUint32(sp, tot, true); return 0; },',
+    '    environ_get: function(ep, bp) { var v = dv(), m = u8(), o = bp; for (var i=0;i<encEnv.length;i++) { v.setUint32(ep+i*4, o, true); m.set(encEnv[i], o); o += encEnv[i].length; } return 0; },',
+    '    clock_time_get: function(cid, _pr, tp) { var ns = BigInt(Math.round((cid === 0 ? Date.now() : performance.now()) * 1000000)); dv().setBigUint64(tp, ns, true); return 0; },',
+    '    random_get: function(bp, bl) { var m = u8(), tmp = new Uint8Array(Math.min(bl, 65536)); for (var o=0;o<bl;o+=tmp.length) { var ch = tmp.subarray(0, Math.min(tmp.length, bl-o)); crypto.getRandomValues(ch); m.set(ch, bp+o); } return 0; },',
+    '    sched_yield: function() { return 0; },',
+    '    proc_exit: function(code) { if (code !== 0) { writeSharedStdio(2, ENC.encode("worker " + currentTid + " proc_exit(" + code + ")\\n")); if (pool) Atomics.store(pool, 3, 1); } throw { __wasiExit: true, code: code }; },',
+    '    poll_oneoff: function(_i,_o,_n,np) { dv().setUint32(np, 0, true); return 0; },',
+    '    fd_prestat_get: function(fd, bp) { var e = fds.get(fd); if (!e || e.kind !== "preopen") return 8; var v = dv(); v.setUint8(bp, 0); v.setUint32(bp+4, ENC.encode(e.path).length, true); return 0; },',
+    '    fd_prestat_dir_name: function(fd, pp, pl) { var e = fds.get(fd); if (!e || e.kind !== "preopen") return 8; u8().set(ENC.encode(e.path).subarray(0, pl), pp); return 0; },',
+    '    fd_fdstat_get: function(fd, bp) { var e = fds.get(fd); if (!e) return 8; var v = dv(); v.setUint8(bp, e.kind === "stdio" ? 2 : (e.kind === "file" ? 4 : 3)); v.setUint16(bp+2, 0, true); v.setBigUint64(bp+8, 0xffffffffn, true); v.setBigUint64(bp+16, 0xffffffffn, true); return 0; },',
+    '    fd_fdstat_set_flags: function() { return 0; },',
+    '    fd_filestat_get: function(fd, bp) { var e = fds.get(fd); if (!e) return 8; if (e.kind === "stdio") { wstat(bp, { kind: "file", data: new Uint8Array(0), ino: fd, mtime: 0 }); return 0; } var n = nodes.get(e.path); if (!n) return 44; wstat(bp, n); return 0; },',
+    '    fd_close: function(fd) { fds.delete(fd); return 0; },',
+    '    fd_sync: function() { return 0; },',
+    '    fd_seek: function(fd, off, wh, np) { var e = fds.get(fd); if (!e || e.kind !== "file") return 8; var n = nodes.get(e.path); var sz = n ? n.data.length : 0; var d = Number(off); var p = wh === 0 ? d : (wh === 1 ? e.pos + d : sz + d); if (p < 0) return 28; e.pos = p; dv().setBigUint64(np, BigInt(p), true); return 0; },',
+    '    fd_read: function(fd, iovs, n, outp) { var e = fds.get(fd); if (!e || e.kind !== "file") return 8; var nd = nodes.get(e.path); if (!nd) return 8; var v = dv(), m = u8(), tot = 0; for (var i=0;i<n;i++) { var p = v.getUint32(iovs+i*8, true), l = v.getUint32(iovs+i*8+4, true); var k = Math.min(l, Math.max(0, nd.data.length - e.pos)); if (k > 0) { m.set(nd.data.subarray(e.pos, e.pos+k), p); e.pos += k; tot += k; } } v.setUint32(outp, tot, true); return 0; },',
+    '    fd_pread: function(fd, iovs, n, off, outp) { var e = fds.get(fd); if (!e || e.kind !== "file") return 8; var nd = nodes.get(e.path); if (!nd) return 8; var v = dv(), m = u8(), pos = Number(off), tot = 0; for (var i=0;i<n;i++) { var p = v.getUint32(iovs+i*8, true), l = v.getUint32(iovs+i*8+4, true); var k = Math.min(l, Math.max(0, nd.data.length - pos)); if (k > 0) { m.set(nd.data.subarray(pos, pos+k), p); pos += k; tot += k; } } v.setUint32(outp, tot, true); return 0; },',
+    '    fd_write: function(fd, iovs, n, outp) { var e = fds.get(fd); if (!e) return 8; var v = dv(), m = u8(), tot = 0; for (var i=0;i<n;i++) { var p = v.getUint32(iovs+i*8, true), l = v.getUint32(iovs+i*8+4, true); if (l > 0) { var chunk = m.slice(p, p+l); if (e.kind === "stdio") { if (e.fd === 1 || e.fd === 2) writeSharedStdio(e.fd, chunk); } else if (e.kind === "file") { var nd = nodes.get(e.path); if (nd) { var end = e.pos + l; if (end > nd.data.length) { var nb = new Uint8Array(end); nb.set(nd.data); nd.data = nb; } nd.data.set(chunk, e.pos); e.pos = end; } } } tot += l; } v.setUint32(outp, tot, true); return 0; },',
+    '    fd_pwrite: function(fd, iovs, n, off, outp) { var e = fds.get(fd); if (!e || e.kind !== "file") return 8; var v = dv(), m = u8(), pos = Number(off), tot = 0, nd = nodes.get(e.path); for (var i=0;i<n;i++) { var p = v.getUint32(iovs+i*8, true), l = v.getUint32(iovs+i*8+4, true); if (nd) { var chunk = m.slice(p, p+l); var end = pos + l; if (end > nd.data.length) { var nb = new Uint8Array(end); nb.set(nd.data); nd.data = nb; } nd.data.set(chunk, pos); pos = end; } tot += l; } v.setUint32(outp, tot, true); return 0; },',
+    '    fd_readdir: function(fd, bp, bl, ck, outp) { dv().setUint32(outp, 0, true); return 0; },',
+    '    fd_renumber: function(a, b) { var e = fds.get(a); if (!e) return 8; fds.set(b, e); fds.delete(a); return 0; },',
+    '    path_open: function(dirfd, _df, pp, pl, oflags, _rb, _ri, _ff, outp) { var full = resolve(dirfd, pp, pl); if (!full) return 8; var nd = nodes.get(full); if (!nd) { if (oflags & 1) { nd = { kind: "file", data: new Uint8Array(0), ino: nextFd + 1000, mtime: 0 }; nodes.set(full, nd); } else return 44; } if ((oflags & 2) && nd.kind !== "dir") return 54; if ((oflags & 8) && nd.kind === "file") nd.data = new Uint8Array(0); var fd = nextFd++; fds.set(fd, { kind: nd.kind, path: full, pos: 0, flags: 0 }); dv().setUint32(outp, fd, true); return 0; },',
+    '    path_filestat_get: function(dirfd, _fl, pp, pl, bp) { var full = resolve(dirfd, pp, pl); if (!full) return 8; var nd = nodes.get(full); if (!nd) return 44; wstat(bp, nd); return 0; },',
+    '    path_filestat_set_times: function() { return 0; },',
+    '    path_create_directory: function(dirfd, pp, pl) { var full = resolve(dirfd, pp, pl); if (!full) return 8; if (!nodes.has(full)) nodes.set(full, { kind: "dir", ino: nextFd + 1000, mtime: 0 }); return 0; },',
+    '    path_unlink_file: function(dirfd, pp, pl) { var full = resolve(dirfd, pp, pl); if (!full) return 8; nodes.delete(full); return 0; },',
+    '    path_remove_directory: function(dirfd, pp, pl) { var full = resolve(dirfd, pp, pl); if (!full) return 8; nodes.delete(full); return 0; },',
+    '    path_rename: function(od, op, ol, nd, np, nl) { var s = resolve(od, op, ol), t = resolve(nd, np, nl); if (!s || !t) return 8; var node = nodes.get(s); if (!node) return 44; nodes.set(t, node); nodes.delete(s); return 0; },',
+    '    path_readlink: function() { return 28; },',
+    '    path_link: function() { return 52; },',
+    '    path_symlink: function() { return 52; }',
+    '  };',
+    '  function applyBind(d) {',
+    '    if (d.poolBuf) { poolBuf = d.poolBuf; pool = new Int32Array(poolBuf); }',
+    '    if (d.workerUrl) workerUrl = d.workerUrl;',
+    '    currentRunId = d.runId || 0;',
+    '    currentArgs = d.args || [];',
+    '    currentEnvList = d.envList || [];',
+    '    currentFsSnap = d.fsSnap || [];',
+    '    currentIoBuf = d.ioBuf || null;',
+    '    ioHdr = currentIoBuf ? new Int32Array(currentIoBuf, 0, 4) : null;',
+    '    ioBytes = currentIoBuf ? new Uint8Array(currentIoBuf, 16) : null;',
+    '    encArgs = currentArgs.map(function(s){ return ENC.encode(s + "\\0"); });',
+    '    encEnv = currentEnvList.map(function(s){ return ENC.encode(s + "\\0"); });',
+    '    nodes = new Map();',
+    '    for (var i = 0; i < currentFsSnap.length; i++) {',
+    '      var e = currentFsSnap[i];',
+    '      nodes.set(e[0], e[1] === 1 ? { kind: "file", data: e[2], ino: e[3], mtime: e[4] } : { kind: "dir", ino: e[3], mtime: e[4] });',
+    '    }',
+    '    fds = new Map();',
+    '    fds.set(0, { kind: "stdio", fd: 0 });',
+    '    fds.set(1, { kind: "stdio", fd: 1 });',
+    '    fds.set(2, { kind: "stdio", fd: 2 });',
+    '    fds.set(3, { kind: "preopen", path: "/", pos: 0, flags: 0 });',
+    '    nextFd = 4;',
+    '    if (d.mod !== cachedMod || d.memory !== cachedMemory || !cachedInst) {',
+    '      cachedMod = d.mod;',
+    '      cachedMemory = d.memory;',
+    '      cachedInst = new WebAssembly.Instance(cachedMod, { env: { memory: cachedMemory }, wasi_snapshot_preview1: wasi, wasi: { "thread-spawn": nestedThreadSpawn } });',
+    '    }',
+    '  }',
+    '  function runTask(tid, startArg) {',
+    '    currentTid = tid;',
+    '    try {',
+    '      cachedInst.exports.wasi_thread_start(tid, startArg);',
+    '      currentTid = 0;',
+    '      return true;',
+    '    } catch (err) {',
+    '      currentTid = 0;',
+    '      if (err && err.__wasiExit && err.code === 0) return true;',
+    '      if (!(err && err.__wasiExit)) {',
+    '        writeSharedStdio(2, ENC.encode("worker " + tid + " trap: " + String(err) + "\\n"));',
+    '        if (pool) Atomics.store(pool, 3, 1);',
+    '      }',
+    '      return false;',
+    '    }',
+    '  }',
+    '  self.onmessage = function(ev) {',
+    '    var d = ev.data;',
+    '    try {',
+    '      applyBind(d);',
+    '    } catch (err) {',
+    '      writeSharedStdio(2, ENC.encode("worker init error: " + String(err) + "\\n"));',
+    '      if (pool) Atomics.store(pool, 3, 1);',
+    '      if (d.type === "bind" && pool) Atomics.store(pool, POOL_HDR + d.slot * POOL_STRIDE, SLOT_DEAD);',
+    '      else self.close();',
+    '      return;',
+    '    }',
+    '    if (d.type === "oneshot") {',
+    '      runTask(d.tid, d.startArg);',
+    '      self.close();',
+    '      return;',
+    '    }',
+    '    var base = POOL_HDR + d.slot * POOL_STRIDE;',
+    '    Atomics.store(pool, base + 3, currentRunId);',
+    '    Atomics.store(pool, base, SLOT_BUSY);',
+    '    if (!runTask(d.tid, d.startArg)) {',
+    '      Atomics.store(pool, base, SLOT_DEAD);',
+    '      return;',
+    '    }',
+    '    Atomics.store(pool, base, SLOT_IDLE);',
+    '    for (;;) {',
+    '      var st = Atomics.load(pool, base);',
+    '      if (st === SLOT_BUSY) {',
+    '        var ntid = Atomics.load(pool, base + 1);',
+    '        var narg = Atomics.load(pool, base + 2);',
+    '        if (!runTask(ntid, narg)) {',
+    '          Atomics.store(pool, base, SLOT_DEAD);',
+    '          return;',
+    '        }',
+    '        Atomics.store(pool, base, SLOT_IDLE);',
+    '        continue;',
+    '      }',
+    '      if (st === SLOT_REBIND || st === SLOT_DEAD) return;',
+    '      if (st === SLOT_CLAIMING) { Atomics.wait(pool, base, SLOT_CLAIMING); continue; }',
+    '      Atomics.wait(pool, base, SLOT_IDLE);',
+    '    }',
+    '  };',
+    '})();'
+  ].join('\n');
+
+  var threadWorkerBlobUrl = null;
+  function getThreadWorkerUrl() {
+    if (!threadWorkerBlobUrl && typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      threadWorkerBlobUrl = URL.createObjectURL(new Blob([THREAD_WORKER_SRC], { type: 'application/javascript' }));
+    }
+    return threadWorkerBlobUrl;
+  }
+
+  var threadPool = {
+    poolBuf: null,
+    pool: null,
+    workers: [],
+    nextRunId: 0
+  };
+
+  function ensureThreadPool() {
+    if (!threadPool.poolBuf && typeof SharedArrayBuffer !== 'undefined') {
+      threadPool.poolBuf = new SharedArrayBuffer((POOL_HDR + POOL_MAX * POOL_STRIDE) * 4);
+      threadPool.pool = new Int32Array(threadPool.poolBuf);
+      threadPool.workers = new Array(POOL_MAX);
+    }
+    return threadPool;
+  }
+
+  function resetThreadPool() {
+    for (var i = 0; i < threadPool.workers.length; i++) {
+      if (threadPool.workers[i]) {
+        try { threadPool.workers[i].terminate(); } catch (_) {}
+        threadPool.workers[i] = null;
+      }
+    }
+    threadPool.workers = [];
+    threadPool.poolBuf = null;
+    threadPool.pool = null;
+  }
+
   function createWasiInstance(module, fs, args, envList, stdinText) {
     var memory = null;
     var stdoutChunks = [];
     var stderrChunks = [];
+    var ioBuf = null;
+    var ioHdr = null;
+    var ioBytes = null;
+    var activePool = null;
     var stdinBytes = stdinText ? ENCODER.encode(stdinText) : new Uint8Array(0);
     var stdinPos = 0;
+
+    function drainWorkerIo() {
+      if (!ioHdr || !ioBytes) return;
+      while (Atomics.compareExchange(ioHdr, 0, 0, 1) !== 0) {}
+      try {
+        var tail = Atomics.load(ioHdr, 1);
+        var pos = 0;
+        while (pos + 5 <= tail) {
+          var wfd = ioBytes[pos];
+          var wlen = (ioBytes[pos + 1] | (ioBytes[pos + 2] << 8) | (ioBytes[pos + 3] << 16) | (ioBytes[pos + 4] << 24)) >>> 0;
+          pos += 5;
+          if (pos + wlen > tail) break;
+          if (wlen > 0) {
+            var copy = ioBytes.slice(pos, pos + wlen);
+            if (wfd === 1) stdoutChunks.push(copy);
+            else if (wfd === 2) stderrChunks.push(copy);
+          }
+          pos += wlen;
+        }
+        Atomics.store(ioHdr, 1, 0);
+      } finally {
+        Atomics.store(ioHdr, 0, 0);
+      }
+    }
     var fds = new Map();
     fds.set(0, { kind: 'stdio', fd: 0 });
     fds.set(1, { kind: 'stdio', fd: 1 });
@@ -4579,7 +4969,8 @@ pub(package) const fn play_worker_js() str<'static> {
     function u8() { return new Uint8Array(memory.buffer); }
 
     function readStr(ptr, len) {
-      return DECODER.decode(u8().subarray(ptr, ptr + len));
+      var slice = u8().subarray(ptr, ptr + len);
+      return DECODER.decode(isSharedBuf(memory.buffer) ? slice.slice() : slice);
     }
 
     function writeFilestat(bufPtr, node) {
@@ -4611,6 +5002,7 @@ pub(package) const fn play_worker_js() str<'static> {
       var mem = u8();
       var total = 0;
       if (entry.kind === 'stdio') {
+        drainWorkerIo();
         for (var i = 0; i < iovsLen; i++) {
           var ptr = v.getUint32(iovsPtr + i * 8, true);
           var len = v.getUint32(iovsPtr + i * 8 + 4, true);
@@ -4746,8 +5138,17 @@ pub(package) const fn play_worker_js() str<'static> {
       random_get: function (bufPtr, bufLen) {
         var dst = u8().subarray(bufPtr, bufPtr + bufLen);
         if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-          for (var off = 0; off < bufLen; off += 65536) {
-            crypto.getRandomValues(dst.subarray(off, Math.min(off + 65536, bufLen)));
+          if (isSharedBuf(memory.buffer)) {
+            var tmp = new Uint8Array(Math.min(bufLen, 65536));
+            for (var soff = 0; soff < bufLen; soff += tmp.length) {
+              var chunk = tmp.subarray(0, Math.min(tmp.length, bufLen - soff));
+              crypto.getRandomValues(chunk);
+              dst.set(chunk, soff);
+            }
+          } else {
+            for (var off = 0; off < bufLen; off += 65536) {
+              crypto.getRandomValues(dst.subarray(off, Math.min(off + 65536, bufLen)));
+            }
           }
         } else {
           for (var i = 0; i < bufLen; i++) dst[i] = (Math.random() * 256) | 0;
@@ -4980,8 +5381,154 @@ pub(package) const fn play_worker_js() str<'static> {
       path_symlink: function () { return ENOSYS; }
     };
 
-    var inst = new WebAssembly.Instance(module, { wasi_snapshot_preview1: wasi });
-    memory = inst.exports.memory;
+    var importObj = { wasi_snapshot_preview1: wasi };
+    var overflowWorkers = [];
+    if (moduleImportsMemory(module)) {
+      var spec = module.__scMemSpec || { initial: 256, maximum: 32768, shared: typeof SharedArrayBuffer !== 'undefined' };
+      memory = new WebAssembly.Memory(spec);
+      importObj.env = { memory: memory };
+    }
+    if (moduleHasThreadSpawn(module)) {
+      var fsSnap = null;
+      var runId = 0;
+      if (memory && isSharedBuf(memory.buffer) && typeof SharedArrayBuffer !== 'undefined') {
+        activePool = ensureThreadPool();
+        runId = ++activePool.nextRunId;
+        Atomics.store(activePool.pool, 2, runId);
+        Atomics.store(activePool.pool, 3, 0);
+        ioBuf = new SharedArrayBuffer(IO_BUF_BYTES);
+        ioHdr = new Int32Array(ioBuf, 0, 4);
+        ioBytes = new Uint8Array(ioBuf, 16);
+      }
+      importObj.wasi = {
+        'thread-spawn': function (startArg) {
+          var url = getThreadWorkerUrl();
+          if (!url || !memory || !isSharedBuf(memory.buffer) || !activePool || typeof Worker === 'undefined') return -1;
+          var p = activePool.pool;
+          var tid = Atomics.add(p, 0, 1) + 1;
+          var arg32 = startArg | 0;
+          var created = Math.min(Atomics.load(p, 1), POOL_MAX);
+          // Fast path: reuse an idle worker already bound to this runId.
+          for (var s = 0; s < created; s++) {
+            var base = POOL_HDR + s * POOL_STRIDE;
+            if (Atomics.load(p, base + 3) === runId && Atomics.compareExchange(p, base, SLOT_IDLE, SLOT_CLAIMING) === SLOT_IDLE) {
+              if (Atomics.load(p, base + 3) === runId) {
+                Atomics.store(p, base + 1, tid);
+                Atomics.store(p, base + 2, arg32);
+                Atomics.store(p, base, SLOT_BUSY);
+                Atomics.notify(p, base, 1);
+                return tid;
+              }
+              Atomics.store(p, base, SLOT_IDLE);
+              Atomics.notify(p, base, 1);
+            }
+          }
+          if (!fsSnap) fsSnap = snapshotMemFs(fs);
+          // Rebind path: wake an idle worker from a previous run and rebind via postMessage.
+          for (var r = 0; r < created; r++) {
+            var rbase = POOL_HDR + r * POOL_STRIDE;
+            if (activePool.workers[r] && Atomics.compareExchange(p, rbase, SLOT_IDLE, SLOT_REBIND) === SLOT_IDLE) {
+              try {
+                activePool.workers[r].postMessage({
+                  type: 'bind',
+                  slot: r,
+                  poolBuf: activePool.poolBuf,
+                  workerUrl: url,
+                  runId: runId,
+                  mod: module,
+                  memory: memory,
+                  tid: tid,
+                  startArg: arg32,
+                  args: args,
+                  envList: envList,
+                  fsSnap: fsSnap,
+                  ioBuf: ioBuf
+                });
+                Atomics.notify(p, rbase, 1);
+                return tid;
+              } catch (_) {
+                Atomics.store(p, rbase, SLOT_DEAD);
+              }
+            }
+          }
+          // Growth path: spawn a new persistent pooled worker into an uninitialized or dead slot.
+          for (var g = 0; g < POOL_MAX; g++) {
+            var gbase = POOL_HDR + g * POOL_STRIDE;
+            var curSt = Atomics.load(p, gbase);
+            if ((curSt === SLOT_UNINIT || curSt === SLOT_DEAD) && Atomics.compareExchange(p, gbase, curSt, SLOT_REBIND) === curSt) {
+              if (activePool.workers[g]) {
+                try { activePool.workers[g].terminate(); } catch (_) {}
+                activePool.workers[g] = null;
+              }
+              for (;;) {
+                var oldC = Atomics.load(p, 1);
+                if (oldC > g) break;
+                if (Atomics.compareExchange(p, 1, oldC, g + 1) === oldC) break;
+              }
+              try {
+                var w = new Worker(url);
+                activePool.workers[g] = w;
+                w.postMessage({
+                  type: 'bind',
+                  slot: g,
+                  poolBuf: activePool.poolBuf,
+                  workerUrl: url,
+                  runId: runId,
+                  mod: module,
+                  memory: memory,
+                  tid: tid,
+                  startArg: arg32,
+                  args: args,
+                  envList: envList,
+                  fsSnap: fsSnap,
+                  ioBuf: ioBuf
+                });
+                return tid;
+              } catch (_) {
+                Atomics.store(p, gbase, SLOT_UNINIT);
+                return -1;
+              }
+            }
+          }
+          // Overflow fallback: spawn a one-shot worker when all pool slots are busy.
+          try {
+            var ow = new Worker(url);
+            overflowWorkers.push(ow);
+            ow.postMessage({
+              type: 'oneshot',
+              poolBuf: activePool.poolBuf,
+              workerUrl: url,
+              runId: runId,
+              mod: module,
+              memory: memory,
+              tid: tid,
+              startArg: arg32,
+              args: args,
+              envList: envList,
+              fsSnap: fsSnap,
+              ioBuf: ioBuf
+            });
+            return tid;
+          } catch (_) {
+            return -1;
+          }
+        }
+      };
+    }
+    var inst = new WebAssembly.Instance(module, importObj);
+    if (!memory) memory = inst.exports.memory;
+
+    function hasWorkerError() {
+      return !!(activePool && activePool.pool && Atomics.load(activePool.pool, 3) !== 0);
+    }
+
+    function terminateWorkers() {
+      for (var wi = 0; wi < overflowWorkers.length; wi++) {
+        try { overflowWorkers[wi].terminate(); } catch (_) {}
+      }
+      overflowWorkers.length = 0;
+      resetThreadPool();
+    }
 
     function joinChunks(chunks) {
       var len = 0;
@@ -4996,24 +5543,34 @@ pub(package) const fn play_worker_js() str<'static> {
     }
 
     function takeStdout() {
+      drainWorkerIo();
       var s = joinChunks(stdoutChunks);
       stdoutChunks.length = 0;
       return s;
     }
 
     function takeStderr() {
+      drainWorkerIo();
       var s = joinChunks(stderrChunks);
       stderrChunks.length = 0;
       return s;
     }
 
-    return { inst: inst, takeStdout: takeStdout, takeStderr: takeStderr };
+    return {
+      inst: inst,
+      takeStdout: takeStdout,
+      takeStderr: takeStderr,
+      drainWorkerIo: drainWorkerIo,
+      hasWorkerError: hasWorkerError,
+      terminateWorkers: terminateWorkers
+    };
   }
 
   function runWasmSync(module, fs, args, envList, stdinText) {
     var w = createWasiInstance(module, fs, args, envList, stdinText);
     var exitCode = 0;
     var trapMsg = '';
+    var trapped = false;
     try {
       w.inst.exports._start();
     } catch (err) {
@@ -5022,6 +5579,13 @@ pub(package) const fn play_worker_js() str<'static> {
       } else {
         trapMsg = '\nRuntime trap: ' + String(err) + '\n';
         exitCode = 1;
+        trapped = true;
+      }
+    } finally {
+      if (w.drainWorkerIo) w.drainWorkerIo();
+      if (trapped || (w.hasWorkerError && w.hasWorkerError())) {
+        if (w.terminateWorkers) w.terminateWorkers();
+        if (exitCode === 0) exitCode = 1;
       }
     }
     return {
@@ -5378,6 +5942,10 @@ pub(package) const fn play_worker_js() str<'static> {
         }
       }
     }
+    var threadedCompiler = moduleHasThreadSpawn(compilerModule) && typeof SharedArrayBuffer !== 'undefined' && typeof Worker !== 'undefined';
+    var hwCores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 4;
+    var compilerJobs = threadedCompiler ? Math.max(1, Math.min(hwCores, 8)) : 1;
+    var jobsFlag = '--jobs=' + compilerJobs;
     var baseEnv = [
       'SC_STD_DIR=/sc/std',
       'WASI_SYSROOT=/sysroot',
@@ -5385,6 +5953,7 @@ pub(package) const fn play_worker_js() str<'static> {
       'TMPDIR=/tmp',
       'HOME=/work'
     ];
+    if (threadedCompiler) baseEnv.push('SC_NCPU=' + compilerJobs);
     var lsp = createLspClient(compilerModule, fs, baseEnv);
     var lastWarmKey = null;
     var lastWarmWasm = null;
@@ -5437,7 +6006,7 @@ pub(package) const fn play_worker_js() str<'static> {
       fs.mkdirp('/tmp/cache/.play_build');
       fs.nodes.delete('/work/out.wasm');
       fs.writeText('/work/main.spc', code);
-      var argv = ['super-c', 'build', '--target=wasm', '--jobs=1', '--out-dir=/tmp/cache/.play_build'].concat(flags, ['/work/main.spc', '-o', '/work/out.wasm']);
+      var argv = ['super-c', 'build', '--target=wasm', jobsFlag, '--out-dir=/tmp/cache/.play_build'].concat(flags, ['/work/main.spc', '-o', '/work/out.wasm']);
       var t0 = Date.now();
       var rb = runWasmSync(compilerModule, fs, argv, baseEnv);
       var cMs = Date.now() - t0;
@@ -5538,7 +6107,7 @@ pub(package) const fn play_worker_js() str<'static> {
         return String(s || '').replace(/\/work\//g, '');
       }
       if (mode === 'check') {
-        var rc = runWasmSync(compilerModule, fs, ['super-c', 'lint', '--target=wasm', '--jobs=1', '/work/main.spc'], baseEnv);
+        var rc = runWasmSync(compilerModule, fs, ['super-c', 'lint', '--target=wasm', jobsFlag, '/work/main.spc'], baseEnv);
         return {
           mode: 'check',
           exitCode: rc.exitCode,
@@ -5548,7 +6117,7 @@ pub(package) const fn play_worker_js() str<'static> {
         };
       }
       if (mode === 'lint') {
-        var rl = runWasmSync(compilerModule, fs, ['super-c', 'lint', '--const', '--proofs', '--target=wasm', '--jobs=1', '/work/main.spc'], baseEnv);
+        var rl = runWasmSync(compilerModule, fs, ['super-c', 'lint', '--const', '--proofs', '--target=wasm', jobsFlag, '/work/main.spc'], baseEnv);
         return {
           mode: 'lint',
           exitCode: rl.exitCode,
@@ -5569,7 +6138,7 @@ pub(package) const fn play_worker_js() str<'static> {
           var rt = runWasmSync(
             compilerModule,
             fs,
-            ['super-c', 'test', '--target=wasm', '--no-run', '--jobs=1', '--out-dir=/tmp/cache/.play_build_test', '-O2', '-o', '/work/test.wasm', '/work/main.spc'],
+            ['super-c', 'test', '--target=wasm', '--no-run', jobsFlag, '--out-dir=/tmp/cache/.play_build_test', '-O2', '-o', '/work/test.wasm', '/work/main.spc'],
             baseEnv
           );
           tCompileMs = Date.now() - t0;
@@ -5624,7 +6193,7 @@ pub(package) const fn play_worker_js() str<'static> {
           var rbn = runWasmSync(
             compilerModule,
             fs,
-            ['super-c', 'bench', '--target=wasm', '--no-run', '--profile=release', '--jobs=1', '--out-dir=/tmp/cache/.play_build_bench', '-o', '/work/bench.wasm', '/work/main.spc'],
+            ['super-c', 'bench', '--target=wasm', '--no-run', '--profile=release', jobsFlag, '--out-dir=/tmp/cache/.play_build_bench', '-o', '/work/bench.wasm', '/work/main.spc'],
             baseEnv
           );
           bCompileMs = Date.now() - t0;
@@ -5668,7 +6237,7 @@ pub(package) const fn play_worker_js() str<'static> {
         };
       }
       if (mode === 'hotspot') {
-        var rh = runWasmSync(compilerModule, fs, ['super-c', 'hotspot', '--static', '--target=wasm', '--jobs=1', '/work/main.spc'], baseEnv);
+        var rh = runWasmSync(compilerModule, fs, ['super-c', 'hotspot', '--static', '--target=wasm', jobsFlag, '/work/main.spc'], baseEnv);
         return {
           mode: 'hotspot',
           exitCode: rh.exitCode,
@@ -5699,7 +6268,7 @@ pub(package) const fn play_worker_js() str<'static> {
             }
           } catch (_) {}
         }
-        var insArgv = ['super-c', 'inspect', '--json', '--jobs=1', '--target=' + tgt, '--arch=' + arch].concat(insFlags, ['/work/main.spc']);
+        var insArgv = ['super-c', 'inspect', '--json', jobsFlag, '--target=' + tgt, '--arch=' + arch].concat(insFlags, ['/work/main.spc']);
         var ri = runWasmSync(compilerModule, fs, insArgv, baseEnv);
         var parsedIns = null;
         if (ri.exitCode === 0 && ri.stdout) {
@@ -5726,7 +6295,7 @@ pub(package) const fn play_worker_js() str<'static> {
       }
       if (mode === 'emit-c') {
         var ecFlags = sanitizeUserFlags(rawFlags, 'emit-c');
-        var ecArgv = ['super-c', 'build', '--target=wasm', '--emit-c', '--jobs=1', '--out-dir=/work/emitc'].concat(ecFlags, ['/work/main.spc']);
+        var ecArgv = ['super-c', 'build', '--target=wasm', '--emit-c', jobsFlag, '--out-dir=/work/emitc'].concat(ecFlags, ['/work/main.spc']);
         var re = runWasmSync(compilerModule, fs, ecArgv, baseEnv);
         var compileMs = Date.now() - t0;
         var emittedCFiles = [];
@@ -5778,10 +6347,11 @@ pub(package) const fn play_worker_js() str<'static> {
       }
       var t1 = Date.now();
       var userMod = new WebAssembly.Module(b.outBytes);
+      userMod.__scMemSpec = parseMemoryImport(b.outBytes);
       var userFs = new MemFS();
       userFs.mkdirp('/work');
       userFs.mkdirp('/tmp');
-      var rr = runWasmSync(userMod, userFs, ['main'], ['HOME=/work', 'TMPDIR=/tmp']);
+      var rr = runWasmSync(userMod, userFs, ['main'], ['HOME=/work', 'TMPDIR=/tmp', 'SC_NCPU=' + compilerJobs]);
       var compErr = stripWorkPrefix(b.rb.stderr);
       return {
         mode: 'run',
@@ -6071,6 +6641,7 @@ pub(package) const fn play_worker_js() str<'static> {
           idbLoadNamespace(cacheDb, cacheNs)
         ]).then(function (resPair) {
           var mod = resPair[0];
+          mod.__scMemSpec = parseMemoryImport(new Uint8Array(wasmBuf));
           var idbCache = resPair[1] || {};
           var markerKey = '__sc_bundle_url__';
           var seededUrl = '';

@@ -372,7 +372,7 @@ pub(package) fn assemble(text: str, out: &mut Vector<u8>, fx: &mut Vector<Fix>, 
     let mut ok = true;
     // Parse operands according to the table row's immediate class (`t::K::*`), marking relocated fields wide.
     switch r.imm {
-        t::K::NONE => {},
+        t::K::NONE | t::K::ZBYTE => {},
         t::K::BT => {
             let mut j = i;
             let wd = word(text, &mut j);
@@ -585,7 +585,7 @@ pub(package) fn print_ins(n: &t::Ins, o: &mut String) {
     let r = rows[n.row as usize];
     o.push_str(r.mn);
     switch r.imm {
-        t::K::NONE | t::K::MEMIDX => {
+        t::K::NONE | t::K::ZBYTE | t::K::MEMIDX => {
             if r.imm == t::K::MEMIDX {
                 o.push_str(" 0");
             }

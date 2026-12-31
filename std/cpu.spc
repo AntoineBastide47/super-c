@@ -65,6 +65,7 @@ pub enum Feature {
     AmxTile, /// x86_64 AMX tile configuration, loads, and stores (`amx-tile`)
     AmxInt8, /// x86_64 AMX 8-bit integer dot products (`amx-int8`; implies `amx-tile`)
     Avx512ifma, /// x86_64 AVX-512 integer fused multiply-add (`avx512ifma`)
+    Atomics, /// WebAssembly threads and atomics (`atomics`)
 }
 
 /// Features of x86-64 psABI level `x86-64-v2` beyond the baseline.
