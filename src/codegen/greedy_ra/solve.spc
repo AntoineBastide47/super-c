@@ -273,6 +273,9 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         dv.is_remat = vreg_remat_cur[v];
         dv.orig_vreg = v as u32;
         dv.def_inst = vreg_def_cur[v];
+        if dv.def_inst < ni as u32 {
+            dv.def_loop_depth = blocks[inst_blk[dv.def_inst as usize] as usize].loop_depth;
+        }
         if dv.is_remat && dv.def_inst < ni as u32 && (f.insts[dv.def_inst as usize].fl & RAF_REMAT_HEAVY) != 0 {
             dv.is_heavy_remat = true;
         }
@@ -311,6 +314,13 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         let eff_freq: u64 = freq as u64 + static_floor as u64;
         let depth: u64 = blk.loop_depth;
         let ref_cost: u64 = eff_freq.saturating_mul(1u64 + 8u64 * depth);
+        let copy_w: u32 = if ref_cost > 0xFFFFFFFFu64 {
+            0xFFFFFFFFu32
+        } else if ref_cost == 0 {
+            1u32
+        } else {
+            ref_cost as u32
+        };
 
         for k in 0..inst.nrd as usize {
             let r = inst.rd[k];
@@ -322,10 +332,14 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 if depth > 0 {
                     vregs[c].has_loop_use = true;
                 }
+                let is_deeper_use = vregs[c].is_remat && vregs[c].def_inst < ni as u32 && blk.loop_depth > vregs[c].def_loop_depth;
+                if is_deeper_use {
+                    vregs[c].has_deeper_loop_use = true;
+                }
                 let foldable = cfg.allow_fold && inst.fold_idx == k as i8 && !((inst.fl & RAF_TIED) != 0 && k == 0);
                 let copy_to_phys = (inst.fl & RAF_COPY) != 0 && inst.nwr == 1 && inst.wr[0] < VREG_BASE;
                 let add_c = if vregs[c].is_remat {
-                    if vregs[c].is_heavy_remat && depth > 0 {
+                    if vregs[c].is_heavy_remat && (is_deeper_use || depth > 0) {
                         if cfg.allow_remat && copy_to_phys {
                             (ref_cost / 2).max(1)
                         } else {
@@ -381,6 +395,13 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 if pr >= fp_base == vregs[c].is_fp && (pool >> pr & 1u64) != 0 {
                     add_hint(&mut vregs[c], pr, freq);
                 }
+            } else if (inst.fl & RAF_COPY) != 0 && dst >= VREG_BASE && dst != NO_REG && src >= VREG_BASE && src != NO_REG {
+                let cd = uf_find(&mut uf_parent, dst - VREG_BASE) as usize;
+                let cs = uf_find(&mut uf_parent, src - VREG_BASE) as usize;
+                if cd != cs && vregs[cd].is_fp == vregs[cs].is_fp && vregs[cd].range.len > 0 && vregs[cs].range.len > 0 {
+                    add_copy_partner(&mut vregs[cd], cs as u32, copy_w);
+                    add_copy_partner(&mut vregs[cs], cd as u32, copy_w);
+                }
             }
         }
     }
@@ -404,7 +425,9 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         }
         let tlen = range_total_len(&seg_pool, vregs[v].range);
         let eff_cost = if cfg.allow_remat && vregs[v].is_remat {
-            if vregs[v].is_heavy_remat && vregs[v].has_loop_use {
+            if vregs[v].is_heavy_remat && vregs[v].has_deeper_loop_use {
+                vregs[v].raw_cost
+            } else if vregs[v].is_heavy_remat && vregs[v].has_loop_use {
                 (vregs[v].raw_cost >> 1).max(1)
             } else {
                 (vregs[v].raw_cost >> 2).max(1)
@@ -465,7 +488,8 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         } else {
             cfg.csr_cost
         };
-        let csr_allowed = if v.is_remat && !(v.is_heavy_remat && v.has_loop_use) {
+        let hoisted_heavy_remat = v.is_remat && v.is_heavy_remat && v.has_deeper_loop_use;
+        let csr_allowed = if v.is_remat && !hoisted_heavy_remat && !(v.is_heavy_remat && v.has_loop_use) {
             v.raw_cost > remat_csr_thresh
         } else {
             v.raw_cost > eff_csr_cost
@@ -473,33 +497,10 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
 
         let mut chosen: u8 = PHYS_NONE;
 
-        let mut h_order: [usize; 4] = [0, 1, 2, 3];
-        for a in 0..4 {
-            for b in a + 1..4 {
-                let ia = h_order[a];
-                let ib = h_order[b];
-                let wa = v.hint_w[ia];
-                let wb = v.hint_w[ib];
-                let ra = v.hint_reg[ia];
-                let rb = v.hint_reg[ib];
-                let ca = if ra < VREG_BASE as u8 {
-                    hint_count[ra as usize]
-                } else {
-                    65535u16
-                };
-                let cb = if rb < VREG_BASE as u8 {
-                    hint_count[rb as usize]
-                } else {
-                    65535u16
-                };
-                if wb > wa || wb == wa && (cb < ca || cb == ca && rb < ra) {
-                    h_order[a] = ib;
-                    h_order[b] = ia;
-                }
-            }
-        }
-        for hi in 0..4 {
-            let p = v.hint_reg[h_order[hi]];
+        let mut pref_regs: [u8; 8] = [PHYS_NONE; 8];
+        let n_prefs = collect_pref_regs(&vregs, v, &hint_count, &mut pref_regs);
+        for hi in 0..n_prefs {
+            let p = pref_regs[hi];
             if p >= VREG_BASE as u8 || (pool >> p & 1u64) == 0 {
                 continue;
             }
@@ -792,7 +793,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         // allocation only because it crosses 1..=8 strictly colder clobbering calls, punch holes
         // around those cold calls (`EDIT_STORE_BEFORE` before arg setup, `EDIT_RELOAD` after) so
         // the vreg stays in a caller-saved register on the hot path with zero hot-path stack ops.
-        if cfg.allow_split && v.split_count == 0 && v.vspill_id == NO_REG && !v.is_remat && caller != 0 {
+        if cfg.allow_split && v.split_count == 0 && v.vspill_id == NO_REG && (!v.is_remat || hoisted_heavy_remat) && caller != 0 {
             let call_clob_check = if v.is_fp {
                 caller
             } else {
@@ -802,10 +803,14 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             let mut cur_o = v.occ_head;
             let mut max_use_freq: u32 = 0;
             let mut total_use_freq: u64 = 0;
+            let mut n_rd_uses: u32 = 0;
             let mut has_loop_use = false;
             while cur_o != NO_REG {
                 let o = occs[cur_o as usize];
                 tmp_occ_ids.push(cur_o);
+                if !o.is_wr {
+                    n_rd_uses += 1;
+                }
                 let ob = blocks[inst_blk[o.inst as usize] as usize];
                 let fq = if ob.freq > 0 {
                     ob.freq
@@ -821,7 +826,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 }
                 cur_o = o.next;
             }
-            if max_use_freq > 1 && call_clob_check != 0 && tmp_occ_ids.len() >= 1 {
+            if max_use_freq > 1 && call_clob_check != 0 && tmp_occ_ids.len() >= 1 && (!v.is_remat || n_rd_uses >= 2) {
                 hole_stores.truncate(0);
                 hole_reloads.truncate(0);
                 let seg_save = seg_pool.len();
@@ -993,6 +998,10 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                         v_hot.split_count = 3;
                         v_hot.has_coalesced = v.has_coalesced;
                         v_hot.orig_vreg = v.orig_vreg;
+                        v_hot.hint_reg = v.hint_reg;
+                        v_hot.hint_w = v.hint_w;
+                        v_hot.copy_partner = v.copy_partner;
+                        v_hot.copy_w = v.copy_w;
                         v_hot.range = hot_r;
                         v_hot.min_pos = seg_pool[seg_save].start;
                         v_hot.max_pos = seg_pool[seg_save + nlen as usize - 1].end;
@@ -1017,8 +1026,8 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             }
         }
 
-        // --- Step C: Live-Range Splitting (bounded: up to 3 sequential loop/block splits per vreg, single-def non-remat) ---
-        if cfg.allow_split && v.split_count < 3 && !v.is_remat && (!v.has_coalesced || !v.is_fp) && v.def_inst != NO_REG {
+        // --- Step C: Live-Range Splitting (bounded: up to 3 sequential loop/block splits per vreg, single-def non-remat or hoisted heavy remat) ---
+        if cfg.allow_split && v.split_count < 3 && (!v.is_remat || hoisted_heavy_remat) && (!v.has_coalesced || !v.is_fp) && v.def_inst != NO_REG {
             let def_i = v.def_inst;
             let def_blk = inst_blk[def_i as usize];
             tmp_occ_ids.truncate(0);
@@ -1135,6 +1144,10 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                             v_pre.max_pos = pre_end;
                             v_pre.vspill_id = vspill;
                             v_pre.split_store_inst = def_i;
+                            v_pre.hint_reg = v.hint_reg;
+                            v_pre.hint_w = v.hint_w;
+                            v_pre.copy_partner = v.copy_partner;
+                            v_pre.copy_w = v.copy_w;
 
                             let mut v_post = empty_dyn_vreg();
                             v_post.is_fp = v.is_fp;
@@ -1145,6 +1158,10 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                             v_post.max_pos = post_end;
                             v_post.vspill_id = vspill;
                             v_post.split_reload_inst = min_post;
+                            v_post.hint_reg = v.hint_reg;
+                            v_post.hint_w = v.hint_w;
+                            v_post.copy_partner = v.copy_partner;
+                            v_post.copy_w = v.copy_w;
 
                             let blk = blocks[def_blk as usize];
                             let freq = if blk.freq > 0 {
@@ -1611,6 +1628,10 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     v_hot.extra_reloads_lo = rel_lo;
                     v_hot.extra_reloads_hi = rel_hi;
                     v_hot.raw_cost = best_lrc;
+                    v_hot.hint_reg = v.hint_reg;
+                    v_hot.hint_w = v.hint_w;
+                    v_hot.copy_partner = v.copy_partner;
+                    v_hot.copy_w = v.copy_w;
 
                     let mut v_rest = empty_dyn_vreg();
                     v_rest.is_fp = v.is_fp;
@@ -1619,6 +1640,10 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     v_rest.def_inst = def_i;
                     v_rest.vspill_id = vspill;
                     v_rest.split_store_inst = def_i;
+                    v_rest.hint_reg = v.hint_reg;
+                    v_rest.hint_w = v.hint_w;
+                    v_rest.copy_partner = v.copy_partner;
+                    v_rest.copy_w = v.copy_w;
 
                     let mut rest_has_uses = false;
                     for oi in 0..tmp_occ_ids.len() {
@@ -1793,6 +1818,10 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     v_hot.max_pos = hot_end;
                     v_hot.vspill_id = vspill;
                     v_hot.split_reload_inst = best_first;
+                    v_hot.hint_reg = v.hint_reg;
+                    v_hot.hint_w = v.hint_w;
+                    v_hot.copy_partner = v.copy_partner;
+                    v_hot.copy_w = v.copy_w;
 
                     let mut v_rest = empty_dyn_vreg();
                     v_rest.is_fp = v.is_fp;
@@ -1801,6 +1830,10 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     v_rest.def_inst = def_i;
                     v_rest.vspill_id = vspill;
                     v_rest.split_store_inst = def_i;
+                    v_rest.hint_reg = v.hint_reg;
+                    v_rest.hint_w = v.hint_w;
+                    v_rest.copy_partner = v.copy_partner;
+                    v_rest.copy_w = v.copy_w;
 
                     let mut rest_has_uses = false;
                     for oi in 0..tmp_occ_ids.len() {
@@ -1854,7 +1887,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             }
 
             let mut did_prefix_split = false;
-            if !did_split && !all_in_def_blk && n_uses >= 1 && blocks[def_blk as usize].loop_depth == 0 {
+            if !did_split && !all_in_def_blk && (!v.is_remat && n_uses >= 1 || n_uses >= 2) && blocks[def_blk as usize].loop_depth == 0 {
                 if !split_cfg_built {
                     build_split_cfg(f, &blocks, &mut pred_at, &mut preds, &mut has_jtbl_pred, &mut loop_in);
                     split_cfg_built = true;
@@ -1892,7 +1925,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 }
             }
 
-            if !did_split && !did_prefix_split && !all_in_def_blk && n_uses >= 1 {
+            if !did_split && !did_prefix_split && !all_in_def_blk && (!v.is_remat && n_uses >= 1 || n_uses >= 2) {
                 let dblk = blocks[def_blk as usize];
                 let mut first_call: u32 = dblk.hi;
                 for ci in def_i + 1..dblk.hi {
@@ -1978,6 +2011,10 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                         v_pre.split_store_inst = def_i;
                         v_pre.raw_cost = pre_rc;
                         v_pre.weight = pre_w;
+                        v_pre.hint_reg = v.hint_reg;
+                        v_pre.hint_w = v.hint_w;
+                        v_pre.copy_partner = v.copy_partner;
+                        v_pre.copy_w = v.copy_w;
 
                         let mut rest_head: u32 = NO_REG;
                         for oi in 0..tmp_occ_ids.len() {
@@ -1996,8 +2033,10 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                         vregs.push(v_pre);
                         out.splits += 1;
                         heap_push(&mut heap, &vregs, pre_id);
+                        v.is_remat = false;
                         v.vspill_id = vspill;
                         v.occ_head = rest_head;
+                        vregs[vid as usize].is_remat = false;
                         vregs[vid as usize].vspill_id = vspill;
                         vregs[vid as usize].occ_head = rest_head;
                     }
@@ -2010,79 +2049,100 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         }
 
         // --- Step D: Rematerialization (never allocate a spill slot) ---
-        if cfg.allow_remat && v.is_remat {
-            vregs[vid as usize].rematted = true;
-            if v.def_inst != NO_REG {
-                let di = v.def_inst as usize;
-                let dinst = f.insts[di];
-                if dinst.nwr == 1 && (dinst.fl & (RAF_VOLATILE | RAF_WFLAGS | RAF_CALL | RAF_BRANCH)) == 0 {
-                    is_deleted_copy[di] = true;
-                }
-            }
-            tmp_insts.truncate(0);
-            tmp_occ_ids.truncate(0);
-            let mut cur_o = v.occ_head;
-            while cur_o != NO_REG {
-                let o = occs[cur_o as usize];
-                if !o.is_wr {
-                    tmp_occ_ids.push(cur_o);
-                    let mut seen = false;
-                    for k in 0..tmp_insts.len() {
-                        if tmp_insts[k] == o.inst {
-                            seen = true;
-                            break;
+        if cfg.allow_remat && v.is_remat && v.vspill_id == NO_REG {
+            let mut skip_remat = false;
+            if hoisted_heavy_remat && v.def_inst < ni as u32 {
+                let mut n_uses: u32 = 0;
+                let mut n_deeper_uses: u32 = 0;
+                let mut cur_o = v.occ_head;
+                while cur_o != NO_REG {
+                    let o = occs[cur_o as usize];
+                    if !o.is_wr {
+                        n_uses += 1;
+                        if blocks[inst_blk[o.inst as usize] as usize].loop_depth > v.def_loop_depth {
+                            n_deeper_uses += 1;
                         }
                     }
-                    if !seen {
-                        tmp_insts.push(o.inst);
+                    cur_o = o.next;
+                }
+                if n_uses > 1 || n_deeper_uses > 1 {
+                    skip_remat = true;
+                }
+            }
+            if !skip_remat {
+                vregs[vid as usize].rematted = true;
+                if v.def_inst != NO_REG {
+                    let di = v.def_inst as usize;
+                    let dinst = f.insts[di];
+                    if dinst.nwr == 1 && (dinst.fl & (RAF_VOLATILE | RAF_WFLAGS | RAF_CALL | RAF_BRANCH)) == 0 {
+                        is_deleted_copy[di] = true;
                     }
                 }
-                cur_o = o.next;
-            }
-            tmp_insts.sort();
+                tmp_insts.truncate(0);
+                tmp_occ_ids.truncate(0);
+                let mut cur_o = v.occ_head;
+                while cur_o != NO_REG {
+                    let o = occs[cur_o as usize];
+                    if !o.is_wr {
+                        tmp_occ_ids.push(cur_o);
+                        let mut seen = false;
+                        for k in 0..tmp_insts.len() {
+                            if tmp_insts[k] == o.inst {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        if !seen {
+                            tmp_insts.push(o.inst);
+                        }
+                    }
+                    cur_o = o.next;
+                }
+                tmp_insts.sort();
 
-            for ii in 0..tmp_insts.len() {
-                let inst_i = tmp_insts[ii];
-                let mut tv = empty_dyn_vreg();
-                tv.is_fp = v.is_fp;
-                tv.is_split_local = true;
-                tv.split_count = 3;
-                tv.orig_vreg = v.orig_vreg;
-                let mut min_op: u8 = 4;
-                for oi in 0..tmp_occ_ids.len() {
-                    let oid = tmp_occ_ids[oi];
-                    let o = occs[oid as usize];
-                    if o.inst == inst_i {
-                        if o.op_idx < min_op {
-                            min_op = o.op_idx;
+                for ii in 0..tmp_insts.len() {
+                    let inst_i = tmp_insts[ii];
+                    let mut tv = empty_dyn_vreg();
+                    tv.is_fp = v.is_fp;
+                    tv.is_split_local = true;
+                    tv.split_count = 3;
+                    tv.orig_vreg = v.orig_vreg;
+                    let mut min_op: u8 = 4;
+                    for oi in 0..tmp_occ_ids.len() {
+                        let oid = tmp_occ_ids[oi];
+                        let o = occs[oid as usize];
+                        if o.inst == inst_i {
+                            if o.op_idx < min_op {
+                                min_op = o.op_idx;
+                            }
+                            occs[oid as usize].next = tv.occ_head;
+                            tv.occ_head = oid;
                         }
-                        occs[oid as usize].next = tv.occ_head;
-                        tv.occ_head = oid;
                     }
+                    let r_end = if (f.insts[inst_i as usize].fl & RAF_EARLY_CLOB) != 0 || (f.insts[inst_i as usize].fl & RAF_TIED) != 0 && min_op >= 1 {
+                        inst_i * 2 + 2
+                    } else {
+                        inst_i * 2 + 1
+                    };
+                    let r = append_single_seg(&mut seg_pool, inst_i * 2, r_end);
+                    tv.range = r;
+                    tv.min_pos = inst_i * 2;
+                    tv.max_pos = r_end;
+                    tv.weight = WEIGHT_LOCAL;
+                    tv.local_edit_kind = EDIT_REMAT;
+                    tv.local_edit_inst = inst_i;
+                    tv.local_edit_op_idx = if min_op < 4 {
+                        min_op
+                    } else {
+                        0
+                    };
+                    let tid = vregs.len() as u32;
+                    vregs.push(tv);
+                    heap_push(&mut heap, &vregs, tid);
+                    out.remats += 1;
                 }
-                let r_end = if (f.insts[inst_i as usize].fl & RAF_EARLY_CLOB) != 0 || (f.insts[inst_i as usize].fl & RAF_TIED) != 0 && min_op >= 1 {
-                    inst_i * 2 + 2
-                } else {
-                    inst_i * 2 + 1
-                };
-                let r = append_single_seg(&mut seg_pool, inst_i * 2, r_end);
-                tv.range = r;
-                tv.min_pos = inst_i * 2;
-                tv.max_pos = r_end;
-                tv.weight = WEIGHT_LOCAL;
-                tv.local_edit_kind = EDIT_REMAT;
-                tv.local_edit_inst = inst_i;
-                tv.local_edit_op_idx = if min_op < 4 {
-                    min_op
-                } else {
-                    0
-                };
-                let tid = vregs.len() as u32;
-                vregs.push(tv);
-                heap_push(&mut heap, &vregs, tid);
-                out.remats += 1;
+                continue;
             }
-            continue;
         }
 
         // Spill fallback: fold eligible read operands into `[rsp + slot]` and spawn local reload/store children.

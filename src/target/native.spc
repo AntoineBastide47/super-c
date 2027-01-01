@@ -146,13 +146,19 @@ pub(package) fn needs_prepare(p: &Package, os: i32, isa: i32) bool {
     }
     if apple_arm64(os, isa) || linux_arm64(os, isa) {
         let tk = ast::pick(apple_arm64(os, isa), w64::THUNK_APPLE_AAPCS64, w64::THUNK_AAPCS64);
-        return vsc::needs_lower(p, gen::keeps_vop) || w64::needs_thunks(p, tk);
+        return vsc::needs_lower(p, gen::keeps_vop) || w64::needs_tail_prepare(p, tk) || w64::needs_thunks(p, tk);
     }
     if linux_x64(os, isa) {
-        return vsc::needs_lower(p, xgen::keeps_vop) || w64::needs_thunks(p, w64::THUNK_SYSV);
+        return vsc::needs_lower(p, xgen::keeps_vop) || w64::needs_tail_prepare(p, w64::THUNK_SYSV) || w64::needs_thunks(
+            p,
+            w64::THUNK_SYSV,
+        );
     }
     if windows_x64(os, isa) {
-        return vsc::needs_lower(p, xgen::keeps_vop) || w64::needs_thunks(p, w64::THUNK_WIN64);
+        return vsc::needs_lower(p, xgen::keeps_vop) || w64::needs_tail_prepare(p, w64::THUNK_WIN64) || w64::needs_thunks(
+            p,
+            w64::THUNK_WIN64,
+        );
     }
     return false;
 }
@@ -173,14 +179,20 @@ pub(package) fn prepare(p: &mut Package, os: i32, isa: i32, err: &mut String) bo
     if apple_arm64(os, isa) || linux_arm64(os, isa) {
         vsc::lower_package(p, true, true, gen::keeps_vop);
         let tk = ast::pick(apple_arm64(os, isa), w64::THUNK_APPLE_AAPCS64, w64::THUNK_AAPCS64);
+        w64::fold_tail_sret_copies(p, tk);
+        w64::align_cabi_tail_callees(p, tk);
         return w64::thunks(p, tk, err);
     }
     if linux_x64(os, isa) {
         vsc::lower_package(p, false, false, xgen::keeps_vop);
+        w64::fold_tail_sret_copies(p, w64::THUNK_SYSV);
+        w64::align_cabi_tail_callees(p, w64::THUNK_SYSV);
         return w64::thunks(p, w64::THUNK_SYSV, err);
     }
     if windows_x64(os, isa) {
         vsc::lower_package(p, false, false, xgen::keeps_vop);
+        w64::fold_tail_sret_copies(p, w64::THUNK_WIN64);
+        w64::align_cabi_tail_callees(p, w64::THUNK_WIN64);
         return w64::thunks(p, w64::THUNK_WIN64, err);
     }
     return true;

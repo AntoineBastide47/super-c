@@ -3084,7 +3084,7 @@ pub(package) const fn classify_perm(b: &Body, t: Inst) PermPlan {
     if same_op {
         return PermPlan { kind: PK_TBL1, src: s0 as u8, src2: 0, arg: 0 };
     }
-    if nb == 8 || nb == 16 {
+    if nb == 8 || nb == 16 || nb == 32 {
         return PermPlan { kind: PK_TBL2, src: 0, src2: 0, arg: 0 };
     }
     return none;
@@ -3329,4 +3329,181 @@ pub(module) const fn int_const(b: &Body, v: Value) u64 {
     }
     let t = b.insts[v as usize];
     return t.a as u64 | t.b as u64 << 32;
+}
+
+const fn copysign_masked_fp(b: &Body, v: Value, it: u8, ft: u8, want_mask: u64, full_mask: u64) (bool, Value, u64) {
+    let mut kv: u64 = 0;
+    if const_of(b, v, &mut kv) {
+        let masked = kv & full_mask;
+        if (masked & ~want_mask) == 0 {
+            return (true, VNONE, masked);
+        }
+        return (false, VNONE, 0);
+    }
+    if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+        return (false, VNONE, 0);
+    }
+    let a = b.insts[v as usize];
+    if a.op != O_AND || a.ty != it {
+        return (false, VNONE, 0);
+    }
+    let mut src = VNONE;
+    let mut mk: u64 = 0;
+    if const_of(b, a.b, &mut mk) && (mk & full_mask) == want_mask {
+        src = a.a;
+    } else if const_of(b, a.a, &mut mk) && (mk & full_mask) == want_mask {
+        src = a.b;
+    } else {
+        return (false, VNONE, 0);
+    }
+    if src == VNONE || (src & (VPARAM | VFLAG)) != 0 {
+        return (false, VNONE, 0);
+    }
+    let bc = b.insts[src as usize];
+    if bc.op != O_BITCAST || bc.ty != it || b.type_of(bc.a) != ft {
+        return (false, VNONE, 0);
+    }
+    return (true, bc.a, 0);
+}
+
+/// Match `bitcast.f32/f64(or/xor(and(bitcast(mag), ~sign_bit), and(bitcast(sgn), sign_bit)))`
+/// (with commuted operands or constant-folded magnitude/sign bits).
+pub(package) const fn match_copysign(b: &Body, t: Inst) (bool, Value, Value, u64, u64) {
+    if t.op != O_BITCAST || t.ty != T_F32 && t.ty != T_F64 {
+        return (false, VNONE, VNONE, 0, 0);
+    }
+    let ov = t.a;
+    if ov == VNONE || (ov & (VPARAM | VFLAG)) != 0 {
+        return (false, VNONE, VNONE, 0, 0);
+    }
+    let o = b.insts[ov as usize];
+    let (it, sign_bit, full_mask) = if t.ty == T_F64 {
+        (T_I64, 1u64 << 63, ~0u64)
+    } else {
+        (T_I32, 1u64 << 31, 0xFFFFFFFFu64)
+    };
+    if o.op != O_OR && o.op != O_XOR || o.ty != it {
+        return (false, VNONE, VNONE, 0, 0);
+    }
+    let mag_mask = sign_bit - 1;
+    let (m0, mv0, mb0) = copysign_masked_fp(b, o.a, it, t.ty, mag_mask, full_mask);
+    let (s1, sv1, sb1) = copysign_masked_fp(b, o.b, it, t.ty, sign_bit, full_mask);
+    if m0 && s1 && (mv0 != VNONE || sv1 != VNONE) {
+        return (true, mv0, sv1, mb0, sb1);
+    }
+    let (m1, mv1, mb1) = copysign_masked_fp(b, o.b, it, t.ty, mag_mask, full_mask);
+    let (s0, sv0, sb0) = copysign_masked_fp(b, o.a, it, t.ty, sign_bit, full_mask);
+    if m1 && s0 && (mv1 != VNONE || sv0 != VNONE) {
+        return (true, mv1, sv0, mb1, sb0);
+    }
+    return (false, VNONE, VNONE, 0, 0);
+}
+
+const fn is_all_ones_scalar(b: &Body, v: Value) bool {
+    if !is_inst(v) {
+        return false;
+    }
+    let t = b.insts[v as usize];
+    if t.op != O_ICONST {
+        return false;
+    }
+    let bits = type_bits(t.ty, 8);
+    let m = if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits as u64) - 1
+    };
+    return (t.b as u64 << 32 | t.a as u64) == m;
+}
+
+const fn is_all_ones_vec(b: &Body, v: Value) bool {
+    if !is_inst(v) {
+        return false;
+    }
+    let t = b.insts[v as usize];
+    if t.op == O_SPLAT {
+        return is_all_ones_scalar(b, t.a);
+    }
+    if t.op == O_WCONST && t.b > 0 {
+        for q in 0..t.b as usize {
+            if b.words[t.a as usize + q] != u64::MAX {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+const fn is_scalar_not_of(b: &Body, v: Value, u: Value) bool {
+    if !is_inst(v) {
+        return false;
+    }
+    let t = b.insts[v as usize];
+    if t.op == O_NOT && t.a == u {
+        return true;
+    }
+    if t.op == O_XOR {
+        return t.a == u && is_all_ones_scalar(b, t.b) || t.b == u && is_all_ones_scalar(b, t.a);
+    }
+    return false;
+}
+
+const fn is_vec_not_of(b: &Body, v: Value, u: Value) bool {
+    if !is_inst(v) {
+        return false;
+    }
+    let tv = b.insts[v as usize];
+    if tv.op == O_NOT && tv.a == u {
+        return true;
+    }
+    if tv.op == O_XOR {
+        return tv.a == u && is_all_ones_vec(b, tv.b) || tv.b == u && is_all_ones_vec(b, tv.a);
+    }
+    if tv.op == O_SPLAT && is_inst(u) && b.insts[u as usize].op == O_SPLAT {
+        let su = b.insts[u as usize].a;
+        return is_scalar_not_of(b, tv.a, su);
+    }
+    if tv.op == O_WCONST && is_inst(u) && b.insts[u as usize].op == O_WCONST {
+        let tu = b.insts[u as usize];
+        if tv.b == tu.b && tv.b > 0 {
+            for q in 0..tv.b as usize {
+                if b.words[tv.a as usize + q] != ~b.words[tu.a as usize + q] {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Match vector bitwise select `(a & m) | (b & ~m)` (or `^`) including splatted scalar masks
+/// (`splat(s)` vs `splat(~s)`). Returns `(mask, true_val, false_val)` or `(VNONE, VNONE, VNONE)`.
+pub(package) const fn vec_bitselect_of(b: &Body, t: Inst) (Value, Value, Value) {
+    if t.op != O_OR && t.op != O_XOR || !is_vec(t.ty) || !is_inst(t.a) || !is_inst(t.b) {
+        return (VNONE, VNONE, VNONE);
+    }
+    let x = b.insts[t.a as usize];
+    let y = b.insts[t.b as usize];
+    if x.op != O_AND || y.op != O_AND || x.ty != t.ty || y.ty != t.ty {
+        return (VNONE, VNONE, VNONE);
+    }
+    let xs: [Value; 2] = [x.a, x.b];
+    let ys: [Value; 2] = [y.a, y.b];
+    for xi in 0..2usize {
+        let xm = xs[xi];
+        let xv = xs[1 - xi];
+        for yi in 0..2usize {
+            let ym = ys[yi];
+            let yv = ys[1 - yi];
+            if is_vec_not_of(b, ym, xm) {
+                return (xm, xv, yv);
+            }
+            if is_vec_not_of(b, xm, ym) {
+                return (ym, yv, xv);
+            }
+        }
+    }
+    return (VNONE, VNONE, VNONE);
 }

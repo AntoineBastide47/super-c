@@ -2537,7 +2537,7 @@ extend Isel {
                 );
                 return;
             }
-            if pp.kind == lv::PK_ZIP && eb == 4 {
+            if pp.kind == lv::PK_ZIP && nb >= 16 {
                 let ms = m::MirSimd {
                     kind: m::MS_VUNZIP,
                     ty: ty,
@@ -2572,7 +2572,7 @@ extend Isel {
             let mut s2 = m::NO_REG;
             let mut clob: u64 = 0;
             let need_pshufb1 = pp.kind == lv::PK_DUP && nb < 32 && !(eb == 4 || eb == 8 || eb == 2 && nb == 16) || pp.kind == lv::PK_REV && eb < 2 || pp.kind == lv::PK_TBL1 && nb < 32 && !(nb == 16 && eb == 4) || pp.kind == lv::PK_ZIP && pp.src == pp.src2;
-            let need_pshufb2 = pp.kind == lv::PK_TBL2 || pp.kind == lv::PK_ZIP && pp.src != pp.src2;
+            let need_pshufb2 = nb < 32 && (pp.kind == lv::PK_TBL2 || pp.kind == lv::PK_ZIP && pp.src != pp.src2);
             if pp.kind == lv::PK_DUP && nb >= 32 {
                 clob = xsimd::CLOB_V1;
             } else if pp.kind == lv::PK_ROT {
@@ -2581,6 +2581,150 @@ extend Isel {
                 } else {
                     m::NO_REG
                 };
+                clob = xsimd::CLOB_V2;
+            } else if pp.kind == lv::PK_TBL2 && nb == 32 && eb == 8 {
+                let nsrc: u32 = if t.b >= 3 {
+                    3u32
+                } else {
+                    2u32
+                };
+                s0 = self.use_vreg(ops[0]);
+                s1 = self.use_vreg(ops[1]);
+                if nsrc == 3 {
+                    s2 = self.use_vreg(ops[2]);
+                }
+                let mut imms: [u32; 3] = [0; 3];
+                let mut ids: [bool; 3] = [true; 3];
+                let mut bmask_b: u32 = 0;
+                let mut bmask_c: u32 = 0;
+                for m_i in 0..4u32 {
+                    let j = b.pool[(t.c + 1 + m_i) as usize];
+                    let o = j / 4;
+                    let ln = j % 4;
+                    if o < 3 {
+                        imms[o as usize] |= ln << 2 * m_i;
+                        if ln != m_i {
+                            ids[o as usize] = false;
+                        }
+                    }
+                    if o == 1 {
+                        bmask_b |= 3u32 << 2 * m_i;
+                    } else if o == 2 {
+                        bmask_c |= 3u32 << 2 * m_i;
+                    }
+                }
+                let id_fl: u64 = ids[0] as u64 | ids[1] as u64 << 1 | ids[2] as u64 << 2;
+                imm0 = imms[0] as u64 | imms[1] as u64 << 8 | imms[2] as u64 << 16 | bmask_b as u64 << 24 | bmask_c as u64 << 32 | nsrc as u64 << 40 | id_fl << 48;
+                clob = xsimd::CLOB_V2;
+            } else if pp.kind == lv::PK_TBL2 && nb == 32 && eb == 4 {
+                let nsrc: u32 = if t.b >= 3 {
+                    3u32
+                } else {
+                    2u32
+                };
+                s0 = self.use_vreg(ops[0]);
+                s1 = self.use_vreg(ops[1]);
+                if nsrc == 3 {
+                    s2 = self.use_vreg(ops[2]);
+                }
+                w_lo = mf.imm_pool.len() as u32;
+                let mut bmask_b: u32 = 0;
+                let mut bmask_c: u32 = 0;
+                let mut id_fl: u64 = 0;
+                for o in 0..nsrc {
+                    let mut w: [u64; 4] = [0; 4];
+                    let mut is_id = true;
+                    for m_i in 0..8u32 {
+                        let j = b.pool[(t.c + 1 + m_i) as usize];
+                        if j / 8 == o {
+                            let ln = (j % 8) as u64;
+                            if ln != m_i as u64 {
+                                is_id = false;
+                            }
+                            w[(m_i / 2) as usize] |= ln << (m_i % 2 * 32) as u64;
+                            if o == 1 {
+                                bmask_b |= 1u32 << m_i;
+                            } else if o == 2 {
+                                bmask_c |= 1u32 << m_i;
+                            }
+                        }
+                    }
+                    if is_id {
+                        id_fl |= 1u64 << o as u64;
+                    }
+                    for wi in 0..4usize {
+                        let _ = mf.push_imm(w[wi] as i64);
+                    }
+                }
+                w_len = (nsrc * 4) as u16;
+                imm0 = bmask_b as u64 | bmask_c as u64 << 8 | id_fl << 16 | nsrc as u64 << 24;
+                clob = xsimd::CLOB_V2;
+            } else if nb == 32 && eb <= 2 && (pp.kind == lv::PK_TBL2 || pp.kind == lv::PK_TBL1 && !(eb == 2 && cfg.cpu.vector == 64)) {
+                let nsrc: u32 = if pp.kind == lv::PK_TBL1 {
+                    1u32
+                } else if t.b >= 3 {
+                    3u32
+                } else {
+                    2u32
+                };
+                if pp.kind == lv::PK_TBL2 {
+                    s0 = self.use_vreg(ops[0]);
+                    s1 = self.use_vreg(ops[1]);
+                    if nsrc == 3 {
+                        s2 = self.use_vreg(ops[2]);
+                    }
+                }
+                w_lo = mf.imm_pool.len() as u32;
+                let mut active: u64 = 0;
+                let mut nw: u16 = 0;
+                for o in 0..nsrc {
+                    let mut same: [u64; 4] = [0x8080808080808080; 4];
+                    let mut cross: [u64; 4] = [0x8080808080808080; 4];
+                    let mut has_s = false;
+                    let mut has_c = false;
+                    for m_i in 0..n {
+                        let j = b.pool[(t.c + 1 + m_i) as usize];
+                        let o_eff = if pp.kind == lv::PK_TBL1 {
+                            0u32
+                        } else {
+                            j / n
+                        };
+                        if o_eff != o {
+                            continue;
+                        }
+                        let ln = j % n;
+                        for y in 0..eb {
+                            let at = m_i * eb + y;
+                            let sb = ln * eb + y;
+                            let bh = (sb % 16) as u64;
+                            let shift = (at % 8 * 8) as u64;
+                            let wi = (at / 8) as usize;
+                            if sb / 16 == at / 16 {
+                                same[wi] = same[wi] & ~(0xFFu64 << shift) | bh << shift;
+                                has_s = true;
+                            } else {
+                                cross[wi] = cross[wi] & ~(0xFFu64 << shift) | bh << shift;
+                                has_c = true;
+                            }
+                        }
+                    }
+                    if has_s {
+                        active |= 1u64 << (2 * o) as u64;
+                        for wi in 0..4usize {
+                            let _ = mf.push_imm(same[wi] as i64);
+                        }
+                        nw += 4;
+                    }
+                    if has_c {
+                        active |= 1u64 << (2 * o + 1) as u64;
+                        for wi in 0..4usize {
+                            let _ = mf.push_imm(cross[wi] as i64);
+                        }
+                        nw += 4;
+                    }
+                }
+                w_len = nw;
+                imm0 = active | nsrc as u64 << 8;
                 clob = xsimd::CLOB_V2;
             } else if pp.kind == lv::PK_TBL1 && (nb == 16 && eb == 4 || nb == 32 && eb == 8) {
                 let mut imm: u32 = 0;

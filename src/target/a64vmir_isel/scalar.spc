@@ -2637,6 +2637,51 @@ extend Isel {
             return;
         }
         if op == O_BITCAST {
+            let (is_cs, mag_v, sgn_v, mag_bits, sgn_bits) = lv::match_copysign(cr.b(), t);
+            if is_cs {
+                let d = tt == T_F64;
+                let sz: u8 = ast::pick(d, 8u8, 4u8);
+                let rmag = if mag_v != VNONE {
+                    self.val_reg(cr, cfg, mf, mag_v)
+                } else {
+                    let mv = mf.new_vreg(true, sz);
+                    self.emit_fmovi(mf, mv, mag_bits, 0, sz, true);
+                    mv
+                };
+                if sgn_v == VNONE {
+                    if sgn_bits == 0 {
+                        self.emit_raw1(mf, a::fp1(d, a::FP_ABS, 0, 0), dst, rmag, m::AIF_FP);
+                    } else {
+                        let tmp = mf.new_vreg(true, sz);
+                        self.emit_raw1(mf, a::fp1(d, a::FP_ABS, 0, 0), tmp, rmag, m::AIF_FP);
+                        self.emit_raw1(mf, a::fp1(d, a::FP_NEG, 0, 0), dst, tmp, m::AIF_FP);
+                    }
+                    return;
+                }
+                let rsgn = self.val_reg(cr, cfg, mf, sgn_v);
+                let mask_v = mf.new_vreg(true, 8);
+                if d {
+                    // `movi dTmp, #0xff00000000000000; shl dMask, dTmp, #7` -> `0x8000_0000_0000_0000`.
+                    let tmp = mf.new_vreg(true, 8);
+                    self.emit_fmovi(mf, tmp, 0xFF00000000000000u64, 0, 8, true);
+                    self.emit_raw1(mf, 0x5F475400u32, mask_v, tmp, m::AIF_FP);
+                } else {
+                    // `movi vMask.2s, #0x80, lsl #24` -> `0x8000_0000` in lane 0 (and lane 1).
+                    self.emit_fmovi(mf, mask_v, 0x8000000080000000u64, 0, 8, true);
+                }
+                // `bit vD.8b, vSgn.8b, vMask.8b` (vD tied to rmag): `(vMask & vSgn) | (~vMask & rmag)`.
+                self.emit_raw_tied(
+                    mf,
+                    a::v3op(false, a::V3_EOR, 2, 0, 0, 0),
+                    m::RAW_RN | m::RAW_RM,
+                    dst,
+                    rmag,
+                    rsgn,
+                    mask_v,
+                    m::AIF_FP,
+                );
+                return;
+            }
             let rn = self.val_reg(cr, cfg, mf, t.a);
             let ff = is_float(ft);
             let tf = is_float(tt);
@@ -3344,8 +3389,30 @@ extend Isel {
                 for q in 0..pcnt as usize {
                     let po = self.agg_part_off[pbase + q] as i32;
                     let ps = self.agg_part_sz[pbase + q] as i32;
-                    if disp >= po && disp + sz as i32 <= po + ps && self.agg_part_fp[pbase + q] == fp {
+                    if disp >= po && disp + sz as i32 <= po + ps {
                         let pvr = self.agg_part_vreg[pbase + q];
+                        if self.agg_part_fp[pbase + q] != fp {
+                            if disp == po && sz == ps as u8 && (sz == 4 || sz == 8) {
+                                self.emit_raw1(
+                                    mf,
+                                    a::fmov_gv(sz == 8, fp, 0, 0),
+                                    dst,
+                                    pvr,
+                                    if fp {
+                                        m::AIF_FP
+                                    } else if sz == 8 {
+                                        m::AIF_64
+                                    } else {
+                                        0u16
+                                    },
+                                );
+                                if !fp && sz <= 4 {
+                                    self.clean[i as usize] = true;
+                                }
+                                return;
+                            }
+                            continue;
+                        }
                         if disp == po && sz == ps as u8 {
                             self.emit_copy(
                                 mf,
@@ -3466,19 +3533,37 @@ extend Isel {
             };
             let sty = cr.vt(st.b);
             let sbytes = type_bytes(sty, 8);
-            let sv = if !pa.v && sbytes < 4 {
-                self.val_zext(cr, cfg, mf, st.b, sty)
+            let sfp = is_fp_ty(sty);
+            if sfp != pa.v {
+                let sv = self.val_reg(cr, cfg, mf, st.b);
+                self.emit_raw1(
+                    mf,
+                    a::fmov_gv(sbytes == 8, pa.v, 0, 0),
+                    pr,
+                    sv,
+                    if pa.v {
+                        m::AIF_FP
+                    } else if sbytes == 8 {
+                        m::AIF_64
+                    } else {
+                        0u16
+                    },
+                );
             } else {
-                self.val_reg(cr, cfg, mf, st.b)
-            };
-            let sz: u8 = if pa.v {
-                pa.size
-            } else if sbytes == 8 {
-                8u8
-            } else {
-                4u8
-            };
-            self.emit_copy(mf, pr, sv, pa.v, sz);
+                let sv = if !pa.v && sbytes < 4 {
+                    self.val_zext(cr, cfg, mf, st.b, sty)
+                } else {
+                    self.val_reg(cr, cfg, mf, st.b)
+                };
+                let sz: u8 = if pa.v {
+                    pa.size
+                } else if sbytes == 8 {
+                    8u8
+                } else {
+                    4u8
+                };
+                self.emit_copy(mf, pr, sv, pa.v, sz);
+            }
             *arg_mask |= bit(pr);
         }
         return relayed;
@@ -3525,6 +3610,10 @@ extend Isel {
                         0u16
                     },
                 );
+                self.ret_part_vreg[q as usize] = dv;
+            } else if !is_fp_ty(ty) && pa.v {
+                let dv = mf.new_vreg(true, pa.size);
+                self.emit_raw1(mf, a::fmov_gv(type_bytes(ty, 8) == 8, true, 0, 0), dv, sv, m::AIF_FP);
                 self.ret_part_vreg[q as usize] = dv;
             } else {
                 self.ret_part_vreg[q as usize] = sv;
@@ -3846,6 +3935,44 @@ extend Isel {
         let is_const_n = cr.const_of(t.c, &mut n);
         let is_set = t.op == O_MEMSET;
         let overlap = t.op == O_MEMCPY && t.aux == MEM_OVERLAP;
+        if is_set && self.has_ret_stores {
+            let b = cr.b();
+            let rt = b.pool[b.sig as usize + 2];
+            if (rt & AGG) != 0 && cr.self_lay.ret.kind == ab::L_REG {
+                let ret_v = VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize];
+                if t.a == ret_v {
+                    let mut kb: u64 = 0;
+                    let _ = cr.const_of(t.b, &mut kb);
+                    let pat = (kb & 0xFF) * 0x0101010101010101u64;
+                    let rl = cr.self_lay.ret;
+                    for q in 0..rl.n as u32 {
+                        let pa = cr.self_lay.parts[(rl.p0 + q) as usize];
+                        if !pa.v {
+                            let sf = pa.size == 8;
+                            let bits = pa.size as u32 * 8;
+                            let val = if bits >= 64 {
+                                pat
+                            } else {
+                                pat & (1u64 << bits as u64) - 1
+                            };
+                            let dv = mf.new_vreg(false, 8);
+                            self.emit_movi(mf, dv, val, sf, true);
+                            self.ret_part_vreg[q as usize] = dv;
+                        } else {
+                            let dv = mf.new_vreg(true, pa.size);
+                            let w = if pa.size == 4 {
+                                pat & 0xFFFFFFFFu64
+                            } else {
+                                pat
+                            };
+                            self.emit_fmovi(mf, dv, w, pat, pa.size, true);
+                            self.ret_part_vreg[q as usize] = dv;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         if is_const_n && n == 0 {
             return;
         }

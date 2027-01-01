@@ -3468,7 +3468,7 @@ extend Gen {
             if in_loop {
                 continue;
             }
-            if !self.cold_fn && (blk >= self.cr.lv.rare.len() || !self.cr.lv.rare[blk]) {
+            if blk >= self.cr.lv.rare.len() || !self.cr.lv.rare[blk] {
                 continue;
             }
             let lo = self.cr.blk_at[blk] as usize;

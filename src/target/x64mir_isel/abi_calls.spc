@@ -390,9 +390,14 @@ extend Isel {
                     let l = (pt & ~AGG) as usize;
                     let sz = b.pool[l];
                     pass_direct = sz > p.arg_copy && !ab::int128(b, l);
-                    if !pass_direct && ab::int128(b, l) && (v & (VPARAM | VFLAG)) == 0 && b.insts[v as usize].op == O_SLOTADDR {
+                    if !pass_direct && (v & (VPARAM | VFLAG)) == 0 && b.insts[v as usize].op == O_SLOTADDR {
                         let s = b.insts[v as usize].a as usize;
-                        if s < self.slot_off.len() && self.slot_off[s] != NONE && self.slot_off[s] % 16 == 0 {
+                        let req_al = if ab::int128(b, l) {
+                            16u32
+                        } else {
+                            1u32 << (b.slots[s].align_log2 as u32).min(4)
+                        };
+                        if s < self.slot_off.len() && self.slot_off[s] != NONE && self.slot_off[s] % req_al == 0 {
                             let mut dead_after = true;
                             for a2 in 0..np {
                                 if a2 != k {
@@ -637,11 +642,26 @@ extend Isel {
                         } else {
                             pa.reg as u32
                         };
-                        let sv = self.use_vreg(st.b);
+                        let sty = b.type_of(st.b);
+                        let sv0 = self.use_vreg(st.b);
+                        let sv = if is_float(sty) != pa.v {
+                            let csz = type_bytes(sty, 8) as u8;
+                            let tv = mf.new_vreg(pa.v);
+                            let mut cvt = m::minit(m::MI_FP_CVT, csz);
+                            cvt.sub = ast::pick(pa.v, m::CVT_GP_XMM, m::CVT_XMM_GP);
+                            cvt.scale = csz;
+                            cvt.dst = tv;
+                            cvt.src0 = sv0;
+                            cvt.fl |= m::MIF_FP;
+                            self.emit(cvt);
+                            tv
+                        } else {
+                            sv0
+                        };
                         let ssz = if pa.v {
                             pa.size
                         } else {
-                            wsz(type_bits(b.type_of(st.b), 8))
+                            wsz(type_bits(sty, 8))
                         };
                         reg_arg_vals.push((phys, sv, ssz, pa.v, 0));
                         arg_mask |= bit(phys);
@@ -1024,6 +1044,15 @@ extend Isel {
                             cvt.scale = 8;
                             cvt.dst = self.inst_vreg[li as usize];
                             cvt.src0 = sh_v;
+                            cvt.fl |= m::MIF_FP;
+                            self.emit(cvt);
+                        } else if is_float(u.ty) != pa.v {
+                            let csz = type_bytes(u.ty, 8) as u8;
+                            let mut cvt = m::minit(m::MI_FP_CVT, csz);
+                            cvt.sub = ast::pick(is_float(u.ty), m::CVT_GP_XMM, m::CVT_XMM_GP);
+                            cvt.scale = csz;
+                            cvt.dst = self.inst_vreg[li as usize];
+                            cvt.src0 = rv_tmp;
                             cvt.fl |= m::MIF_FP;
                             self.emit(cvt);
                         } else {
@@ -2151,8 +2180,13 @@ extend Isel {
         let mut out_mask: u64 = 0;
         let mut out_addrs = Vector::<u32>::new();
         for k in 0..no {
-            let v = b.pool[(t.a + k) as usize];
-            out_addrs.push(self.use_vreg(v));
+            let (el, _, _) = cr.asm_out_info(i, k);
+            if el && cls[k as usize] != gc::AK_MEM {
+                out_addrs.push(m::NO_REG);
+            } else {
+                let v = b.pool[(t.a + k) as usize];
+                out_addrs.push(self.use_vreg(v));
+            }
         }
         let mut mem_slots = Vector::<u32>::new();
         for k in 0..n {
@@ -2169,20 +2203,30 @@ extend Isel {
                     if plus[k as usize] {
                         let is_fp = c == gc::AK_FP;
                         let sz = type_bytes(ty, 8) as u8;
-                        let tv = mf.new_vreg(is_fp);
-                        if is_fp {
-                            let mut ld = m::minit(m::MI_FP_LOAD, sz);
-                            ld.dst = tv;
-                            ld.base = out_addrs[k as usize];
-                            ld.fl |= m::MIF_FP;
-                            self.emit(ld);
+                        let (el, init_v, _) = cr.asm_out_info(i, k);
+                        if el {
+                            let csz = if is_fp {
+                                sz
+                            } else {
+                                wsz(type_bits(ty, 8))
+                            };
+                            self.emit_copy(rg, self.use_vreg(init_v), csz, is_fp);
                         } else {
-                            let mut ld = m::minit(m::MI_LOAD, sz);
-                            ld.dst = tv;
-                            ld.base = out_addrs[k as usize];
-                            self.emit(ld);
+                            let tv = mf.new_vreg(is_fp);
+                            if is_fp {
+                                let mut ld = m::minit(m::MI_FP_LOAD, sz);
+                                ld.dst = tv;
+                                ld.base = out_addrs[k as usize];
+                                ld.fl |= m::MIF_FP;
+                                self.emit(ld);
+                            } else {
+                                let mut ld = m::minit(m::MI_LOAD, sz);
+                                ld.dst = tv;
+                                ld.base = out_addrs[k as usize];
+                                self.emit(ld);
+                            }
+                            self.emit_copy(rg, tv, sz, is_fp);
                         }
-                        self.emit_copy(rg, tv, sz, is_fp);
                         in_mask |= bit(rg);
                     }
                 }
@@ -2244,6 +2288,18 @@ extend Isel {
             let ty = tys[k as usize];
             let is_fp = cls[k as usize] == gc::AK_FP;
             let sz = type_bytes(ty, 8) as u8;
+            let (el, _, ld_i) = cr.asm_out_info(i, k);
+            if el {
+                if ld_i != NONE {
+                    let csz = if is_fp {
+                        sz
+                    } else {
+                        wsz(type_bits(ty, 8))
+                    };
+                    self.emit_copy(self.inst_vreg[ld_i as usize], rg, csz, is_fp);
+                }
+                continue;
+            }
             let tv = mf.new_vreg(is_fp);
             self.emit_copy(tv, rg, sz, is_fp);
             if is_fp {

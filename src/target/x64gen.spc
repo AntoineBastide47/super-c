@@ -1260,7 +1260,8 @@ extend Gen {
             return self.naked(s);
         }
         self.frame_layout();
-        let omit = !self.pm && p.omit_fp && self.cr.max_align <= 16 && (self.cr.opf & lv::OP_ASM) == 0;
+        let asm_fp = (self.cr.opf & lv::OP_ASM) != 0 && place::asm_needs_fp(p, b, true);
+        let omit = !self.pm && p.omit_fp && self.cr.max_align <= 16 && !asm_fp;
         self.fb = ast::pick(omit, x::IN, x::RBP);
         self.xfix = ast::pick(self.win, XFIX_WIN, XFIX_SYSV) | if omit {
             bit(x::RBP)
@@ -1698,6 +1699,7 @@ extend Gen {
                 }
             }
         }
+        place::plan_asm_outs(&mut self.cr, true);
         let at0 = place::slot_layout(&mut self.cr, out, a16[0..a16.len()]);
         if req_align > self.cr.max_align {
             self.cr.max_align = req_align;
@@ -4176,8 +4178,7 @@ extend Gen {
         f.ats.push(tails_end);
         f.ats.push(ra);
         f.ats.push(body_n);
-        let is_cold = self.cr.p().syms[s as usize].cold;
-        if self.cr.p().align_loops && !is_cold {
+        if self.cr.p().align_loops {
             {
                 let lv = &self.cr.lv;
                 let mf = &self.mir.mf;
@@ -4354,9 +4355,7 @@ extend Gen {
                 f.loops.push(ls as u64 << 32 | le as u64);
             }
         }
-        let (fal, fill) = if ps.cold {
-            (0u8, 0u8)
-        } else if self.cr.p().fit_lines {
+        let (fal, fill) = if self.cr.p().fit_lines {
             line_fit(size, &f.loops)
         } else {
             (4u8, 0u8)

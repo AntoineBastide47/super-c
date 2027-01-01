@@ -88,7 +88,7 @@ pub(module) const fn is_alu_commutative(sub: u8) bool {
 
 const fn is_fp_commutative(sub: u8) bool {
     return switch sub {
-        m::FP_ADD | m::FP_MUL | m::FP_PCMPEQB | m::FP_PMINUB | m::FP_PAND | m::FP_POR | m::FP_PXOR | m::FP_PADDB | m::FP_PADDW | m::FP_PADDD | m::FP_PADDQ | m::FP_PCMPEQW | m::FP_PCMPEQD | m::FP_PMAXUB | m::FP_PMINSW | m::FP_PMAXSW => true,
+        m::FP_ADD | m::FP_MUL | m::FP_PCMPEQB | m::FP_PMINUB | m::FP_PAND | m::FP_POR | m::FP_PXOR | m::FP_ANDPS | m::FP_ORPS | m::FP_PADDB | m::FP_PADDW | m::FP_PADDD | m::FP_PADDQ | m::FP_PCMPEQW | m::FP_PCMPEQD | m::FP_PMAXUB | m::FP_PMINSW | m::FP_PMAXSW => true,
         _ => false,
     };
 }

@@ -798,6 +798,19 @@ extend Gen {
             self.sop(V_SHL[k] + ast::pick(op == O_SHL, 0, ast::pick(op == O_ASHR, 1u32, 2)));
         } else if op == O_MUL && k == 0 {
             self.vmul_i8x16(t.a, t.b);
+        } else if op == O_OR || op == O_XOR {
+            let (mask, tv, fv) = lv::vec_bitselect_of(self.b(), t);
+            if mask != VNONE {
+                self.vget(tv);
+                self.vget(fv);
+                self.vget(mask);
+                self.sop(0x52);
+            } else {
+                let swap = (t.b & (VPARAM | VFLAG)) == 0 && t.b + 1 == i;
+                self.vget(ast::pick(swap, t.b, t.a));
+                self.vget(ast::pick(swap, t.a, t.b));
+                self.sop(ast::pick(op == O_OR, 0x50u32, 0x51u32));
+            }
         } else {
             let swap = op != O_SUB && (t.b & (VPARAM | VFLAG)) == 0 && t.b + 1 == i;
             self.vget(ast::pick(swap, t.b, t.a));
@@ -1272,7 +1285,7 @@ extend Gen {
             self.vpost(i);
             return true;
         }
-        let c = (code - core::OP_SIMD) as u8;
+        let c = core::op_simd_code(code) as u8;
         let rule = core::simd_op(c).rule;
         if c >= core::SIMD_CMP_EQ && c <= core::SIMD_CMP_GE && !is_vec(t.ty) {
             let (cc, p, q) = mask_cmp_of(b, t).unwrap();
@@ -1286,6 +1299,14 @@ extend Gen {
                 self.c.op(w::I64_EXTEND_I32_U);
             }
             self.put(i);
+            return true;
+        }
+        if c >= core::SIMD_OVF_ADD && c <= core::SIMD_OVF_MUL && !is_vec(t.ty) {
+            self.vovf_reg(i, c, a, b.pool[t.a as usize + 1], lt, sg);
+            return true;
+        }
+        if c == core::SIMD_DOT {
+            self.vdot_reg(i, a, b.pool[t.a as usize + 1], lt, sg);
             return true;
         }
         if rule == core::SR_REDUCE {
@@ -1322,6 +1343,21 @@ extend Gen {
             self.vpost(i);
             return true;
         }
+        if rule == core::SR_INDEX && type_bytes(t.ty, 4) == 32 && type_bytes(self.vt(a), 4) == 32 {
+            let hd = self.mhome(i);
+            let t0 = self.tmp(w::V128);
+            self.vindex32_half(t, lt, 0);
+            self.c.local(w::LOCAL_SET, t0);
+            self.c.local(w::LOCAL_GET, self.fp);
+            self.vindex32_half(t, lt, 1);
+            self.sop(w::V128_STORE);
+            self.c.memarg(4, hd + 16);
+            self.c.local(w::LOCAL_GET, self.fp);
+            self.c.local(w::LOCAL_GET, t0);
+            self.sop(w::V128_STORE);
+            self.c.memarg(4, hd);
+            return true;
+        }
         self.vpre(i);
         if c == core::SIMD_SWIZZLE_ZERO && t.c == VNONE {
             let ix = b.pool[t.a as usize + 1];
@@ -1334,6 +1370,11 @@ extend Gen {
             return true;
         }
         if rule == core::SR_INDEX {
+            if type_bytes(self.vt(a), 4) == 32 {
+                self.vindex32_reg(t, lt);
+                self.vpost(i);
+                return true;
+            }
             let eb = type_bytes(lt, 4);
             let n = lanes(self.vt(a));
             let cnt = b.pool[t.c as usize];
@@ -1419,6 +1460,8 @@ extend Gen {
             if eb == 8 {
                 self.vsum_u32_to_u64();
             }
+        } else if c == core::SIMD_DOT4_ADD {
+            self.vdot4_add(a, b.pool[t.a as usize + 1], b.pool[t.a as usize + 2], sg, (t.aux & VOP_DSIGNED) != 0);
         } else {
             let y = if t.b == 2 {
                 b.pool[t.a as usize + 1]
@@ -1600,6 +1643,10 @@ extend Gen {
     }
 
     fn vreduce_reg(self: &mut Self, i: u32, c: u8, a: Value, lt: u8, sg: bool) {
+        if is_float(lt) && (c == core::SIMD_REDUCE_MIN_NUM || c == core::SIMD_REDUCE_MAX_NUM) {
+            self.vreduce_fminmax_num(i, a, lt, c == core::SIMD_REDUCE_MIN_NUM);
+            return;
+        }
         let eb = type_bytes(lt, 4);
         let k = size_log(lt) as usize;
         let f = ast::pick(lt == T_F64, 1u32, 0);
@@ -1679,6 +1726,660 @@ extend Gen {
         self.lane_op(VL_EXTRACT, lt);
         self.c.byte(0);
         self.put(i);
+    }
+
+    fn vsum_lanes(self: &mut Self, n: u32, lt: u8) {
+        if n == 1 {
+            self.lane_op(VL_EXTRACT, lt);
+            self.c.byte(0);
+            return;
+        }
+        if lt == T_I64 && n == 2 {
+            let t = self.tmp(w::V128);
+            self.c.local(w::LOCAL_TEE, t);
+            self.lane_op(VL_EXTRACT, T_I64);
+            self.c.byte(0);
+            self.c.local(w::LOCAL_GET, t);
+            self.lane_op(VL_EXTRACT, T_I64);
+            self.c.byte(1);
+            self.c.op(w::I64_ADD);
+            return;
+        }
+        let eb = type_bytes(lt, 4);
+        let k = size_log(lt) as usize;
+        let acc = self.tmp(w::V128);
+        let mut idx: [u8; 16] = [0; 16];
+        let mut h = n / 2;
+        while h != 0 {
+            for j in 0..16u32 {
+                idx[j as usize] = (j + h * eb & 15) as u8;
+            }
+            self.c.local(w::LOCAL_TEE, acc);
+            self.c.local(w::LOCAL_GET, acc);
+            self.c.local(w::LOCAL_GET, acc);
+            self.shuffle(&idx);
+            self.sop(V_ADD[k]);
+            h /= 2;
+        }
+        self.lane_op(VL_EXTRACT, lt);
+        self.c.byte(0);
+    }
+
+    fn vovf_reg(self: &mut Self, i: u32, c: u8, a: Value, b_val: Value, lt: u8, sg: bool) {
+        let rt = self.b().insts[i as usize].ty;
+        let vt = self.vt(a);
+        let nb = type_bytes(vt, 4);
+        let n = lanes(vt);
+        let k = size_log(lt) as usize;
+        let x = self.vlocal(a);
+        let y = self.vlocal(b_val);
+        if c == core::SIMD_OVF_ADD || c == core::SIMD_OVF_SUB {
+            let add = c == core::SIMD_OVF_ADD;
+            if sg {
+                let s = self.tmp(w::V128);
+                self.c.local(w::LOCAL_GET, x);
+                self.c.local(w::LOCAL_GET, y);
+                self.sop(ast::pick(add, V_ADD[k], V_SUB[k]));
+                self.c.local(w::LOCAL_SET, s);
+                self.c.local(w::LOCAL_GET, x);
+                self.c.local(w::LOCAL_GET, ast::pick(add, s, y));
+                self.sop(0x51);
+                self.c.local(w::LOCAL_GET, ast::pick(add, y, x));
+                self.c.local(w::LOCAL_GET, s);
+                self.sop(0x51);
+                self.sop(0x4E);
+            } else if k < 3 {
+                if add {
+                    self.c.local(w::LOCAL_GET, x);
+                    self.c.local(w::LOCAL_GET, y);
+                    self.sop(V_ADD[k]);
+                    self.c.local(w::LOCAL_GET, x);
+                } else {
+                    self.c.local(w::LOCAL_GET, x);
+                    self.c.local(w::LOCAL_GET, y);
+                }
+                self.sop(V_EQ[k] + V_CMP[C_ULT as usize]);
+            } else {
+                let s = self.tmp(w::V128);
+                self.c.local(w::LOCAL_GET, x);
+                self.c.local(w::LOCAL_GET, y);
+                self.sop(ast::pick(add, V_ADD[3], V_SUB[3]));
+                self.c.local(w::LOCAL_SET, s);
+                if add {
+                    self.c.local(w::LOCAL_GET, x);
+                    self.c.local(w::LOCAL_GET, y);
+                    self.sop(0x4E);
+                    self.c.local(w::LOCAL_GET, x);
+                    self.c.local(w::LOCAL_GET, y);
+                    self.sop(0x50);
+                    self.c.local(w::LOCAL_GET, s);
+                    self.sop(0x4F);
+                    self.sop(0x50);
+                } else {
+                    self.c.local(w::LOCAL_GET, y);
+                    self.c.local(w::LOCAL_GET, x);
+                    self.sop(0x4F);
+                    self.c.local(w::LOCAL_GET, s);
+                    self.c.local(w::LOCAL_GET, x);
+                    self.c.local(w::LOCAL_GET, y);
+                    self.sop(0x51);
+                    self.sop(0x4F);
+                    self.sop(0x50);
+                }
+            }
+        } else if k < 3 {
+            let eb = 1u32 << k as u32;
+            let u = ast::pick(sg, 0u32, 2);
+            let lo = self.tmp(w::V128);
+            self.c.local(w::LOCAL_GET, x);
+            self.c.local(w::LOCAL_GET, y);
+            self.sop(V_EXTMUL[k] + u);
+            self.c.local(w::LOCAL_SET, lo);
+            let hi = if nb == 16 {
+                let h = self.tmp(w::V128);
+                self.c.local(w::LOCAL_GET, x);
+                self.c.local(w::LOCAL_GET, y);
+                self.sop(V_EXTMUL[k] + u + 1);
+                self.c.local(w::LOCAL_SET, h);
+                h
+            } else {
+                lo
+            };
+            let mut idx_hi: [u8; 16] = [0; 16];
+            for j in 0..16u32 {
+                idx_hi[j as usize] = (j / eb * 2 * eb + eb + j % eb) as u8;
+            }
+            self.c.local(w::LOCAL_GET, lo);
+            self.c.local(w::LOCAL_GET, hi);
+            self.shuffle(&idx_hi);
+            if sg {
+                let mut idx_lo: [u8; 16] = [0; 16];
+                for j in 0..16u32 {
+                    idx_lo[j as usize] = (j / eb * 2 * eb + j % eb) as u8;
+                }
+                self.c.local(w::LOCAL_GET, lo);
+                self.c.local(w::LOCAL_GET, hi);
+                self.shuffle(&idx_lo);
+                self.c.i32_const((8 * eb - 1) as i32);
+                self.sop(V_SHL[k] + 1);
+            } else {
+                self.vconst(0, 0);
+            }
+            self.sop(V_EQ[k] + 1);
+        } else {
+            // Exact 64x64->128-bit high-half computation via 32-bit partial products (`i64x2.extmul_*_i32x4_u`).
+            let ap = self.tmp(w::V128);
+            let bp = self.tmp(w::V128);
+            let bs = self.tmp(w::V128);
+            let lh = self.tmp(w::V128);
+            let hl = self.tmp(w::V128);
+            let pair_idx: [u8; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15];
+            let swap_idx: [u8; 16] = [4, 5, 6, 7, 12, 13, 14, 15, 0, 1, 2, 3, 8, 9, 10, 11];
+            self.c.local(w::LOCAL_GET, x);
+            self.c.local(w::LOCAL_GET, x);
+            self.shuffle(&pair_idx);
+            self.c.local(w::LOCAL_SET, ap);
+            self.c.local(w::LOCAL_GET, y);
+            self.c.local(w::LOCAL_GET, y);
+            self.shuffle(&pair_idx);
+            self.c.local(w::LOCAL_SET, bp);
+            self.c.local(w::LOCAL_GET, y);
+            self.c.local(w::LOCAL_GET, y);
+            self.shuffle(&swap_idx);
+            self.c.local(w::LOCAL_SET, bs);
+            self.c.local(w::LOCAL_GET, ap);
+            self.c.local(w::LOCAL_GET, bs);
+            self.sop(V_EXTMUL[2] + 2);
+            self.c.local(w::LOCAL_SET, lh);
+            self.c.local(w::LOCAL_GET, ap);
+            self.c.local(w::LOCAL_GET, bs);
+            self.sop(V_EXTMUL[2] + 3);
+            self.c.local(w::LOCAL_SET, hl);
+            self.c.local(w::LOCAL_GET, ap);
+            self.c.local(w::LOCAL_GET, bp);
+            self.sop(V_EXTMUL[2] + 3);
+            self.c.local(w::LOCAL_GET, lh);
+            self.c.i32_const(32);
+            self.sop(V_SHL[3] + 2);
+            self.sop(V_ADD[3]);
+            self.c.local(w::LOCAL_GET, hl);
+            self.c.i32_const(32);
+            self.sop(V_SHL[3] + 2);
+            self.sop(V_ADD[3]);
+            self.c.local(w::LOCAL_GET, ap);
+            self.c.local(w::LOCAL_GET, bp);
+            self.sop(V_EXTMUL[2] + 2);
+            self.c.i32_const(32);
+            self.sop(V_SHL[3] + 2);
+            self.c.local(w::LOCAL_GET, lh);
+            self.vconst(0xFFFFFFFF, 0xFFFFFFFF);
+            self.sop(0x4E);
+            self.sop(V_ADD[3]);
+            self.c.local(w::LOCAL_GET, hl);
+            self.vconst(0xFFFFFFFF, 0xFFFFFFFF);
+            self.sop(0x4E);
+            self.sop(V_ADD[3]);
+            self.c.i32_const(32);
+            self.sop(V_SHL[3] + 2);
+            self.sop(V_ADD[3]);
+            if sg {
+                self.c.local(w::LOCAL_GET, x);
+                self.c.i32_const(63);
+                self.sop(V_SHL[3] + 1);
+                self.c.local(w::LOCAL_GET, y);
+                self.sop(0x4E);
+                self.sop(V_SUB[3]);
+                self.c.local(w::LOCAL_GET, y);
+                self.c.i32_const(63);
+                self.sop(V_SHL[3] + 1);
+                self.c.local(w::LOCAL_GET, x);
+                self.sop(0x4E);
+                self.sop(V_SUB[3]);
+                self.c.local(w::LOCAL_GET, x);
+                self.c.local(w::LOCAL_GET, y);
+                self.sop(V_MUL[3]);
+                self.c.i32_const(63);
+                self.sop(V_SHL[3] + 1);
+            } else {
+                self.vconst(0, 0);
+            }
+            self.sop(V_EQ[3] + 1);
+        }
+        self.sop(0x64 + 0x20 * k as u32);
+        if nb < 16 {
+            self.c.i32_const(((1u32 << n) - 1) as i32);
+            self.c.op(w::I32_AND);
+        }
+        if rt == T_I64 {
+            self.c.op(w::I64_EXTEND_I32_U);
+        }
+        self.put(i);
+    }
+
+    fn vdot_reg(self: &mut Self, i: u32, a: Value, b_val: Value, lt: u8, sg: bool) {
+        let at = self.b().insts[i as usize].ty;
+        let vt = self.vt(a);
+        let nb = type_bytes(vt, 4);
+        let n = lanes(vt);
+        let eb = type_bytes(lt, 4);
+        let ae = type_bytes(at, 4);
+        let k = size_log(lt) as usize;
+        if is_float(lt) {
+            if lt == T_F32 && at == T_F64 {
+                let hi_idx: [u8; 16] = [8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7];
+                let x = self.vlocal(a);
+                let y = self.vlocal(b_val);
+                let lo = self.tmp(w::V128);
+                self.c.local(w::LOCAL_GET, x);
+                self.sop(0x5F);
+                self.c.local(w::LOCAL_GET, y);
+                self.sop(0x5F);
+                self.sop(0xF2);
+                if n == 1 {
+                    self.lane_op(VL_EXTRACT, T_F64);
+                    self.c.byte(0);
+                    self.put(i);
+                    return;
+                }
+                self.c.local(w::LOCAL_TEE, lo);
+                self.lane_op(VL_EXTRACT, T_F64);
+                self.c.byte(0);
+                self.c.local(w::LOCAL_GET, lo);
+                self.lane_op(VL_EXTRACT, T_F64);
+                self.c.byte(1);
+                self.c.op(w::F64_ADD);
+                if n == 4 {
+                    let hi = self.tmp(w::V128);
+                    self.c.local(w::LOCAL_GET, x);
+                    self.c.local(w::LOCAL_GET, x);
+                    self.shuffle(&hi_idx);
+                    self.sop(0x5F);
+                    self.c.local(w::LOCAL_GET, y);
+                    self.c.local(w::LOCAL_GET, y);
+                    self.shuffle(&hi_idx);
+                    self.sop(0x5F);
+                    self.sop(0xF2);
+                    self.c.local(w::LOCAL_TEE, hi);
+                    self.lane_op(VL_EXTRACT, T_F64);
+                    self.c.byte(0);
+                    self.c.op(w::F64_ADD);
+                    self.c.local(w::LOCAL_GET, hi);
+                    self.lane_op(VL_EXTRACT, T_F64);
+                    self.c.byte(1);
+                    self.c.op(w::F64_ADD);
+                }
+                self.put(i);
+                return;
+            }
+            let dd = lt == T_F64;
+            let p = self.tmp(w::V128);
+            self.vget(a);
+            self.vget(b_val);
+            self.sop(ast::pick(dd, 0xF2u32, 0xE6));
+            if n == 1 {
+                self.lane_op(VL_EXTRACT, lt);
+                self.c.byte(0);
+            } else {
+                self.c.local(w::LOCAL_TEE, p);
+                self.lane_op(VL_EXTRACT, lt);
+                self.c.byte(0);
+                for q in 1..n {
+                    self.c.local(w::LOCAL_GET, p);
+                    self.lane_op(VL_EXTRACT, lt);
+                    self.c.byte(q as u8);
+                    self.c.op(ast::pick(dd, w::F64_ADD, w::F32_ADD));
+                }
+            }
+            self.put(i);
+            return;
+        }
+        if ae <= eb {
+            if k == 0 {
+                self.vmul_i8x16(a, b_val);
+            } else {
+                self.vget(a);
+                self.vget(b_val);
+                self.sop(V_MUL[k]);
+            }
+            self.vsum_lanes(n, lt);
+            if k == 3 && ae < 8 {
+                self.c.op(w::I32_WRAP_I64);
+            }
+            let nm = narrow_mask(at);
+            if nm != 0 && ae < eb {
+                self.c.i32_const(nm as i32);
+                self.c.op(w::I32_AND);
+            }
+            self.put(i);
+            return;
+        }
+        let u = ast::pick(sg, 0u32, 2);
+        if eb == 2 && sg && at == T_I32 && nb == 16 {
+            self.vget(a);
+            self.vget(b_val);
+            self.sop(V_DOT_I16);
+            self.vsum_lanes(4, T_I32);
+            self.put(i);
+            return;
+        }
+        let x = self.vlocal(a);
+        let y = self.vlocal(b_val);
+        self.c.local(w::LOCAL_GET, x);
+        self.c.local(w::LOCAL_GET, y);
+        self.sop(V_EXTMUL[k] + u);
+        if eb == 1 {
+            let pa = ast::pick(sg, 0x7Eu32, 0x7F);
+            if at == T_I16 {
+                if nb == 16 {
+                    self.c.local(w::LOCAL_GET, x);
+                    self.c.local(w::LOCAL_GET, y);
+                    self.sop(V_EXTMUL[0] + u + 1);
+                    self.sop(V_ADD[1]);
+                }
+                self.vsum_lanes(ast::pick(nb == 16, 8u32, n), T_I16);
+                self.put(i);
+                return;
+            }
+            self.sop(pa);
+            if nb == 16 {
+                self.c.local(w::LOCAL_GET, x);
+                self.c.local(w::LOCAL_GET, y);
+                self.sop(V_EXTMUL[0] + u + 1);
+                self.sop(pa);
+                self.sop(V_ADD[2]);
+            }
+            let n32 = ast::pick(nb == 4, 2u32, 4);
+            if at == T_I32 {
+                self.vsum_lanes(n32, T_I32);
+                self.put(i);
+                return;
+            }
+            let s32 = self.tmp(w::V128);
+            self.c.local(w::LOCAL_TEE, s32);
+            self.sop(V_EXTEND[2] + u);
+            if n32 == 4 {
+                self.c.local(w::LOCAL_GET, s32);
+                self.sop(V_EXTEND[2] + u + 1);
+                self.sop(V_ADD[3]);
+            }
+            self.vsum_lanes(2, T_I64);
+            self.put(i);
+            return;
+        }
+        if eb == 2 {
+            if at == T_I32 {
+                if nb == 16 {
+                    self.c.local(w::LOCAL_GET, x);
+                    self.c.local(w::LOCAL_GET, y);
+                    self.sop(V_EXTMUL[1] + u + 1);
+                    self.sop(V_ADD[2]);
+                }
+                self.vsum_lanes(ast::pick(nb == 16, 4u32, n), T_I32);
+                self.put(i);
+                return;
+            }
+            let lo32 = self.tmp(w::V128);
+            self.c.local(w::LOCAL_TEE, lo32);
+            self.sop(V_EXTEND[2] + u);
+            if n >= 4 {
+                self.c.local(w::LOCAL_GET, lo32);
+                self.sop(V_EXTEND[2] + u + 1);
+                self.sop(V_ADD[3]);
+            }
+            if nb == 16 {
+                let hi32 = self.tmp(w::V128);
+                self.c.local(w::LOCAL_GET, x);
+                self.c.local(w::LOCAL_GET, y);
+                self.sop(V_EXTMUL[1] + u + 1);
+                self.c.local(w::LOCAL_TEE, hi32);
+                self.sop(V_EXTEND[2] + u);
+                self.sop(V_ADD[3]);
+                self.c.local(w::LOCAL_GET, hi32);
+                self.sop(V_EXTEND[2] + u + 1);
+                self.sop(V_ADD[3]);
+            }
+            self.vsum_lanes(2, T_I64);
+            self.put(i);
+            return;
+        }
+        if nb == 16 {
+            self.c.local(w::LOCAL_GET, x);
+            self.c.local(w::LOCAL_GET, y);
+            self.sop(V_EXTMUL[2] + u + 1);
+            self.sop(V_ADD[3]);
+        }
+        self.vsum_lanes(ast::pick(nb == 16, 2u32, n), T_I64);
+        self.put(i);
+    }
+
+    fn vdot4_add(self: &mut Self, acc: Value, a: Value, b_val: Value, sg: bool, dsg: bool) {
+        let nb1 = type_bytes(self.vt(a), 4);
+        let zero = zero_vec(self.b(), acc);
+        let x = self.vlocal(a);
+        let y = self.vlocal(b_val);
+        let same_sg = sg == dsg;
+        let pa = ast::pick(!sg && !dsg, 0x7Fu32, 0x7E);
+        if sg && dsg && self.p().cpu_of(self.b()).relaxed {
+            let (cb, kb) = const_byte_vec(self.b(), a);
+            let (cc, kc) = const_byte_vec(self.b(), b_val);
+            if cb && kb <= 127 || cc && kc <= 127 {
+                self.c.local(w::LOCAL_GET, ast::pick(cc && kc <= 127, x, y));
+                self.c.local(w::LOCAL_GET, ast::pick(cc && kc <= 127, y, x));
+                self.vget(acc);
+                self.sop(0x113);
+                return;
+            }
+        }
+        let lo = self.tmp(w::V128);
+        let hi = self.tmp(w::V128);
+        for half in 0..ast::pick(nb1 == 16, 2u32, 1) {
+            if same_sg {
+                self.c.local(w::LOCAL_GET, x);
+                self.c.local(w::LOCAL_GET, y);
+                self.sop(V_EXTMUL[0] + ast::pick(sg, 0u32, 2) + half);
+            } else {
+                self.c.local(w::LOCAL_GET, x);
+                self.sop(V_EXTEND[0] + ast::pick(sg, 0u32, 2) + half);
+                self.c.local(w::LOCAL_GET, y);
+                self.sop(V_EXTEND[0] + ast::pick(dsg, 0u32, 2) + half);
+                self.sop(V_MUL[1]);
+            }
+            self.sop(pa);
+            self.c.local(w::LOCAL_SET, ast::pick(half == 0, lo, hi));
+        }
+        if !zero {
+            self.vget(acc);
+        }
+        let even: [u8; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27];
+        let odd: [u8; 16] = [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31];
+        let hi_src = ast::pick(nb1 == 16, hi, lo);
+        self.c.local(w::LOCAL_GET, lo);
+        self.c.local(w::LOCAL_GET, hi_src);
+        self.shuffle(&even);
+        self.c.local(w::LOCAL_GET, lo);
+        self.c.local(w::LOCAL_GET, hi_src);
+        self.shuffle(&odd);
+        self.sop(V_ADD[2]);
+        if !zero {
+            self.sop(V_ADD[2]);
+        }
+    }
+
+    fn vreduce_fminmax_num(self: &mut Self, i: u32, a: Value, lt: u8, min: bool) {
+        let vt = self.vt(a);
+        let nb = type_bytes(vt, 4);
+        let n = lanes(vt);
+        if n == 1 {
+            self.vget(a);
+            self.lane_op(VL_EXTRACT, lt);
+            self.c.byte(0);
+            self.put(i);
+            return;
+        }
+        let dd = lt == T_F64;
+        let x = self.vlocal(a);
+        let nan = self.tmp(w::V128);
+        self.c.local(w::LOCAL_GET, x);
+        self.c.local(w::LOCAL_GET, x);
+        self.sop(ast::pick(dd, 0x48u32, 0x42));
+        self.c.local(w::LOCAL_SET, nan);
+        self.c.local(w::LOCAL_GET, x);
+        self.lane_op(VL_EXTRACT, lt);
+        self.c.byte(0);
+        let inf = if dd {
+            0x7FF0000000000000u64 | ast::pick(min, 0u64, 1u64 << 63)
+        } else {
+            let u = 0x7F800000u64 | ast::pick(min, 0u64, 0x80000000u64);
+            u | u << 32
+        };
+        self.vconst(inf, inf);
+        self.c.local(w::LOCAL_GET, x);
+        self.c.local(w::LOCAL_GET, nan);
+        self.sop(0x52);
+        let acc = self.tmp(w::V128);
+        let eb = type_bytes(lt, 4);
+        let mut idx: [u8; 16] = [0; 16];
+        let mut h = n / 2;
+        let mm = ast::pick(dd, 0xF4u32, 0xE8) + ast::pick(min, 0u32, 1);
+        while h != 0 {
+            for j in 0..16u32 {
+                idx[j as usize] = (j + h * eb & 15) as u8;
+            }
+            self.c.local(w::LOCAL_TEE, acc);
+            self.c.local(w::LOCAL_GET, acc);
+            self.c.local(w::LOCAL_GET, acc);
+            self.shuffle(&idx);
+            self.sop(mm);
+            h /= 2;
+        }
+        self.lane_op(VL_EXTRACT, lt);
+        self.c.byte(0);
+        self.c.local(w::LOCAL_GET, nan);
+        if nb == 16 {
+            self.sop(ast::pick(dd, 0xC3u32, 0xA3));
+        } else {
+            let m = ((1u32 << n) - 1) as i32;
+            self.sop(0xA4);
+            self.c.i32_const(m);
+            self.c.op(w::I32_AND);
+            self.c.i32_const(m);
+            self.c.op(w::I32_EQ);
+        }
+        self.c.op(w::SELECT);
+        self.put(i);
+    }
+
+    fn vindex32_reg(self: &mut Self, t: Inst, lt: u8) {
+        self.vindex32_half(t, lt, 0);
+    }
+
+    fn vindex32_half(self: &mut Self, t: Inst, lt: u8, out_half: u32) {
+        let b = self.b();
+        let a = b.pool[t.a as usize];
+        let vt = self.vt(a);
+        let eb = type_bytes(lt, 4);
+        let n = lanes(vt);
+        let hn = n / 2;
+        let cnt = b.pool[t.c as usize];
+        let rn = 16 / eb;
+        let base_k = out_half * rn;
+        let mut halves: [u32; 6] = [0; 6];
+        let mut nh: usize = 0;
+        let mut ident = (type_bytes(t.ty, 4) == 16 || type_bytes(t.ty, 4) == 32) && base_k + rn <= cnt;
+        for k in 0..rn {
+            let mut x = if base_k + k < cnt {
+                b.pool[(t.c + 1 + base_k + k) as usize]
+            } else {
+                0
+            };
+            if x >= t.b * n {
+                x = 0;
+            }
+            let hid = 2 * (x / n) + x % n / hn;
+            let in_half = x % hn;
+            if in_half != k {
+                ident = false;
+            }
+            let mut seen = false;
+            for r in 0..nh {
+                if halves[r] == hid {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
+                halves[nh] = hid;
+                nh += 1;
+            }
+        }
+        if nh == 0 {
+            halves[0] = 0;
+            nh = 1;
+        }
+        let h0 = self.mhome(b.pool[(t.a + halves[0] / 2) as usize]);
+        self.c.local(w::LOCAL_GET, self.fp);
+        self.sop(w::V128_LOAD);
+        self.c.memarg(4, h0 + 16 * (halves[0] & 1));
+        if nh == 1 {
+            if ident {
+                return;
+            }
+            let d = self.tmp(w::V128);
+            self.c.local(w::LOCAL_TEE, d);
+            self.c.local(w::LOCAL_GET, d);
+        } else {
+            let h1 = self.mhome(b.pool[(t.a + halves[1] / 2) as usize]);
+            self.c.local(w::LOCAL_GET, self.fp);
+            self.sop(w::V128_LOAD);
+            self.c.memarg(4, h1 + 16 * (halves[1] & 1));
+        }
+        let mut idx: [u8; 16] = [0; 16];
+        for j in 0..16u32 {
+            let k = j / eb;
+            let mut x = if base_k + k < cnt {
+                b.pool[(t.c + 1 + base_k + k) as usize]
+            } else {
+                0
+            };
+            if x >= t.b * n {
+                x = 0;
+            }
+            let hid = 2 * (x / n) + x % n / hn;
+            let in_half = x % hn;
+            if hid == halves[0] {
+                idx[j as usize] = (in_half * eb + j % eb) as u8;
+            } else if nh >= 2 && hid == halves[1] {
+                idx[j as usize] = (16 + in_half * eb + j % eb) as u8;
+            } else {
+                idx[j as usize] = 0;
+            }
+        }
+        self.shuffle(&idx);
+        for r in 2..nh {
+            let hr = self.mhome(b.pool[(t.a + halves[r] / 2) as usize]);
+            self.c.local(w::LOCAL_GET, self.fp);
+            self.sop(w::V128_LOAD);
+            self.c.memarg(4, hr + 16 * (halves[r] & 1));
+            for j in 0..16u32 {
+                let k = j / eb;
+                let mut x = if base_k + k < cnt {
+                    b.pool[(t.c + 1 + base_k + k) as usize]
+                } else {
+                    0
+                };
+                if x >= t.b * n {
+                    x = 0;
+                }
+                let hid = 2 * (x / n) + x % n / hn;
+                let in_half = x % hn;
+                idx[j as usize] = if hid == halves[r] {
+                    (16 + in_half * eb + j % eb) as u8
+                } else {
+                    j as u8
+                };
+            }
+            self.shuffle(&idx);
+        }
     }
 }
 /// Return whether `wasmgen` lowers `O_VOP` or vector conversion `t` via SIMD128.
@@ -1760,10 +2461,11 @@ const fn vop_form_of(cpu: Cpu, b: &Body, t: Inst) bool {
     if code == core::OP_SHL_SCALAR || code == core::OP_SHR_SCALAR {
         return vfit(t0) && t0 == t.ty;
     }
-    if code < core::OP_SIMD || code >= core::OP_CMP_LANES {
+    let sc = core::op_simd_code(code);
+    if sc < 0 {
         return false;
     }
-    let c = (code - core::OP_SIMD) as u8;
+    let c = sc as u8;
     let rule = core::simd_op(c).rule;
     if c == core::SIMD_LOAD_MASKED_PTR || c == core::SIMD_STORE_MASKED_PTR {
         return mask_v128_of(b, t);
@@ -1777,7 +2479,9 @@ const fn vop_form_of(cpu: Cpu, b: &Body, t: Inst) bool {
         let two = c == core::SIMD_SHUFFLE && (t.b == 2 || t.b == 3) && b.type_of(b.pool[t.a as usize + 1]) == t0 && (t.b == 2 || b.type_of(
             b.pool[t.a as usize + 2],
         ) == t0);
-        return (c == core::SIMD_SWIZZLE && t.b == 1 || two) && t.c != VNONE && vfit(t0) && vfit(t.ty) && lane_type(t0) == lane_type(
+        let fit0 = vfit(t0) || type_bytes(t0, 4) == 32 && (type_bytes(t.ty, 4) == 16 || type_bytes(t.ty, 4) == 32);
+        let fit_r = vfit(t.ty) || type_bytes(t0, 4) == 32 && type_bytes(t.ty, 4) == 32;
+        return (c == core::SIMD_SWIZZLE && t.b == 1 || two) && t.c != VNONE && fit0 && fit_r && lane_type(t0) == lane_type(
             t.ty,
         );
     }
@@ -1789,8 +2493,29 @@ const fn vop_form_of(cpu: Cpu, b: &Body, t: Inst) bool {
     if t.c != VNONE || !vfit(t0) {
         return false;
     }
+    let lt = lane_type(t0);
+    let fl = is_float(lt);
     if c >= core::SIMD_CMP_EQ && c <= core::SIMD_CMP_GE && !is_vec(t.ty) {
         return type_bytes(t0, 4) == 16 && is_int(t.ty) && mask_cmp_of(b, t).is_some();
+    }
+    if c >= core::SIMD_OVF_ADD && c <= core::SIMD_OVF_MUL && !is_vec(t.ty) {
+        return t.b == 2 && b.type_of(b.pool[t.a as usize + 1]) == t0 && !fl && lt != T_I128 && is_int(t.ty) && t.ty != T_I128;
+    }
+    if c == core::SIMD_DOT {
+        return t.b == 2 && b.type_of(b.pool[t.a as usize + 1]) == t0 && !is_vec(t.ty) && (fl && is_float(t.ty) && type_bytes(
+            t.ty,
+            4,
+        ) >= type_bytes(lt, 4) || !fl && is_int(t.ty) && t.ty != T_I128 && lt != T_I128);
+    }
+    if c == core::SIMD_DOT4_ADD {
+        let t1 = if t.b == 3 {
+            b.type_of(b.pool[t.a as usize + 1])
+        } else {
+            T_NONE
+        };
+        return t.b == 3 && t.ty == t0 && lt == T_I32 && vfit(t1) && b.type_of(b.pool[t.a as usize + 2]) == t1 && lane_type(
+            t1,
+        ) == T_I8 && lanes(t1) == 4 * lanes(t0);
     }
     if rule == core::SR_BITCAST {
         return vfit(t.ty) && type_bytes(t.ty, 4) == type_bytes(t0, 4);
@@ -1804,13 +2529,12 @@ const fn vop_form_of(cpu: Cpu, b: &Body, t: Inst) bool {
             4,
         );
     }
-    let lt = lane_type(t0);
-    let fl = is_float(lt);
     if rule == core::SR_REDUCE {
         let tree = c == core::SIMD_REDUCE_ADD_TREE || c == core::SIMD_REDUCE_MUL_TREE;
         let mul = c == core::SIMD_REDUCE_MUL || c == core::SIMD_REDUCE_MUL_ORD || c == core::SIMD_REDUCE_MUL_TREE;
         let any = c == core::SIMD_REDUCE_ADD || c == core::SIMD_REDUCE_ADD_ORD || c >= core::SIMD_REDUCE_AND && c <= core::SIMD_REDUCE_XOR || c == core::SIMD_REDUCE_MIN || c == core::SIMD_REDUCE_MAX;
-        return t.ty == lt && t.b == 1 && (tree || !fl && (any || mul && lt != T_I8));
+        let fmm = c == core::SIMD_REDUCE_MIN_NUM || c == core::SIMD_REDUCE_MAX_NUM;
+        return t.ty == lt && t.b == 1 && (tree || fl && fmm || !fl && (any || mul && lt != T_I8));
     }
     if rule != core::SR_VEC && c != core::SIMD_ABS_DIFF || t.ty != t0 || t.b >= 2 && b.type_of(b.pool[t.a as usize + 1]) != t0 || t.b > 3 || t.b == 3 && (c != core::SIMD_FMA || b.type_of(
         b.pool[t.a as usize + 2],

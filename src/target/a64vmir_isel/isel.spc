@@ -12,6 +12,7 @@ import target::a64vmir_emit as aemit;
 import lir::verify as lver;
 import target::a64vmir_isel::scalar as *;
 import target::a64vmir_isel::ctrl_call as *;
+import target::a64vmir_isel::asm_lower as *;
 import target::a64vmir_isel::simd as *;
 
 // Rewrite `bsl <mask>, <yes>, <no>` into `bif <yes>, <no>, <mask>` (`k == 1`) or `bit <no>, <yes>, <mask>` (`k == 2`).
@@ -324,6 +325,7 @@ pub(module) struct Isel {
     pub(module) blk_to_mir: Vector<u32>,
     pub(module) edge_blks: Vector<EdgeBlock>,
     pub(module) sret_vreg: u32,
+    pub(module) dit_vreg: u32,
     pub(module) tail_ret: u32,
     pub(module) cur_line: u32,
     pub(module) cur_mblk: u32,
@@ -379,6 +381,7 @@ extend Isel {
             blk_to_mir: Vector::<u32>::new(),
             edge_blks: Vector::<EdgeBlock>::new(),
             sret_vreg: m::NO_REG,
+            dit_vreg: m::NO_REG,
             tail_ret: NONE,
             cur_line: 0,
             cur_mblk: 0,
@@ -1149,9 +1152,11 @@ extend Isel {
             ins.fl = m::AIF_VOLATILE;
             self.push_ins(mf, ins);
         }
-        if cfg.dit_slot >= 0 {
+        if cfg.dit_on {
+            let dv = mf.new_vreg(false, 8);
+            self.dit_vreg = dv;
             let mut ins = m::minit(m::AI_DIT_ON, 8);
-            ins.disp = cfg.dit_slot as i32;
+            ins.dst = dv;
             ins.fl = m::AIF_VOLATILE;
             self.push_ins(mf, ins);
         }
@@ -1208,7 +1213,9 @@ extend Isel {
                                     let pa = cr.self_lay.parts[(loc.p0 + q) as usize];
                                     let po = pa.off as i32;
                                     let ps = pa.size as i32;
-                                    if loff >= po && loff + lsz as i32 <= po + ps && pa.v == lfp && (!lfp || loff == po && lsz == pa.size as u32) {
+                                    if loff >= po && loff + lsz as i32 <= po + ps && (pa.v == lfp && (!lfp || loff == po && lsz == pa.size as u32) || pa.v != lfp && !is_vec(
+                                        u.ty,
+                                    ) && loff == po && lsz == pa.size as u32 && (lsz == 4 || lsz == 8)) {
                                         matched = true;
                                         break;
                                     }
@@ -1447,6 +1454,11 @@ extend Isel {
         let b = cr.b();
         let ni = b.insts.len();
         let nb = b.blocks.len();
+        for i in 0..cr.asm_skip_inst.len().min(ni) {
+            if cr.asm_skip_inst[i] {
+                self.folded[i] = true;
+            }
+        }
         // Compute per-block loop depth and per-instruction use block + max use loop depth.
         let mut blk_depth = Vector::<u16>::new();
         blk_depth.resize_default(nb);
@@ -1915,6 +1927,93 @@ extend Isel {
 // Public Entry Points: `lower`, `pre_ra_opt`, `build_ra_func`
 // ============================================================================
 
+/// Check whether an `L_REG` aggregate return slot (`ret_v`) is initialized exclusively by small
+/// constant `O_MEMSET`s covering all return parts (optionally followed by direct `part_store`s)
+/// immediately before `O_RET`, so the return can be materialized directly into return registers.
+fn check_ret_direct_memset(cr: &mut place::Core) bool {
+    let b = cr.b();
+    let ni = b.insts.len();
+    let rt = b.pool[b.sig as usize + 2];
+    let rl = cr.self_lay.ret;
+    if rl.kind != ab::L_REG || (rt & AGG) == 0 || rl.n == 0 || rl.n > 4 {
+        return false;
+    }
+    let pv = VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize];
+    fill(&mut cr.rstore, ni, 0);
+    let mut any_memset = false;
+    for k in 0..b.blocks.len() {
+        let bk = b.blocks[k];
+        let end = bk.start + bk.len - 1;
+        let ends_ret = b.insts[end as usize].op == O_RET;
+        let mut saw_write = false;
+        let mut saw_memset = false;
+        for i in bk.start..end + 1 {
+            let t = b.insts[i as usize];
+            lv::each_use(b, t, &mut cr.uses);
+            let mut reads = false;
+            for q in 0..cr.uses.len() {
+                reads = reads || cr.lv.seen(cr.uses[q]) == pv;
+            }
+            if !reads {
+                continue;
+            }
+            if i == end && t.op == O_RET {
+                continue;
+            }
+            if !ends_ret || i == end {
+                fill(&mut cr.rstore, ni, 0);
+                return false;
+            }
+            if t.op == O_MEMSET && t.a == pv && t.b != pv && t.c != pv && (t.aux & MEM_VOLATILE) == 0 {
+                let mut bv: u64 = 0;
+                let mut msz: u64 = 0;
+                if cr.const_of(t.b, &mut bv) && cr.const_of(t.c, &mut msz) && msz <= 32 {
+                    let mut cov = true;
+                    for pq in 0..rl.n as u32 {
+                        let pa = cr.self_lay.parts[(rl.p0 + pq) as usize];
+                        if pa.size > 16 || pa.off + pa.size as u32 > msz as u32 {
+                            cov = false;
+                            break;
+                        }
+                    }
+                    if cov {
+                        any_memset = true;
+                        saw_write = true;
+                        saw_memset = true;
+                        continue;
+                    }
+                }
+                fill(&mut cr.rstore, ni, 0);
+                return false;
+            }
+            let ps = cr.part_store(t, pv, false);
+            if ps != NONE {
+                if saw_memset {
+                    let pa = cr.self_lay.parts[(rl.p0 + ps) as usize];
+                    if type_bytes(cr.vt(t.b), cr.ptr) != pa.size as u32 {
+                        fill(&mut cr.rstore, ni, 0);
+                        return false;
+                    }
+                }
+                cr.rstore[i as usize] = ps + 1;
+                saw_write = true;
+                continue;
+            }
+            fill(&mut cr.rstore, ni, 0);
+            return false;
+        }
+        if saw_write && !ends_ret {
+            fill(&mut cr.rstore, ni, 0);
+            return false;
+        }
+    }
+    if !any_memset {
+        fill(&mut cr.rstore, ni, 0);
+        return false;
+    }
+    return true;
+}
+
 /// Lower the current LIR function in `cr` into virtual-register ARM64 MIR `mf`.
 pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) bool {
     mf.clear();
@@ -1925,6 +2024,9 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
     let nq = cr.lv.order.len();
     let mut isel = Isel::new(ni, np, nb_lir, b.slots.len());
     isel.has_ret_stores = cr.ret_stores(false);
+    if !isel.has_ret_stores {
+        isel.has_ret_stores = check_ret_direct_memset(cr);
+    }
     cr.plan_clean_z(true);
     isel.entry_has_preds = cr.lv.pat.len() > 1 && cr.lv.pat[1] > cr.lv.pat[0];
     let blk_off: u32 = if isel.entry_has_preds {
@@ -3963,7 +4065,7 @@ fn pre_ra_licm(mf: &mut m::MirFn) {
     rebuild_vreg_defs(mf);
 }
 
-// Intra-block CSE for pure constants, `.rodata` vector loads, symbol addresses, and stack offsets.
+// Intra-block CSE for pure constants, `.rodata` vector loads, symbol addresses, stack offsets, and pure ADDs.
 fn pre_ra_cse(mf: &mut m::MirFn) {
     let nv = mf.nvregs as usize;
     if nv == 0 || mf.insts.len() == 0 {
@@ -3988,6 +4090,8 @@ fn pre_ra_cse(mf: &mut m::MirFn) {
     let mut k_sz = Vector::<u8>::new();
     let mut k_a = Vector::<u64>::new();
     let mut k_b = Vector::<u64>::new();
+    let mut k_s0 = Vector::<u32>::new();
+    let mut k_s1 = Vector::<u32>::new();
     let mut k_dst = Vector::<u32>::new();
     let mut k_cheap = Vector::<bool>::new();
     let mut changed = false;
@@ -3997,6 +4101,8 @@ fn pre_ra_cse(mf: &mut m::MirFn) {
         k_sz.truncate(0);
         k_a.truncate(0);
         k_b.truncate(0);
+        k_s0.truncate(0);
+        k_s1.truncate(0);
         k_dst.truncate(0);
         k_cheap.truncate(0);
         let lo = mf.blocks[bi].lo as usize;
@@ -4015,6 +4121,8 @@ fn pre_ra_cse(mf: &mut m::MirFn) {
                         k_sz[wq] = k_sz[q];
                         k_a[wq] = k_a[q];
                         k_b[wq] = k_b[q];
+                        k_s0[wq] = k_s0[q];
+                        k_s1[wq] = k_s1[q];
                         k_dst[wq] = k_dst[q];
                         k_cheap[wq] = false;
                         wq += 1;
@@ -4025,9 +4133,48 @@ fn pre_ra_cse(mf: &mut m::MirFn) {
                 k_sz.truncate(wq);
                 k_a.truncate(wq);
                 k_b.truncate(wq);
+                k_s0.truncate(wq);
+                k_s1.truncate(wq);
                 k_dst.truncate(wq);
                 k_cheap.truncate(wq);
                 continue;
+            }
+            let wr0 = if ins.dst != m::NO_REG && !(ins.op == m::AI_RAW && (ins.sub & m::RAW_NO_WR) != 0) {
+                ins.dst
+            } else {
+                m::NO_REG
+            };
+            let wr1 = ins.dst2;
+            let clob_phys = ins.op == m::AI_ATOMIC || ins.op == m::AI_MEMCPY || ins.op == m::AI_MEMSET || ins.op == m::AI_MEM_COPY_SLOTS || ins.op == m::AI_VAARG || ins.op == m::AI_VASTART || ins.op == m::AI_LOAD_SYM || ins.op == m::AI_STORE_SYM || ins.op == m::AI_SYS || ins.op == m::AI_DIT_ON || ins.op == m::AI_DIT_OFF || ins.op == m::AI_CANARY_ST || ins.op == m::AI_CANARY_CHK || ins.op == m::AI_MASKED_MEM || ins.op == m::AI_LD3;
+            if wr0 != m::NO_REG || wr1 != m::NO_REG || clob_phys {
+                let mut wq: usize = 0;
+                for q in 0..k_op.len() {
+                    let s0 = k_s0[q];
+                    let s1 = k_s1[q];
+                    let kill0 = s0 != m::NO_REG && (s0 == wr0 || s0 == wr1 || clob_phys && !m::is_vreg(s0));
+                    let kill1 = s1 != m::NO_REG && (s1 == wr0 || s1 == wr1 || clob_phys && !m::is_vreg(s1));
+                    if !kill0 && !kill1 {
+                        k_op[wq] = k_op[q];
+                        k_sub[wq] = k_sub[q];
+                        k_sz[wq] = k_sz[q];
+                        k_a[wq] = k_a[q];
+                        k_b[wq] = k_b[q];
+                        k_s0[wq] = s0;
+                        k_s1[wq] = s1;
+                        k_dst[wq] = k_dst[q];
+                        k_cheap[wq] = k_cheap[q];
+                        wq += 1;
+                    }
+                }
+                k_op.truncate(wq);
+                k_sub.truncate(wq);
+                k_sz.truncate(wq);
+                k_a.truncate(wq);
+                k_b.truncate(wq);
+                k_s0.truncate(wq);
+                k_s1.truncate(wq);
+                k_dst.truncate(wq);
+                k_cheap.truncate(wq);
             }
             if !m::is_vreg(ins.dst) || ins.dst2 != m::NO_REG || (ins.fl & m::AIF_NO_COALESCE) != 0 {
                 continue;
@@ -4039,6 +4186,8 @@ fn pre_ra_cse(mf: &mut m::MirFn) {
             let mut elig = false;
             let mut ka: u64 = 0;
             let mut kb: u64 = 0;
+            let mut ks0: u32 = m::NO_REG;
+            let mut ks1: u32 = m::NO_REG;
             let mut ksub: u8 = ins.sub;
             let mut ksz: u8 = ins.sz;
             let mut cheap = true;
@@ -4072,6 +4221,38 @@ fn pre_ra_cse(mf: &mut m::MirFn) {
                 kb = w1;
                 ksub = 0;
                 cheap = !aemit::fconst_is_rodata(ins.sz, w0, w1);
+            } else if ins.op == m::AI_RAW && (ins.fl & ~m::AIF_64) == 0 && ins.base == m::NO_REG && ins.idx == m::NO_REG && ins.src2 == m::NO_REG && (ins.fl & m::AIF_64) != 0 == (ins.imm_idx >> 31 != 0) {
+                let is_add_reg = ins.sub == (m::RAW_RD | m::RAW_RN | m::RAW_RM) && (ins.imm_idx & 0x7F000000) == 0x0B000000;
+                let is_add_imm = ins.sub == (m::RAW_RD | m::RAW_RN) && (ins.imm_idx & 0x7F000000) == 0x11000000;
+                if is_add_reg && (m::is_vreg(ins.src0) || ins.src0 < 31) && (m::is_vreg(ins.src1) || ins.src1 < 31) {
+                    let mut s0 = ins.src0;
+                    let mut s1 = ins.src1;
+                    if (ins.imm_idx & 0x7FE0FC00) == 0x0B000000 && s0 > s1 {
+                        let tmp = s0;
+                        s0 = s1;
+                        s1 = tmp;
+                    }
+                    elig = true;
+                    ka = ins.imm_idx as u64 << 32 | ins.fl as u64;
+                    kb = s0 as u64 << 32 | s1 as u64;
+                    ksz = if (ins.fl & m::AIF_64) != 0 {
+                        8u8
+                    } else {
+                        4u8
+                    };
+                    ks0 = s0;
+                    ks1 = s1;
+                } else if is_add_imm && (m::is_vreg(ins.src0) || ins.src0 < 31) {
+                    elig = true;
+                    ka = ins.imm_idx as u64 << 32 | ins.fl as u64;
+                    kb = ins.src0;
+                    ksz = if (ins.fl & m::AIF_64) != 0 {
+                        8u8
+                    } else {
+                        4u8
+                    };
+                    ks0 = ins.src0;
+                }
             }
             if !elig {
                 continue;
@@ -4104,6 +4285,8 @@ fn pre_ra_cse(mf: &mut m::MirFn) {
                 k_sz.push(ksz);
                 k_a.push(ka);
                 k_b.push(kb);
+                k_s0.push(ks0);
+                k_s1.push(ks1);
                 k_dst.push(ins.dst);
                 k_cheap.push(cheap);
             }
@@ -4112,6 +4295,68 @@ fn pre_ra_cse(mf: &mut m::MirFn) {
     if changed {
         rebuild_vreg_defs(mf);
     }
+}
+
+/// Return true when `blk` is a cold `noreturn` trap/panic block (no successors, ends in `AI_TRAP` or a `noreturn` call).
+const fn is_cold_trap_blk(mf: &m::MirFn, blk: u32) bool {
+    if blk as usize >= mf.blocks.len() {
+        return false;
+    }
+    let bk = mf.blocks[blk as usize];
+    if bk.succ0 != m::NONE_BLK || bk.succ1 != m::NONE_BLK {
+        return false;
+    }
+    let mut has_term = false;
+    for k in bk.lo as usize..bk.hi as usize {
+        let ins = mf.insts[k];
+        if (ins.fl & m::AIF_DEAD) != 0 {
+            continue;
+        }
+        if ins.op == m::AI_RET || ins.op == m::AI_TAILCALL {
+            return false;
+        }
+        if ins.op == m::AI_TRAP {
+            has_term = true;
+        } else if ins.op == m::AI_CALL && ins.imm_idx as usize < mf.calls.len() && mf.calls[ins.imm_idx as usize].is_noret {
+            has_term = true;
+        }
+    }
+    return has_term;
+}
+
+/// Return true when `AI_BCC` at `bcc_idx` with condition `cc` checks an arithmetic overflow flag set by `ADDS`/`SUBS`
+/// (not a `CMP` bounds check or null check).
+const fn is_ovf_bcc(mf: &m::MirFn, blk_lo: usize, bcc_idx: usize, cc: u8) bool {
+    if cc != a::VS as u8 && cc != a::HS as u8 && cc != a::LO as u8 {
+        return false;
+    }
+    let mut k = bcc_idx;
+    while k > blk_lo {
+        k -= 1;
+        let ins = mf.insts[k];
+        if (ins.fl & m::AIF_DEAD) != 0 {
+            continue;
+        }
+        if (ins.fl & m::AIF_WFLAGS) != 0 {
+            if ins.op != m::AI_RAW || (ins.sub & m::RAW_NO_WR) != 0 {
+                return false;
+            }
+            let top = ins.imm_idx & 0x7F000000;
+            let is_adds = top == 0x2B000000 || top == 0x31000000;
+            let is_subs = top == 0x6B000000 || top == 0x71000000;
+            if cc == a::VS as u8 {
+                return is_adds || is_subs;
+            }
+            if cc == a::HS as u8 {
+                return is_adds;
+            }
+            return is_subs;
+        }
+        if ins.op == m::AI_CALL || ins.op == m::AI_TAILCALL || ins.op == m::AI_ASM || ins.op == m::AI_INTRIN || ins.op == m::AI_ATOMIC || ins.op == m::AI_SYS {
+            return false;
+        }
+    }
+    return false;
 }
 
 /// Pre-RA virtual-register optimization: loop-invariant constant/address hoisting,
@@ -4143,6 +4388,63 @@ pub(package) fn pre_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
         }
         if m::is_vreg(ins.dst2) {
             defs[(ins.dst2 - m::VREG_BASE) as usize] += 1;
+        }
+    }
+    // Fold single-def `fmov` GP<->FP roundtrips into direct copies before copy propagation.
+    let fmov_g2f_32 = a::fmov_gv(false, true, 0, 0);
+    let fmov_f2g_32 = a::fmov_gv(false, false, 0, 0);
+    let fmov_g2f_64 = a::fmov_gv(true, true, 0, 0);
+    let fmov_f2g_64 = a::fmov_gv(true, false, 0, 0);
+    for i in 0..ni {
+        let ins = mf.insts[i];
+        if (ins.fl & m::AIF_DEAD) != 0 || ins.op != m::AI_RAW || ins.sub != (m::RAW_RD | m::RAW_RN) || !m::is_vreg(
+            ins.dst,
+        ) || !m::is_vreg(ins.src0) {
+            continue;
+        }
+        let sv = (ins.src0 - m::VREG_BASE) as usize;
+        if defs[sv] != 1 {
+            continue;
+        }
+        let d_idx = mf.vreg_def[sv];
+        if d_idx == m::NO_REG || d_idx as usize >= ni {
+            continue;
+        }
+        let d_ins = mf.insts[d_idx as usize];
+        if (d_ins.fl & m::AIF_DEAD) != 0 || d_ins.op != m::AI_RAW || d_ins.sub != (m::RAW_RD | m::RAW_RN) || !m::is_vreg(
+            d_ins.src0,
+        ) {
+            continue;
+        }
+        let ov = (d_ins.src0 - m::VREG_BASE) as usize;
+        if defs[ov] != 1 {
+            continue;
+        }
+        let pair_f32 = ins.imm_idx == fmov_g2f_32 && d_ins.imm_idx == fmov_f2g_32;
+        let pair_f64 = ins.imm_idx == fmov_g2f_64 && d_ins.imm_idx == fmov_f2g_64;
+        let pair_g32 = ins.imm_idx == fmov_f2g_32 && d_ins.imm_idx == fmov_g2f_32;
+        let pair_g64 = ins.imm_idx == fmov_f2g_64 && d_ins.imm_idx == fmov_g2f_64;
+        if pair_f32 || pair_f64 || pair_g32 || pair_g64 {
+            let dv = (ins.dst - m::VREG_BASE) as usize;
+            let sz: u8 = if pair_f64 || pair_g64 {
+                8u8
+            } else {
+                4u8
+            };
+            if (pair_f32 || pair_f64) && mf.vreg_size[dv] == sz && mf.vreg_size[ov] == sz || pair_g32 || pair_g64 {
+                let mut cp = m::minit(m::AI_COPY, sz);
+                cp.dst = ins.dst;
+                cp.src0 = d_ins.src0;
+                cp.fl = if pair_f32 || pair_f64 {
+                    m::AIF_FP
+                } else if pair_g64 {
+                    m::AIF_64
+                } else {
+                    0u16
+                };
+                cp.line_idx = ins.line_idx;
+                mf.insts[i] = cp;
+            }
         }
     }
     // Identify single-def vreg <- single-def vreg full-width copies (`AI_COPY`, same reg class, same size).
@@ -4385,9 +4687,40 @@ pub(package) fn pre_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
     }
     // Pair adjacent non-volatile `AI_LOAD`s (same base/size/class, disp +/- sz, no intervening memory write
     // or base overwrite) into a single `AI_LDP` before RA so both dsts interfere and RA picks valid regs.
-    for b in 0..mf.blocks.len() {
+    // Also pairs across cold `noreturn` overflow-trap `AI_BCC` branches (intra-block or into a sole-predecessor
+    // continuation block at the same loop depth and shrink-wrap region) when fault-safe.
+    let nb = mf.blocks.len();
+    let mut pred_cnt = Vector::<u32>::new();
+    pred_cnt.resize_default(nb);
+    if nb > 0 {
+        pred_cnt[0] = 1;
+    }
+    for b in 0..nb {
+        let bk = mf.blocks[b];
+        if bk.succ0 as usize < nb {
+            pred_cnt[bk.succ0 as usize] += 1;
+        }
+        if bk.succ1 as usize < nb && bk.succ1 != bk.succ0 {
+            pred_cnt[bk.succ1 as usize] += 1;
+        }
+    }
+    for q in 0..mf.jtbls.len() {
+        let jt = mf.jtbls[q];
+        if jt.def_blk as usize < nb {
+            pred_cnt[jt.def_blk as usize] += 1;
+        }
+        for k in jt.tgt_off..jt.tgt_off + jt.tgt_len {
+            let t = mf.jt_targets[k as usize] as usize;
+            if t < nb {
+                pred_cnt[t] += 1;
+            }
+        }
+    }
+    for b in 0..nb {
         let lo = mf.blocks[b].lo as usize;
         let hi = mf.blocks[b].hi as usize;
+        let b_depth = mf.blocks[b].loop_depth;
+        let b_after = mf.blocks[b].flags & m::MBF_AFTER;
         for i in lo..hi {
             let a_ins = mf.insts[i];
             if (a_ins.fl & (m::AIF_DEAD | m::AIF_VOLATILE | m::AIF_NO_LDP | m::AIF_SIGNED)) != 0 || a_ins.op != m::AI_LOAD {
@@ -4403,10 +4736,41 @@ pub(package) fn pre_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
                 continue;
             }
             let sz_i = a_ins.sz as i32;
-            let lim = (i + 24).min(hi);
-            for j in i + 1..lim {
+            let mut mid_idxs: [usize; 24] = [0; 24];
+            let mut n_mid: usize = 0;
+            let mut cur_blk = b;
+            let mut j = i + 1;
+            let mut steps: usize = 0;
+            let mut hops: u32 = 0;
+            let mut crossed_bcc = false;
+            while steps < 24 {
+                let cur_hi = mf.blocks[cur_blk].hi as usize;
+                if j >= cur_hi {
+                    if hops >= 2 {
+                        break;
+                    }
+                    let cbk = mf.blocks[cur_blk];
+                    let mut next_blk = m::NONE_BLK as usize;
+                    if cbk.succ0 as usize < nb && cbk.succ1 == m::NONE_BLK {
+                        next_blk = cbk.succ0 as usize;
+                    } else if cbk.succ0 as usize < nb && cbk.succ1 as usize < nb {
+                        if is_cold_trap_blk(mf, cbk.succ0) {
+                            next_blk = cbk.succ1 as usize;
+                        } else if is_cold_trap_blk(mf, cbk.succ1) {
+                            next_blk = cbk.succ0 as usize;
+                        }
+                    }
+                    if next_blk >= nb || next_blk == b || next_blk == cur_blk || pred_cnt[next_blk] != 1 || mf.blocks[next_blk].loop_depth != b_depth || (mf.blocks[next_blk].flags & m::MBF_AFTER) != b_after {
+                        break;
+                    }
+                    cur_blk = next_blk;
+                    j = mf.blocks[cur_blk].lo as usize;
+                    hops += 1;
+                    continue;
+                }
                 let b_ins = mf.insts[j];
                 if (b_ins.fl & m::AIF_DEAD) != 0 {
+                    j += 1;
                     continue;
                 }
                 if b_ins.op == m::AI_LOAD && (b_ins.fl & (m::AIF_VOLATILE | m::AIF_NO_LDP | m::AIF_SIGNED)) == 0 && b_ins.base == a_ins.base && b_ins.sz == a_ins.sz && (b_ins.fl & m::AIF_FP) == (a_ins.fl & m::AIF_FP) && m::is_vreg(
@@ -4417,14 +4781,11 @@ pub(package) fn pre_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
                     } else {
                         b_ins.disp
                     };
-                    let range_ok = lo_d % sz_i == 0 && lo_d >= -64 * sz_i && lo_d <= 63 * sz_i && (a_ins.base != m::MEM_SP_SLOT || lo_d >= 0);
+                    let range_ok = lo_d % sz_i == 0 && lo_d >= -64 * sz_i && lo_d <= 63 * sz_i && (a_ins.base != m::MEM_SP_SLOT && !crossed_bcc || lo_d >= 0);
                     if range_ok {
                         let mut safe = true;
-                        for k in i + 1..j {
-                            let mid = mf.insts[k];
-                            if (mid.fl & m::AIF_DEAD) != 0 {
-                                continue;
-                            }
+                        for mk in 0..n_mid {
+                            let mid = mf.insts[mid_idxs[mk]];
                             if mid.dst == b_ins.dst || mid.dst2 == b_ins.dst || mid.src0 == b_ins.dst || mid.src1 == b_ins.dst || mid.src2 == b_ins.dst || mid.base == b_ins.dst || mid.idx == b_ins.dst {
                                 safe = false;
                                 break;
@@ -4458,12 +4819,43 @@ pub(package) fn pre_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
                     }
                 }
                 let opj = b_ins.op;
-                if opj == m::AI_STORE || opj == m::AI_STP || opj == m::AI_STORE_IX || opj == m::AI_STORE_SYM || opj == m::AI_MEMCPY || opj == m::AI_MEMSET || opj == m::AI_MEM_COPY_SLOTS || opj == m::AI_CALL || opj == m::AI_TAILCALL || opj == m::AI_ASM || opj == m::AI_INTRIN || opj == m::AI_ATOMIC || opj == m::AI_SYS || opj == m::AI_VASTART || opj == m::AI_VAARG || opj == m::AI_CANARY_ST || opj == m::AI_DIT_ON || opj == m::AI_JMP || opj == m::AI_BCC || opj == m::AI_CBZ || opj == m::AI_TBZ || opj == m::AI_JTBL || opj == m::AI_RET || opj == m::AI_TRAP {
+                if opj == m::AI_BCC {
+                    let bcc_ok = b_ins.disp >= 0 && is_cold_trap_blk(mf, b_ins.disp as u32) && (a_ins.base == m::MEM_SP_SLOT || b_depth > 0 && is_ovf_bcc(
+                        mf,
+                        mf.blocks[cur_blk].lo as usize,
+                        j,
+                        b_ins.sub,
+                    ));
+                    if !bcc_ok {
+                        break;
+                    }
+                    crossed_bcc = true;
+                    mid_idxs[n_mid] = j;
+                    n_mid += 1;
+                    steps += 1;
+                    j += 1;
+                    continue;
+                }
+                if opj == m::AI_JMP {
+                    let next_blk = b_ins.disp as usize;
+                    if hops >= 2 || b_ins.disp < 0 || next_blk >= nb || next_blk == b || next_blk == cur_blk || pred_cnt[next_blk] != 1 || mf.blocks[next_blk].loop_depth != b_depth || (mf.blocks[next_blk].flags & m::MBF_AFTER) != b_after {
+                        break;
+                    }
+                    cur_blk = next_blk;
+                    j = mf.blocks[cur_blk].lo as usize;
+                    hops += 1;
+                    continue;
+                }
+                if opj == m::AI_STORE || opj == m::AI_STP || opj == m::AI_STORE_IX || opj == m::AI_STORE_SYM || opj == m::AI_MEMCPY || opj == m::AI_MEMSET || opj == m::AI_MEM_COPY_SLOTS || opj == m::AI_CALL || opj == m::AI_TAILCALL || opj == m::AI_ASM || opj == m::AI_INTRIN || opj == m::AI_ATOMIC || opj == m::AI_SYS || opj == m::AI_VASTART || opj == m::AI_VAARG || opj == m::AI_CANARY_ST || opj == m::AI_DIT_ON || opj == m::AI_DIT_OFF || opj == m::AI_CBZ || opj == m::AI_TBZ || opj == m::AI_JTBL || opj == m::AI_RET || opj == m::AI_TRAP {
                     break;
                 }
                 if b_ins.dst == a_ins.base && !(opj == m::AI_RAW && (b_ins.sub & m::RAW_NO_WR) != 0) || b_ins.dst2 == a_ins.base {
                     break;
                 }
+                mid_idxs[n_mid] = j;
+                n_mid += 1;
+                steps += 1;
+                j += 1;
             }
         }
     }

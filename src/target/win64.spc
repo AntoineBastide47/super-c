@@ -3,7 +3,9 @@
 // aggregates in 1–2 GP regs) and `sc_wide` (17–32B aggregates in `rax/rdx/rcx/r8` or arg regs).
 // `thunks` rewrites address-taken internal functions to local per-object C-ABI wrapper thunks.
 import lir::ir as *;
+import lir::rebuild as rb;
 import codegen::abi as *;
+import codegen::live as lv;
 import codegen::place as pl;
 import target::aapcs64 as a64;
 import target::sysv as sv;
@@ -446,7 +448,7 @@ fn needs_thunk(p: &Package, s: u32, kind: u8) bool {
         }
         let mut sg = wa::WSig::new();
         wa::classify_mv(b, sig, p.vec_regs, true, &mut sg);
-        return !sg.unknown && sg.ret.kind == wa::P_MULTI;
+        return !sg.unknown && (sg.ret.kind == wa::P_MULTI || sg.has_mpar());
     }
     let wide = !pl::preserve_most(p, s, b.pool[sig as usize + 1]);
     if kind == THUNK_WIN64 {
@@ -539,4 +541,557 @@ fn thunk(p: &mut Package, s: u32, o: u32, kind: u8, made: &mut Map<u64, u32>, er
     y.used = true;
     made.insert(key, th);
     return th;
+}
+
+const fn unwrap_ptradd0_w(b: &Body, mut v: Value) Value {
+    for _ in 0..8 {
+        if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+            break;
+        }
+        let t = b.insts[v as usize];
+        if t.op == O_PTRADD && t.b == VNONE && t.c == 0 {
+            v = t.a;
+        } else {
+            break;
+        }
+    }
+    return v;
+}
+
+fn is_sret_tail_copy(
+    b: &Body,
+    ptr: u32,
+    bk: Block,
+    self_rt: u32,
+    agg_sz: u32,
+    sret_param: Value,
+    uses: &mut Vector<Value>,
+) (bool, u32, u32) {
+    if bk.len < 3 {
+        return (false, NONE, NONE);
+    }
+    let end = bk.start + bk.len - 1;
+    let r = b.insts[end as usize];
+    if r.op != O_RET || r.a != VNONE {
+        return (false, NONE, NONE);
+    }
+    let mut ci = end;
+    let mut found = false;
+    let lo = if end > bk.start + 32 {
+        end - 32
+    } else {
+        bk.start
+    };
+    while ci > lo {
+        ci -= 1;
+        let t = b.insts[ci as usize];
+        if t.op == O_CALL || t.op == O_CALLIND {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return (false, NONE, NONE);
+    }
+    let t = b.insts[ci as usize];
+    if t.ty != T_NONE || t.b == NONE || b.pool[t.b as usize + 2] != self_rt {
+        return (false, NONE, NONE);
+    }
+    let np = b.pool[t.b as usize];
+    let v_dst = b.pool[(t.c + np) as usize];
+    if v_dst == VNONE || (v_dst & (VPARAM | VFLAG)) != 0 || b.insts[v_dst as usize].op != O_SLOTADDR {
+        return (false, NONE, NONE);
+    }
+    let s0 = b.insts[v_dst as usize].a;
+    // Reject if `sret_param` is also passed as an explicit argument of `t`.
+    for q in 0..np {
+        if unwrap_ptradd0_w(b, b.pool[(t.c + q) as usize]) == sret_param {
+            return (false, NONE, NONE);
+        }
+    }
+    // Check that `ci + 1 .. end` is exclusively a byte-for-byte copy from `v_dst` to `sret_param`.
+    if end == ci + 2 {
+        let u = b.insts[(ci + 1) as usize];
+        let mut n: u64 = 0;
+        if u.op == O_MEMCPY && (u.aux & MEM_VOLATILE) == 0 && u.a == sret_param && u.b == v_dst && lv::const_of(
+            b,
+            u.c,
+            &mut n,
+        ) && n == agg_sz as u64 {
+            // Verify `s0` is not referenced anywhere outside `[ci .. end)`.
+            for k in 0..b.insts.len() as u32 {
+                if k == ci || k == ci + 1 {
+                    continue;
+                }
+                let ik = b.insts[k as usize];
+                if ik.op == O_SLOTADDR && ik.a == s0 {
+                    continue;
+                }
+                lv::each_use(b, ik, uses);
+                for ui in 0..uses.len() {
+                    let uv = uses[ui];
+                    if uv != VNONE && (uv & (VPARAM | VFLAG)) == 0 && b.insts[uv as usize].op == O_SLOTADDR && b.insts[uv as usize].a == s0 {
+                        return (false, NONE, NONE);
+                    }
+                }
+            }
+            return (true, ci, s0);
+        }
+    }
+    if agg_sz == 0 || agg_sz > 64 {
+        return (false, NONE, NONE);
+    }
+    let want_mask: u64 = if agg_sz == 64 {
+        ~0u64
+    } else {
+        (1u64 << agg_sz as u64) - 1
+    };
+    let mut cov: u64 = 0;
+    let mut ld_used: u32 = 0;
+    for j in ci + 1..end {
+        let u = b.insts[j as usize];
+        if u.op == O_LOAD && (u.aux & MEM_VOLATILE) == 0 && u.a == v_dst {
+            let lsz = type_bytes(u.ty, ptr);
+            if lsz == 0 || u.c + lsz > agg_sz {
+                return (false, NONE, NONE);
+            }
+            continue;
+        }
+        if u.op == O_STORE && (u.aux & MEM_VOLATILE) == 0 && u.a == sret_param && u.b != VNONE && (u.b & (VPARAM | VFLAG)) == 0 && u.b > ci && u.b < j {
+            let ld = b.insts[u.b as usize];
+            if ld.op != O_LOAD || ld.a != v_dst || ld.c != u.c {
+                return (false, NONE, NONE);
+            }
+            let lsz = type_bytes(ld.ty, ptr);
+            let bmask: u64 = if lsz >= 64 {
+                ~0u64
+            } else {
+                (1u64 << lsz as u64) - 1 << u.c as u64
+            };
+            if (cov & bmask) != 0 {
+                return (false, NONE, NONE);
+            }
+            cov |= bmask;
+            ld_used |= 1u32 << u.b - (ci + 1);
+            continue;
+        }
+        return (false, NONE, NONE);
+    }
+    if cov != want_mask {
+        return (false, NONE, NONE);
+    }
+    // Verify every load in `ci+1..end` is used only by its store and `s0` is unused outside `[ci..end)`.
+    for k in 0..b.insts.len() as u32 {
+        let ik = b.insts[k as usize];
+        if k == ci || k > ci && k < end {
+            continue;
+        }
+        if ik.op == O_SLOTADDR && ik.a == s0 {
+            continue;
+        }
+        lv::each_use(b, ik, uses);
+        for ui in 0..uses.len() {
+            let uv = uses[ui];
+            if uv != VNONE && (uv & (VPARAM | VFLAG)) == 0 {
+                if uv > ci && uv < end {
+                    return (false, NONE, NONE);
+                }
+                if b.insts[uv as usize].op == O_SLOTADDR && b.insts[uv as usize].a == s0 {
+                    return (false, NONE, NONE);
+                }
+            }
+        }
+    }
+    let _ = ld_used;
+    return (true, ci, s0);
+}
+
+struct TailFoldRebuilder {
+    ni: usize,
+    vals: Vector<Value>,
+    order: Vector<u32>,
+    rpo: Vector<u32>,
+    sc: rb::Scratch,
+}
+
+extend TailFoldRebuilder as rb::Rebuilder {
+    fn is_split(self: &Self, _t: u8) bool {
+        return false;
+    }
+
+    fn push_split_types(self: &Self, _t: u8, _types: &mut Vector<u8>) {}
+
+    fn bind_param(self: &mut Self, x: usize, _t: u8, _split: bool, p: u32) u32 {
+        self.vals[x] = VPARAM | p;
+        return 1;
+    }
+
+    fn whole_val(self: &mut Self, _b: &Body, _out: &mut Body, _i: u32, v: Value) Value {
+        if v == VNONE {
+            return v;
+        }
+        let u = self.vals[rb::val_ix(self.ni, v)];
+        return ast::pick((v & VPARAM) != 0, u, u | v & VFLAG);
+    }
+
+    fn push_edge_parts(self: &mut Self, _b: &Body, _out: &mut Body, _i: u32, _a: Value, _vs: &mut Vector<Value>) {}
+}
+
+fn body_fold_tail_sret(b: &Body, ptr: u32, uses: &mut Vector<Value>, out: &mut Body) bool {
+    if b.naked || b.sig == NONE {
+        return false;
+    }
+    let self_rt = b.pool[b.sig as usize + 2];
+    if (self_rt & AGG) == 0 {
+        return false;
+    }
+    let self_np = b.pool[b.sig as usize];
+    let sret_param = VPARAM | b.blocks[0].param_start + self_np;
+    let (agg_sz, _) = size_align(b, self_rt, ptr);
+    let nb = b.blocks.len();
+    let mut call_at = Vector::<u32>::new();
+    let mut dead_slot = Vector::<bool>::new();
+    fill(&mut call_at, nb, NONE);
+    dead_slot.resize_default(b.slots.len());
+    let mut any = false;
+    for k in 0..nb {
+        let (ok, ci, s0) = is_sret_tail_copy(b, ptr, b.blocks[k], self_rt, agg_sz, sret_param, uses);
+        if ok {
+            call_at[k] = ci;
+            dead_slot[s0 as usize] = true;
+            any = true;
+        }
+    }
+    if !any {
+        return false;
+    }
+    let mut r = TailFoldRebuilder {
+        ni: b.insts.len(),
+        vals: Vector::<Value>::new(),
+        order: Vector::<u32>::new(),
+        rpo: Vector::<u32>::new(),
+        sc: rb::Scratch::new(),
+    };
+    fill(&mut r.vals, r.ni + b.params.len(), VNONE);
+    fill(&mut r.rpo, nb, NONE);
+    // Compute RPO order for `rb::init_blocks`.
+    let mut vis = Vector::<bool>::new();
+    vis.resize_default(nb);
+    let mut st = Vector::<(u32, u32)>::with_capacity(nb);
+    let mut post = Vector::<u32>::with_capacity(nb);
+    let mut es = Vector::<u32>::new();
+    if nb != 0 {
+        vis[0] = true;
+        st.push((0, 0));
+    }
+    while st.len() != 0 {
+        let top = st.len() - 1;
+        let (k, idx) = st[top];
+        let bk = b.blocks[k as usize];
+        es.truncate(0);
+        if bk.len != 0 {
+            b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut es);
+        }
+        if idx as usize < es.len() {
+            st[top] = (k, idx + 1);
+            let tg = b.edge_target(es[idx as usize]);
+            if !vis[tg as usize] {
+                vis[tg as usize] = true;
+                st.push((tg, 0));
+            }
+        } else {
+            let _ = st.pop();
+            post.push(k);
+        }
+    }
+    let m = post.len();
+    for q in 0..m {
+        let k = post[m - 1 - q];
+        r.rpo[k as usize] = q as u32;
+        r.order.push(k);
+    }
+    let mut sc = replace(&mut r.sc, rb::Scratch::new());
+    let rpo = replace(&mut r.rpo, Vector::<u32>::new());
+    rb::init_blocks(&mut r, &mut sc, b, &rpo, out);
+    r.rpo = rpo;
+    let new_sret = r.vals[rb::val_ix(r.ni, sret_param)];
+    for q in 0..r.order.len() {
+        let k = r.order[q];
+        let bk = b.blocks[k as usize];
+        let ci = call_at[k as usize];
+        let end = bk.start + bk.len - 1;
+        out.begin(k);
+        for i in bk.start..bk.start + bk.len {
+            let t = b.insts[i as usize];
+            if t.op == O_SLOTADDR && dead_slot[t.a as usize] {
+                continue;
+            }
+            if ci != NONE && i > ci && i < end {
+                continue;
+            }
+            if ci != NONE && i == ci {
+                let np = b.pool[t.b as usize];
+                let mut args = Vector::<Value>::with_capacity(np as usize + 1);
+                for a_i in 0..np {
+                    args.push(r.whole_val(b, out, i, b.pool[(t.c + a_i) as usize]));
+                }
+                args.push(new_sret);
+                let nc = out.pool_list(args[0..args.len()]);
+                let na = if t.op == O_CALLIND {
+                    r.whole_val(b, out, i, t.a)
+                } else {
+                    t.a
+                };
+                let nt = Inst { op: t.op, ty: t.ty, aux: t.aux, a: na, b: t.b, c: nc };
+                r.vals[i as usize] = rb::put(b, out, i, nt);
+                continue;
+            }
+            r.vals[i as usize] = rb::rewrite_inst(&mut r, &mut sc, b, out, i, t);
+        }
+    }
+    rb::remap_scopes(b, out, r.ni, &r.vals);
+    return true;
+}
+
+fn ret_is_sret(p: &Package, s: u32, kind: u8) bool {
+    let y = p.syms[s as usize];
+    if y.kind != SK_FUNC || y.def == NONE {
+        return false;
+    }
+    let b = &p.bodies[y.def as usize];
+    if b.naked || b.sig == NONE || (b.pool[b.sig as usize + 2] & AGG) == 0 {
+        return false;
+    }
+    let sc = pl::sc_conv(p, s);
+    let wide = sc && !pl::preserve_most(p, s, b.pool[b.sig as usize + 1]);
+    let mut lay = CallLayout::new();
+    if kind == THUNK_WIN64 {
+        classify(b, b.sig, p.ptr_bytes, sc, wide, &mut lay);
+    } else if kind == THUNK_SYSV {
+        sv::classify(b, b.sig, p.ptr_bytes, p.vec_regs, wide, &mut lay);
+    } else if kind == THUNK_AAPCS64 || kind == THUNK_APPLE_AAPCS64 {
+        a64::classify(b, b.sig, p.ptr_bytes, kind == THUNK_APPLE_AAPCS64, p.vec_regs, wide, &mut lay);
+    } else {
+        return false;
+    }
+    return lay.ret.kind == L_SRET;
+}
+
+const fn has_sc_caller(p: &Package, cs: u32, held: usize) bool {
+    for s in 0..p.syms.len() {
+        if s as u32 == cs {
+            continue;
+        }
+        let y = p.syms[s];
+        if y.kind != SK_FUNC || y.def == NONE || y.def as usize >= held || !pl::sc_conv(p, s as u32) {
+            continue;
+        }
+        let b = &p.bodies[y.def as usize];
+        for i in 0..b.insts.len() {
+            let t = b.insts[i];
+            if t.op == O_CALL && b.syms[t.a as usize] == cs {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Rewrite tail calls that copy an aggregate return from a private temp slot into `sret_param`
+/// (`call @f(..., tmp); copy tmp -> sret_param; ret`) into direct `call @f(..., sret_param); ret`
+/// for functions whose return layout under `kind` actually uses `L_SRET`.
+pub(package) fn fold_tail_sret_copies(p: &mut Package, kind: u8) {
+    let held = p.held_bodies();
+    let mut uses = Vector::<Value>::new();
+    for s in 0..p.syms.len() {
+        let y = p.syms[s];
+        if y.kind != SK_FUNC || y.def == NONE || y.def as usize >= held || !ret_is_sret(p, s as u32, kind) {
+            continue;
+        }
+        let bi = y.def as usize;
+        let mut o = Body::new();
+        if body_fold_tail_sret(&p.bodies[bi], p.ptr_bytes, &mut uses, &mut o) {
+            p.bodies.set(bi, o);
+        }
+    }
+}
+
+fn ret_abi_differs(p: &Package, s: u32, kind: u8) bool {
+    if !pl::sc_conv(p, s) || kind == THUNK_WASM {
+        return false;
+    }
+    let y = p.syms[s as usize];
+    if y.kind != SK_FUNC || y.def == NONE {
+        return false;
+    }
+    let b = &p.bodies[y.def as usize];
+    if b.naked || b.sig == NONE || (b.pool[b.sig as usize + 2] & AGG) == 0 {
+        return false;
+    }
+    let wide = !pl::preserve_most(p, s, b.pool[b.sig as usize + 1]);
+    let mut c_lay = CallLayout::new();
+    let mut sc_lay = CallLayout::new();
+    if kind == THUNK_WIN64 {
+        classify(b, b.sig, p.ptr_bytes, false, false, &mut c_lay);
+        classify(b, b.sig, p.ptr_bytes, true, wide, &mut sc_lay);
+    } else if kind == THUNK_SYSV {
+        sv::classify(b, b.sig, p.ptr_bytes, p.vec_regs, false, &mut c_lay);
+        sv::classify(b, b.sig, p.ptr_bytes, p.vec_regs, wide, &mut sc_lay);
+    } else if kind == THUNK_AAPCS64 || kind == THUNK_APPLE_AAPCS64 {
+        let apple = kind == THUNK_APPLE_AAPCS64;
+        a64::classify(b, b.sig, p.ptr_bytes, apple, p.vec_regs, false, &mut c_lay);
+        a64::classify(b, b.sig, p.ptr_bytes, apple, p.vec_regs, wide, &mut sc_lay);
+    } else {
+        return false;
+    }
+    if c_lay.ret.kind != sc_lay.ret.kind || c_lay.ret.n != sc_lay.ret.n {
+        return true;
+    }
+    for i in 0..c_lay.ret.n as u32 {
+        let a = c_lay.parts[(c_lay.ret.p0 + i) as usize];
+        let c = sc_lay.parts[(sc_lay.ret.p0 + i) as usize];
+        if a.reg != c.reg || a.v != c.v || a.size != c.size || a.off != c.off {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Propagate C-ABI (`used = true, no_retain = true`) transitively from C-ABI callers to
+/// package-defined internal callees invoked in tail position when their aggregate return ABI
+/// differs from C-ABI under `kind` (`THUNK_*`) and no other internal (`sc_conv`) function calls them.
+pub(package) fn align_cabi_tail_callees(p: &mut Package, kind: u8) {
+    if kind == THUNK_WASM {
+        return;
+    }
+    let held = p.held_bodies();
+    let ns = p.syms.len();
+    for _ in 0..ns {
+        let mut changed = false;
+        for s in 0..ns {
+            let y = p.syms[s];
+            if y.kind != SK_FUNC || y.def == NONE || y.def as usize >= held || pl::sc_conv(p, s as u32) {
+                continue;
+            }
+            let bi = y.def as usize;
+            if p.bodies[bi].naked || p.bodies[bi].sig == NONE {
+                continue;
+            }
+            let self_rt = p.bodies[bi].pool[p.bodies[bi].sig as usize + 2];
+            if (self_rt & AGG) == 0 {
+                continue;
+            }
+            let self_np = p.bodies[bi].pool[p.bodies[bi].sig as usize];
+            let sret_param = VPARAM | p.bodies[bi].blocks[0].param_start + self_np;
+            let nb = p.bodies[bi].blocks.len();
+            for k in 0..nb {
+                let bk = p.bodies[bi].blocks[k];
+                if bk.len < 2 {
+                    continue;
+                }
+                let end = bk.start + bk.len - 1;
+                let r = p.bodies[bi].insts[end as usize];
+                let t = p.bodies[bi].insts[(end - 1) as usize];
+                if r.op != O_RET || t.op != O_CALL || t.b == NONE {
+                    continue;
+                }
+                let rt = p.bodies[bi].pool[t.b as usize + 2];
+                if ((rt ^ self_rt) & ~SIG_BOOL) != 0 {
+                    continue;
+                }
+                let np = p.bodies[bi].pool[t.b as usize];
+                if r.a != VNONE || t.ty != T_NONE || unwrap_ptradd0_w(
+                    &p.bodies[bi],
+                    p.bodies[bi].pool[(t.c + np) as usize],
+                ) != sret_param {
+                    continue;
+                }
+                let cs = p.bodies[bi].syms[t.a as usize];
+                let cy = p.syms[cs as usize];
+                if cy.kind != SK_FUNC || cy.def == NONE || cy.def as usize >= held || !pl::sc_conv(p, cs) {
+                    continue;
+                }
+                if !ret_abi_differs(p, cs, kind) || has_sc_caller(p, cs, held) {
+                    continue;
+                }
+                p.syms.index_mut(cs as usize).used = true;
+                p.syms.index_mut(cs as usize).no_retain = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+pub(package) fn needs_tail_prepare(p: &Package, kind: u8) bool {
+    if kind == THUNK_WASM {
+        return false;
+    }
+    let held = p.held_bodies();
+    let mut uses = Vector::<Value>::new();
+    for s in 0..p.syms.len() {
+        let y = p.syms[s];
+        if y.kind != SK_FUNC || y.def == NONE || y.def as usize >= held || !ret_is_sret(p, s as u32, kind) {
+            continue;
+        }
+        let b = &p.bodies[y.def as usize];
+        let self_rt = b.pool[b.sig as usize + 2];
+        let self_np = b.pool[b.sig as usize];
+        let sret_param = VPARAM | b.blocks[0].param_start + self_np;
+        let (agg_sz, _) = size_align(b, self_rt, p.ptr_bytes);
+        for k in 0..b.blocks.len() {
+            let (ok, _, _) = is_sret_tail_copy(b, p.ptr_bytes, b.blocks[k], self_rt, agg_sz, sret_param, &mut uses);
+            if ok {
+                return true;
+            }
+        }
+    }
+    for s in 0..p.syms.len() {
+        let y = p.syms[s];
+        if y.kind != SK_FUNC || y.def == NONE || y.def as usize >= held || pl::sc_conv(p, s as u32) {
+            continue;
+        }
+        let b = &p.bodies[y.def as usize];
+        if b.naked || b.sig == NONE {
+            continue;
+        }
+        let self_rt = b.pool[b.sig as usize + 2];
+        if (self_rt & AGG) == 0 {
+            continue;
+        }
+        let self_np = b.pool[b.sig as usize];
+        let sret_param = VPARAM | b.blocks[0].param_start + self_np;
+        for k in 0..b.blocks.len() {
+            let bk = b.blocks[k];
+            if bk.len < 2 {
+                continue;
+            }
+            let end = bk.start + bk.len - 1;
+            let r = b.insts[end as usize];
+            let t = b.insts[(end - 1) as usize];
+            if r.op != O_RET || t.op != O_CALL || t.b == NONE {
+                continue;
+            }
+            let rt = b.pool[t.b as usize + 2];
+            if ((rt ^ self_rt) & ~SIG_BOOL) != 0 {
+                continue;
+            }
+            let np = b.pool[t.b as usize];
+            if r.a != VNONE || t.ty != T_NONE || unwrap_ptradd0_w(b, b.pool[(t.c + np) as usize]) != sret_param {
+                continue;
+            }
+            let cs = b.syms[t.a as usize];
+            let cy = p.syms[cs as usize];
+            if cy.kind == SK_FUNC && cy.def != NONE && cy.def as usize < held && pl::sc_conv(p, cs) && ret_abi_differs(
+                p,
+                cs,
+                kind,
+            ) && !has_sc_caller(p, cs, held) {
+                return true;
+            }
+        }
+    }
+    return false;
 }

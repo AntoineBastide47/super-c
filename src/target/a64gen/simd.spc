@@ -2506,17 +2506,25 @@ const fn conv_reg_of(b: &Body, t: Inst) bool {
 
 const fn tbl_swizzle_of(b: &Body, t: Inst) bool {
     let nb = type_bytes(t.ty, 8);
-    return t.op == O_VOP && (t.aux & VOP_CODE) as u32 == core::OP_SIMD + core::SIMD_SWIZZLE_ZERO as u32 && t.b == 2 && t.c == VNONE && lane_type(
-        t.ty,
-    ) == T_I8 && (nb == 8 || nb == 16) && in_vreg(t.ty) && b.type_of(b.pool[t.a as usize]) == t.ty && b.type_of(
-        b.pool[(t.a + 1) as usize],
-    ) == t.ty;
+    if t.op != O_VOP || t.c != VNONE || lane_type(t.ty) != T_I8 || nb != 8 && nb != 16 || !in_vreg(t.ty) {
+        return false;
+    }
+    let code = (t.aux & VOP_CODE) as u32;
+    if code == core::OP_SIMD + core::SIMD_SWIZZLE_ZERO as u32 && t.b == 2 {
+        return b.type_of(b.pool[t.a as usize]) == t.ty && b.type_of(b.pool[(t.a + 1) as usize]) == t.ty;
+    }
+    if code == core::OP_SIMD + core::SIMD_SWIZZLE2_ZERO as u32 && t.b == 3 {
+        return b.type_of(b.pool[t.a as usize]) == t.ty && b.type_of(b.pool[(t.a + 1) as usize]) == t.ty && b.type_of(
+            b.pool[(t.a + 2) as usize],
+        ) == t.ty;
+    }
+    return false;
 }
 
 const fn vop_reg_of(b: &Body, t: Inst) bool {
     let code = (t.aux & VOP_CODE) as u32;
     if lv::classify_perm(b, t).kind != lv::PK_NONE {
-        return in_vreg(t.ty);
+        return in_vreg(t.ty) || type_bytes(t.ty, 8) == 32;
     }
     if tbl_swizzle_of(b, t) {
         return true;

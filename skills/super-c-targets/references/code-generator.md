@@ -142,12 +142,12 @@ function. Never emit wrong machine code.
 ## Target-Specific Folds and Notes
 
 Read the target `.spc` file for full tables:
-  - **arm64 (`a64gen/`):** cold-block tail sinking (`sink_cold_blocks`, preserving shrink-wrap
+  - **arm64 (`a64gen/`, `a64vmir_isel/asm_lower.spc`):** cold-block tail sinking (`sink_cold_blocks`, preserving shrink-wrap
     `after` partitions), load/store pairing (`pair_next`, up to 7 pure scalar ops) with
     partial-store forwarding hazard guards (`store_fwd_hazard`), compact 1-byte rodata word-offset
     jump tables (with wide-table retry), `VOP_VDOT` widening dot reductions (`udot`/`sdot`),
     `FOLD_XUSE`/`FOLD_XIDX` extended operands, `FOLD_CCMP`
-    chains, `FOLD_FJOIN`, multi-use `FOLD_LANE_MUL` (scalar and lane-extract indexed `fmul`/`fmla`), SVE predicated `FOLD_PRED`, PSTATE.DIT save/set/restore for
+    chains, `FOLD_FJOIN`, multi-use `FOLD_LANE_MUL` (scalar and lane-extract indexed `fmul`/`fmla`), SVE predicated `FOLD_PRED`, register-saved PSTATE.DIT save/set/restore for
     `@constant_time`, direct and indirect sibling tail calls (`b`, `br x16`, and `-fno-plt` GOT
     jumps; guaranteed in all profiles for `@tail_call`, refusing non-register arguments).
   - **x86-64 (`x64gen.spc`):** `Code::relax` short jumps + adaptive 1/2/4-byte zero-relocation
@@ -157,23 +157,18 @@ Read the target `.spc` file for full tables:
     embedded `{1toN}` broadcasts (`evex_rm_bcst`), `FOLD_ZLANE`, `FOLD_VCMEM`, `FOLD_LEA`, AVX-512 predicated `FOLD_PRED`
     masked loop remainders up to 64 bytes (`vpred`), VEX encoding across all SSE ops and
     intrinsic templates in AVX2 bodies (`Code.vex` + `vzeroupper`), EVEX-safe float sign reads
-    (`movq`/`movd`), innermost-hot-only 16-byte loop alignment with 1-byte cold-function
-    alignment, `Package.fit_lines` 64-byte line placement for small functions and call-bearing
+    (`movq`/`movd`), innermost 16-byte loop alignment (including `@cold` functions), `Package.fit_lines` 64-byte line placement for small functions and call-bearing
     loops on ELF/COFF, direct and indirect sibling tail calls on SysV and Win64 (SEH-valid
     `REX.W jmp r64` on Win64; supports outgoing scalar/`i128`/float/pointer stack arguments on
     non-variadic calls when outgoing stack bytes `<=` caller incoming stack bytes; guaranteed in
     all profiles for `@tail_call`).
   - **Wasm32 (`wasmgen/`):** `VOP_VDOT` widening dot reductions
-    (`i32x4.relaxed_dot_i8x16_i7x16_add_s` on `relaxed-simd`, `extadd_pairwise` fallback on
-    `simd128`), inline 64-bit checked multiply (`mulo64`, avoiding `__mulodi4` and shadow-stack
-    frames), `Isa.fill_inline = true` inlining constant-size `O_MEMSET` and `O_MEMCPY` up to
-    128 B with SIMD128 `v128.store`/`v128.load` (64 B scalar `i64.store`) including overlap-safe
-    `MEM_OVERLAP` copies up to 128 B (loading all chunks onto the operand stack before storing in
-    reverse order) via `fill_mem`/`copy_mem_ex` before falling back to
-    `memory.fill`/`memory.copy`, and `@tail_call`
-    bodies lower returning direct and indirect calls to `return_call` (`0x12`) and
-    `return_call_indirect` (`0x13`), emit the `+tail-call` target feature in `wasmobj.spc`, and
-    refuse if a tail call cannot lower.
+    (`i32x4.relaxed_dot_i8x16_i7x16_add_s` on `relaxed-simd`, `extadd_pairwise` on `simd128`),
+    inline 64-bit checked multiply (`mulo64`, no `__mulodi4`/shadow-stack), `Isa.fill_inline`
+    for constant-size `O_MEMSET`/`O_MEMCPY` up to 128 B with SIMD128 (64 B scalar) including
+    overlap-safe `MEM_OVERLAP` copies via `fill_mem`/`copy_mem_ex` before `memory.fill`/`.copy`,
+    and `@tail_call` direct/indirect returns via `return_call` (`0x12`) / `return_call_indirect`
+    (`0x13`) with `+tail-call` in `wasmobj.spc`.
   - **Assembly (`src/target/assembler.spc`):** module-level and inline `O_ASM` assemble via
     the ISA tables; `.alt_entry` marks secondary function entries (`SF_ALT`).
   - **Scalar copy levels:** see `super-c-compiler-internals` (`references/simd-backends.md`).
@@ -193,9 +188,13 @@ Convention modules (`src/target/sysv.spc`, `win64.spc`, `aapcs64.spc`, `wasmabi.
     aggregates in 1 to 2 registers (GP or `xmm0..xmm3` for pure-float eightbytes) and pass
     17 to 32 byte all-float aggregates in `xmm0..xmm3` (`w64::classify`'s `sc`).
   - Under Wasm32 (`wasmabi.spc`, `wasmobj.spc`, `wasmgen/`), non-C-ABI internal functions
-    promote `<= 32 B` `sret` aggregates of up to 4 scalar fields to Wasm multi-value returns.
+    promote `<= 32 B` `sret` aggregates of up to 4 scalar fields to Wasm multi-value returns and
+    flatten fixed `1–16 B` aggregate parameters (up to 4 scalar fields) into `P_MULTI`
+    multi-value parameters, keeping non-escaping reads in parameter locals (`can_par_local`).
   - Address-taken `sc` functions receive object-local C-ABI thunks (`w64::thunks`: `.msabi` on
-    Win64, `.cabi` on SysV and AAPCS64) during `native::prepare`.
+    Win64, `.cabi` on SysV, AAPCS64, and Wasm32 `THUNK_WASM`) during `native::prepare`; C-ABI
+    functions tail-calling an internal callee whose aggregate return ABI differs align that
+    callee to C-ABI via `w64::align_cabi_tail_callees` (`ret_abi_differs`).
 - On arm64 and x86-64 (SysV and Win64), non-C-reachable `place::cold_abi` functions without
   `Sym.no_pm` (set by `outline_cold` on noreturn/immediate-return regions) use `preserve_most`
   (`place::preserve_most`): the callee saves extra scratch registers (`x2..x15`/`q8..q29` on arm64;

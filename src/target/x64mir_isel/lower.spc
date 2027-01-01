@@ -320,119 +320,15 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             }
         }
     }
-    {
-        let rt = b.pool[b.sig as usize + 2];
-        let rl = cr.self_lay.ret;
-        if (rt & AGG) != 0 && rl.kind == ab::L_REG && rl.n >= 1 && rl.n <= 4 {
-            let np = b.pool[b.sig as usize];
-            let ret_v = VPARAM | b.blocks[0].param_start + np;
-            let mut ok = true;
-            let mut any_ret = false;
-            for q in 0..cr.lv.order.len() {
-                let bk = b.blocks[cr.lv.order[q] as usize];
-                let mut wrote_any = false;
-                let mut saw_ret = false;
-                let mut pbytes: [u8; 4] = [0; 4];
-                for i in bk.start..bk.start + bk.len {
-                    let t = b.insts[i as usize];
-                    if t.op == O_STORE && t.a == ret_v && t.b != ret_v && (t.aux & MEM_VOLATILE) == 0 {
-                        let vty = b.type_of(t.b);
-                        if vty == T_I128 {
-                            ok = false;
-                            break;
-                        }
-                        if is_vec(vty) {
-                            let pa0 = cr.self_lay.parts[rl.p0 as usize];
-                            if rl.n == 2 && pa0.v && pa0.off == 0 && pa0.size == 8 && type_bytes(vty, 8) == 16 && xsimd::in_reg_of(
-                                cfg.cpu,
-                                vty,
-                            ) && t.c == 0 {
-                                let pa1 = cr.self_lay.parts[(rl.p0 + 1) as usize];
-                                if pa1.v && pa1.off == 8 && pa1.size == 8 && pbytes[0] == 0 && pbytes[1] == 0 {
-                                    pbytes[0] = 0xFF;
-                                    pbytes[1] = 0xFF;
-                                    wrote_any = true;
-                                    continue;
-                                }
-                            }
-                            ok = false;
-                            break;
-                        }
-                        let vsz = type_bytes(vty, 8);
-                        let vfp = is_float(vty);
-                        let mut hit = NONE;
-                        let mut half_fp16 = false;
-                        for pq in 0..rl.n as u32 {
-                            let pa = cr.self_lay.parts[(rl.p0 + pq) as usize];
-                            if pa.v {
-                                if t.c == pa.off && vfp && pa.size as u32 == vsz {
-                                    hit = pq;
-                                    break;
-                                }
-                                if !vfp && pa.size == 16 && vsz == 8 && (t.c == pa.off || t.c == pa.off + 8) {
-                                    hit = pq;
-                                    half_fp16 = true;
-                                    break;
-                                }
-                            } else if !vfp && pa.size <= 8 && (vsz == 1 || vsz == 2 || vsz == 4 || vsz == 8) && t.c >= pa.off && t.c + vsz <= pa.off + pa.size as u32 {
-                                hit = pq;
-                                break;
-                            }
-                        }
-                        if hit == NONE {
-                            ok = false;
-                            break;
-                        }
-                        let pa = cr.self_lay.parts[(rl.p0 + hit) as usize];
-                        let rel = t.c - pa.off;
-                        let bmask: u8 = if half_fp16 {
-                            if rel == 0 {
-                                0x0Fu8
-                            } else {
-                                0xF0u8
-                            }
-                        } else if pa.v || vsz >= 8 {
-                            0xFFu8
-                        } else {
-                            ((1u32 << vsz) - 1 << rel) as u8
-                        };
-                        if (pbytes[hit as usize] & bmask) != 0 {
-                            ok = false;
-                            break;
-                        }
-                        pbytes[hit as usize] |= bmask;
-                        wrote_any = true;
-                        continue;
-                    }
-                    if t.op == O_RET {
-                        any_ret = true;
-                        saw_ret = true;
-                        continue;
-                    }
-                    lv::each_use(b, t, &mut cr.uses);
-                    for ui in 0..cr.uses.len() {
-                        if cr.uses[ui] == ret_v {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if !ok {
-                        break;
-                    }
-                }
-                if !ok || wrote_any && !saw_ret {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok && any_ret {
-                cx.ret_direct = true;
-            }
+    cx.check_ret_direct(b, cr, cfg);
+    for si in 0..cr.asm_skip_inst.len().min(b.insts.len()) {
+        if cr.asm_skip_inst[si] {
+            cx.res_relayed_load[si] = true;
         }
     }
     fill(&mut cx.slot_off, nslots, NONE);
     for s in 0..nslots {
-        if res_elided[s] || cr.lv.relays_slot(b, s as u32) {
+        if res_elided[s] || cr.lv.relays_slot(b, s as u32) || s < cr.asm_elide_slot.len() && cr.asm_elide_slot[s] {
             continue;
         }
         let elided = s < cr.rslot.len() && cr.rslot[s] || s < cr.lv.slot_al.len() && cr.lv.slot_al[s] == 0;
@@ -2631,6 +2527,9 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 continue;
             }
             if op == O_BITCAST {
+                if cx.try_lower_copysign(b, mf, i, t) {
+                    continue;
+                }
                 let from = b.type_of(t.a);
                 let to = t.ty;
                 let sz = type_bytes(to, 8) as u8;
@@ -3458,9 +3357,19 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                         for pq in 0..rl.n as u32 {
                             let pa = cr.self_lay.parts[(rl.p0 + pq) as usize];
                             if pa.v {
-                                if t.c == pa.off && vfp && pa.size == vsz {
+                                if t.c == pa.off && pa.size == vsz && (vfp || vsz == 4 || vsz == 8) {
                                     let dv = mf.new_vreg(true);
-                                    cx.emit_copy(dv, cx.use_vreg(t.b), vsz, true);
+                                    if vfp {
+                                        cx.emit_copy(dv, cx.use_vreg(t.b), vsz, true);
+                                    } else {
+                                        let mut cvt = m::minit(m::MI_FP_CVT, vsz);
+                                        cvt.sub = m::CVT_GP_XMM;
+                                        cvt.scale = vsz;
+                                        cvt.dst = dv;
+                                        cvt.src0 = cx.use_vreg(t.b);
+                                        cvt.fl |= m::MIF_FP;
+                                        cx.emit(cvt);
+                                    }
                                     cx.ret_part_vregs[pq as usize] = dv;
                                     break;
                                 }
@@ -3476,6 +3385,19 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                                     break;
                                 }
                                 continue;
+                            }
+                            if vfp && t.c == pa.off && pa.size == vsz && (vsz == 4 || vsz == 8) {
+                                let dv = mf.new_vreg(false);
+                                let mut cvt = m::minit(m::MI_FP_CVT, vsz);
+                                cvt.sub = m::CVT_XMM_GP;
+                                cvt.scale = vsz;
+                                cvt.dst = dv;
+                                cvt.src0 = cx.use_vreg(t.b);
+                                cvt.fl |= m::MIF_FP;
+                                cx.emit(cvt);
+                                cx.ret_part_vregs[pq as usize] = dv;
+                                cx.ret_part_zero &= ~(1u8 << pq as u8);
+                                break;
                             }
                             if !vfp && t.c >= pa.off && t.c + vsz as u32 <= pa.off + pa.size as u32 {
                                 let rel = t.c - pa.off;
@@ -3760,6 +3682,9 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 continue;
             }
             if op == O_MEMSET {
+                if cx.try_lower_ret_memset(b, cr, mf, t) {
+                    continue;
+                }
                 if place::inline_mem(b, t, 256) {
                     let mut n: u64 = 0;
                     let _ = lv::const_of(b, t.c, &mut n);

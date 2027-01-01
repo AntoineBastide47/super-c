@@ -32,7 +32,7 @@ fn default_a64_cfg(apple: bool) m::MirCfg {
         far: false,
         wide_jt: false,
         verify: true,
-        dit_slot: -1,
+        dit_on: false,
         va_save: NONE,
     };
 }

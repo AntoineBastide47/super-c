@@ -111,6 +111,7 @@ pub(package) struct Gen {
     pub(module) cold_entry: Vector<bool>,
     pub(module) slot_off: Vector<u32>,
     pub(module) pspill: Vector<u32>,
+    pub(module) par_local: Vector<u32>, // starting Wasm param local for unspilled leaf/P_MULTI params, or `NONE`
     pub(module) home_base: u32,
     pub(module) home_top: u32,
     pub(module) va_local: u32,
@@ -194,13 +195,15 @@ pub(package) fn compute_pkg_mv(pkg: &Package, out: &mut Vector<bool>) {
     compute_pkg_mv_with(pkg, false, out);
 }
 
-/// Compute per-symbol `P_MULTI` multi-value return eligibility.
-/// When `thunks_done` is true (`native::prepare` already redirected indirect calls through `THUNK_WASM`),
-/// every `place::sc_conv` `P_MULTI` function uses multi-value returns deterministically across units and replays.
+/// Compute per-symbol `P_MULTI` multi-value eligibility (returns and fixed 1–16 byte aggregate params).
+/// When `thunks_done` is true (`native::prepare` already redirected indirect calls through `THUNK_WASM` for
+/// `P_MULTI` returns and params), every `place::sc_conv` function with a `P_MULTI` return or param uses the
+/// multi-value ABI deterministically across units and replays.
 pub(package) fn compute_pkg_mv_with(pkg: &Package, thunks_done: bool, out: &mut Vector<bool>) {
     out.truncate(0);
     out.resize_default(pkg.syms.len());
     let mut dsg = wa::WSig::new();
+    let mut csg = wa::WSig::new();
     if thunks_done {
         for s in 0..pkg.syms.len() {
             if !pl::sc_conv(pkg, s as u32) {
@@ -223,7 +226,7 @@ pub(package) fn compute_pkg_mv_with(pkg: &Package, thunks_done: bool, out: &mut 
                 continue;
             };
             wa::classify_mv(cb, cb.sig, pkg.vec_regs, true, &mut dsg);
-            if dsg.ret.kind == wa::P_MULTI && !dsg.unknown {
+            if !dsg.unknown && (dsg.ret.kind == wa::P_MULTI || dsg.has_mpar()) {
                 out[s] = true;
             }
         }
@@ -245,7 +248,7 @@ pub(package) fn compute_pkg_mv_with(pkg: &Package, thunks_done: bool, out: &mut 
                 // External callee from a replayed unit has neither `def` nor `sig` here; classify from the call site
                 // so caller and defining unit agree on the `P_MULTI` ABI.
                 wa::classify_mv(cb, t.b, pkg.vec_regs, true, &mut dsg);
-                if dsg.ret.kind == wa::P_MULTI && !dsg.unknown {
+                if !dsg.unknown && (dsg.ret.kind == wa::P_MULTI || dsg.has_mpar()) {
                     out[ps] = true;
                 }
             }
@@ -253,7 +256,6 @@ pub(package) fn compute_pkg_mv_with(pkg: &Package, thunks_done: bool, out: &mut 
         return;
     }
     let nb = pkg.held_bodies();
-    let mut csg = wa::WSig::new();
     let mut any_mv = false;
     for s in 0..pkg.syms.len() {
         let y = pkg.syms[s];
@@ -261,7 +263,7 @@ pub(package) fn compute_pkg_mv_with(pkg: &Package, thunks_done: bool, out: &mut 
             let cb = &pkg.bodies[y.def as usize];
             if !cb.naked && !cb.tail_call && cb.sig != NONE {
                 wa::classify_mv(cb, cb.sig, pkg.vec_regs, true, &mut dsg);
-                if dsg.ret.kind == wa::P_MULTI && !dsg.unknown {
+                if !dsg.unknown && (dsg.ret.kind == wa::P_MULTI || dsg.has_mpar()) {
                     out[s] = true;
                     any_mv = true;
                 }
@@ -298,11 +300,7 @@ pub(package) fn compute_pkg_mv_with(pkg: &Package, thunks_done: bool, out: &mut 
                             wa::classify_mv(cb, t.b, pkg.vec_regs, true, &mut csg);
                             let db = &pkg.bodies[pkg.syms[ps].def as usize];
                             wa::classify_mv(db, db.sig, pkg.vec_regs, true, &mut dsg);
-                            let mut ok = !csg.unknown && csg.ret.kind == wa::P_MULTI && csg.ret.leaf == dsg.ret.leaf && csg.mret_n == dsg.mret_n;
-                            for k in 0..csg.mret_n as usize {
-                                ok = ok && csg.mret_ty[k] == dsg.mret_ty[k] && csg.mret_off[k] == dsg.mret_off[k];
-                            }
-                            if !ok {
+                            if !csg.same_mv(&dsg) || csg.ret.kind != wa::P_MULTI && !csg.has_mpar() {
                                 out[ps] = false;
                             }
                         }
@@ -655,7 +653,7 @@ extend Gen {
         }
         // Run LIR liveness, structured CFG shaping, and Wasm32 signature classification.
         intrin::of_symbols(self.p(), b, "wasm32", &mut self.itpl);
-        self.lv.fold_ops = lv::FOLD_FREE_ZEXT | lv::FOLD_CMP | lv::FOLD_SHAMT | lv::FOLD_SINC | lv::FOLD_WIDEN | lv::FOLD_SINK | ast::pick(
+        self.lv.fold_ops = lv::FOLD_FREE_ZEXT | lv::FOLD_CMP | lv::FOLD_SHAMT | lv::FOLD_SINC | lv::FOLD_WIDEN | lv::FOLD_SINK | lv::FOLD_ROT | ast::pick(
             self.simd,
             lv::FOLD_VSINK,
             0,
@@ -741,7 +739,8 @@ extend Gen {
         }
         // Lay out shadow stack and allocate/color Wasm locals, then emit prologue, body tasks, and epilogue.
         wa::encode(&self.me, &mut self.enc);
-        self.nwp = self.enc[0];
+        let mut ep: usize = 0;
+        self.nwp = read_uleb(&self.enc, &mut ep);
         self.vec_homes();
         if !self.frame_layout() {
             return false;
@@ -1579,12 +1578,17 @@ extend Gen {
         }
         let np = b.pool[b.sig as usize];
         fill(&mut self.pspill, np as usize, NONE);
+        fill(&mut self.par_local, np as usize, NONE);
         for k in 0..np {
             let pa = self.me.params[k as usize];
             if pa.leaf && pa.kind != wa::P_SKIP {
-                at = at + 15 & ~15u32;
-                self.pspill[k as usize] = at;
-                at += 16;
+                if (pa.kind == wa::P_MULTI || pa.kind == wa::P_DIRECT) && self.can_par_local(k) {
+                    self.par_local[k as usize] = 0;
+                } else {
+                    at = at + 15 & ~15u32;
+                    self.pspill[k as usize] = at;
+                    at += 16;
+                }
             }
         }
         self.res_slot = NONE;
@@ -1601,6 +1605,96 @@ extend Gen {
         self.home_base = at + 15 & ~15u32;
         self.home_top = 0;
         return true;
+    }
+
+    fn can_par_local(self: &Self, k: u32) bool {
+        let pa = self.me.params[k as usize];
+        if pa.kind != wa::P_MULTI && !(pa.kind == wa::P_DIRECT && pa.leaf) {
+            return false;
+        }
+        let b = self.b();
+        let xval = VPARAM | b.blocks[0].param_start + k;
+        let mut us = Vector::<Value>::new();
+        for bk_i in 0..b.blocks.len() {
+            if self.lv.rpo[bk_i] == NONE {
+                continue;
+            }
+            let bk = b.blocks[bk_i];
+            for j in bk.start..bk.start + bk.len {
+                let t = b.insts[j as usize];
+                lv::each_use(b, t, &mut us);
+                let mut hit = false;
+                for u in 0..us.len() {
+                    if us[u] == xval {
+                        hit = true;
+                        break;
+                    }
+                }
+                if !hit {
+                    continue;
+                }
+                let off = t.c as i32;
+                if t.op != O_LOAD || (t.aux & MEM_VOLATILE) != 0 || t.a != xval || is_vec(t.ty) || self.mem_x(j) || off < 0 {
+                    return false;
+                }
+                let uoff = off as u32;
+                let vsz = type_bytes(t.ty, 4);
+                let mut ok = false;
+                if pa.kind == wa::P_DIRECT {
+                    ok = uoff == 0 && vsz == type_bytes(pa.ty, 4) && wa::wtype(t.ty) == wa::wtype(pa.ty);
+                } else {
+                    let at_ = self.me.mpar_at[k as usize] as usize;
+                    let n = self.me.mpar_n[k as usize] as usize;
+                    for q in 0..n {
+                        let pty = self.me.mpar_ty[at_ + q];
+                        if uoff == self.me.mpar_off[at_ + q] && vsz == type_bytes(pty, 4) && wa::wtype(t.ty) == wa::wtype(
+                            pty,
+                        ) {
+                            ok = true;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    pub(module) const fn par_local_piece(self: &Self, ptr: Value, off: i32) Option<u32> {
+        if (ptr & VPARAM) == 0 || off < 0 {
+            return None;
+        }
+        let b = self.b();
+        let pv = ptr & ~VPARAM;
+        let e0 = b.blocks[0].param_start;
+        let np = b.pool[b.sig as usize];
+        if pv < e0 || pv >= e0 + np {
+            return None;
+        }
+        let k = (pv - e0) as usize;
+        let base = self.par_local[k];
+        if base == NONE {
+            return None;
+        }
+        let pa = self.me.params[k];
+        let uoff = off as u32;
+        if pa.kind == wa::P_DIRECT {
+            if uoff == 0 {
+                return Some(base);
+            }
+            return None;
+        }
+        let at_ = self.me.mpar_at[k] as usize;
+        let n = self.me.mpar_n[k] as usize;
+        for q in 0..n {
+            if uoff == self.me.mpar_off[at_ + q] {
+                return Some(base + q as u32);
+            }
+        }
+        return None;
     }
 
     const fn call_bytes(self: &Self, t: Inst) u32 {
@@ -2452,12 +2546,20 @@ extend Gen {
                 self.local_of[x as usize] = wp;
                 wp += 1;
             } else if pa.kind == wa::P_DIRECT {
+                if self.par_local[k as usize] != NONE {
+                    self.par_local[k as usize] = wp;
+                }
                 wp += 1;
             } else if pa.kind == wa::P_V128 && self.vreg[x as usize] {
                 self.local_of[x as usize] = wp;
                 wp += 1;
             } else if pa.kind == wa::P_I128 {
                 wp += 2;
+            } else if pa.kind == wa::P_MULTI {
+                if self.par_local[k as usize] != NONE {
+                    self.par_local[k as usize] = wp;
+                }
+                wp += self.me.mpar_n[k as usize];
             } else if pa.kind == wa::P_REF && (b.pool[(b.sig + 3 + k) as usize] & AGG) != 0 {
                 self.local_of[x as usize] = wp;
                 wp += 1;
@@ -2559,15 +2661,17 @@ extend Gen {
                 }
                 wp += 1;
             } else if pa.kind == wa::P_DIRECT {
-                let off = self.pspill[k as usize];
-                self.c.local(w::LOCAL_GET, self.fp);
-                self.c.local(w::LOCAL_GET, wp);
-                self.store_op(pa.ty, off);
-                if self.local_of[x as usize] != NONE {
+                if self.pspill[k as usize] != NONE {
+                    let off = self.pspill[k as usize];
                     self.c.local(w::LOCAL_GET, self.fp);
-                    self.c.i32_const(off as i32);
-                    self.c.op(w::I32_ADD);
-                    self.c.local(w::LOCAL_SET, self.local_of[x as usize]);
+                    self.c.local(w::LOCAL_GET, wp);
+                    self.store_op(pa.ty, off);
+                    if self.local_of[x as usize] != NONE {
+                        self.c.local(w::LOCAL_GET, self.fp);
+                        self.c.i32_const(off as i32);
+                        self.c.op(w::I32_ADD);
+                        self.c.local(w::LOCAL_SET, self.local_of[x as usize]);
+                    }
                 }
                 wp += 1;
             } else if pa.kind == wa::P_I128 && pa.leaf {
@@ -2584,6 +2688,25 @@ extend Gen {
                     self.c.local(w::LOCAL_SET, self.local_of[x as usize]);
                 }
                 wp += 2;
+            } else if pa.kind == wa::P_MULTI {
+                let n = self.me.mpar_n[k as usize] as u32;
+                if self.pspill[k as usize] != NONE {
+                    let off = self.pspill[k as usize];
+                    let al = b.pool[(pt & ~AGG) as usize + 1];
+                    let at_ = self.me.mpar_at[k as usize] as usize;
+                    for q in 0..n {
+                        self.c.local(w::LOCAL_GET, self.fp);
+                        self.c.local(w::LOCAL_GET, wp + q);
+                        self.store_al(self.me.mpar_ty[at_ + q as usize], off + self.me.mpar_off[at_ + q as usize], al);
+                    }
+                    if self.local_of[x as usize] != NONE {
+                        self.c.local(w::LOCAL_GET, self.fp);
+                        self.c.i32_const(off as i32);
+                        self.c.op(w::I32_ADD);
+                        self.c.local(w::LOCAL_SET, self.local_of[x as usize]);
+                    }
+                }
+                wp += n;
             } else if pa.kind == wa::P_I128 {
                 if self.home[x as usize] != NONE {
                     let h = self.home[x as usize];

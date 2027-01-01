@@ -24,9 +24,13 @@ pub(package) struct Pass {
 
 extend Pass as Copy {}
 
-/// Full Wasm32 calling-convention layout for a LIR signature, including optional multi-value return slots.
+/// Full Wasm32 calling-convention layout for a LIR signature, including optional multi-value parameter and return slots.
 pub(package) struct WSig {
     pub(package) params: Vector<Pass>,
+    pub(package) mpar_at: Vector<u32>,
+    pub(package) mpar_n: Vector<u8>,
+    pub(package) mpar_ty: Vector<u8>,
+    pub(package) mpar_off: Vector<u32>,
     pub(package) ret: Pass,
     pub(package) mret_n: u8,
     pub(package) mret_ty: [u8; 4],
@@ -40,6 +44,10 @@ extend WSig {
     pub(package) fn new() WSig {
         return WSig {
             params: Vector::<Pass>::new(),
+            mpar_at: Vector::<u32>::new(),
+            mpar_n: Vector::<u8>::new(),
+            mpar_ty: Vector::<u8>::new(),
+            mpar_off: Vector::<u32>::new(),
             ret: Pass { kind: P_SKIP, ty: T_NONE, leaf: false, sext: false },
             mret_n: 0,
             mret_ty: [0; 4],
@@ -53,6 +61,49 @@ extend WSig {
     /// Return true when the result travels through a prepended pointer parameter.
     pub(package) const fn sret(self: &Self) bool {
         return self.ret.kind == P_REF || self.ret.kind == P_I128;
+    }
+
+    /// Return true when at least one fixed parameter is flattened into multi-value pieces.
+    pub(package) const fn has_mpar(self: &Self) bool {
+        return self.mpar_ty.len() != 0;
+    }
+
+    /// Return true when `self` and `other` have identical `P_MULTI` parameter and return layouts.
+    pub(package) const fn same_mv(self: &Self, other: &Self) bool {
+        if self.unknown || other.unknown || self.nfixed != other.nfixed || self.variadic != other.variadic || self.params.len() != other.params.len() {
+            return false;
+        }
+        if self.ret.kind != other.ret.kind || self.ret.ty != other.ret.ty || self.ret.leaf != other.ret.leaf || self.ret.sext != other.ret.sext || self.mret_n != other.mret_n {
+            return false;
+        }
+        for k in 0..self.mret_n as usize {
+            if self.mret_ty[k] != other.mret_ty[k] || self.mret_off[k] != other.mret_off[k] {
+                return false;
+            }
+        }
+        for k in 0..self.nfixed as usize {
+            let p0 = self.params[k];
+            let p1 = other.params[k];
+            if p0.kind != p1.kind || p0.leaf != p1.leaf || p0.sext != p1.sext {
+                return false;
+            }
+            if p0.kind == P_MULTI {
+                let n = self.mpar_n[k];
+                if n != other.mpar_n[k] {
+                    return false;
+                }
+                let a0 = self.mpar_at[k] as usize;
+                let a1 = other.mpar_at[k] as usize;
+                for q in 0..n as usize {
+                    if self.mpar_ty[a0 + q] != other.mpar_ty[a1 + q] || self.mpar_off[a0 + q] != other.mpar_off[a1 + q] {
+                        return false;
+                    }
+                }
+            } else if p0.ty != p1.ty {
+                return false;
+            }
+        }
+        return true;
     }
 }
 
@@ -70,11 +121,16 @@ pub(package) fn classify(b: &Body, sig: u32, vregs: u32, out: &mut WSig) {
     classify_mv(b, sig, vregs, false, out);
 }
 
-/// Classify `sig` into `out`; when `mv` is true, promote `i128` and 1–16 byte aggregate returns from sret to `P_MULTI` direct wasm results.
+/// Classify `sig` into `out`; when `mv` is true (non-variadic internal ABI), promote `i128` and 1–16 byte
+/// aggregate returns and fixed 1–16 byte aggregate parameters to `P_MULTI` direct wasm values.
 pub(package) fn classify_mv(b: &Body, sig: u32, vregs: u32, mv: bool, out: &mut WSig) {
     let np = b.pool[sig as usize];
     let nf = b.pool[sig as usize + 1];
     out.params.truncate(0);
+    out.mpar_at.truncate(0);
+    out.mpar_n.truncate(0);
+    out.mpar_ty.truncate(0);
+    out.mpar_off.truncate(0);
     out.mret_n = 0;
     out.unknown = false;
     out.variadic = (nf & SIG_VARIADIC) != 0;
@@ -82,6 +138,8 @@ pub(package) fn classify_mv(b: &Body, sig: u32, vregs: u32, mv: bool, out: &mut 
     for k in 0..np {
         let pt = b.pool[(sig + 3 + k) as usize];
         out.params.push(pass(b, pt, vregs, &mut out.unknown));
+        out.mpar_at.push(0);
+        out.mpar_n.push(0);
     }
     let rt = b.pool[sig as usize + 2];
     out.ret = if rt == T_NONE as u32 {
@@ -89,56 +147,113 @@ pub(package) fn classify_mv(b: &Body, sig: u32, vregs: u32, mv: bool, out: &mut 
     } else {
         pass(b, rt, vregs, &mut out.unknown)
     };
-    if mv && !out.unknown && out.sret() {
-        if (rt & AGG) == 0 && out.ret.kind == P_I128 {
-            out.ret = Pass { kind: P_MULTI, ty: T_I128, leaf: false, sext: false };
-            out.mret_n = 2;
-            out.mret_ty[0] = T_I64;
-            out.mret_ty[1] = T_I64;
-            out.mret_off[0] = 0;
-            out.mret_off[1] = 8;
-        } else if (rt & AGG) != 0 {
-            let l = (rt & ~AGG) as usize;
-            let size = b.pool[l];
-            if size > 0 && size <= 16 {
-                let mut n: u8 = 0;
-                let mut off: u32 = 0;
-                let mut rem = size;
-                while rem >= 8 && n < 4 {
-                    out.mret_ty[n as usize] = T_I64;
-                    out.mret_off[n as usize] = off;
-                    n += 1;
-                    off += 8;
-                    rem -= 8;
-                }
-                while rem >= 4 && n < 4 {
-                    out.mret_ty[n as usize] = T_I32;
-                    out.mret_off[n as usize] = off;
-                    n += 1;
-                    off += 4;
-                    rem -= 4;
-                }
-                while rem >= 2 && n < 4 {
-                    out.mret_ty[n as usize] = T_I16;
-                    out.mret_off[n as usize] = off;
-                    n += 1;
-                    off += 2;
-                    rem -= 2;
-                }
-                while rem >= 1 && n < 4 {
-                    out.mret_ty[n as usize] = T_I8;
-                    out.mret_off[n as usize] = off;
-                    n += 1;
-                    off += 1;
-                    rem -= 1;
-                }
-                if rem == 0 && n > 0 {
+    if mv && !out.unknown && !out.variadic {
+        if out.sret() {
+            if (rt & AGG) == 0 && out.ret.kind == P_I128 {
+                out.ret = Pass { kind: P_MULTI, ty: T_I128, leaf: false, sext: false };
+                out.mret_n = 2;
+                out.mret_ty[0] = T_I64;
+                out.mret_ty[1] = T_I64;
+                out.mret_off[0] = 0;
+                out.mret_off[1] = 8;
+            } else if (rt & AGG) != 0 {
+                let l = (rt & ~AGG) as usize;
+                let n = pack_pieces(b.pool[l], &mut out.mret_ty, &mut out.mret_off);
+                if n > 0 {
                     out.ret = Pass { kind: P_MULTI, ty: T_NONE, leaf: true, sext: false };
                     out.mret_n = n;
                 }
             }
         }
+        let mut ptys: [u8; 4] = [0; 4];
+        let mut poffs: [u32; 4] = [0; 4];
+        for k in 0..out.nfixed as usize {
+            if out.params[k].kind != P_REF {
+                continue;
+            }
+            let pt = b.pool[(sig + 3 + k as u32) as usize];
+            if (pt & AGG) == 0 {
+                continue;
+            }
+            let n = agg_par_pieces(b, pt, &mut ptys, &mut poffs);
+            if n > 0 {
+                out.params[k] = Pass { kind: P_MULTI, ty: T_NONE, leaf: true, sext: false };
+                out.mpar_at[k] = out.mpar_ty.len() as u32;
+                out.mpar_n[k] = n;
+                for q in 0..n as usize {
+                    out.mpar_ty.push(ptys[q]);
+                    out.mpar_off.push(poffs[q]);
+                }
+            }
+        }
     }
+}
+
+const fn pack_pieces(size: u32, tys: &mut [u8; 4], offs: &mut [u32; 4]) u8 {
+    if size == 0 || size > 16 {
+        return 0;
+    }
+    let mut n: u8 = 0;
+    let mut off: u32 = 0;
+    let mut rem = size;
+    while rem >= 8 && n < 4 {
+        tys[n as usize] = T_I64;
+        offs[n as usize] = off;
+        n += 1;
+        off += 8;
+        rem -= 8;
+    }
+    while rem >= 4 && n < 4 {
+        tys[n as usize] = T_I32;
+        offs[n as usize] = off;
+        n += 1;
+        off += 4;
+        rem -= 4;
+    }
+    while rem >= 2 && n < 4 {
+        tys[n as usize] = T_I16;
+        offs[n as usize] = off;
+        n += 1;
+        off += 2;
+        rem -= 2;
+    }
+    while rem >= 1 && n < 4 {
+        tys[n as usize] = T_I8;
+        offs[n as usize] = off;
+        n += 1;
+        off += 1;
+        rem -= 1;
+    }
+    return ast::pick(rem == 0, n, 0u8);
+}
+
+const fn agg_par_pieces(b: &Body, pt: u32, tys: &mut [u8; 4], offs: &mut [u32; 4]) u8 {
+    let l = (pt & ~AGG) as usize;
+    let size = b.pool[l];
+    let nleaf = b.pool[l + 2];
+    if size == 0 || size > 16 || nleaf == 0 {
+        return 0;
+    }
+    if nleaf <= 4 {
+        let mut end: u32 = 0;
+        let mut ok = true;
+        for q in 0..nleaf as usize {
+            let off = b.pool[l + 3 + 2 * q];
+            let t = b.pool[l + 4 + 2 * q] as u8;
+            let sz = type_bytes(t, 4);
+            if is_vec(t) || t == T_I128 || t == T_NONE || sz == 0 || off < end || off + sz > size {
+                ok = false;
+                break;
+            }
+            tys[q] = t;
+            offs[q] = off;
+            end = off + sz;
+        }
+        if ok {
+            return nleaf as u8;
+        }
+    }
+    return pack_pieces(size, tys, offs);
 }
 
 const fn pass(b: &Body, pt: u32, vregs: u32, unknown: &mut bool) Pass {
@@ -196,6 +311,12 @@ pub(package) fn encode(s: &WSig, out: &mut Vector<u8>) {
             ps.push(w::I32);
         } else if p.kind == P_V128 {
             ps.push(w::V128);
+        } else if p.kind == P_MULTI {
+            let at = s.mpar_at[k] as usize;
+            let n = s.mpar_n[k] as usize;
+            for q in 0..n {
+                ps.push(wtype(s.mpar_ty[at + q]));
+            }
         }
     }
     if s.variadic {

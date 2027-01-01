@@ -188,6 +188,7 @@ sym @inord fn global
 sym @rev fn global
 sym @twice fn global
 sym @comm fn global
+sym @rotl fn global
 sym @shm fn global
 sym @qeq fn global
 fn @inord
@@ -221,11 +222,20 @@ b0(v0: i32):
 fn @comm
   sig (i32) -> i32
 b0(v0: i32):
-  v1 = iconst.i32 8
+  v1 = iconst.i32 9
   v2 = shl.i32 v0, v1
   v3 = iconst.i32 24
   v4 = lshr.i32 v0, v3
   v5 = add.i32 v4, v2
+  ret v5
+fn @rotl
+  sig (i32) -> i32
+b0(v0: i32):
+  v1 = iconst.i32 8
+  v2 = shl.i32 v0, v1
+  v3 = iconst.i32 24
+  v4 = lshr.i32 v0, v3
+  v5 = or.i32 v4, v2
   ret v5
 fn @shm
   sig (i32, i32) -> i32
@@ -272,6 +282,9 @@ b4:
     assert(holds(&obj, tee[0..2]) && holds(&obj, sub[0..2]), "twice");
     let comm: [u8; 7] = [0x74, 0x20, 0x00, 0x41, 0x18, 0x76, 0x6A];
     assert(holds(&obj, comm[0..7]), "comm");
+    // The whole body: its size (7), no locals, `local.get 0; i32.const 8; i32.rotl; end`.
+    let rotl: [u8; 8] = [0x07, 0x00, 0x20, 0x00, 0x41, 0x08, 0x77, 0x0B];
+    assert(holds(&obj, rotl[0..8]), "rotl");
     // The whole body: its size (7), no locals, the code.
     let shm: [u8; 8] = [0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x74, 0x0B];
     assert(holds(&obj, shm[0..8]), "shm");
@@ -283,6 +296,7 @@ int32_t inord(int32_t);
 int32_t rev(int32_t);
 int32_t twice(int32_t);
 int32_t comm(int32_t);
+int32_t rotl(int32_t);
 int32_t shm(int32_t, int32_t);
 _Bool qeq(const uint32_t *, const uint32_t *);
 int main(void) {
@@ -295,7 +309,8 @@ int main(void) {
     uint32_t x = (uint32_t)xs[k];
     if ((uint32_t)inord(xs[k]) != (x >> 24) - (x << 8) || (uint32_t)rev(xs[k]) != (x << 8) - (x >> 24)) return 1;
     if ((uint32_t)twice(xs[k]) != ((x >> 24) - (x << 8)) * (x >> 24)) return 2;
-    if ((uint32_t)comm(xs[k]) != (x >> 24) + (x << 8)) return 3;
+    if ((uint32_t)comm(xs[k]) != (x >> 24) + (x << 9)) return 3;
+    if ((uint32_t)rotl(xs[k]) != ((x << 8) | (x >> 24))) return 6;
     for (int n = 0; n < 70; n += 13) {
       if ((uint32_t)shm(xs[k], n) != x << (n & 31)) return 4;
     }

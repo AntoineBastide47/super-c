@@ -2029,12 +2029,24 @@ extend Isel {
                             pa.reg as u32
                         };
                         let lt = b.insts[li as usize];
-                        let lsz = if pa.v {
-                            type_bytes(lt.ty, 8) as u8
+                        let lfp = is_float(lt.ty);
+                        if lfp != pa.v {
+                            let lsz = type_bytes(lt.ty, 8) as u8;
+                            let mut cvt = m::minit(m::MI_FP_CVT, lsz);
+                            cvt.sub = ast::pick(lfp, m::CVT_GP_XMM, m::CVT_XMM_GP);
+                            cvt.scale = lsz;
+                            cvt.dst = self.inst_vreg[li as usize];
+                            cvt.src0 = phys;
+                            cvt.fl |= m::MIF_FP;
+                            self.emit(cvt);
                         } else {
-                            wsz(type_bits(lt.ty, 8))
-                        };
-                        self.emit_copy(self.inst_vreg[li as usize], phys, lsz, pa.v);
+                            let lsz = if pa.v {
+                                type_bytes(lt.ty, 8) as u8
+                            } else {
+                                wsz(type_bits(lt.ty, 8))
+                            };
+                            self.emit_copy(self.inst_vreg[li as usize], phys, lsz, pa.v);
+                        }
                     }
                     continue;
                 }

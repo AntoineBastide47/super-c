@@ -1556,7 +1556,9 @@ pub(package) fn emit(
     let mut warm_written: u64 = 0;
     let mut shrink_cfg_bad = false;
     if cr.shrink {
-        // Shrink-wrap requires a monotonic `0..first_after` / `first_after..nblk` partition with no `after -> warm` edges so `f.leave` cannot clobber live CSRs.
+        // Shrink-wrap requires a monotonic `0..first_after` / `first_after..nblk` partition;
+        // Win64 SEH additionally forbids any `after -> warm` edges, while SysV allows them
+        // via `f.leave` stubs as long as no CSR is live-in across the merge.
         let mut first_after: usize = nblk;
         for b in 0..nblk {
             if (mf.blocks[b].flags & m::MBF_AFTER) != 0 {
@@ -1567,6 +1569,8 @@ pub(package) fn emit(
         if first_after == 0 || first_after >= nblk {
             shrink_cfg_bad = true;
         } else {
+            let mut has_after_to_warm = false;
+            let mut blk_jtbl = Vector::<u32>::new();
             for b in first_after..nblk {
                 let bk = mf.blocks[b];
                 if (bk.flags & m::MBF_AFTER) == 0 {
@@ -1574,12 +1578,17 @@ pub(package) fn emit(
                     break;
                 }
                 if bk.succ0 != m::NONE_BLK && bk.succ0 as usize < first_after || bk.succ1 != m::NONE_BLK && bk.succ1 as usize < first_after {
-                    shrink_cfg_bad = true;
-                    break;
+                    if cfg.win {
+                        shrink_cfg_bad = true;
+                        break;
+                    }
+                    has_after_to_warm = true;
                 }
             }
             if !shrink_cfg_bad && mf.jtbls.len() > 0 {
-                for b in first_after..nblk {
+                blk_jtbl.resize_default(nblk);
+                for b in 0..nblk {
+                    blk_jtbl[b] = m::NONE_BLK;
                     let bk = mf.blocks[b];
                     let mut bi = bk.hi as usize;
                     while bi > bk.lo as usize {
@@ -1589,14 +1598,24 @@ pub(package) fn emit(
                             continue;
                         }
                         if ins.op == m::MI_JTBL && ins.imm_idx as usize < mf.jtbls.len() {
-                            let jt = mf.jtbls[ins.imm_idx as usize];
-                            if jt.def_blk != m::NONE_BLK && jt.def_blk as usize < first_after {
-                                shrink_cfg_bad = true;
-                            } else {
-                                for k in jt.tgt_lo..jt.tgt_lo + jt.tgt_len {
-                                    if mf.jt_targets[k as usize] as usize < first_after {
+                            blk_jtbl[b] = ins.imm_idx;
+                            if b >= first_after {
+                                let jt = mf.jtbls[ins.imm_idx as usize];
+                                if jt.def_blk != m::NONE_BLK && jt.def_blk as usize < first_after {
+                                    if cfg.win {
                                         shrink_cfg_bad = true;
-                                        break;
+                                    } else {
+                                        has_after_to_warm = true;
+                                    }
+                                } else {
+                                    for k in jt.tgt_lo..jt.tgt_lo + jt.tgt_len {
+                                        if mf.jt_targets[k as usize] as usize < first_after {
+                                            if cfg.win {
+                                                shrink_cfg_bad = true;
+                                                break;
+                                            }
+                                            has_after_to_warm = true;
+                                        }
                                     }
                                 }
                             }
@@ -1605,6 +1624,87 @@ pub(package) fn emit(
                     }
                     if shrink_cfg_bad {
                         break;
+                    }
+                }
+            }
+            if !shrink_cfg_bad && has_after_to_warm {
+                let mut use_m = Vector::<u64>::new();
+                let mut def_m = Vector::<u64>::new();
+                let mut in_m = Vector::<u64>::new();
+                use_m.resize_default(nblk);
+                def_m.resize_default(nblk);
+                in_m.resize_default(nblk);
+                for b in 0..nblk {
+                    let bk = mf.blocks[b];
+                    let mut um: u64 = 0;
+                    let mut dm: u64 = 0;
+                    for i in bk.lo as usize..bk.hi as usize {
+                        let ins = mf.insts[i];
+                        if (ins.fl & m::MIF_DEAD) != 0 {
+                            continue;
+                        }
+                        let rd = inst_reads_mask(mf, &ins, cfg) & X64_PHYS_MASK;
+                        um |= rd & ~dm;
+                        dm |= inst_writes_mask(mf, &ins) & X64_PHYS_MASK;
+                    }
+                    use_m[b] = um;
+                    def_m[b] = dm;
+                    in_m[b] = um;
+                }
+                for _iter in 0..nblk + 2 {
+                    let mut chg = false;
+                    let mut b = nblk;
+                    while b > 0 {
+                        b -= 1;
+                        let bk = mf.blocks[b];
+                        let mut out_m: u64 = 0;
+                        if bk.succ0 != m::NONE_BLK && bk.succ0 as usize < nblk {
+                            out_m |= in_m[bk.succ0 as usize];
+                        }
+                        if bk.succ1 != m::NONE_BLK && bk.succ1 as usize < nblk {
+                            out_m |= in_m[bk.succ1 as usize];
+                        }
+                        if blk_jtbl.len() == nblk && blk_jtbl[b] != m::NONE_BLK {
+                            let jt = mf.jtbls[blk_jtbl[b] as usize];
+                            if jt.def_blk != m::NONE_BLK && jt.def_blk as usize < nblk {
+                                out_m |= in_m[jt.def_blk as usize];
+                            }
+                            for k in jt.tgt_lo..jt.tgt_lo + jt.tgt_len {
+                                let t = mf.jt_targets[k as usize] as usize;
+                                if t < nblk {
+                                    out_m |= in_m[t];
+                                }
+                            }
+                        }
+                        let ni = use_m[b] | out_m & ~def_m[b];
+                        if ni != in_m[b] {
+                            in_m[b] = ni;
+                            chg = true;
+                        }
+                    }
+                    if !chg {
+                        break;
+                    }
+                }
+                for b in first_after..nblk {
+                    let bk = mf.blocks[b];
+                    if bk.succ0 != m::NONE_BLK && bk.succ0 as usize < first_after {
+                        warm_written |= in_m[bk.succ0 as usize];
+                    }
+                    if bk.succ1 != m::NONE_BLK && bk.succ1 as usize < first_after {
+                        warm_written |= in_m[bk.succ1 as usize];
+                    }
+                    if blk_jtbl.len() == nblk && blk_jtbl[b] != m::NONE_BLK {
+                        let jt = mf.jtbls[blk_jtbl[b] as usize];
+                        if jt.def_blk != m::NONE_BLK && jt.def_blk as usize < first_after {
+                            warm_written |= in_m[jt.def_blk as usize];
+                        }
+                        for k in jt.tgt_lo..jt.tgt_lo + jt.tgt_len {
+                            let t = mf.jt_targets[k as usize] as usize;
+                            if t < first_after {
+                                warm_written |= in_m[t];
+                            }
+                        }
                     }
                 }
             }
@@ -2737,6 +2837,34 @@ pub(package) fn emit(
                         };
                         c.sse_rr(0x66, opc, digit, xd);
                         c.byte(ins.disp as u32 & 0xFF);
+                    } else if ins.sub == m::FP_ANDPS || ins.sub == m::FP_ANDNPS || ins.sub == m::FP_ORPS {
+                        if !is_fp(ins.src1) {
+                            return false;
+                        }
+                        let fp_pfx: u32 = if d {
+                            0x66u32
+                        } else {
+                            0u32
+                        };
+                        let opc: u32 = switch ins.sub {
+                            m::FP_ANDPS => 0x0F54u32,
+                            m::FP_ANDNPS => 0x0F55u32,
+                            _ => 0x0F56u32,
+                        };
+                        if c.vex && is_fp(ins.src0) {
+                            c.vex_rr(
+                                fp_pfx,
+                                1,
+                                opc & 0xFF,
+                                false,
+                                false,
+                                xd,
+                                (ins.src0 - m::FP_BASE) as u8,
+                                (ins.src1 - m::FP_BASE) as u8,
+                            );
+                        } else {
+                            c.sse_rr(fp_pfx, opc, xd, (ins.src1 - m::FP_BASE) as u8);
+                        }
                     } else if ins.sub >= m::FP_PCMPEQB && ins.sub <= m::FP_PACKSSWB || ins.sub == m::FP_PUNPCKLQDQ {
                         if !is_fp(ins.src1) {
                             return false;

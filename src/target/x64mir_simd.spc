@@ -414,13 +414,19 @@ pub(package) const fn perm_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
         if pp.arg == lv::PZIP_LO || pp.arg == lv::PZIP_HI {
             return in_reg_of(cpu, t.ty);
         }
-        return place::in_vreg(t.ty) && (eb == 4 || cpu.vec_perm3 != 0);
+        return in_reg_of(cpu, t.ty) && (nb >= 16 || eb == 4 || cpu.vec_perm3 != 0);
     }
     if pp.kind == lv::PK_TBL1 {
-        if nb >= 32 && in_reg_of(cpu, t.ty) {
+        if nb == 32 && in_reg_of(cpu, t.ty) {
+            return true;
+        }
+        if nb == 64 && in_reg_of(cpu, t.ty) {
             return eb == 4 || eb == 8 || eb == 2 && cpu.vector == 64;
         }
         return place::in_vreg(t.ty) && (nb == 16 && eb == 4 || cpu.vec_perm3 != 0);
+    }
+    if pp.kind == lv::PK_TBL2 && nb == 32 && in_reg_of(cpu, t.ty) {
+        return true;
     }
     return place::in_vreg(t.ty) && cpu.vec_perm3 != 0;
 }
@@ -2097,6 +2103,21 @@ fn emit_vunzip(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg
         op3(c, 1, ast::pick(eb == 1, 0x63u32, 0x6Bu32), false, 16, cfg.avx, rd, rx, ry, SV0);
         return true;
     }
+    if cfg.avx {
+        let sh: u32 = ast::pick(eb == 1, 0x71, 0x72);
+        for (r, a) in [(SV0, ry), (rd, rx)] {
+            if odd {
+                c.vex_rr(0x66, 1, sh, false, false, 4, r, a);
+            } else {
+                c.vex_rr(0x66, 1, sh, false, false, 6, r, a);
+                c.byte(eb * 8);
+                c.vex_rr(0x66, 1, sh, false, false, 4, r, r);
+            }
+            c.byte(eb * 8);
+        }
+        c.vex_rr(0x66, 1, ast::pick(eb == 1, 0x63u32, 0x6Bu32), false, false, rd, rd, SV0);
+        return true;
+    }
     let sh: u32 = ast::pick(eb == 1, 0x0F71, 0x0F72);
     c.vmov(SV0, ry);
     if rd != rx {
@@ -2989,7 +3010,8 @@ fn emit_vop_reduce(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::Mi
         if nb == 64 {
             c.evex_rr(0x66, 3, ast::pick(is_float(lt), 0x1Bu32, 0x3Bu32), true, cur, 0, SV1);
         } else {
-            c.vex_rr(0x66, 3, ast::pick(is_float(lt), 0x19u32, 0x39u32), false, true, cur, 0, SV1);
+            let ext_op = ast::pick(is_float(lt) || cfg.cpu.vector < 32, 0x19u32, 0x39u32);
+            c.vex_rr(0x66, 3, ext_op, false, true, cur, 0, SV1);
         }
         c.byte(1);
         nb /= 2;
@@ -3386,6 +3408,170 @@ fn emit_vop_idiom(
                     0x4Eu8
                 },
             );
+            return true;
+        }
+        if pk == lv::PK_TBL2 && nb == 32 && eb == 8 {
+            let imm_a = (ms.imm0 & 0xFF) as u8;
+            let imm_b = (ms.imm0 >> 8 & 0xFF) as u8;
+            let imm_c = (ms.imm0 >> 16 & 0xFF) as u8;
+            let bmask_b = (ms.imm0 >> 24 & 0xFF) as u8;
+            let bmask_c = (ms.imm0 >> 32 & 0xFF) as u8;
+            let nsrc = (ms.imm0 >> 40 & 3) as u32;
+            let id_fl = (ms.imm0 >> 48 & 7) as u32;
+            let ra = if (id_fl & 1) != 0 {
+                rx
+            } else {
+                c.vex_rr(0x66, 3, 0x00, true, true, SV0, 0, rx);
+                c.byte(imm_a);
+                SV0
+            };
+            let rb = if (id_fl & 2) != 0 {
+                ry
+            } else {
+                c.vex_rr(0x66, 3, 0x00, true, true, SV1, 0, ry);
+                c.byte(imm_b);
+                SV1
+            };
+            c.vex_rr(0x66, 3, 0x02, false, true, rd, ra, rb);
+            c.byte(bmask_b);
+            if nsrc == 3 && bmask_c != 0 {
+                let rz = (ins.base - m::FP_BASE) as u8;
+                let rc = if (id_fl & 4) != 0 {
+                    rz
+                } else {
+                    c.vex_rr(0x66, 3, 0x00, true, true, SV1, 0, rz);
+                    c.byte(imm_c);
+                    SV1
+                };
+                c.vex_rr(0x66, 3, 0x02, false, true, rd, rd, rc);
+                c.byte(bmask_c);
+            }
+            return true;
+        }
+        if pk == lv::PK_TBL2 && nb == 32 && eb == 4 {
+            let wl = ms.w_lo as usize;
+            let bmask_b = (ms.imm0 & 0xFF) as u8;
+            let bmask_c = (ms.imm0 >> 8 & 0xFF) as u8;
+            let id_fl = (ms.imm0 >> 16 & 7) as u32;
+            let nsrc = (ms.imm0 >> 24 & 3) as u32;
+            let ra = if (id_fl & 1) != 0 {
+                rx
+            } else {
+                let k0 = cr.const_sym(
+                    "__sc_tab.",
+                    [
+                        mf.imm_pool[wl] as u64,
+                        mf.imm_pool[wl + 1] as u64,
+                        mf.imm_pool[wl + 2] as u64,
+                        mf.imm_pool[wl + 3] as u64,
+                    ],
+                );
+                c.vload(32, SV0, x::rip());
+                reloc_rip(cr, c, x::R_PC32, k0, 0);
+                c.vex_rr(0x66, 2, 0x36, false, true, SV0, SV0, rx);
+                SV0
+            };
+            let rb = if (id_fl & 2) != 0 {
+                ry
+            } else {
+                let k1 = cr.const_sym(
+                    "__sc_tab.",
+                    [
+                        mf.imm_pool[wl + 4] as u64,
+                        mf.imm_pool[wl + 5] as u64,
+                        mf.imm_pool[wl + 6] as u64,
+                        mf.imm_pool[wl + 7] as u64,
+                    ],
+                );
+                c.vload(32, SV1, x::rip());
+                reloc_rip(cr, c, x::R_PC32, k1, 0);
+                c.vex_rr(0x66, 2, 0x36, false, true, SV1, SV1, ry);
+                SV1
+            };
+            c.vex_rr(0x66, 3, 0x02, false, true, rd, ra, rb);
+            c.byte(bmask_b);
+            if nsrc == 3 && bmask_c != 0 {
+                let rz = (ins.base - m::FP_BASE) as u8;
+                let rc = if (id_fl & 4) != 0 {
+                    rz
+                } else {
+                    let k2 = cr.const_sym(
+                        "__sc_tab.",
+                        [
+                            mf.imm_pool[wl + 8] as u64,
+                            mf.imm_pool[wl + 9] as u64,
+                            mf.imm_pool[wl + 10] as u64,
+                            mf.imm_pool[wl + 11] as u64,
+                        ],
+                    );
+                    c.vload(32, SV1, x::rip());
+                    reloc_rip(cr, c, x::R_PC32, k2, 0);
+                    c.vex_rr(0x66, 2, 0x36, false, true, SV1, SV1, rz);
+                    SV1
+                };
+                c.vex_rr(0x66, 3, 0x02, false, true, rd, rd, rc);
+                c.byte(bmask_c);
+            }
+            return true;
+        }
+        if nb == 32 && eb <= 2 && (pk == lv::PK_TBL2 || pk == lv::PK_TBL1 && !(eb == 2 && cfg.cpu.vector == 64)) {
+            let mut cur = ms.w_lo as usize;
+            let active = (ms.imm0 & 0xFF) as u32;
+            let nsrc = (ms.imm0 >> 8 & 3) as u32;
+            let rz = if nsrc == 3 {
+                (ins.base - m::FP_BASE) as u8
+            } else {
+                0u8
+            };
+            let srcs: [u8; 3] = [rx, ry, rz];
+            let mut has_acc = false;
+            for o in 0..nsrc {
+                let rs = srcs[o as usize];
+                if (active & 1u32 << 2 * o) != 0 {
+                    let k = cr.const_sym(
+                        "__sc_tab.",
+                        [
+                            mf.imm_pool[cur] as u64,
+                            mf.imm_pool[cur + 1] as u64,
+                            mf.imm_pool[cur + 2] as u64,
+                            mf.imm_pool[cur + 3] as u64,
+                        ],
+                    );
+                    cur += 4;
+                    c.vload(32, SV0, x::rip());
+                    reloc_rip(cr, c, x::R_PC32, k, 0);
+                    if !has_acc {
+                        c.vex_rr(0x66, 2, 0x00, false, true, rd, rs, SV0);
+                        has_acc = true;
+                    } else {
+                        c.vex_rr(0x66, 2, 0x00, false, true, SV0, rs, SV0);
+                        c.vex_rr(0x66, 1, 0xEB, false, true, rd, rd, SV0);
+                    }
+                }
+                if (active & 1u32 << 2 * o + 1) != 0 {
+                    c.vex_rr(0x66, 3, 0x46, false, true, SV1, rs, rs);
+                    c.byte(0x01);
+                    let k = cr.const_sym(
+                        "__sc_tab.",
+                        [
+                            mf.imm_pool[cur] as u64,
+                            mf.imm_pool[cur + 1] as u64,
+                            mf.imm_pool[cur + 2] as u64,
+                            mf.imm_pool[cur + 3] as u64,
+                        ],
+                    );
+                    cur += 4;
+                    c.vload(32, SV0, x::rip());
+                    reloc_rip(cr, c, x::R_PC32, k, 0);
+                    if !has_acc {
+                        c.vex_rr(0x66, 2, 0x00, false, true, rd, SV1, SV0);
+                        has_acc = true;
+                    } else {
+                        c.vex_rr(0x66, 2, 0x00, false, true, SV0, SV1, SV0);
+                        c.vex_rr(0x66, 1, 0xEB, false, true, rd, rd, SV0);
+                    }
+                }
+            }
             return true;
         }
         if pk == lv::PK_TBL1 && ms.w_len == 0 {

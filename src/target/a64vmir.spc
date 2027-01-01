@@ -409,7 +409,7 @@ pub(package) struct MirCfg {
     pub(package) far: bool,
     pub(package) wide_jt: bool,
     pub(package) verify: bool,
-    pub(package) dit_slot: i64,
+    pub(package) dit_on: bool,
     pub(package) va_save: u32,
 }
 

@@ -190,6 +190,9 @@ pub(package) const FP_ABS: u8 = 40;
 pub(package) const FP_ROUND: u8 = 41;
 pub(package) const FP_PUNPCKLQDQ: u8 = 42;
 pub(package) const FP_PSRLDQ_I: u8 = 43;
+pub(package) const FP_ANDPS: u8 = 44;
+pub(package) const FP_ANDNPS: u8 = 45;
+pub(package) const FP_ORPS: u8 = 46;
 
 pub(package) const CVT_SI2F: u8 = 0;
 pub(package) const CVT_UI2F: u8 = 1;

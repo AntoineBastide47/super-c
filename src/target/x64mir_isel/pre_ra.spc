@@ -1221,6 +1221,7 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     fill(&mut ret_clone, first_after, m::NONE_BLK);
     let orig_nb = nb;
     let mut clone_abort = false;
+    let mut has_after_to_warm = false;
     for b in first_after..orig_nb {
         if (mf.blocks[b].flags & m::MBF_AFTER) == 0 {
             clone_abort = true;
@@ -1235,8 +1236,12 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             let w = tgt as usize;
             let cidx = clone_warm_exit_blk(mf, &mut ret_clone, w);
             if cidx == m::NONE_BLK {
-                clone_abort = true;
-                break;
+                if cfg.win {
+                    clone_abort = true;
+                    break;
+                }
+                has_after_to_warm = true;
+                continue;
             }
             if si == 0 {
                 mf.blocks.index_mut(b).succ0 = cidx;
@@ -1286,8 +1291,12 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     }
                     let cidx = clone_warm_exit_blk(mf, &mut ret_clone, tgt as usize);
                     if cidx == m::NONE_BLK {
-                        clone_abort = true;
-                        break;
+                        if cfg.win {
+                            clone_abort = true;
+                            break;
+                        }
+                        has_after_to_warm = true;
+                        continue;
                     }
                     if ci == 0 {
                         mf.jtbls.index_mut(q).def_blk = cidx;
@@ -1322,15 +1331,23 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         let s1 = mf.blocks[b].succ1;
         if s0 != m::NONE_BLK {
             if s0 as usize < first_after {
-                return;
+                if cfg.win {
+                    return;
+                }
+                has_after_to_warm = true;
+            } else {
+                has_after_pred[s0 as usize] = true;
             }
-            has_after_pred[s0 as usize] = true;
         }
         if s1 != m::NONE_BLK {
             if s1 as usize < first_after {
-                return;
+                if cfg.win {
+                    return;
+                }
+                has_after_to_warm = true;
+            } else {
+                has_after_pred[s1 as usize] = true;
             }
-            has_after_pred[s1 as usize] = true;
         }
     }
     let mut warm_has_loop = false;
@@ -1383,7 +1400,10 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     is_entry[d] = true;
                 }
             } else if d < first_after {
-                return;
+                if cfg.win {
+                    return;
+                }
+                has_after_to_warm = true;
             } else {
                 has_after_pred[d] = true;
             }
@@ -1395,7 +1415,10 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     is_entry[t] = true;
                 }
             } else if t < first_after {
-                return;
+                if cfg.win {
+                    return;
+                }
+                has_after_to_warm = true;
             } else {
                 has_after_pred[t] = true;
             }
@@ -1534,7 +1557,7 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     fill(&mut split_id, nv, 255u8);
     let mut split_vregs = Vector::<u32>::new();
     for v in 0..nv {
-        if def_warm[v] && (!def_after[v] || !warm_has_jtbl && !def_warm_non0[v]) && use_after[v] && !mf.vreg_remat[v] {
+        if def_warm[v] && (!def_after[v] || !has_after_to_warm && !warm_has_jtbl && !def_warm_non0[v]) && use_after[v] && !mf.vreg_remat[v] {
             if split_vregs.len() >= 32 {
                 return;
             }
@@ -2399,7 +2422,7 @@ fn pre_ra_commute_swap(mf: &mut m::MirFn) {
             if (ins.fl & m::MIF_DEAD) != 0 || (ins.fl & m::MIF_TIED) == 0 || !is_vreg(ins.src0) || !is_vreg(ins.src1) || ins.src0 == ins.src1 {
                 continue;
             }
-            let comm = ins.op == m::MI_ALU_RR && is_comm_alu_sub(ins.sub) || ins.op == m::MI_IMUL_RR || ins.op == m::MI_FP_ALU_RR && (ins.sub == m::FP_ADD || ins.sub == m::FP_MUL || ins.sub == m::FP_PAND || ins.sub == m::FP_POR || ins.sub == m::FP_PXOR || ins.sub == m::FP_PADDB || ins.sub == m::FP_PADDW || ins.sub == m::FP_PADDD || ins.sub == m::FP_PADDQ);
+            let comm = ins.op == m::MI_ALU_RR && is_comm_alu_sub(ins.sub) || ins.op == m::MI_IMUL_RR || ins.op == m::MI_FP_ALU_RR && (ins.sub == m::FP_ADD || ins.sub == m::FP_MUL || ins.sub == m::FP_PAND || ins.sub == m::FP_POR || ins.sub == m::FP_PXOR || ins.sub == m::FP_ANDPS || ins.sub == m::FP_ORPS || ins.sub == m::FP_PADDB || ins.sub == m::FP_PADDW || ins.sub == m::FP_PADDD || ins.sub == m::FP_PADDQ);
             if !comm {
                 continue;
             }
@@ -3252,6 +3275,65 @@ fn partition_shrink_noret(mf: &mut m::MirFn, cfg: &m::MirCfg) {
 }
 
 /// Run pre-RA virtual-register passes on `mf` (DCE, copy propagation, CSE, remat sinking, pressure-bounded LICM, local scheduling, commute swap, two-address copies, and shrink-wrap split).
+fn pre_ra_fold_bitcast_roundtrip(mf: &mut m::MirFn) {
+    let nv = mf.nvregs as usize;
+    let ni = mf.insts.len();
+    if nv == 0 || ni == 0 {
+        return;
+    }
+    let mut defs = Vector::<u32>::new();
+    defs.resize_default(nv);
+    let mut def_at = Vector::<u32>::new();
+    fill(&mut def_at, nv, m::NO_REG);
+    for i in 0..ni {
+        let ins = mf.insts[i];
+        if (ins.fl & m::MIF_DEAD) != 0 {
+            continue;
+        }
+        if is_vreg(ins.dst) {
+            let v = (ins.dst - m::VREG_BASE) as usize;
+            defs[v] += 1;
+            def_at[v] = i as u32;
+        }
+    }
+    for i in 0..ni {
+        let ins = mf.insts[i];
+        if (ins.fl & m::MIF_DEAD) != 0 || ins.op != m::MI_FP_CVT || ins.sub != m::CVT_GP_XMM && ins.sub != m::CVT_XMM_GP {
+            continue;
+        }
+        if !is_vreg(ins.dst) || !is_vreg(ins.src0) {
+            continue;
+        }
+        let sv = (ins.src0 - m::VREG_BASE) as usize;
+        if defs[sv] != 1 || def_at[sv] == m::NO_REG {
+            continue;
+        }
+        let d_ins = mf.insts[def_at[sv] as usize];
+        if (d_ins.fl & m::MIF_DEAD) != 0 || d_ins.op != m::MI_FP_CVT || !is_vreg(d_ins.src0) {
+            continue;
+        }
+        let ov = (d_ins.src0 - m::VREG_BASE) as usize;
+        if defs[ov] != 1 || d_ins.sz != ins.sz {
+            continue;
+        }
+        let want_dsub = ast::pick(ins.sub == m::CVT_GP_XMM, m::CVT_XMM_GP, m::CVT_GP_XMM);
+        if d_ins.sub != want_dsub {
+            continue;
+        }
+        let dv = (ins.dst - m::VREG_BASE) as usize;
+        let to_fp = ins.sub == m::CVT_GP_XMM;
+        if to_fp && (mf.vreg_vec_sz[dv] > 16 || mf.vreg_vec_sz[ov] > 16) {
+            continue;
+        }
+        let mut cp = m::minit(m::MI_COPY, ins.sz);
+        cp.dst = ins.dst;
+        cp.src0 = d_ins.src0;
+        cp.fl = ast::pick(to_fp, m::MIF_FP, 0u16);
+        cp.line_idx = ins.line_idx;
+        mf.insts[i] = cp;
+    }
+}
+
 pub(package) fn pre_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     rewrite_tail_stack_args(mf);
     if mf.uses_ymm {
@@ -3268,6 +3350,7 @@ pub(package) fn pre_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             }
         }
     }
+    pre_ra_fold_bitcast_roundtrip(mf);
     pre_ra_dce(mf);
     pre_ra_copy_prop(mf);
     if pre_ra_cse(mf) {
@@ -3320,6 +3403,33 @@ const fn push_wr(ri: &mut gra::RaInst, r: u32) {
 /// Extract `gra::RaFunc` constraints and CFG edges (including jump-table `extra_succs`) from `mf` for `greedy_ra::solve`.
 /// Populates vreg sizes (YMM/ZMM vs. 16-byte), shrink-split warm-region preferences,
 /// per-block weights, and per-instruction operand/tie/clobber/copy-hint descriptors.
+const fn fp_movi_is_rodata(mf: &m::MirFn, ins: m::MInst) bool {
+    if ins.imm_idx == m::NO_REG || ins.imm_idx as usize >= mf.imm_pool.len() {
+        return false;
+    }
+    let base_i = ins.imm_idx as usize;
+    let nwords: usize = if ins.sz == 64 {
+        8
+    } else if ins.sz == 32 {
+        4
+    } else if ins.sz == 16 {
+        2
+    } else {
+        1
+    };
+    if base_i + nwords > mf.imm_pool.len() {
+        return false;
+    }
+    let mut all_z = true;
+    let mut all_1 = nwords >= 2;
+    for k in 0..nwords {
+        let w = mf.imm_pool[base_i + k] as u64;
+        all_z = all_z && w == 0;
+        all_1 = all_1 && w == ~0u64;
+    }
+    return !all_z && !all_1;
+}
+
 pub(package) fn build_ra_func(mf: &m::MirFn, ra: &mut gra::RaFunc) {
     // Phase 1: populate vreg metadata, spill-slot widths, and shrink-split preferences.
     ra.clear();
@@ -3405,10 +3515,14 @@ pub(package) fn build_ra_func(mf: &m::MirFn, ra: &mut gra::RaFunc) {
         }
     }
     if mf.shrink_split && mf.nvregs > 0 {
-        fill(&mut ra.vreg_no_csr, mf.nvregs as usize, false);
-        for b in 0..mf.blocks.len() {
+        let nb = mf.blocks.len();
+        let nv = mf.nvregs as usize;
+        fill(&mut ra.vreg_no_csr, nv, false);
+        let mut first_after: usize = nb;
+        for b in 0..nb {
             let bk = mf.blocks[b];
             if (bk.flags & m::MBF_AFTER) != 0 {
+                first_after = b;
                 break;
             }
             for i in bk.lo as usize..bk.hi as usize {
@@ -3430,6 +3544,211 @@ pub(package) fn build_ra_func(mf: &m::MirFn, ra: &mut gra::RaFunc) {
                 }
                 if is_vreg(ins.idx) {
                     ra.vreg_no_csr[(ins.idx - m::VREG_BASE) as usize] = true;
+                }
+            }
+        }
+        // Any vreg live-in at an `after -> warm` merge target must avoid CSRs so
+        // `f.leave` cannot overwrite a value carried from `after` through warm code.
+        if first_after > 0 && first_after < nb {
+            let mut has_after_to_warm = false;
+            let mut blk_jtbl = Vector::<u32>::new();
+            for b in first_after..nb {
+                let bk = mf.blocks[b];
+                if bk.succ0 != m::NONE_BLK && bk.succ0 as usize < first_after || bk.succ1 != m::NONE_BLK && bk.succ1 as usize < first_after {
+                    has_after_to_warm = true;
+                    break;
+                }
+            }
+            if mf.jtbls.len() > 0 {
+                fill(&mut blk_jtbl, nb, m::NONE_BLK);
+                for b in 0..nb {
+                    let bk = mf.blocks[b];
+                    let mut bi = bk.hi as usize;
+                    while bi > bk.lo as usize {
+                        bi -= 1;
+                        let ins = mf.insts[bi];
+                        if (ins.fl & m::MIF_DEAD) != 0 {
+                            continue;
+                        }
+                        if ins.op == m::MI_JTBL && ins.imm_idx as usize < mf.jtbls.len() {
+                            blk_jtbl[b] = ins.imm_idx;
+                            if b >= first_after {
+                                let jt = mf.jtbls[ins.imm_idx as usize];
+                                if jt.def_blk != m::NONE_BLK && jt.def_blk as usize < first_after {
+                                    has_after_to_warm = true;
+                                } else {
+                                    for k in jt.tgt_lo..jt.tgt_lo + jt.tgt_len {
+                                        if mf.jt_targets[k as usize] as usize < first_after {
+                                            has_after_to_warm = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if has_after_to_warm {
+                let mut cand_id = Vector::<u32>::new();
+                fill(&mut cand_id, nv, m::NO_REG);
+                let mut nc: usize = 0;
+                for v in 0..nv {
+                    if !ra.vreg_no_csr[v] {
+                        cand_id[v] = nc as u32;
+                        nc += 1;
+                    }
+                }
+                if nc > 0 {
+                    let words = (nc + 63) / 64;
+                    if nb * words <= 16384 {
+                        let mut use_bv = Vector::<u64>::new();
+                        let mut def_bv = Vector::<u64>::new();
+                        let mut in_bv = Vector::<u64>::new();
+                        fill(&mut use_bv, nb * words, 0u64);
+                        fill(&mut def_bv, nb * words, 0u64);
+                        fill(&mut in_bv, nb * words, 0u64);
+                        for b in first_after..nb {
+                            let bk = mf.blocks[b];
+                            let base = b * words;
+                            for i in bk.lo as usize..bk.hi as usize {
+                                let ins = mf.insts[i];
+                                if (ins.fl & m::MIF_DEAD) != 0 {
+                                    continue;
+                                }
+                                let rds: [u32; 4] = [ins.src0, ins.src1, ins.base, ins.idx];
+                                for rk in 0..4usize {
+                                    if is_vreg(rds[rk]) {
+                                        let cid = cand_id[(rds[rk] - m::VREG_BASE) as usize];
+                                        if cid != m::NO_REG {
+                                            let w = (cid / 64) as usize;
+                                            let mbit = 1u64 << (cid & 63) as u64;
+                                            if (def_bv[base + w] & mbit) == 0 {
+                                                use_bv[base + w] |= mbit;
+                                            }
+                                        }
+                                    }
+                                }
+                                if is_vreg(ins.dst) {
+                                    let cid = cand_id[(ins.dst - m::VREG_BASE) as usize];
+                                    if cid != m::NO_REG {
+                                        def_bv[base + (cid / 64) as usize] |= 1u64 << (cid & 63) as u64;
+                                    }
+                                }
+                            }
+                            for w in 0..words {
+                                in_bv[base + w] = use_bv[base + w];
+                            }
+                        }
+                        for _iter in 0..nb + 2 {
+                            let mut chg = false;
+                            let mut b = nb;
+                            while b > 0 {
+                                b -= 1;
+                                let base = b * words;
+                                let bk = mf.blocks[b];
+                                let s0 = bk.succ0;
+                                let s1 = bk.succ1;
+                                let jt_idx = if blk_jtbl.len() == nb {
+                                    blk_jtbl[b]
+                                } else {
+                                    m::NONE_BLK
+                                };
+                                for w in 0..words {
+                                    let mut out_w: u64 = 0;
+                                    if s0 != m::NONE_BLK && s0 as usize < nb {
+                                        out_w |= in_bv[s0 as usize * words + w];
+                                    }
+                                    if s1 != m::NONE_BLK && s1 as usize < nb {
+                                        out_w |= in_bv[s1 as usize * words + w];
+                                    }
+                                    if jt_idx != m::NONE_BLK {
+                                        let jt = mf.jtbls[jt_idx as usize];
+                                        if jt.def_blk != m::NONE_BLK && jt.def_blk as usize < nb {
+                                            out_w |= in_bv[jt.def_blk as usize * words + w];
+                                        }
+                                        for k in jt.tgt_lo..jt.tgt_lo + jt.tgt_len {
+                                            let t = mf.jt_targets[k as usize] as usize;
+                                            if t < nb {
+                                                out_w |= in_bv[t * words + w];
+                                            }
+                                        }
+                                    }
+                                    let ni_w = use_bv[base + w] | out_w & ~def_bv[base + w];
+                                    if ni_w != in_bv[base + w] {
+                                        in_bv[base + w] = ni_w;
+                                        chg = true;
+                                    }
+                                }
+                            }
+                            if !chg {
+                                break;
+                            }
+                        }
+                        let mut live_w = Vector::<u64>::new();
+                        fill(&mut live_w, words, 0u64);
+                        for b in first_after..nb {
+                            let bk = mf.blocks[b];
+                            if bk.succ0 != m::NONE_BLK && bk.succ0 as usize < first_after {
+                                for w in 0..words {
+                                    live_w[w] |= in_bv[bk.succ0 as usize * words + w];
+                                }
+                            }
+                            if bk.succ1 != m::NONE_BLK && bk.succ1 as usize < first_after {
+                                for w in 0..words {
+                                    live_w[w] |= in_bv[bk.succ1 as usize * words + w];
+                                }
+                            }
+                            if blk_jtbl.len() == nb && blk_jtbl[b] != m::NONE_BLK {
+                                let jt = mf.jtbls[blk_jtbl[b] as usize];
+                                if jt.def_blk != m::NONE_BLK && jt.def_blk as usize < first_after {
+                                    for w in 0..words {
+                                        live_w[w] |= in_bv[jt.def_blk as usize * words + w];
+                                    }
+                                }
+                                for k in jt.tgt_lo..jt.tgt_lo + jt.tgt_len {
+                                    let t = mf.jt_targets[k as usize] as usize;
+                                    if t < first_after {
+                                        for w in 0..words {
+                                            live_w[w] |= in_bv[t * words + w];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for v in 0..nv {
+                            let cid = cand_id[v];
+                            if cid != m::NO_REG && (live_w[(cid / 64) as usize] >> (cid & 63) as u64 & 1u64) != 0 {
+                                ra.vreg_no_csr[v] = true;
+                            }
+                        }
+                    } else {
+                        for b in first_after..nb {
+                            let bk = mf.blocks[b];
+                            for i in bk.lo as usize..bk.hi as usize {
+                                let ins = mf.insts[i];
+                                if (ins.fl & m::MIF_DEAD) != 0 {
+                                    continue;
+                                }
+                                if is_vreg(ins.dst) {
+                                    ra.vreg_no_csr[(ins.dst - m::VREG_BASE) as usize] = true;
+                                }
+                                if is_vreg(ins.src0) {
+                                    ra.vreg_no_csr[(ins.src0 - m::VREG_BASE) as usize] = true;
+                                }
+                                if is_vreg(ins.src1) {
+                                    ra.vreg_no_csr[(ins.src1 - m::VREG_BASE) as usize] = true;
+                                }
+                                if is_vreg(ins.base) {
+                                    ra.vreg_no_csr[(ins.base - m::VREG_BASE) as usize] = true;
+                                }
+                                if is_vreg(ins.idx) {
+                                    ra.vreg_no_csr[(ins.idx - m::VREG_BASE) as usize] = true;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3542,6 +3861,8 @@ pub(package) fn build_ra_func(mf: &m::MirFn, ra: &mut gra::RaFunc) {
                     if v64 < -2147483648i64 || v64 > 4294967295i64 {
                         ri.fl |= gra::RAF_REMAT_HEAVY;
                     }
+                } else if ins.op == m::MI_FP_MOVI && (ins.fl & m::MIF_REMAT) != 0 && fp_movi_is_rodata(mf, ins) {
+                    ri.fl |= gra::RAF_REMAT_HEAVY;
                 }
             },
             m::MI_SYMADDR => {

@@ -1088,7 +1088,14 @@ pub(package) fn shrinkable<G: RegGen + NativeGen>(g: &mut G, width: u32, relayou
         if dead || !g.shrink_inst_x(i as u32, t) {
             continue;
         }
-        if !g.cr_ref().lv.rare[d as usize] {
+        let bk = b.blocks[d as usize];
+        let end_op = if bk.len != 0 {
+            b.insts[(bk.start + bk.len - 1) as usize].op
+        } else {
+            0u8
+        };
+        let is_trap = d != 0 && (end_op == O_PANIC || end_op == O_UNREACHABLE);
+        if !g.cr_ref().lv.rare[d as usize] && !is_trap {
             if warm.len() as u32 < lv::WARM_CALLS {
                 warm.push(i as u32);
             } else if b.insts.len() as u32 > lv::WARM_SIZE {
@@ -2689,11 +2696,17 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
                 continue;
             }
             if op == O_LOAD {
+                if in_mem(t.ty) && (t.a & (VPARAM | VFLAG)) == 0 && slot_of[t.a as usize] != NONE {
+                    escaped[slot_of[t.a as usize] as usize] = true;
+                }
                 continue;
             }
             if op == O_STORE {
                 if (t.b & (VPARAM | VFLAG)) == 0 && slot_of[t.b as usize] != NONE {
                     escaped[slot_of[t.b as usize] as usize] = true;
+                }
+                if in_mem(b.type_of(t.b)) && (t.a & (VPARAM | VFLAG)) == 0 && slot_of[t.a as usize] != NONE {
+                    escaped[slot_of[t.a as usize] as usize] = true;
                 }
                 continue;
             }
@@ -2887,6 +2900,24 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
             }
         }
     }
+    // Mark instruction `H_SPADDR` homes (e.g., 32B `in_mem` vectors whose address is formed via `sp + off`).
+    for j in 0..ni {
+        if j < cr.va.len() && cr.va[j].home == H_SPADDR && cr.va[j].off >= 0 {
+            let sz = type_bytes(b.insts[j].ty, cr.ptr);
+            if sz != 0 {
+                let slo = (cr.va[j].off & ~7i32).max(win_lo);
+                let shi = (cr.va[j].off + sz as i32 + 7 & ~7i32).min(win_hi);
+                let mut off = slo;
+                while off < shi {
+                    let bit = (off - win_lo >> 3) as u64;
+                    if bit < 64 {
+                        pre_bad |= 1u64 << bit;
+                    }
+                    off += 8;
+                }
+            }
+        }
+    }
     let excls: [i64; 3] = [excl0, excl1, excl2];
     for q in 0..3usize {
         let ex = excls[q];
@@ -2895,6 +2926,34 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
             if bit < 64 {
                 pre_bad |= 1u64 << bit;
             }
+        }
+    }
+    // Close `pre_bad` over any local slot whose byte span partially intersects `pre_bad` so an
+    // address calculation at a `pre_bad` start offset can never leave trailing slot bytes unmasked.
+    let lim = ns.min(8);
+    for _ in 0..lim {
+        let mut grew = false;
+        for s in 0..ns {
+            if s < cr.slot_off.len() && s < cr.lv.slot_al.len() && cr.lv.slot_al[s] != 0 && b.slots[s].size != 0 {
+                let slo = (cr.slot_off[s] as i32 & ~7i32).max(win_lo);
+                let shi = ((cr.slot_off[s] + b.slots[s].size + 7) as i32 & ~7i32).min(win_hi);
+                let mut sm: u64 = 0;
+                let mut off = slo;
+                while off < shi {
+                    let bit = (off - win_lo >> 3) as u64;
+                    if bit < 64 {
+                        sm |= 1u64 << bit;
+                    }
+                    off += 8;
+                }
+                if (sm & pre_bad) != 0 && (sm & ~pre_bad) != 0 {
+                    pre_bad |= sm;
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
         }
     }
     return (win_lo, win_hi, pre_bad, call_bad & ~pre_bad);

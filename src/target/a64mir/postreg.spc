@@ -3509,16 +3509,6 @@ extend Outliner {
         self.syms[stub_id as usize] = sym;
     }
 
-    /// Try outlining an epilogue (`>= 4` words, or `>= 3` in `cold_fn`) into `__sc_out.epi.<id>`.
-    /// Caller must ensure `!debug && !sw && !pm && !stub`.
-    pub(package) fn try_outline_epilogue(self: &mut Self, epi: []u32, cold_fn: bool) OutlineHit {
-        let min_len: usize = ast::pick(cold_fn, 3, 4);
-        if epi.len() < min_len || !is_outlineable_seq(epi, true) {
-            return OutlineHit { matched: false, stub_id: OUT_NONE, sym: OUT_NONE, need_emit: false, is_tail: true };
-        }
-        return self.lookup_or_insert(epi, 0, cold_fn);
-    }
-
     /// Try outlining a cold slice (`>= 3` tail words or `>= 4` non-tail words) into `__sc_out.seq.<id>`.
     /// For `is_tail == false`, caller must ensure the enclosing function is framed (`!leaf`) so LR is saved.
     pub(package) fn try_outline_cold_seq(self: &mut Self, words: []u32, is_tail: bool, cold_sec: bool) OutlineHit {

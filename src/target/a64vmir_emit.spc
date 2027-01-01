@@ -15,7 +15,7 @@ const A64_PHYS_MAX: u32 = 64;
 const A64_PHYS_MASK: u64 = 0xFFFFFFFFFFFFFFFFu64;
 const CJT_CODE: u32 = 0x80000000;
 const NORET_TERM: u32 = 0x80000000;
-const MRS_DIT_IP0: u32 = 0xD53B42B0; // mrs x16, dit
+const MRS_DIT_BASE: u32 = 0xD53B42A0; // mrs x<rt>, dit
 const MSR_DIT_1: u32 = 0xD503415F; // msr dit, #1
 const MSR_DIT_0: u32 = 0xD503405F; // msr dit, #0
 
@@ -2071,7 +2071,7 @@ extend EmitCtx<'_> {
         return self.code.len() as u32 - 1;
     }
 
-    fn emit_atomic(self: &mut Self, ins: &m::MInst) {
+    fn emit_atomic(self: &mut Self, ins: &m::MInst) u32 {
         let ma = self.mf.atomics[ins.imm_idx as usize];
         let size = (ma.bytes as u32).trailing_zeros() as u32;
         let acq = ma.ord == MO_ACQUIRE || ma.ord == MO_ACQ_REL || ma.ord == MO_SEQ_CST;
@@ -2079,11 +2079,11 @@ extend EmitCtx<'_> {
         let (base, off) = self.resolve_mem_base(ins.base, ins.disp);
         if ma.op == O_ALOAD && !acq {
             self.mem(mkind_of(ma.bytes, false, false), true, ins.dst & 31, base, off);
-            return;
+            return NONE;
         }
         if ma.op == O_ASTORE && !rel {
             self.mem(mkind_of(ma.bytes, false, false), false, ins.src0 & 31, base, off);
-            return;
+            return NONE;
         }
         let rp = if off != 0 {
             self.add_off(a::IP1, base, off);
@@ -2099,11 +2099,11 @@ extend EmitCtx<'_> {
             } else {
                 self.put(a::ldar(size, true, rd, rp));
             }
-            return;
+            return NONE;
         }
         if ma.op == O_ASTORE {
             self.put(a::ldar(size, false, ins.src0 & 31, rp));
-            return;
+            return NONE;
         }
         if ma.op == O_ARMW {
             let rd = ins.dst & 31;
@@ -2128,7 +2128,7 @@ extend EmitCtx<'_> {
                     a::LSE_EOR
                 };
                 self.put(a::lse(size, opc, acq, rel, src, rd, rp));
-                return;
+                return NONE;
             }
             // LL/SC loop: `rd` is early-clobber (`!= rv && != rp`), `IP0` holds computed value, `src1` (or `IP1` if unused) holds status.
             let sf = size == 3;
@@ -2158,7 +2158,7 @@ extend EmitCtx<'_> {
             };
             self.put(a::stxr(size, rel, st_reg, src, rp));
             self.put(a::cbz(false, true, st_reg, (top as i32 - self.code.len() as i32) * 4));
-            return;
+            return NONE;
         }
         // O_ACAS: `src0` = expected, `src1` = desired, `dst` = bool result (1=ok, 0=fail; also sets NZCV EQ on success).
         let acq2 = acq || ma.ord_fail == MO_ACQUIRE || ma.ord_fail == MO_SEQ_CST;
@@ -2190,9 +2190,12 @@ extend EmitCtx<'_> {
             let off_ne = (self.code.len() as i32 - ne_at as i32) * 4;
             self.code[ne_at] = a::bcond(a::NE, off_ne);
         }
+        // Close the volatile pin before the trailing `cset` so peephole can fuse `cmp; cset; cbnz`.
+        let vol_end = self.code.len() as u32;
         if m::is_phys(ins.dst) {
             self.put(a::cset(false, rd, a::EQ));
         }
+        return vol_end;
     }
 
     fn emit_asm(self: &mut Self, ins: &m::MInst, blk_fixups: &mut Vector<(u32, u32)>) bool {
@@ -2561,11 +2564,11 @@ pub(package) fn emit(
             }
             placed[b] = true;
             emit_order.push(b as u32);
-            // Check if block `b` ends with `AI_JMP eb` where `eb` is a single-ref unplaced edge
-            // block in the same region whose own `AI_JMP` targets `main_blks[mi + 1]`.
-            if mi + 1 < main_blks.len() {
-                let next_main = main_blks[mi + 1];
-                let blk = mf.blocks[b];
+            // Inline any single-predecessor unplaced same-region edge block right after its
+            // predecessor `b` whenever `b` ends in an unconditional `AI_JMP eb` (including backedges).
+            let mut cur_b = b;
+            for _ in 0..16u32 {
+                let blk = mf.blocks[cur_b];
                 let mut last_jmp: u32 = m::NONE_BLK;
                 let mut k = blk.hi as usize;
                 while k > blk.lo as usize {
@@ -2579,26 +2582,12 @@ pub(package) fn emit(
                     }
                     break;
                 }
-                if last_jmp as usize < nb && !placed[last_jmp as usize] && !skip_blk[last_jmp as usize] && mf.blocks[last_jmp as usize].lir_blk == m::NONE_BLK && ref_cnt[last_jmp as usize] == 1 && (mf.blocks[last_jmp as usize].flags & m::MBF_AFTER) != 0 == want_after {
-                    let eblk = mf.blocks[last_jmp as usize];
-                    let mut e_tgt: u32 = m::NONE_BLK;
-                    let mut ek = eblk.hi as usize;
-                    while ek > eblk.lo as usize {
-                        ek -= 1;
-                        let eins = mf.insts[ek];
-                        if (eins.fl & m::AIF_DEAD) != 0 {
-                            continue;
-                        }
-                        if eins.op == m::AI_JMP && eins.disp >= 0 && eins.disp as usize < nb {
-                            e_tgt = alias_blk[eins.disp as usize];
-                        }
-                        break;
-                    }
-                    if e_tgt == next_main {
-                        placed[last_jmp as usize] = true;
-                        emit_order.push(last_jmp);
-                    }
+                if last_jmp as usize >= nb || placed[last_jmp as usize] || skip_blk[last_jmp as usize] || mf.blocks[last_jmp as usize].lir_blk != m::NONE_BLK || ref_cnt[last_jmp as usize] != 1 || (mf.blocks[last_jmp as usize].flags & m::MBF_AFTER) != 0 != want_after {
+                    break;
                 }
+                placed[last_jmp as usize] = true;
+                emit_order.push(last_jmp);
+                cur_b = last_jmp as usize;
             }
         }
         // Append any remaining non-inlined edge/split blocks belonging to this region.
@@ -2829,6 +2818,7 @@ pub(package) fn emit(
                 warm_written |= wm | inst_reads_mask(mf, &ins);
             }
             let vol_start = ctx.code.len() as u32;
+            let mut vol_end = NONE;
 
             switch ins.op {
                 m::AI_NOP => {},
@@ -3340,7 +3330,7 @@ pub(package) fn emit(
                     ctx.emit_memset(db, doff, ins.src0, cbyte, ins.disp as u32, (ins.sub & 1) != 0);
                 },
                 m::AI_ATOMIC => {
-                    ctx.emit_atomic(&ins);
+                    vol_end = ctx.emit_atomic(&ins);
                 },
                 m::AI_FENCE => {
                     if (ins.sub & 7) != MO_RELAXED {
@@ -3440,10 +3430,10 @@ pub(package) fn emit(
                     ctx.put(a::bl(0));
                 },
                 m::AI_DIT_ON => {
+                    let rd = ins.dst & 31;
                     let skip = ctx.emit_dit_supported();
-                    ctx.put(MRS_DIT_IP0);
-                    ctx.mem(a::M_X, false, a::IP0, a::SP, ins.disp);
-                    ctx.put(a::tbz(true, a::IP0, 24, 12));
+                    ctx.put(MRS_DIT_BASE | rd);
+                    ctx.put(a::tbz(true, rd, 24, 12));
                     ctx.put(MSR_DIT_1);
                     ctx.put(a::ISB);
                     if skip != NONE {
@@ -3456,9 +3446,9 @@ pub(package) fn emit(
                     }
                 },
                 m::AI_DIT_OFF => {
+                    let rs = ins.src0 & 31;
                     let skip = ctx.emit_dit_supported();
-                    ctx.mem(a::M_X, true, a::IP0, a::SP, ins.disp);
-                    ctx.put(a::tbz(true, a::IP0, 24, 8));
+                    ctx.put(a::tbz(true, rs, 24, 8));
                     ctx.put(MSR_DIT_0);
                     if skip != NONE {
                         ctx.code[skip as usize] = a::cbz(
@@ -3678,8 +3668,13 @@ pub(package) fn emit(
             } else if ins.op != m::AI_FMOVI && ins.op != m::AI_MEMSET && !(ins.op == m::AI_COPY && (ins.fl & m::AIF_FP) != 0) {
                 ctx.fp_zero_mask &= ~((wm >> 32) as u32);
             }
-            if (ins.fl & m::AIF_VOLATILE) != 0 && ctx.code.len() as u32 > vol_start {
-                ctx.vol_ranges.push(vol_start as u64 << 32 | ctx.code.len() as u64);
+            let ve = if vol_end != NONE {
+                vol_end
+            } else {
+                ctx.code.len() as u32
+            };
+            if (ins.fl & m::AIF_VOLATILE) != 0 && ve > vol_start {
+                ctx.vol_ranges.push(vol_start as u64 << 32 | ve as u64);
             }
             i += 1;
         }

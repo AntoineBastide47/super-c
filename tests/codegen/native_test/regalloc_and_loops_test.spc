@@ -174,13 +174,17 @@ b6(v11: i64):
         "the x86-64 object",
     );
     // f: `call g; mov r12, rax; sub ebx, 1` (or `decl ebx`), no move on the back edge. scan: `call skip; jmp` (result
-    // stays directly in rax) or `call skip; mov rsi, rax`, no reload after it.
+    // stays directly in rax), `call skip; mov rdi, [rsp]; leave; jmp` when the cold call shrink-wraps, or `call skip; mov rsi, rax`.
     let fr: [u8; 6] = [0x49, 0x89, 0xC4, 0x83, 0xEB, 0x01];
     let fr_dec: [u8; 5] = [0x49, 0x89, 0xC4, 0xFF, 0xCB];
     let sr: [u8; 8] = [0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xC6];
     let sr_direct: [u8; 6] = [0xE8, 0x00, 0x00, 0x00, 0x00, 0xEB];
+    let sr_shrink: [u8; 11] = [0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x3C, 0x24, 0xC9, 0xEB];
     assert(holds(&obj, fr[0..6]) || holds(&obj, fr_dec[0..5]), "f's result in its parameter's register");
-    assert(holds(&obj, sr[0..8]) || holds(&obj, sr_direct[0..6]), "scan's result kept after the call");
+    assert(
+        holds(&obj, sr[0..8]) || holds(&obj, sr_direct[0..6]) || holds(&obj, sr_shrink[0..11]),
+        "scan's result kept after the call",
+    );
     let drv = M"(#include <stdint.h>
 uint64_t f(uint64_t, uint32_t);
 uintptr_t scan(const char *, uintptr_t);

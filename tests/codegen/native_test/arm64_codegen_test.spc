@@ -1380,30 +1380,48 @@ b0(v0: i64):
   v2 = add.i64 v1, v0
   ret v2
 )";
-    let mrs: u32 = 0xD53B42B0;
+    let mrs_base: u32 = 0xD53B42A0;
     let set: u32 = 0xD503415F;
     let clear: u32 = 0xD503405F;
     let isb: u32 = 0xD5033FDF;
     let a64 = tgt::axis_index("aarch64", true);
     let mut lin = Vector::<u8>::new();
     assert(object_of(lir, tgt::axis_index("linux", false), a64, DIT, &mut lin), "the Linux object");
-    for w in [mrs, set, clear, isb] {
+    for w in [set, clear, isb] {
         assert_eq(word_count(&lin, w), 1);
     }
-    // CBZ w16 past MRS, STR, TBNZ, MSR and ISB; past LDR, TBNZ and MSR. TBNZ x16 #24 past MSR and ISB; past MSR.
-    assert_eq(word_count(&lin, 0x340000D0), 1);
-    assert_eq(word_count(&lin, 0x34000090), 1);
-    assert_eq(word_count(&lin, 0x37C00070), 1);
-    assert_eq(word_count(&lin, 0x37C00050), 1);
+    let mut mrs_lin: u32 = 0;
+    let mut tbnz_on_lin: u32 = 0;
+    let mut tbnz_off_lin: u32 = 0;
+    for r in 0..31u32 {
+        mrs_lin += word_count(&lin, mrs_base | r);
+        tbnz_on_lin += word_count(&lin, 0x37C00060u32 | r);
+        tbnz_off_lin += word_count(&lin, 0x37C00040u32 | r);
+    }
+    assert_eq(mrs_lin, 1);
+    assert_eq(tbnz_on_lin, 1);
+    assert_eq(tbnz_off_lin, 1);
+    // CBZ w16 past MRS, TBNZ, MSR and ISB (+20); past TBNZ and MSR (+12).
+    assert_eq(word_count(&lin, 0x340000B0), 1);
+    assert_eq(word_count(&lin, 0x34000070), 1);
     let mut mac = Vector::<u8>::new();
     assert(object_of(lir, tgt::axis_index("macos", false), a64, DIT, &mut mac), "the macOS object");
-    for w in [mrs, set, clear, isb] {
+    for w in [set, clear, isb] {
         assert_eq(word_count(&mac, w), 1);
     }
-    assert_eq(word_count(&mac, 0x340000D0) + word_count(&mac, 0x34000090), 0);
+    let mut mrs_mac: u32 = 0;
+    for r in 0..31u32 {
+        mrs_mac += word_count(&mac, mrs_base | r);
+    }
+    assert_eq(mrs_mac, 1);
+    assert_eq(word_count(&mac, 0x340000B0) + word_count(&mac, 0x34000070), 0);
     let mut off = Vector::<u8>::new();
     assert(object_of(lir, tgt::axis_index("linux", false), a64, 0, &mut off), "the object without DIT");
-    assert_eq(word_count(&off, mrs) + word_count(&off, set), 0);
+    let mut mrs_off: u32 = 0;
+    for r in 0..31u32 {
+        mrs_off += word_count(&off, mrs_base | r);
+    }
+    assert_eq(mrs_off + word_count(&off, set), 0);
     if !cli::has_cc() || tgt::host_isa() != a64 {
         return; // the driver runs on arm64
     }

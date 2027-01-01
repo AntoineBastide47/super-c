@@ -698,6 +698,28 @@ extend Isel {
             }
         }
 
+        // Bitwise select `(a & m) | (b & ~m)` (or `^`) -> NEON `bsl` (DIT-safe, handles splatted scalar masks).
+        if (op == O_OR || op == O_XOR) && in_vreg(ty) {
+            let (mask, tv, fv) = lv::vec_bitselect_of(cr.b(), t);
+            if mask != VNONE {
+                let dst = self.ensure_vreg(mf, i, ty);
+                let rm = self.val_reg(cr, cfg, mf, mask);
+                let rt = self.val_reg(cr, cfg, mf, tv);
+                let rf = self.val_reg(cr, cfg, mf, fv);
+                self.emit_raw_tied(
+                    mf,
+                    a::v3op(q, a::V3_EOR, 1, 0, 0, 0),
+                    m::RAW_RN | m::RAW_RM,
+                    dst,
+                    rm,
+                    rt,
+                    rf,
+                    m::AIF_FP,
+                );
+                return;
+            }
+        }
+
         // `O_MUL` on `<2 x i64>` in vreg.
         if op == O_MUL && eb == 8 && q && in_vreg(ty) {
             let dst = self.ensure_vreg(mf, i, ty);
@@ -1861,6 +1883,103 @@ extend Isel {
         }
     }
 
+    // Lower any 256-bit constant permutation (`nb == 32`, 1..3 sources) by splitting inputs and
+    // outputs into 128-bit NEON halves and synthesizing each output half via `tbl`/`tbx`.
+    fn lower_perm32(self: &mut Self, cr: &mut place::Core, mf: &mut m::MirFn, i: u32, t: Inst, ops: &[Value; 4]) {
+        let b = cr.b();
+        let n = lanes(t.ty);
+        let hn = n / 2;
+        let eb = 32 / n;
+        let nh: u32 = t.b * 2;
+        let mut need_h: [bool; 6] = [false; 6];
+        for m_i in 0..n {
+            let j = b.pool[(t.c + 1 + m_i) as usize];
+            let hid = 2 * (j / n) + j % n / hn;
+            if hid < nh {
+                need_h[hid as usize] = true;
+            }
+        }
+        let mut hv: [u32; 6] = [m::NO_REG; 6];
+        for s in 0..nh as usize {
+            if !need_h[s] {
+                continue;
+            }
+            let soff = self.vslot[self.vx(ops[s / 2]) as usize];
+            let r = mf.new_vreg(true, 16);
+            self.emit_load(mf, r, m::MEM_SP_SLOT, soff + 16 * (s % 2) as i32, 16, true, false, 0);
+            hv[s] = r;
+        }
+        let mut out_h: [u32; 2] = [m::NO_REG; 2];
+        for oh in 0..2u32 {
+            let base_l = oh * hn;
+            let mut single_h: u32 = NONE;
+            let mut is_ident = true;
+            let mut used_h: [bool; 6] = [false; 6];
+            for k in 0..hn {
+                let j = b.pool[(t.c + 1 + base_l + k) as usize];
+                let hid = 2 * (j / n) + j % n / hn;
+                let in_h = j % hn;
+                if hid < nh {
+                    used_h[hid as usize] = true;
+                }
+                if single_h == NONE {
+                    single_h = hid;
+                } else if single_h != hid {
+                    is_ident = false;
+                }
+                if in_h != k {
+                    is_ident = false;
+                }
+            }
+            if is_ident && single_h < nh && hv[single_h as usize] != m::NO_REG {
+                out_h[oh as usize] = hv[single_h as usize];
+                continue;
+            }
+            let mut acc = m::NO_REG;
+            for s in 0..nh {
+                if !used_h[s as usize] {
+                    continue;
+                }
+                let mut w: [u64; 2] = [0, 0];
+                for k in 0..hn {
+                    let j = b.pool[(t.c + 1 + base_l + k) as usize];
+                    let hid = 2 * (j / n) + j % n / hn;
+                    let in_h = j % hn;
+                    for y in 0..eb {
+                        let byte = if hid == s {
+                            (in_h * eb + y) as u64
+                        } else {
+                            0xFFu64
+                        };
+                        let at = k * eb + y;
+                        w[(at / 8) as usize] |= byte << (at % 8 * 8) as u64;
+                    }
+                }
+                let tbl = self.load_tbl_mask(cr, mf, w[0], w[1], true);
+                let dv = mf.new_vreg(true, 16);
+                if acc == m::NO_REG {
+                    self.emit_raw2(mf, 0x4E000000u32, dv, hv[s as usize], tbl, m::AIF_FP);
+                } else {
+                    self.emit_raw_tied(
+                        mf,
+                        0x4E001000u32,
+                        m::RAW_RN | m::RAW_RM,
+                        dv,
+                        acc,
+                        hv[s as usize],
+                        tbl,
+                        m::AIF_FP,
+                    );
+                }
+                acc = dv;
+            }
+            out_h[oh as usize] = acc;
+        }
+        let doff = self.ensure_slot(cr, i, t.ty);
+        self.emit_store(mf, out_h[0], m::MEM_SP_SLOT, doff, 16, true, 0);
+        self.emit_store(mf, out_h[1], m::MEM_SP_SLOT, doff + 16, 16, true, 0);
+    }
+
     pub(module) fn lower_vop(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn, i: u32, t: Inst) {
         let mut ops: [Value; 4] = [VNONE, VNONE, VNONE, VNONE];
         let mut tys: [u8; 4] = [T_NONE, T_NONE, T_NONE, T_NONE];
@@ -1904,6 +2023,10 @@ extend Isel {
 
         // 1. Constant permutation (`lv::classify_perm`).
         let pp = lv::classify_perm(cr.b(), t);
+        if pp.kind != lv::PK_NONE && type_bytes(t.ty, 8) == 32 {
+            self.lower_perm32(cr, mf, i, t, &ops);
+            return;
+        }
         if pp.kind != lv::PK_NONE && in_vreg(t.ty) {
             let nb = type_bytes(t.ty, 8);
             let q = nb == 16;
@@ -1972,13 +2095,34 @@ extend Isel {
             return;
         }
 
-        // 2. Byte-table swizzle (`SIMD_SWIZZLE_ZERO` on i8x8 / i8x16).
+        // 2. Byte-table swizzle (`SIMD_SWIZZLE_ZERO` / `SIMD_SWIZZLE2_ZERO` on i8x8 / i8x16).
         if sc == core::SIMD_SWIZZLE_ZERO && t.b == 2 && t.c == VNONE && lane_type(t.ty) == T_I8 && in_vreg(t.ty) {
             let nb = type_bytes(t.ty, 8);
             let dst = self.ensure_vreg(mf, i, t.ty);
             let rv = self.val_reg(cr, cfg, mf, ops[0]);
             let rx = self.val_reg(cr, cfg, mf, ops[1]);
             self.emit_raw2(mf, 0x0E000000u32 | a::on(nb == 16, 1u32 << 30), dst, rv, rx, m::AIF_FP);
+            return;
+        }
+        if sc == core::SIMD_SWIZZLE2_ZERO && t.b == 3 && t.c == VNONE && lane_type(t.ty) == T_I8 && in_vreg(t.ty) {
+            let nb = type_bytes(t.ty, 8);
+            let dst = self.ensure_vreg(mf, i, t.ty);
+            let ra = self.val_reg(cr, cfg, mf, ops[0]);
+            let rb = self.val_reg(cr, cfg, mf, ops[1]);
+            let rx = self.val_reg(cr, cfg, mf, ops[2]);
+            if nb == 8 {
+                let pair = mf.new_vreg(true, 16);
+                self.emit_raw_tied(mf, 0x6E180400u32, m::RAW_RN, pair, ra, rb, m::NO_REG, m::AIF_FP);
+                self.emit_raw2(mf, 0x0E000000u32, dst, pair, rx, m::AIF_FP);
+            } else {
+                let r0 = mf.new_vreg(true, 16);
+                self.emit_raw2(mf, 0x4E000000u32, r0, ra, rx, m::AIF_FP);
+                let c16 = mf.new_vreg(true, 16);
+                self.emit_fmovi(mf, c16, 0x1010101010101010u64, 0x1010101010101010u64, 16, true);
+                let i1 = mf.new_vreg(true, 16);
+                self.emit_raw2(mf, a::v3op(true, a::V3_SUB, 0, 0, 0, 0), i1, rx, c16, m::AIF_FP);
+                self.emit_raw_tied(mf, 0x4E001000u32, m::RAW_RN | m::RAW_RM, dst, r0, rb, i1, m::AIF_FP);
+            }
             return;
         }
 

@@ -2255,7 +2255,14 @@ pub(module) fn pass2_segment(
                         let cc = a::invert(mp.w >> 12 & 15);
                         let new_cc = ast::pick(nz, cc, a::invert(cc));
                         insts[hi] = decode_minst(a::bcond(new_cc, old_off), mh.src, true);
-                        if !rt_read_after && (live_after_br & rbit) == 0 {
+                        if !rt_read_after && ((live_after_br & rbit) == 0 || reg_dead_after_br(
+                            insts,
+                            flags,
+                            fix_tgt,
+                            hi,
+                            rbit,
+                            dead_at_ret,
+                        )) {
                             insts.index_mut(p).fl |= MF_DEAD;
                             stats.dead_write += 1;
                         }

@@ -799,7 +799,7 @@ pub(package) fn parts_taken(
         let mut part = span_part(lay, ptr, loc, t.ty, t.c);
         for q in 0..loc.n as u32 {
             let pa = lay.parts[(loc.p0 + q) as usize];
-            if pa.off == t.c && sz <= pa.size as u32 && pa.v == is_v(t.ty) && !is_vec(t.ty) {
+            if pa.off == t.c && !is_vec(t.ty) && (pa.v == is_v(t.ty) && sz <= pa.size as u32 || sz == pa.size as u32 && (sz == 4 || sz == 8)) {
                 part = q;
             }
         }
@@ -899,7 +899,7 @@ pub(package) const fn result_part(lay: &ab::CallLayout, ptr: u32, u: Inst) u32 {
     let sz = type_bytes(u.ty, ptr);
     for q in 0..rl.n as u32 {
         let pa = lay.parts[(rl.p0 + q) as usize];
-        if pa.off == u.c && !is_vec(u.ty) && !in_mem(u.ty) && (pa.v == is_v(u.ty) && pa.size as u32 == sz || !pa.v && !is_v(
+        if pa.off == u.c && !is_vec(u.ty) && !in_mem(u.ty) && (pa.size as u32 == sz && (pa.v == is_v(u.ty) || sz == 4 || sz == 8) || !pa.v && !is_v(
             u.ty,
         ) && sz < pa.size as u32) {
             return q;
@@ -949,9 +949,10 @@ pub(package) const fn arg_part_ex(
             return sp4;
         }
     }
+    let sz = type_bytes(ty, ptr);
     for q in 0..loc.n as u32 {
         let pa = lay.parts[(loc.p0 + q) as usize];
-        if pa.off == u.c && pa.size as u32 == type_bytes(ty, ptr) && pa.v == is_v(ty) && !in_mem(ty) {
+        if pa.off == u.c && pa.size as u32 == sz && !in_mem(ty) && (pa.v == is_v(ty) || !is_vec(ty) && (sz == 4 || sz == 8)) {
             return q;
         }
     }
@@ -960,6 +961,13 @@ pub(package) const fn arg_part_ex(
 
 pub(package) const fn arg_part(b: &Body, lay: &ab::CallLayout, ptr: u32, loc: ab::ALoc, u: Inst) u32 {
     return arg_part_ex(b, lay, ptr, loc, u, false, false);
+}
+
+pub(package) struct AsmOutElide {
+    pub(package) asm_i: u32,
+    pub(package) out_k: u32,
+    pub(package) init_v: Value,
+    pub(package) load_i: u32,
 }
 
 pub(package) const SLOT_RET: u32 = NONE - 1; /// `Core.salias` sentinel: slot aliases caller's sret memory
@@ -1099,6 +1107,9 @@ pub(package) struct Core {
     pub(package) ar_gst: Vector<u64>,
     pub(package) ar_cov: Vector<u32>,
     pub(package) ar_uses: Vector<u32>,
+    pub(package) asm_elide_slot: Vector<bool>,
+    pub(package) asm_skip_inst: Vector<bool>,
+    pub(package) asm_outs: Vector<AsmOutElide>,
 }
 
 extend Core {
@@ -1191,6 +1202,9 @@ extend Core {
         self.cs.clear();
         self.kcon.truncate(0);
         self.kwords.truncate(0);
+        self.asm_elide_slot.truncate(0);
+        self.asm_skip_inst.truncate(0);
+        self.asm_outs.truncate(0);
         self.cg_verify = cgv::enabled();
     }
 
@@ -1200,6 +1214,16 @@ extend Core {
         self.bp = null;
         self.osym.clear();
         self.cs.clear();
+    }
+
+    pub(package) const fn asm_out_info(self: &Self, asm_i: u32, out_k: u32) (bool, Value, u32) {
+        for q in 0..self.asm_outs.len() {
+            let e = self.asm_outs[q];
+            if e.asm_i == asm_i && e.out_k == out_k {
+                return (true, e.init_v, e.load_i);
+            }
+        }
+        return (false, VNONE, NONE);
     }
 
     pub(package) const fn p(self: &Self) &'static Package {
@@ -1993,7 +2017,9 @@ extend Core {
         let sz = type_bytes(ty, self.ptr);
         for q in 0..rl.n as u32 {
             let pa = self.self_lay.parts[(rl.p0 + q) as usize];
-            if pa.off == t.c && !in_mem(ty) && (pa.v == is_v(ty) && pa.size as u32 == sz || !pa.v && !is_v(ty) && sz < pa.size as u32) {
+            if pa.off == t.c && !in_mem(ty) && (pa.size as u32 == sz && (pa.v == is_v(ty) || !is_vec(ty) && (sz == 4 || sz == 8)) || !pa.v && !is_v(
+                ty,
+            ) && sz < pa.size as u32) {
                 return q;
             }
         }
@@ -3372,7 +3398,7 @@ pub(package) fn slot_layout(cr: &mut Core, out: u32, a16: []bool) u32 {
     }
     fill(&mut cr.lv.slot_al, b.slots.len(), 0);
     for k in 0..b.slots.len() {
-        if cr.rslot[k] || cr.lv.relays_slot(b, k as u32) {
+        if cr.rslot[k] || cr.lv.relays_slot(b, k as u32) || k < cr.asm_elide_slot.len() && cr.asm_elide_slot[k] {
             continue;
         }
         let mut al = 1u32 << b.slots[k].align_log2 as u32;
@@ -4220,4 +4246,256 @@ extend Core {
         }
         return (false, 0, 0);
     }
+}
+
+const fn asm_out_is_reg(con: str, ty: u8, x64: bool) (bool, bool) {
+    let mut pl = false;
+    let mut can_gp = false;
+    let mut can_fp = false;
+    let mut can_mem = false;
+    for j in 0..con.len() {
+        let ch = con.byte_at(j);
+        if ch == b'+' {
+            pl = true;
+        } else if x64 {
+            if ch == b'a' || ch == b'b' || ch == b'c' || ch == b'd' || ch == b'S' || ch == b'D' || ch == b'r' || ch == b'q' || ch == b'Q' || ch == b'R' {
+                can_gp = true;
+            } else if ch == b'g' {
+                can_gp = true;
+                can_mem = true;
+            } else if ch == b'x' || ch == b'v' {
+                can_fp = true;
+            } else if ch == b'm' || ch == b'o' {
+                can_mem = true;
+            }
+        } else if ch == b'r' || ch == b'g' {
+            can_gp = true;
+        } else if ch == b'w' || ch == b'x' || ch == b'v' {
+            can_fp = true;
+        } else if ch == b'm' || ch == b'Q' || ch == b'o' {
+            can_mem = true;
+        }
+    }
+    let fp = is_float(ty);
+    let is_reg = if x64 {
+        fp && can_fp || !fp && can_gp
+    } else {
+        !can_mem && (fp && can_fp || !fp && can_gp)
+    };
+    return (is_reg, pl);
+}
+
+/// Analyze `O_ASM` register outputs backed by private non-escaping stack slots:
+/// when slot `s` is used solely by an optional same-block pre-`O_ASM` `O_STORE` (for `+` inout),
+/// output `k` of `O_ASM`, and an optional single same-block post-`O_ASM` `O_LOAD` of matching type,
+/// elide `s`, skip the `O_SLOTADDR`/`O_STORE`/`O_LOAD`, and bind `init_v`/`load_i` directly to registers.
+pub(package) fn plan_asm_outs(cr: &mut Core, x64: bool) {
+    cr.asm_elide_slot.truncate(0);
+    cr.asm_skip_inst.truncate(0);
+    cr.asm_outs.truncate(0);
+    if (cr.opf & lv::OP_ASM) == 0 {
+        return;
+    }
+    let b = cr.b();
+    let p = cr.p();
+    let ns = b.slots.len();
+    let ni = b.insts.len();
+    if ns == 0 || ni == 0 {
+        return;
+    }
+    fill(&mut cr.asm_elide_slot, ns, false);
+    fill(&mut cr.asm_skip_inst, ni, false);
+    let mut us = Vector::<Value>::new();
+    for bi in 0..b.blocks.len() {
+        let bk = b.blocks[bi];
+        for i in bk.start..bk.start + bk.len {
+            let t = b.insts[i as usize];
+            if t.op != O_ASM {
+                continue;
+            }
+            let r = t.c;
+            let no = asm_nout(b, r);
+            for k in 0..no {
+                let con = p.spell(p.msgs[b.msgs[asm_out_con(b, r, k) as usize] as usize]);
+                let ty = asm_out_ty(b, r, k);
+                if is_vec(ty) || in_mem(ty) || ty == T_I128 || ty == T_NONE {
+                    continue;
+                }
+                let (is_reg, is_plus) = asm_out_is_reg(con, ty, x64);
+                if !is_reg {
+                    continue;
+                }
+                let av = b.pool[(t.a + k) as usize];
+                if av == VNONE || (av & (VPARAM | VFLAG)) != 0 || b.insts[av as usize].op != O_SLOTADDR {
+                    continue;
+                }
+                let s = b.insts[av as usize].a;
+                if cr.asm_elide_slot[s as usize] {
+                    continue;
+                }
+                // Inspect every use of any `O_SLOTADDR(s)` across the entire body.
+                let mut ok = true;
+                let mut st_i = NONE;
+                let mut init_v = VNONE;
+                let mut ld_i = NONE;
+                let mut asm_hits: u32 = 0;
+                for j in 0..ni as u32 {
+                    let u = b.insts[j as usize];
+                    if u.op == O_SLOTADDR {
+                        continue;
+                    }
+                    lv::each_use(b, u, &mut us);
+                    let mut n_ref: u32 = 0;
+                    for ui in 0..us.len() {
+                        let uv = us[ui];
+                        if uv != VNONE && (uv & (VPARAM | VFLAG)) == 0 && b.insts[uv as usize].op == O_SLOTADDR && b.insts[uv as usize].a == s {
+                            n_ref += 1;
+                        }
+                    }
+                    if n_ref == 0 {
+                        continue;
+                    }
+                    if j == i {
+                        if n_ref != 1 {
+                            ok = false;
+                            break;
+                        }
+                        asm_hits += 1;
+                        continue;
+                    }
+                    let in_bk = j >= bk.start && j < bk.start + bk.len;
+                    if !in_bk || n_ref != 1 {
+                        ok = false;
+                        break;
+                    }
+                    if u.op == O_STORE && is_plus && j < i && st_i == NONE && (u.aux & MEM_VOLATILE) == 0 && u.c == 0 && u.a != VNONE && (u.a & (VPARAM | VFLAG)) == 0 && b.insts[u.a as usize].op == O_SLOTADDR && b.insts[u.a as usize].a == s && u.b != u.a && b.type_of(
+                        u.b,
+                    ) == ty {
+                        st_i = j;
+                        init_v = u.b;
+                        continue;
+                    }
+                    if u.op == O_LOAD && j > i && ld_i == NONE && (u.aux & MEM_VOLATILE) == 0 && u.c == 0 && u.ty == ty && u.a != VNONE && (u.a & (VPARAM | VFLAG)) == 0 && b.insts[u.a as usize].op == O_SLOTADDR && b.insts[u.a as usize].a == s {
+                        ld_i = j;
+                        continue;
+                    }
+                    ok = false;
+                    break;
+                }
+                if !ok || asm_hits != 1 || is_plus && st_i == NONE {
+                    continue;
+                }
+                cr.asm_elide_slot[s as usize] = true;
+                if st_i != NONE {
+                    cr.asm_skip_inst[st_i as usize] = true;
+                }
+                if ld_i != NONE {
+                    cr.asm_skip_inst[ld_i as usize] = true;
+                }
+                for j in 0..ni {
+                    if b.insts[j].op == O_SLOTADDR && b.insts[j].a == s {
+                        cr.asm_skip_inst[j] = true;
+                    }
+                }
+                cr.asm_outs.push(AsmOutElide { asm_i: i, out_k: k, init_v: init_v, load_i: ld_i });
+            }
+        }
+    }
+}
+
+const fn is_ident_byte(ch: u8) bool {
+    return ch >= b'a' && ch <= b'z' || ch >= b'A' && ch <= b'Z' || ch >= b'0' && ch <= b'9' || ch == b'_' || ch == b'.';
+}
+
+const fn tok_eq_ci(s: str, lo: usize, hi: usize, pat: str) bool {
+    if hi - lo != pat.len() {
+        return false;
+    }
+    for k in 0..pat.len() {
+        let mut a = s.byte_at(lo + k);
+        if a >= b'A' && a <= b'Z' {
+            a += 32;
+        }
+        if a != pat.byte_at(k) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Return true when any `O_ASM` in `b` may read/write the frame pointer, stack pointer, or link
+/// register (or invoke calls/syscalls), requiring a standard frame pointer prologue.
+pub(package) const fn asm_needs_fp(p: &Package, b: &Body, x64: bool) bool {
+    for i in 0..b.insts.len() {
+        let t = b.insts[i];
+        if t.op != O_ASM {
+            continue;
+        }
+        let r = t.c;
+        for k in 0..asm_nclob(b, r) {
+            let cl = p.spell(p.msgs[b.msgs[asm_clob(b, r, k) as usize] as usize]);
+            if x64 {
+                if tok_eq_ci(cl, 0, cl.len(), "rbp") || tok_eq_ci(cl, 0, cl.len(), "ebp") || tok_eq_ci(
+                    cl,
+                    0,
+                    cl.len(),
+                    "rsp",
+                ) || tok_eq_ci(cl, 0, cl.len(), "esp") {
+                    return true;
+                }
+            } else if tok_eq_ci(cl, 0, cl.len(), "x29") || tok_eq_ci(cl, 0, cl.len(), "fp") || tok_eq_ci(
+                cl,
+                0,
+                cl.len(),
+                "x30",
+            ) || tok_eq_ci(cl, 0, cl.len(), "lr") || tok_eq_ci(cl, 0, cl.len(), "sp") {
+                return true;
+            }
+        }
+        let tpl = p.spell(p.msgs[b.msgs[asm_template(b, r) as usize] as usize]);
+        let mut j: usize = 0;
+        while j < tpl.len() {
+            if !is_ident_byte(tpl.byte_at(j)) {
+                j += 1;
+                continue;
+            }
+            let st = j;
+            while j < tpl.len() && is_ident_byte(tpl.byte_at(j)) {
+                j += 1;
+            }
+            if x64 {
+                if tok_eq_ci(tpl, st, j, "rbp") || tok_eq_ci(tpl, st, j, "ebp") || tok_eq_ci(tpl, st, j, "bp") || tok_eq_ci(
+                    tpl,
+                    st,
+                    j,
+                    "bpl",
+                ) || tok_eq_ci(tpl, st, j, "rsp") || tok_eq_ci(tpl, st, j, "esp") || tok_eq_ci(tpl, st, j, "call") || tok_eq_ci(
+                    tpl,
+                    st,
+                    j,
+                    "callq",
+                ) || tok_eq_ci(tpl, st, j, "push") || tok_eq_ci(tpl, st, j, "pushq") || tok_eq_ci(tpl, st, j, "pop") || tok_eq_ci(
+                    tpl,
+                    st,
+                    j,
+                    "popq",
+                ) {
+                    return true;
+                }
+            } else if tok_eq_ci(tpl, st, j, "x29") || tok_eq_ci(tpl, st, j, "w29") || tok_eq_ci(tpl, st, j, "fp") || tok_eq_ci(
+                tpl,
+                st,
+                j,
+                "x30",
+            ) || tok_eq_ci(tpl, st, j, "w30") || tok_eq_ci(tpl, st, j, "lr") || tok_eq_ci(tpl, st, j, "sp") || tok_eq_ci(
+                tpl,
+                st,
+                j,
+                "wsp",
+            ) || tok_eq_ci(tpl, st, j, "bl") || tok_eq_ci(tpl, st, j, "blr") || tok_eq_ci(tpl, st, j, "svc") {
+                return true;
+            }
+        }
+    }
+    return false;
 }

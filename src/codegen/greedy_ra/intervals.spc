@@ -311,6 +311,7 @@ pub(module) struct DynVreg {
     pub(module) is_remat: bool,
     pub(module) is_heavy_remat: bool,
     pub(module) has_loop_use: bool,
+    pub(module) has_deeper_loop_use: bool,
     pub(module) is_split_local: bool, // single-instruction reload/store/remat child (highest priority, cannot split)
     pub(module) split_count: u8, // capped at 3 to guarantee termination
     pub(module) has_coalesced: bool,
@@ -320,6 +321,7 @@ pub(module) struct DynVreg {
     pub(module) assigned_phys: u8, // allocated physical register (`0..47`), or `PHYS_NONE`
     pub(module) local_edit_kind: u8, // `EDIT_*` or `LOCAL_RELOAD_AND_STORE` for local split children
     pub(module) local_edit_op_idx: u8,
+    pub(module) def_loop_depth: u16,
     pub(module) orig_vreg: u32, // root virtual reg id (`0..nvregs`) for constraint lookups and remat
     pub(module) def_inst: u32, // unique defining inst index, or `NO_REG` for multi-def/entry values
     pub(module) range: Range, // sorted disjoint segments in `seg_pool`
@@ -338,6 +340,8 @@ pub(module) struct DynVreg {
     pub(module) occ_head: u32, // head of intrusive `Occ` list (`NO_REG` if empty)
     pub(module) hint_reg: [u8; 4], // top physical register copy hints (`PHYS_NONE` = unused)
     pub(module) hint_w: [u32; 4], // accumulated copy-frequency weights parallel to `hint_reg`
+    pub(module) copy_partner: [u32; 4], // top uncoalesced vreg-to-vreg `RAF_COPY` partners (`NO_REG` = unused)
+    pub(module) copy_w: [u32; 4], // accumulated loop-weighted copy frequencies parallel to `copy_partner`
 }
 
 extend DynVreg as Copy {}
@@ -348,6 +352,7 @@ pub(module) const fn empty_dyn_vreg() DynVreg {
         is_remat: false,
         is_heavy_remat: false,
         has_loop_use: false,
+        has_deeper_loop_use: false,
         is_split_local: false,
         split_count: 0,
         has_coalesced: false,
@@ -357,6 +362,7 @@ pub(module) const fn empty_dyn_vreg() DynVreg {
         assigned_phys: PHYS_NONE,
         local_edit_kind: EDIT_NONE,
         local_edit_op_idx: 0,
+        def_loop_depth: 0,
         orig_vreg: NO_REG,
         def_inst: NO_REG,
         range: Range { off: 0, len: 0 },
@@ -375,6 +381,8 @@ pub(module) const fn empty_dyn_vreg() DynVreg {
         occ_head: NO_REG,
         hint_reg: [PHYS_NONE; 4],
         hint_w: [0; 4],
+        copy_partner: [NO_REG; 4],
+        copy_w: [0; 4],
     };
 }
 
@@ -1370,6 +1378,144 @@ pub(module) const fn add_hint(v: &mut DynVreg, phys: u8, w: u32) {
     }
 }
 
+pub(module) const fn add_copy_partner(v: &mut DynVreg, partner: u32, w: u32) {
+    if partner == NO_REG {
+        return;
+    }
+    let add_w = if w == 0 {
+        1u32
+    } else {
+        w
+    };
+    for i in 0..4 {
+        if v.copy_partner[i] == partner {
+            v.copy_w[i] = sat_add_u32(v.copy_w[i], add_w);
+            return;
+        }
+        if v.copy_partner[i] == NO_REG {
+            v.copy_partner[i] = partner;
+            v.copy_w[i] = add_w;
+            return;
+        }
+    }
+    let mut min_i: usize = 0;
+    for i in 1usize..4usize {
+        if v.copy_w[i] < v.copy_w[min_i] {
+            min_i = i;
+        }
+    }
+    if add_w > v.copy_w[min_i] {
+        v.copy_partner[min_i] = partner;
+        v.copy_w[min_i] = add_w;
+    }
+}
+
+const fn push_pref_cand(cand_reg: &mut [u8; 8], cand_w: &mut [u32; 8], n_cands: &mut usize, phys: u8, w: u32) {
+    if phys >= VREG_BASE as u8 || w == 0 {
+        return;
+    }
+    for i in 0..*n_cands {
+        if cand_reg[i] == phys {
+            cand_w[i] = sat_add_u32(cand_w[i], w);
+            return;
+        }
+    }
+    if *n_cands < 8 {
+        cand_reg[*n_cands] = phys;
+        cand_w[*n_cands] = w;
+        *n_cands += 1;
+        return;
+    }
+    let mut min_i: usize = 0;
+    for i in 1usize..8usize {
+        if cand_w[i] < cand_w[min_i] {
+            min_i = i;
+        }
+    }
+    if w > cand_w[min_i] {
+        cand_reg[min_i] = phys;
+        cand_w[min_i] = w;
+    }
+}
+
+pub(module) const fn collect_pref_regs(
+    vregs: &Vector<DynVreg>,
+    v: DynVreg,
+    hint_count: &[u16; 64],
+    out_reg: &mut [u8; 8],
+) usize {
+    let mut cand_w: [u32; 8] = [0; 8];
+    let mut n_direct: usize = 0;
+    for hi in 0..4usize {
+        push_pref_cand(out_reg, &mut cand_w, &mut n_direct, v.hint_reg[hi], v.hint_w[hi]);
+    }
+    for a in 0..n_direct {
+        for b in a + 1..n_direct {
+            let wa = cand_w[a];
+            let wb = cand_w[b];
+            let ra = out_reg[a];
+            let rb = out_reg[b];
+            let ca = hint_count[ra as usize];
+            let cb = hint_count[rb as usize];
+            if wb > wa || wb == wa && (cb < ca || cb == ca && rb < ra) {
+                out_reg[a] = rb;
+                out_reg[b] = ra;
+                cand_w[a] = wb;
+                cand_w[b] = wa;
+            }
+        }
+    }
+    let mut p_reg: [u8; 8] = [PHYS_NONE; 8];
+    let mut p_w: [u32; 8] = [0; 8];
+    let mut n_part: usize = 0;
+    let nv = vregs.len();
+    for ci in 0..4usize {
+        let partner = v.copy_partner[ci];
+        let w = v.copy_w[ci];
+        if partner == NO_REG || partner as usize >= nv || w == 0 {
+            continue;
+        }
+        let pv = vregs[partner as usize];
+        if pv.assigned_phys < VREG_BASE as u8 {
+            let mut in_direct = false;
+            for d in 0..n_direct {
+                if out_reg[d] == pv.assigned_phys {
+                    in_direct = true;
+                    break;
+                }
+            }
+            if !in_direct {
+                push_pref_cand(&mut p_reg, &mut p_w, &mut n_part, pv.assigned_phys, w);
+            }
+        }
+    }
+    for a in 0..n_part {
+        for b in a + 1..n_part {
+            let wa = p_w[a];
+            let wb = p_w[b];
+            let ra = p_reg[a];
+            let rb = p_reg[b];
+            let ca = hint_count[ra as usize];
+            let cb = hint_count[rb as usize];
+            if wb > wa || wb == wa && (cb < ca || cb == ca && rb < ra) {
+                p_reg[a] = rb;
+                p_reg[b] = ra;
+                p_w[a] = wb;
+                p_w[b] = wa;
+            }
+        }
+    }
+    let mut n_cands = n_direct;
+    for pi in 0..n_part {
+        if n_cands >= 8 {
+            break;
+        }
+        out_reg[n_cands] = p_reg[pi];
+        n_cands += 1;
+    }
+    return n_cands;
+}
+
 @always_inline
 const fn heap_gt(a: HeapItem, b: HeapItem) bool {
     return a.weight > b.weight || a.weight == b.weight && a.id < b.id;
@@ -1996,6 +2142,7 @@ pub(module) fn promote_and_color_spills(
     if promo_cands.len() > 1 {
         promo_cands.sort();
     }
+    let zero_hints: [u16; 64] = [0; 64];
     for _round in 0..3usize {
         let mut round_promoted = false;
         for pi in 0..promo_cands.len() {
@@ -2010,8 +2157,10 @@ pub(module) fn promote_and_color_spills(
             let (_, caller, callee) = vreg_pools(cfg, v.is_fp, no_csr, no_upper);
             let allowed = caller | callee & used_csr;
             let mut chosen: u8 = PHYS_NONE;
-            for hi in 0..4usize {
-                let p = v.hint_reg[hi];
+            let mut pref_regs: [u8; 8] = [PHYS_NONE; 8];
+            let n_prefs = collect_pref_regs(vregs, v, &zero_hints, &mut pref_regs);
+            for hi in 0..n_prefs {
+                let p = pref_regs[hi];
                 if p >= VREG_BASE as u8 || (allowed >> p & 1u64) == 0 {
                     continue;
                 }
@@ -2624,6 +2773,10 @@ pub(module) fn try_prefix_split(
     v_pre.max_pos = seg_pool[seg_save + nlen as usize - 1].end;
     v_pre.raw_cost = best_pscore;
     v_pre.weight = compute_weight(best_pscore, range_total_len(seg_pool, pre_r));
+    v_pre.hint_reg = v.hint_reg;
+    v_pre.hint_w = v.hint_w;
+    v_pre.copy_partner = v.copy_partner;
+    v_pre.copy_w = v.copy_w;
 
     if !is_phys_free_for(seg_pool, reg_ranges, phys_segs, v_pre, best_p) {
         seg_pool.truncate(seg_save);
@@ -2647,6 +2800,7 @@ pub(module) fn try_prefix_split(
     v_pre.vspill_id = vspill;
     if !all_covered {
         v_pre.split_store_inst = def_i;
+        vregs[vid as usize].is_remat = false;
     }
     let mut rest_head: u32 = NO_REG;
     for oi in 0..tmp_occ_ids.len() {

@@ -49,7 +49,7 @@ extend Gen {
                 } else if t.op == O_PTRADD {
                     self.ptradd_push(t);
                 } else {
-                    self.int_push(t);
+                    self.int_push(v, t);
                 }
             } else if t.ty != T_I64 || t.op != O_ZEXT && t.op != O_SEXT || !self.ext_load_push(t) {
                 self.get(t.a);
@@ -215,7 +215,7 @@ extend Gen {
         self.load_al(t, off, 15);
     }
 
-    fn load_al(self: &mut Self, t: u8, off: u32, al: u32) {
+    pub(module) fn load_al(self: &mut Self, t: u8, off: u32, al: u32) {
         let (op, nat) = if t == T_I8 {
             (w::I32_LOAD8_U, 0u32)
         } else if t == T_I16 {
@@ -237,7 +237,7 @@ extend Gen {
         self.store_al(t, off, 15);
     }
 
-    fn store_al(self: &mut Self, t: u8, off: u32, al: u32) {
+    pub(module) fn store_al(self: &mut Self, t: u8, off: u32, al: u32) {
         let (op, nat) = if t == T_I8 {
             (w::I32_STORE8, 0u32)
         } else if t == T_I16 {
@@ -621,7 +621,7 @@ extend Gen {
             if t.ty == T_I128 {
                 return self.int128(i, t);
             }
-            self.int_push(t);
+            self.int_push(i, t);
             self.put(i);
             return true;
         }
@@ -788,7 +788,7 @@ extend Gen {
         }
     }
 
-    fn int_push(self: &mut Self, t: Inst) {
+    fn int_push(self: &mut Self, i: u32, t: Inst) {
         let op = t.op;
         if op >= O_CLZ && op <= O_POPCNT {
             self.count_push(t);
@@ -796,6 +796,70 @@ extend Gen {
         }
         let ty = t.ty;
         let wide = ty == T_I64;
+        if (op == O_OR || op == O_XOR || op == O_ADD) && (ty == T_I32 || ty == T_PTR || ty == T_I64) {
+            let rot = lv::rotate_of(self.b(), i);
+            if rot.x != VNONE {
+                if rot.x == rot.y {
+                    self.get(rot.x);
+                    if rot.amt == VNONE {
+                        if wide {
+                            self.c.i64_const(rot.k);
+                        } else {
+                            self.c.i32_const(rot.k as i32);
+                        }
+                    } else {
+                        let ra = lv::rot_amount(self.b(), &self.lv.pfold, rot);
+                        self.get(ra);
+                        let rt = self.vt(ra);
+                        if wide && rt != T_I64 {
+                            self.c.op(w::I64_EXTEND_I32_U);
+                        } else if !wide && rt == T_I64 {
+                            self.c.op(w::I32_WRAP_I64);
+                        }
+                    }
+                    self.c.op(
+                        if wide {
+                            ast::pick(rot.right, w::I64_ROTR, w::I64_ROTL)
+                        } else {
+                            ast::pick(rot.right, w::I32_ROTR, w::I32_ROTL)
+                        },
+                    );
+                    return;
+                }
+                let bits: i64 = ast::pick(wide, 64i64, 32i64);
+                self.get(rot.x);
+                if wide {
+                    self.c.i64_const(rot.k);
+                    self.c.op(w::I64_SHL);
+                } else {
+                    self.c.i32_const(rot.k as i32);
+                    self.c.op(w::I32_SHL);
+                }
+                self.get(rot.y);
+                if wide {
+                    self.c.i64_const(bits - rot.k as i64);
+                    self.c.op(w::I64_SHR_U);
+                } else {
+                    self.c.i32_const((bits - rot.k as i64) as i32);
+                    self.c.op(w::I32_SHR_U);
+                }
+                let join = if op == O_OR {
+                    w::I32_OR
+                } else if op == O_XOR {
+                    w::I32_XOR
+                } else {
+                    w::I32_ADD
+                };
+                self.c.op(
+                    if wide {
+                        join + (w::I64_ADD - w::I32_ADD)
+                    } else {
+                        join
+                    },
+                );
+                return;
+            }
+        }
         let signed = op == O_SDIV || op == O_SREM || op == O_ASHR;
         if op == O_NEG {
             if wide {
@@ -2198,6 +2262,13 @@ extend Gen {
 
     fn load_push(self: &mut Self, t: Inst) {
         let off = t.c as i32;
+        if let Some(wl) = self.par_local_piece(t.a, off) {
+            self.c.local(w::LOCAL_GET, wl);
+            if t.ty == T_I8 || t.ty == T_I16 {
+                self.canon(t.ty);
+            }
+            return;
+        }
         let al = if t.op == O_LOAD {
             (t.aux & 15) as u32
         } else {
@@ -2217,6 +2288,18 @@ extend Gen {
             return false;
         }
         let sg = t.op == O_SEXT;
+        if let Some(wl) = self.par_local_piece(x.a, x.c as i32) {
+            self.c.local(w::LOCAL_GET, wl);
+            if sg && x.ty != T_I32 {
+                self.sx(x.ty);
+            } else if !sg && (x.ty == T_I8 || x.ty == T_I16) {
+                self.canon(x.ty);
+            }
+            if t.ty == T_I64 {
+                self.c.op(ast::pick(sg, w::I64_EXTEND_I32_S, w::I64_EXTEND_I32_U));
+            }
+            return true;
+        }
         let op = if t.ty == T_I64 {
             if x.ty == T_I8 {
                 ast::pick(sg, w::I64_LOAD8_S, w::I64_LOAD8_U)
@@ -2260,6 +2343,21 @@ extend Gen {
         self.c.local(w::LOCAL_SET, a);
     }
 
+    const fn is_canon_narrow(self: &Self, v: Value, vt: u8) bool {
+        if (v & VFLAG) != 0 {
+            return true;
+        }
+        if (v & VPARAM) != 0 || v == VNONE {
+            return false;
+        }
+        let x = self.b().insts[v as usize];
+        let op = x.op;
+        if op == O_ICONST {
+            return (x.a & ~narrow_mask(vt)) == 0;
+        }
+        return op == O_ICMP || op == O_FCMP || op == O_LOAD || op == O_ALOAD || op == O_TRUNC || op == O_ZEXT || op == O_SEXT || op == O_ADD || op == O_SUB || op == O_MUL || op == O_SHL || op == O_NEG || op == O_NOT || op == O_SDIV || op == O_SREM || op == O_ASHR || op >= O_CLZ && op <= O_POPCNT || op == O_BSWAP;
+    }
+
     pub(module) fn store(self: &mut Self, t: Inst) bool {
         let off = t.c as i32;
         let vt = self.vt(t.b);
@@ -2271,7 +2369,7 @@ extend Gen {
                 if self.me.ret.kind == wa::P_DIRECT {
                     if uoff == 0 {
                         self.get(t.b);
-                        if vt == T_I8 || vt == T_I16 {
+                        if (vt == T_I8 || vt == T_I16) && !self.is_canon_narrow(t.b, vt) {
                             self.canon(vt);
                         }
                         self.c.local(w::LOCAL_SET, self.res_local[0]);
@@ -2285,7 +2383,7 @@ extend Gen {
                         let msz = type_bytes(mty, 4);
                         if uoff == moff && vsz == msz && wa::wtype(vt) == wa::wtype(mty) {
                             self.get(t.b);
-                            if vt == T_I8 || vt == T_I16 {
+                            if (vt == T_I8 || vt == T_I16) && !self.is_canon_narrow(t.b, vt) {
                                 self.canon(vt);
                             }
                             self.c.local(w::LOCAL_SET, self.res_local[q]);
@@ -2985,7 +3083,7 @@ extend Gen {
                                 }
                                 let pa = csg.params[q as usize];
                                 let pt = b.pool[(t.b + 3 + q) as usize];
-                                if !((pt & AGG) != 0 && (pa.kind == wa::P_SKIP || pa.kind == wa::P_DIRECT || pa.kind == wa::P_I128)) {
+                                if !((pt & AGG) != 0 && (pa.kind == wa::P_SKIP || pa.kind == wa::P_DIRECT || pa.kind == wa::P_I128 || pa.kind == wa::P_MULTI)) {
                                     return true;
                                 }
                             }
@@ -3431,6 +3529,29 @@ extend Gen {
                 self.load_op(T_I64, 0);
                 self.get(v);
                 self.load_op(T_I64, 8);
+            } else if pa.kind == wa::P_MULTI {
+                let pt = b.pool[(sig + 3 + k) as usize];
+                let al = b.pool[(pt & ~AGG) as usize + 1];
+                let at_ = self.cs.mpar_at[k as usize] as usize;
+                let n = self.cs.mpar_n[k as usize] as usize;
+                let mut so: u32 = 0;
+                if self.slot_addr_of(v, 0, &mut so) && so as u64 + 16 <= 0xFFFFFFFF {
+                    for q in 0..n {
+                        self.c.local(w::LOCAL_GET, self.fp);
+                        self.load_al(self.cs.mpar_ty[at_ + q], so + self.cs.mpar_off[at_ + q], al);
+                    }
+                } else if n == 1 {
+                    self.get(v);
+                    self.load_al(self.cs.mpar_ty[at_], self.cs.mpar_off[at_], al);
+                } else {
+                    let a = self.tmp(w::I32);
+                    self.get(v);
+                    self.c.local(w::LOCAL_SET, a);
+                    for q in 0..n {
+                        self.c.local(w::LOCAL_GET, a);
+                        self.load_al(self.cs.mpar_ty[at_ + q], self.cs.mpar_off[at_ + q], al);
+                    }
+                }
             } else if pa.kind == wa::P_REF {
                 if refs[k as usize] != NONE {
                     self.c.local(w::LOCAL_GET, self.fp);

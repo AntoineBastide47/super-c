@@ -2974,8 +2974,8 @@ extend Gen as gc::NativeGen {
         return kd == ab::L_REG;
     }
 
-    fn sib_post_x(self: &Self, _t: Inst) bool {
-        return true;
+    fn sib_post_x(self: &Self, t: Inst) bool {
+        return !(self.pm && (!self.is_pm_call(t) || (self.pm_clob() & XSCR_RARE) != 0));
     }
 
     fn chain_step_clob_x(self: &Self, t: Inst, tpl: str, _names: &mut u64) bool {
@@ -3261,7 +3261,8 @@ extend Gen {
         // Variadic arguments and an over-aligned frame are reached through x29; inline assembly may name it.
         // `O_RETADDR` reads `x30` directly when in the entry block before any call, and only forces a frame
         // when it falls back to `[x29, #8]` (`used_fp_retaddr`).
-        self.frameless = self.cr.p().omit_fp && self.cr.max_align <= 16 && (self.cr.opf & (lv::OP_VASTART | lv::OP_ASM)) == 0;
+        let asm_fp = (self.cr.opf & lv::OP_ASM) != 0 && place::asm_needs_fp(self.cr.p(), b, false);
+        self.frameless = self.cr.p().omit_fp && self.cr.max_align <= 16 && (self.cr.opf & lv::OP_VASTART) == 0 && !asm_fp;
         let mut stacked = false;
         for k in 0..self.cr.self_lay.locs.len() {
             let kd = self.cr.self_lay.locs[k].kind;
@@ -3287,7 +3288,7 @@ extend Gen {
             far: self.far,
             wide_jt: self.wide_jt,
             verify: self.cr.cg_verify,
-            dit_slot: self.dit,
+            dit_on: self.dit_on(),
             va_save: self.va_save,
         };
         self.mir.mf.clear();
@@ -3692,6 +3693,7 @@ extend Gen {
         self.cr.max_align = 16;
         self.cr.sret_off = -1;
         gc::res_relays(self);
+        place::plan_asm_outs(&mut self.cr, false);
         let mut at = place::slot_layout(&mut self.cr, out_sz, []);
         self.va_save = NONE;
         if !self.apple && (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 {
@@ -3701,11 +3703,6 @@ extend Gen {
         }
         at = place::frame_canary(&mut self.cr, at);
         self.dit = -1;
-        if self.dit_on() {
-            at = at + 7 & ~7u32;
-            self.dit = at;
-            at += 8;
-        }
         self.cr.spill_base = at + 15 & ~15u32;
         self.cr.spill_top = 0;
     }
