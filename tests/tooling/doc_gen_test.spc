@@ -1160,7 +1160,9 @@ fn superc_site_pages_seo_sitemap_and_footer() {
     assert(bench.as_str().contains("Clang 23.1.7"), "benchmarks.html cites Clang 23.1.7 baseline");
     assert(bench.as_str().contains("-flto=full"), "benchmarks.html cites full LTO baseline");
     assert(bench.as_str().contains("11 / 13 kernels"), "benchmarks.html includes updated win tally");
-    assert(bench.as_str().contains("5,883"), "benchmarks.html includes std::json On-Demand throughput");
+    assert(bench.as_str().contains("5,545"), "benchmarks.html includes std::json On-Demand throughput");
+    assert(bench.as_str().contains("2,606"), "benchmarks.html includes std::json Arena DOM throughput");
+    assert(bench.as_str().contains("84/84 OK"), "benchmarks.html reports 84/84 verified JSON lanes");
     assert(bench.as_str().contains("On-Demand (1T"), "benchmarks.html lists On-Demand layer");
     assert(bench.as_str().contains("Typed / SoA (1T)"), "benchmarks.html lists Typed / SoA layer");
     assert(bench.as_str().contains("Tape DOM (1T, read-only)"), "benchmarks.html lists read-only Tape DOM layer");

@@ -24,7 +24,7 @@ const fn round_up(p: *mut u8, end: *mut u8, mask: usize) *mut u8
 
 // Sentinel non-null `base` prevents null pointers from empty containers from matching the cursor.
 struct ArenaState<A: Allocator>
-    invariant self.base != null && self.base as usize <= self.cur as usize && self.cur as usize <= self.end as usize && (self.buf_len == 0 || self.buf != null && (self.buf as usize) as int + self.buf_len as int <= usize::MAX as int) && self.next_size <= CHUNK_SIZE_GROWTH_MAX
+    invariant self.base != null && self.base as usize <= self.cur as usize && self.cur as usize <= self.end as usize && (self.buf_len == 0 || self.buf != null && (self.buf as usize) as int + self.buf_len as int <= usize::MAX as int) && self.max_chunk >= CHUNK_SIZE_INITIAL && self.max_chunk <= CHUNK_SIZE_GROWTH_MAX && self.next_size <= self.max_chunk
 {
     cur: *mut u8,
     end: *mut u8,
@@ -36,6 +36,7 @@ struct ArenaState<A: Allocator>
     buf_len: usize,
     reserved: usize,
     next_size: usize,
+    max_chunk: usize,
     upstream: A,
 }
 
@@ -75,20 +76,28 @@ const fn empty_region() *mut u8
     return ptr::from_addr_mut::<u8>(CHUNK_ALIGN);
 }
 
-const fn grown(n: usize) usize
-    ensures |r| r <= CHUNK_SIZE_GROWTH_MAX
+const fn grown(n: usize, max_chunk: usize) usize
+    requires max_chunk >= CHUNK_SIZE_INITIAL && max_chunk <= CHUNK_SIZE_GROWTH_MAX
+    ensures |r| r <= max_chunk
 {
-    if n >= CHUNK_SIZE_GROWTH_MAX / 2 {
-        return CHUNK_SIZE_GROWTH_MAX;
+    if n >= max_chunk / 2 {
+        return max_chunk;
     }
     return n * 2;
 }
 
 extend<A: Allocator> ArenaState<A> {
-    const fn new(buf: *mut u8, buf_len: usize, upstream: A) ArenaState<A>
+    const fn new(buf: *mut u8, buf_len: usize, max_chunk_in: usize, upstream: A) ArenaState<A>
         requires buf_len == 0 || buf != null && (buf as usize) as int + buf_len as int <= usize::MAX as int
     {
-        let mut next_size = grown(buf_len);
+        let mut max_chunk = max_chunk_in;
+        if max_chunk < CHUNK_SIZE_INITIAL {
+            max_chunk = CHUNK_SIZE_INITIAL;
+        }
+        if max_chunk > CHUNK_SIZE_GROWTH_MAX {
+            max_chunk = CHUNK_SIZE_GROWTH_MAX;
+        }
+        let mut next_size = grown(buf_len, max_chunk);
         if next_size < CHUNK_SIZE_INITIAL {
             next_size = CHUNK_SIZE_INITIAL;
         }
@@ -103,6 +112,7 @@ extend<A: Allocator> ArenaState<A> {
             buf_len: buf_len,
             reserved: 0,
             next_size: next_size,
+            max_chunk: max_chunk,
             upstream: upstream,
         };
         s.restart();
@@ -191,7 +201,7 @@ extend<A: Allocator> ArenaState<A> {
         }
         let c = blk::RawBlock::<A>::new_in(self.upstream, bytes, CHUNK_ALIGN);
         self.reserved += bytes;
-        self.next_size = grown(self.next_size);
+        self.next_size = grown(self.next_size, self.max_chunk);
         self.use_chunk(c);
     }
 
@@ -281,7 +291,19 @@ extend<'b, A: Allocator> Arena<'b, A> {
     pub const fn new_in(upstream: A) Arena<'b, A>
         panics if false
     {
-        return Arena::<A> { state: UnsafeCell::<ArenaState<A>>::new(ArenaState::<A>::new(null, 0, upstream)) };
+        return Arena::<A> {
+            state: UnsafeCell::<ArenaState<A>>::new(ArenaState::<A>::new(null, 0, CHUNK_SIZE_GROWTH_MAX, upstream)),
+        };
+    }
+
+    /// Create an empty arena backed by `upstream` whose geometric chunk growth is capped at `max_chunk`
+    /// bytes (clamped to `[4 KiB, 64 MiB]`; single allocations larger than `max_chunk` still succeed).
+    pub const fn with_max_chunk_in(max_chunk: usize, upstream: A) Arena<'b, A>
+        panics if false
+    {
+        return Arena::<A> {
+            state: UnsafeCell::<ArenaState<A>>::new(ArenaState::<A>::new(null, 0, max_chunk, upstream)),
+        };
     }
 
     /// Create an arena that allocates from `buf` first and falls back to `upstream` once `buf` fills.
@@ -294,7 +316,7 @@ extend<'b, A: Allocator> Arena<'b, A> {
         if buf.len != 0 && (buf.ptr == null || buf.ptr as usize > usize::MAX - buf.len) {
             panic("Arena: invalid caller buffer");
         }
-        let st = ArenaState::<A>::new(buf.ptr, buf.len, upstream);
+        let st = ArenaState::<A>::new(buf.ptr, buf.len, CHUNK_SIZE_GROWTH_MAX, upstream);
         return Arena::<A> { state: UnsafeCell::<ArenaState<A>>::new(st) };
     }
 
@@ -341,6 +363,14 @@ extend<'b, A: Allocator + Default> Arena<'b, A> {
         return Arena::<A>::new_in(A::default());
     }
 
+    /// Create an empty arena over a default-constructed upstream allocator with chunk growth capped at
+    /// `max_chunk` bytes (clamped to `[4 KiB, 64 MiB]`).
+    pub fn with_max_chunk(max_chunk: usize) Arena<'b, A>
+        panics if false
+    {
+        return Arena::<A>::with_max_chunk_in(max_chunk, A::default());
+    }
+
     /// Create an arena over `buf` with a default-constructed upstream allocator.
     ///
     /// Panics: `buf` is non-empty with a null pointer or wraps past `usize::MAX`.
@@ -354,6 +384,15 @@ extend<'b, A: Allocator + Default> Arena<'b, A> {
 
 // Safety: handles are neither Send nor Sync and borrow the arena, so only one thread accesses
 // `ArenaState` and no reference outlives a single `Allocator` call.
+extend<'a, A: Allocator> ArenaAlloc<'a, A> {
+    /// Reclaim the trailing `size` bytes ending at this arena's current bump cursor (no-op if not
+    /// at the top of the active chunk).
+    @always_inline
+    pub unsafe const fn reclaim_tail(self: &mut Self, ptr: *mut void, size: usize) {
+        (*self.state).dealloc(ptr, size);
+    }
+}
+
 extend<'a, A: Allocator> ArenaAlloc<'a, A> as Allocator {
     pub spec fn owns(ptr: *mut void, size: usize, align: usize) bool {
         return ptr != null && align != 0 && (ptr as usize & align - 1) == 0;

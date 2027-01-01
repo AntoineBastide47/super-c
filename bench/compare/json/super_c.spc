@@ -601,6 +601,223 @@ fn checksum_nested_tape(root: json::TapeRef) u64 {
     return sum;
 }
 
+const fn checksum_nested_arena(root: json::ArenaValue) u64 {
+    let mut sum: u64 = 0;
+    let arr = root.as_array().unwrap();
+    for elem in arr.iter() {
+        let obj = elem.as_object().unwrap();
+        let id = obj.get("id").unwrap().as_u64().unwrap();
+        let name = obj.get("name").unwrap().as_str().unwrap();
+        let tags = obj.get("tags").unwrap().as_array().unwrap();
+        let scores = obj.get("scores").unwrap().as_array().unwrap();
+        let mut ssum: u64 = 0;
+        for sc in scores.iter() {
+            ssum = ssum.wrapping_add(sc.as_u64().unwrap());
+        }
+        let meta = obj.get("meta").unwrap().as_object().unwrap();
+        let tier = meta.get("tier").unwrap().as_u64().unwrap();
+        let reg = meta.get("region").unwrap().as_str().unwrap();
+        let act: u64 = if meta.get("active").unwrap().as_bool().unwrap() {
+            1u64
+        } else {
+            0u64
+        };
+        sum = sum.wrapping_add(id ^ name.len() as u64 ^ tags.len() as u64 ^ ssum ^ tier ^ reg.len() as u64 ^ act);
+    }
+    return sum;
+}
+
+@always_inline
+const fn round_micro(v: f64) u64 {
+    let scaled = v * 1000000.0 + if v >= 0.0 {
+        0.5
+    } else {
+        -0.5
+    };
+    return (scaled as i64) as u64;
+}
+
+const fn checksum_geo_tape(root: json::TapeRef) u64 {
+    let mut sum: u64 = 0;
+    let feats = root.get("features").unwrap().as_array().unwrap();
+    for feat in feats.iter() {
+        let coords = feat.get("geometry").unwrap().get("coordinates").unwrap().as_array().unwrap();
+        for ring in coords.iter() {
+            let rarr = ring.as_array().unwrap();
+            for pt in rarr.iter() {
+                let pa = pt.as_array().unwrap();
+                let mut pit = pa.iter();
+                let lon = pit.next().unwrap().as_f64().unwrap();
+                let lat = pit.next().unwrap().as_f64().unwrap();
+                sum = sum.wrapping_add(round_micro(lon) ^ round_micro(lat));
+            }
+        }
+    }
+    return sum;
+}
+
+const fn checksum_geo_arena(root: json::ArenaValue) u64 {
+    let mut sum: u64 = 0;
+    let feats = root.get("features").unwrap().as_array().unwrap();
+    for feat in feats.iter() {
+        let coords = feat.get("geometry").unwrap().get("coordinates").unwrap().as_array().unwrap();
+        for ring in coords.iter() {
+            let rarr = ring.as_array().unwrap();
+            for pt in rarr.iter() {
+                let pa = pt.as_array().unwrap();
+                let lon = pa.at(0).unwrap().as_f64().unwrap();
+                let lat = pa.at(1).unwrap().as_f64().unwrap();
+                sum = sum.wrapping_add(round_micro(lon) ^ round_micro(lat));
+            }
+        }
+    }
+    return sum;
+}
+
+@noinline
+@cold
+const fn checksum_social_tape_fallback(obj: json::TapeObject) u64 {
+    let id = obj.get("id").unwrap().as_u64().unwrap();
+    let txt = obj.get("text").unwrap().as_str().unwrap();
+    let rt_cnt = obj.get("retweet_count").unwrap().as_u64().unwrap();
+    let usr = obj.get("user").unwrap().as_object().unwrap();
+    let ver: u64 = if usr.get("verified").unwrap().as_bool().unwrap() {
+        1u64
+    } else {
+        0u64
+    };
+    let rep: u64 = switch obj.get("in_reply_to") {
+        Some(v) => v.as_u64().unwrap(),
+        None => 0u64,
+    };
+    return id ^ txt.len() as u64 ^ rt_cnt ^ ver ^ rep;
+}
+
+const fn checksum_social_tape(root: json::TapeRef) u64 {
+    let mut sum: u64 = 0;
+    let statuses = root.get("statuses").unwrap().as_array().unwrap();
+    for st in statuses.iter() {
+        let obj = st.as_object().unwrap();
+        let mut cur = obj.cursor();
+        if let Some(id) = cur.try_match_key_u64("id") {
+            if let Some(v_txt) = cur.try_match_key("text") {
+                if let Some(_) = cur.try_match_key("lang") {
+                    if let Some(v_usr) = cur.try_match_key("user") {
+                        if let Some(rt_cnt) = cur.try_match_key_u64("retweet_count") {
+                            let rep: u64 = if cur.is_done() {
+                                0u64
+                            } else if let Some(r) = cur.try_match_key_u64("in_reply_to") {
+                                r
+                            } else {
+                                sum = sum.wrapping_add(checksum_social_tape_fallback(obj));
+                                continue;
+                            };
+                            if likely(cur.is_done()) {
+                                let txt = v_txt.as_str().unwrap();
+                                let usr = v_usr.as_object().unwrap();
+                                let ver: u64 = if usr.get_fast("verified").unwrap().as_bool().unwrap() {
+                                    1u64
+                                } else {
+                                    0u64
+                                };
+                                sum = sum.wrapping_add(id ^ txt.len() as u64 ^ rt_cnt ^ ver ^ rep);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        sum = sum.wrapping_add(checksum_social_tape_fallback(obj));
+    }
+    return sum;
+}
+
+const fn checksum_social_arena(root: json::ArenaValue) u64 {
+    let mut sum: u64 = 0;
+    let statuses = root.get("statuses").unwrap().as_array().unwrap();
+    for st in statuses.iter() {
+        let obj = st.as_object().unwrap();
+        let id = obj.get("id").unwrap().as_u64().unwrap();
+        let txt = obj.get("text").unwrap().as_str().unwrap();
+        let rt_cnt = obj.get("retweet_count").unwrap().as_u64().unwrap();
+        let usr = obj.get("user").unwrap().as_object().unwrap();
+        let ver: u64 = if usr.get("verified").unwrap().as_bool().unwrap() {
+            1u64
+        } else {
+            0u64
+        };
+        let rep: u64 = switch obj.get("in_reply_to") {
+            Some(v) => v.as_u64().unwrap(),
+            None => 0u64,
+        };
+        sum = sum.wrapping_add(id ^ txt.len() as u64 ^ rt_cnt ^ ver ^ rep);
+    }
+    return sum;
+}
+
+@noinline
+@cold
+const fn checksum_catalog_tape_fallback(ev: json::TapeObject, klen: u64) u64 {
+    let id = ev.get("id").unwrap().as_u64().unwrap();
+    let seats = ev.get("seats").unwrap().as_array().unwrap().len() as u64;
+    let act: u64 = if ev.get("active").unwrap().as_bool().unwrap() {
+        1u64
+    } else {
+        0u64
+    };
+    let name = ev.get("name").unwrap().as_str().unwrap();
+    return id ^ seats ^ act ^ name.len() as u64 ^ klen;
+}
+
+const fn checksum_catalog_tape(root: json::TapeRef) u64 {
+    let mut sum: u64 = 0;
+    let events = root.get("events").unwrap().as_object().unwrap();
+    let mut it = events.iter();
+    while let Some((k, v)) = it.next() {
+        let ev = v.as_object().unwrap();
+        let mut cur = ev.cursor();
+        if let Some(id) = cur.try_match_key_u64("id") {
+            if let Some(v_name) = cur.try_match_key("name") {
+                if let Some(v_seats) = cur.try_match_key("seats") {
+                    if let Some(act_b) = cur.try_match_key_bool("active") {
+                        let name = v_name.as_str().unwrap();
+                        let seats = v_seats.as_array().unwrap().len() as u64;
+                        let act: u64 = if act_b {
+                            1u64
+                        } else {
+                            0u64
+                        };
+                        sum = sum.wrapping_add(id ^ seats ^ act ^ name.len() as u64 ^ k.len() as u64);
+                        continue;
+                    }
+                }
+            }
+        }
+        sum = sum.wrapping_add(checksum_catalog_tape_fallback(ev, k.len() as u64));
+    }
+    return sum;
+}
+
+const fn checksum_catalog_arena(root: json::ArenaValue) u64 {
+    let mut sum: u64 = 0;
+    let events = root.get("events").unwrap().as_object().unwrap();
+    let mut it = events.iter();
+    while let Some((k, v)) = it.next() {
+        let ev = v.as_object().unwrap();
+        let id = ev.get("id").unwrap().as_u64().unwrap();
+        let seats = ev.get("seats").unwrap().as_array().unwrap().len() as u64;
+        let act: u64 = if ev.get("active").unwrap().as_bool().unwrap() {
+            1u64
+        } else {
+            0u64
+        };
+        let name = ev.get("name").unwrap().as_str().unwrap();
+        sum = sum.wrapping_add(id ^ seats ^ act ^ name.len() as u64 ^ k.len() as u64);
+    }
+    return sum;
+}
+
 fn report(workload: str, lane: str, bytes: usize, times: &mut Vector<f64>, checksum: u64) {
     times.sort();
     let n = times.len();
@@ -613,7 +830,15 @@ fn report(workload: str, lane: str, bytes: usize, times: &mut Vector<f64>, check
     println("{} {} {} {} {} {} {}", workload, lane, med_ms, min_ms, med_mbs, max_mbs, checksum);
 }
 
-fn run_mem_lane(spec: str, p_metrics: &String, p_nested: &String, p_ndjson: &String) i32 {
+fn run_mem_lane(
+    spec: str,
+    p_metrics: &String,
+    p_nested: &String,
+    p_ndjson: &String,
+    p_geo: &String,
+    p_social: &String,
+    p_catalog: &String,
+) i32 {
     if spec == "metrics:superc-ondemand" {
         let src = read_file_str(p_metrics);
         let pad = json::PaddedBuf::from_str(&src);
@@ -729,6 +954,108 @@ fn run_mem_lane(spec: str, p_metrics: &String, p_nested: &String, p_ndjson: &Str
         assert(out.len() != 0, "serialize");
         return 0;
     }
+    if spec == "serialize:superc-serialize-mt" {
+        let src = read_file_str(p_metrics);
+        let items = wire::from_json::<Vector<MetricPoint>>(&src).unwrap();
+        let out = json::to_json_parallel(&items);
+        assert(out.len() != 0, "serialize-mt");
+        rt::shutdown();
+        return 0;
+    }
+    if spec == "serialize:superc-arena-serialize" {
+        let src = read_file_str(p_metrics);
+        let doc = json::parse_value_arena(&src).unwrap();
+        let out = doc.to_string();
+        assert(out.len() != 0, "arena-serialize");
+        return 0;
+    }
+    if spec == "serialize:superc-tape-serialize" {
+        let src = read_file_str(p_metrics);
+        let mut tp = json::TapeParser::with_capacity(src.len());
+        let root = tp.parse(&src).unwrap();
+        let mut out = String::with_capacity(src.len());
+        root.dump_into(&mut out);
+        assert(out.len() != 0, "tape-serialize");
+        return 0;
+    }
+    if spec == "serialize:superc-pretty" {
+        let src = read_file_str(p_metrics);
+        let items = wire::from_json::<Vector<MetricPoint>>(&src).unwrap();
+        let out = wire::to_json_pretty(&items, 2);
+        assert(out.len() != 0, "pretty");
+        return 0;
+    }
+    if spec == "nested:superc-arena-dom" {
+        let src = read_file_str(p_nested);
+        let doc = json::parse_value_arena(&src).unwrap();
+        let c = checksum_nested_arena(doc.root());
+        assert(c != 0, "checksum");
+        return 0;
+    }
+    if spec == "metrics:superc-array-arena-mt" {
+        let src = read_file_str(p_metrics);
+        let docs = json::parse_json_array_arena_parallel(&src).unwrap();
+        let mut c: u64 = 0;
+        for i in 0..docs.len() {
+            c = c.wrapping_add(checksum_metrics_arena(docs[i].root()));
+        }
+        assert(c != 0, "checksum");
+        rt::shutdown();
+        return 0;
+    }
+    if spec == "ndjson:superc-jsonl-arena-mt" {
+        let src = read_file_str(p_ndjson);
+        let docs = json::parse_jsonl_arena_parallel(&src).unwrap();
+        let mut c: u64 = 0;
+        for i in 0..docs.len() {
+            c = c.wrapping_add(checksum_metrics_arena(docs[i].root()));
+        }
+        assert(c != 0, "checksum");
+        rt::shutdown();
+        return 0;
+    }
+    if spec == "geo_floats:superc-tape" {
+        let src = read_file_str(p_geo);
+        let pad = json::PaddedBuf::from_str(&src);
+        let mut tp = json::TapeParser::with_capacity(src.len());
+        let root = tp.parse_padded(json::PaddedSlice::from_buf(&pad), true).unwrap();
+        assert(checksum_geo_tape(root) != 0, "checksum");
+        return 0;
+    }
+    if spec == "geo_floats:superc-arena-dom" {
+        let src = read_file_str(p_geo);
+        let doc = json::parse_value_arena(&src).unwrap();
+        assert(checksum_geo_arena(doc.root()) != 0, "checksum");
+        return 0;
+    }
+    if spec == "social_utf8:superc-tape" {
+        let src = read_file_str(p_social);
+        let pad = json::PaddedBuf::from_str(&src);
+        let mut tp = json::TapeParser::with_capacity(src.len());
+        let root = tp.parse_padded(json::PaddedSlice::from_buf(&pad), true).unwrap();
+        assert(checksum_social_tape(root) != 0, "checksum");
+        return 0;
+    }
+    if spec == "social_utf8:superc-arena-dom" {
+        let src = read_file_str(p_social);
+        let doc = json::parse_value_arena(&src).unwrap();
+        assert(checksum_social_arena(doc.root()) != 0, "checksum");
+        return 0;
+    }
+    if spec == "catalog_pretty:superc-tape" {
+        let src = read_file_str(p_catalog);
+        let pad = json::PaddedBuf::from_str(&src);
+        let mut tp = json::TapeParser::with_capacity(src.len());
+        let root = tp.parse_padded(json::PaddedSlice::from_buf(&pad), true).unwrap();
+        assert(checksum_catalog_tape(root) != 0, "checksum");
+        return 0;
+    }
+    if spec == "catalog_pretty:superc-arena-dom" {
+        let src = read_file_str(p_catalog);
+        let doc = json::parse_value_arena(&src).unwrap();
+        assert(checksum_catalog_arena(doc.root()) != 0, "checksum");
+        return 0;
+    }
     return 2;
 }
 
@@ -743,20 +1070,31 @@ fn main() i32 {
     p_nested.push_str("/nested.json");
     let mut p_ndjson = String::from(&dir);
     p_ndjson.push_str("/ndjson.jsonl");
+    let mut p_geo = String::from(&dir);
+    p_geo.push_str("/geo_floats.json");
+    let mut p_social = String::from(&dir);
+    p_social.push_str("/social_utf8.json");
+    let mut p_catalog = String::from(&dir);
+    p_catalog.push_str("/catalog_pretty.json");
 
     let mem_lane = env_str("SC_MEM_LANE", "");
     if mem_lane.len() != 0 {
-        return run_mem_lane(&mem_lane, &p_metrics, &p_nested, &p_ndjson);
+        return run_mem_lane(&mem_lane, &p_metrics, &p_nested, &p_ndjson, &p_geo, &p_social, &p_catalog);
     }
 
     let metrics_src = read_file_str(&p_metrics);
     let nested_src = read_file_str(&p_nested);
     let ndjson_src = read_file_str(&p_ndjson);
+    let geo_src = read_file_str(&p_geo);
+    let social_src = read_file_str(&p_social);
+    let catalog_src = read_file_str(&p_catalog);
 
     let metrics_pad = json::PaddedBuf::from_str(&metrics_src);
     let nested_pad = json::PaddedBuf::from_str(&nested_src);
 
-    // 1. Stage 1 SIMD indexing (1T and MT) on metrics.json (raw index throughput, checksum = token count)
+    // Run all single-threaded lanes before initializing the parallel worker pool so background
+    // worker threads never contend with or demote 1T timing loops on heterogeneous cores.
+    // 1. Stage 1 SIMD indexing (1T) on metrics.json
     {
         let mut idx = json::Stage1Index::with_capacity(metrics_src.len() / 2);
         let mut times = Vector::<f64>::with_capacity(iters);
@@ -772,22 +1110,9 @@ fn main() i32 {
             }
         }
         report("stage1", "superc-stage1-1t", metrics_src.len(), &mut times, tok_count);
-
-        times.clear_copy();
-        for r in 0..warmup + iters {
-            let t0 = clock::monotonic_ns();
-            let err = json::index_parallel(json::PaddedSlice::from_buf(&metrics_pad), true, &mut idx);
-            let t1 = clock::monotonic_ns();
-            assert(err == json::Stage1Error::Ok, "stage1 mt failed");
-            tok_count = idx.len() as u64;
-            if r >= warmup {
-                times.push((t1 - t0) as f64);
-            }
-        }
-        report("stage1", "superc-stage1-mt", metrics_src.len(), &mut times, tok_count);
     }
 
-    // 2. metrics: TapeParser (reused DOM + traverse), OnDemandParser, Typed struct, Direct-to-SoA
+    // 2. metrics (1T): TapeParser, OnDemandParser, Typed, SoA, Mutable Arena DOM
     {
         let mut tp = json::TapeParser::with_capacity(metrics_src.len());
         let mut times = Vector::<f64>::with_capacity(iters);
@@ -843,6 +1168,256 @@ fn main() i32 {
         times.clear_copy();
         for r in 0..warmup + iters {
             let t0 = clock::monotonic_ns();
+            let doc = json::parse_value_arena(&metrics_src).unwrap();
+            csum = checksum_metrics_arena(doc.root());
+            let t1 = clock::monotonic_ns();
+            if r >= warmup {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        report("metrics", "superc-arena-dom", metrics_src.len(), &mut times, csum);
+    }
+
+    // 3. nested (1T): TapeParser DOM + OnDemand + Typed nested struct decode + Mutable Arena DOM
+    {
+        let mut tp = json::TapeParser::with_capacity(nested_src.len());
+        let mut times = Vector::<f64>::with_capacity(iters);
+        let mut csum: u64 = 0;
+        for r in 0..warmup + iters {
+            let t0 = clock::monotonic_ns();
+            let root = tp.parse_padded(json::PaddedSlice::from_buf(&nested_pad), true).unwrap();
+            csum = checksum_nested_tape(root);
+            let t1 = clock::monotonic_ns();
+            if r >= warmup {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        report("nested", "superc-tape", nested_src.len(), &mut times, csum);
+
+        let mut odp = json::OnDemandParser::with_capacity(nested_src.len());
+        times.clear_copy();
+        for r in 0..warmup + iters {
+            let t0 = clock::monotonic_ns();
+            let mut cur = odp.iterate_padded(json::PaddedSlice::from_buf(&nested_pad), true).unwrap();
+            csum = checksum_nested_ondemand(&mut cur);
+            let t1 = clock::monotonic_ns();
+            if r >= warmup {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        report("nested", "superc-ondemand", nested_src.len(), &mut times, csum);
+
+        times.clear_copy();
+        for r in 0..warmup + iters {
+            let t0 = clock::monotonic_ns();
+            let recs = wire::from_json::<Vector<NestedRecord>>(&nested_src).unwrap();
+            csum = checksum_nested_vec(&recs);
+            let t1 = clock::monotonic_ns();
+            if r >= warmup {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        report("nested", "superc-typed", nested_src.len(), &mut times, csum);
+
+        times.clear_copy();
+        for r in 0..warmup + iters {
+            let t0 = clock::monotonic_ns();
+            let doc = json::parse_value_arena(&nested_src).unwrap();
+            csum = checksum_nested_arena(doc.root());
+            let t1 = clock::monotonic_ns();
+            if r >= warmup {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        report("nested", "superc-arena-dom", nested_src.len(), &mut times, csum);
+    }
+
+    // 4. serialize (1T): typed, Arena DOM, Tape DOM, and single-pass pretty-print
+    {
+        let items = wire::from_json::<Vector<MetricPoint>>(&metrics_src).unwrap();
+        let mut times = Vector::<f64>::with_capacity(iters);
+        let mut out_len: usize = 0;
+        let mut last_out = String::new();
+        for r in 0..warmup + iters {
+            let t0 = clock::monotonic_ns();
+            let out = wire::to_json(&items);
+            let t1 = clock::monotonic_ns();
+            out_len = out.len();
+            if r + 1 == warmup + iters {
+                last_out = out;
+            }
+            if r >= warmup {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        let check_items = wire::from_json::<Vector<MetricPoint>>(&last_out).unwrap();
+        let csum = checksum_metrics_vec(&check_items);
+        report("serialize", "superc-serialize", out_len, &mut times, csum);
+
+        let adoc = json::parse_value_arena(&metrics_src).unwrap();
+        times.clear_copy();
+        for r in 0..warmup + iters {
+            let t0 = clock::monotonic_ns();
+            let out = adoc.to_string();
+            let t1 = clock::monotonic_ns();
+            out_len = out.len();
+            if r + 1 == warmup + iters {
+                last_out = out;
+            }
+            if r >= warmup {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        let check_arena = wire::from_json::<Vector<MetricPoint>>(&last_out).unwrap();
+        report("serialize", "superc-arena-serialize", out_len, &mut times, checksum_metrics_vec(&check_arena));
+
+        let mut tp_ser = json::TapeParser::with_capacity(metrics_src.len());
+        let tref_ser = tp_ser.parse(&metrics_src).unwrap();
+        times.clear_copy();
+        for r in 0..warmup + iters {
+            let t0 = clock::monotonic_ns();
+            let mut out = String::with_capacity(metrics_src.len());
+            tref_ser.dump_into(&mut out);
+            let t1 = clock::monotonic_ns();
+            out_len = out.len();
+            if r + 1 == warmup + iters {
+                last_out = out;
+            }
+            if r >= warmup {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        let check_tape = wire::from_json::<Vector<MetricPoint>>(&last_out).unwrap();
+        report("serialize", "superc-tape-serialize", out_len, &mut times, checksum_metrics_vec(&check_tape));
+
+        times.clear_copy();
+        for r in 0..warmup + iters {
+            let t0 = clock::monotonic_ns();
+            let out = wire::to_json_pretty(&items, 2);
+            let t1 = clock::monotonic_ns();
+            out_len = out.len();
+            if r + 1 == warmup + iters {
+                last_out = out;
+            }
+            if r >= warmup {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        let check_pretty = wire::from_json::<Vector<MetricPoint>>(&last_out).unwrap();
+        report("serialize", "superc-pretty", out_len, &mut times, checksum_metrics_vec(&check_pretty));
+    }
+
+    // 5. Real-world stress corpora (1T): geo_floats, social_utf8, catalog_pretty
+    {
+        let geo_pad = json::PaddedBuf::from_str(&geo_src);
+        let mut tp = json::TapeParser::with_capacity(geo_src.len());
+        let mut times = Vector::<f64>::with_capacity(iters);
+        let mut csum: u64 = 0;
+        for r in 0..warmup + iters {
+            let t0 = clock::monotonic_ns();
+            let root = tp.parse_padded(json::PaddedSlice::from_buf(&geo_pad), true).unwrap();
+            csum = checksum_geo_tape(root);
+            let t1 = clock::monotonic_ns();
+            if r >= warmup {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        report("geo_floats", "superc-tape", geo_src.len(), &mut times, csum);
+
+        times.clear_copy();
+        for r in 0..warmup + iters {
+            let t0 = clock::monotonic_ns();
+            let doc = json::parse_value_arena(&geo_src).unwrap();
+            csum = checksum_geo_arena(doc.root());
+            let t1 = clock::monotonic_ns();
+            if r >= warmup {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        report("geo_floats", "superc-arena-dom", geo_src.len(), &mut times, csum);
+    }
+
+    {
+        let social_pad = json::PaddedBuf::from_str(&social_src);
+        let mut tp = json::TapeParser::with_capacity(social_src.len());
+        let mut times = Vector::<f64>::with_capacity(iters);
+        let mut csum: u64 = 0;
+        for r in 0..warmup + iters {
+            let t0 = clock::monotonic_ns();
+            let root = tp.parse_padded(json::PaddedSlice::from_buf(&social_pad), true).unwrap();
+            csum = checksum_social_tape(root);
+            let t1 = clock::monotonic_ns();
+            if r >= warmup {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        report("social_utf8", "superc-tape", social_src.len(), &mut times, csum);
+
+        times.clear_copy();
+        for r in 0..warmup + iters {
+            let t0 = clock::monotonic_ns();
+            let doc = json::parse_value_arena(&social_src).unwrap();
+            csum = checksum_social_arena(doc.root());
+            let t1 = clock::monotonic_ns();
+            if r >= warmup {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        report("social_utf8", "superc-arena-dom", social_src.len(), &mut times, csum);
+    }
+
+    {
+        let catalog_pad = json::PaddedBuf::from_str(&catalog_src);
+        let mut tp = json::TapeParser::with_capacity(catalog_src.len());
+        let mut times = Vector::<f64>::with_capacity(iters);
+        let mut csum: u64 = 0;
+        for r in 0..warmup + iters {
+            let t0 = clock::monotonic_ns();
+            let root = tp.parse_padded(json::PaddedSlice::from_buf(&catalog_pad), true).unwrap();
+            csum = checksum_catalog_tape(root);
+            let t1 = clock::monotonic_ns();
+            if r >= warmup {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        report("catalog_pretty", "superc-tape", catalog_src.len(), &mut times, csum);
+
+        times.clear_copy();
+        for r in 0..warmup + iters {
+            let t0 = clock::monotonic_ns();
+            let doc = json::parse_value_arena(&catalog_src).unwrap();
+            csum = checksum_catalog_arena(doc.root());
+            let t1 = clock::monotonic_ns();
+            if r >= warmup {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        report("catalog_pretty", "superc-arena-dom", catalog_src.len(), &mut times, csum);
+    }
+
+    // 6. Multi-threaded lanes (stage1-mt, metrics array-mt*, ndjson-mt*, serialize-mt)
+    {
+        let mut idx = json::Stage1Index::with_capacity(metrics_src.len() / 2);
+        let mut times = Vector::<f64>::with_capacity(iters);
+        let mut tok_count: u64 = 0;
+        for r in 0..warmup + iters {
+            let t0 = clock::monotonic_ns();
+            let err = json::index_parallel(json::PaddedSlice::from_buf(&metrics_pad), true, &mut idx);
+            let t1 = clock::monotonic_ns();
+            assert(err == json::Stage1Error::Ok, "stage1 mt failed");
+            tok_count = idx.len() as u64;
+            if r >= warmup {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        report("stage1", "superc-stage1-mt", metrics_src.len(), &mut times, tok_count);
+    }
+
+    {
+        let mut times = Vector::<f64>::with_capacity(iters);
+        let mut csum: u64 = 0;
+        for r in 0..warmup + iters {
+            let t0 = clock::monotonic_ns();
             let items = json::parse_json_array_parallel::<MetricPoint>(&metrics_src).unwrap();
             csum = checksum_metrics_vec(&items);
             let t1 = clock::monotonic_ns();
@@ -887,59 +1462,20 @@ fn main() i32 {
         times.clear_copy();
         for r in 0..warmup + iters {
             let t0 = clock::monotonic_ns();
-            let doc = json::parse_value_arena(&metrics_src).unwrap();
-            csum = checksum_metrics_arena(doc.root());
+            let docs = json::parse_json_array_arena_parallel(&metrics_src).unwrap();
+            let mut s: u64 = 0;
+            for c in 0..docs.len() {
+                s = s.wrapping_add(checksum_metrics_arena(docs[c].root()));
+            }
+            csum = s;
             let t1 = clock::monotonic_ns();
             if r >= warmup {
                 times.push((t1 - t0) as f64);
             }
         }
-        report("metrics", "superc-arena-dom", metrics_src.len(), &mut times, csum);
+        report("metrics", "superc-array-arena-mt", metrics_src.len(), &mut times, csum);
     }
 
-    // 3. nested: TapeParser DOM + Typed nested struct decode
-    {
-        let mut tp = json::TapeParser::with_capacity(nested_src.len());
-        let mut times = Vector::<f64>::with_capacity(iters);
-        let mut csum: u64 = 0;
-        for r in 0..warmup + iters {
-            let t0 = clock::monotonic_ns();
-            let root = tp.parse_padded(json::PaddedSlice::from_buf(&nested_pad), true).unwrap();
-            csum = checksum_nested_tape(root);
-            let t1 = clock::monotonic_ns();
-            if r >= warmup {
-                times.push((t1 - t0) as f64);
-            }
-        }
-        report("nested", "superc-tape", nested_src.len(), &mut times, csum);
-
-        let mut odp = json::OnDemandParser::with_capacity(nested_src.len());
-        times.clear_copy();
-        for r in 0..warmup + iters {
-            let t0 = clock::monotonic_ns();
-            let mut cur = odp.iterate_padded(json::PaddedSlice::from_buf(&nested_pad), true).unwrap();
-            csum = checksum_nested_ondemand(&mut cur);
-            let t1 = clock::monotonic_ns();
-            if r >= warmup {
-                times.push((t1 - t0) as f64);
-            }
-        }
-        report("nested", "superc-ondemand", nested_src.len(), &mut times, csum);
-
-        times.clear_copy();
-        for r in 0..warmup + iters {
-            let t0 = clock::monotonic_ns();
-            let recs = wire::from_json::<Vector<NestedRecord>>(&nested_src).unwrap();
-            csum = checksum_nested_vec(&recs);
-            let t1 = clock::monotonic_ns();
-            if r >= warmup {
-                times.push((t1 - t0) as f64);
-            }
-        }
-        report("nested", "superc-typed", nested_src.len(), &mut times, csum);
-    }
-
-    // 4. ndjson: parallel multi-core typed NDJSON + single-core typed NDJSON
     {
         let mut times = Vector::<f64>::with_capacity(iters);
         let mut csum: u64 = 0;
@@ -997,9 +1533,24 @@ fn main() i32 {
             }
         }
         report("ndjson", "superc-ndjson-mt-reduce", ndjson_src.len(), &mut times, csum);
+
+        times.clear_copy();
+        for r in 0..warmup + iters {
+            let t0 = clock::monotonic_ns();
+            let docs = json::parse_jsonl_arena_parallel(&ndjson_src).unwrap();
+            let mut s: u64 = 0;
+            for c in 0..docs.len() {
+                s = s.wrapping_add(checksum_metrics_arena(docs[c].root()));
+            }
+            csum = s;
+            let t1 = clock::monotonic_ns();
+            if r >= warmup {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        report("ndjson", "superc-jsonl-arena-mt", ndjson_src.len(), &mut times, csum);
     }
 
-    // 5. serialize: Dragonbox + SIMD wire::to_json on 40,000 MetricPoint structs
     {
         let items = wire::from_json::<Vector<MetricPoint>>(&metrics_src).unwrap();
         let mut times = Vector::<f64>::with_capacity(iters);
@@ -1007,7 +1558,7 @@ fn main() i32 {
         let mut last_out = String::new();
         for r in 0..warmup + iters {
             let t0 = clock::monotonic_ns();
-            let out = wire::to_json(&items);
+            let out = json::to_json_parallel(&items);
             let t1 = clock::monotonic_ns();
             out_len = out.len();
             if r + 1 == warmup + iters {
@@ -1017,9 +1568,8 @@ fn main() i32 {
                 times.push((t1 - t0) as f64);
             }
         }
-        let check_items = wire::from_json::<Vector<MetricPoint>>(&last_out).unwrap();
-        let csum = checksum_metrics_vec(&check_items);
-        report("serialize", "superc-serialize", out_len, &mut times, csum);
+        let check_mt = wire::from_json::<Vector<MetricPoint>>(&last_out).unwrap();
+        report("serialize", "superc-serialize-mt", out_len, &mut times, checksum_metrics_vec(&check_mt));
     }
 
     rt::shutdown();

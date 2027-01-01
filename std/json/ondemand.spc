@@ -1428,4 +1428,279 @@ extend<'a> OnDemandCursor<'a> {
             return Err(tape::JsonError::new(tape::JsonErrorKind::UnexpectedToken, self.pos));
         }
     }
+
+    /// Consume and validate a strict RFC 8259 JSON number without converting to `f64`/`i64`,
+    /// returning the exact zero-copy source slice (preserving arbitrary precision and trailing zeros).
+    pub const fn read_raw_number(self: &mut Self) Result<str<'a>, tape::JsonError> {
+        self.skip_ws();
+        let start = self.pos;
+        if start >= self.n {
+            return Err(tape::JsonError::new(tape::JsonErrorKind::UnexpectedEof, self.n));
+        }
+        let end = switch scan_json_number_end(self.p, start, self.n) {
+            Some(e) => e,
+            None => {
+                return Err(tape::JsonError::new(tape::JsonErrorKind::InvalidNumber, start));
+            },
+        };
+        if end < self.n {
+            let stop = unsafe *(self.p + end);
+            if !is_delim_or_ws(stop) {
+                return Err(tape::JsonError::new(tape::JsonErrorKind::InvalidNumber, start));
+            }
+        }
+        self.pos = end;
+        return Ok(unsafe str::from_raw(self.p + start, end - start));
+    }
+
+    /// Consume the next JSON value (scalar, string, array, or object) and return its exact
+    /// zero-copy raw JSON slice without parsing inner structure.
+    pub const fn read_raw_json(self: &mut Self) Result<str<'a>, tape::JsonError> {
+        self.skip_ws();
+        let start = self.pos;
+        if start >= self.n {
+            return Err(tape::JsonError::new(tape::JsonErrorKind::UnexpectedEof, self.n));
+        }
+        let b0 = unsafe *(self.p + start);
+        if b0 == b'-' || b0 >= b'0' && b0 <= b'9' {
+            return self.read_raw_number();
+        }
+        if b0 == b't' {
+            let q = unsafe (self.p + start);
+            if start + 4 <= self.n && unsafe *(q + 1) == b'r' && unsafe *(q + 2) == b'u' && unsafe *(q + 3) == b'e' {
+                if start + 4 < self.n && !is_delim_or_ws(unsafe *(q + 4)) {
+                    return Err(tape::JsonError::new(tape::JsonErrorKind::UnexpectedToken, start));
+                }
+                self.pos = start + 4;
+                return Ok(unsafe str::from_raw(q, 4));
+            }
+            return Err(tape::JsonError::new(tape::JsonErrorKind::UnexpectedToken, start));
+        }
+        if b0 == b'f' {
+            let q = unsafe (self.p + start);
+            if start + 5 <= self.n && unsafe *(q + 1) == b'a' && unsafe *(q + 2) == b'l' && unsafe *(q + 3) == b's' && unsafe *(q + 4) == b'e' {
+                if start + 5 < self.n && !is_delim_or_ws(unsafe *(q + 5)) {
+                    return Err(tape::JsonError::new(tape::JsonErrorKind::UnexpectedToken, start));
+                }
+                self.pos = start + 5;
+                return Ok(unsafe str::from_raw(q, 5));
+            }
+            return Err(tape::JsonError::new(tape::JsonErrorKind::UnexpectedToken, start));
+        }
+        if b0 == b'n' {
+            let q = unsafe (self.p + start);
+            if start + 4 <= self.n && unsafe *(q + 1) == b'u' && unsafe *(q + 2) == b'l' && unsafe *(q + 3) == b'l' {
+                if start + 4 < self.n && !is_delim_or_ws(unsafe *(q + 4)) {
+                    return Err(tape::JsonError::new(tape::JsonErrorKind::UnexpectedToken, start));
+                }
+                self.pos = start + 4;
+                return Ok(unsafe str::from_raw(q, 4));
+            }
+            return Err(tape::JsonError::new(tape::JsonErrorKind::UnexpectedToken, start));
+        }
+        if b0 == b'"' || b0 == b'{' || b0 == b'[' {
+            self.skip_value()?;
+            let end = self.pos;
+            return Ok(unsafe str::from_raw(self.p + start, end - start));
+        }
+        return Err(tape::JsonError::new(tape::JsonErrorKind::UnexpectedToken, start));
+    }
+
+    /// Navigate this cursor forward along an RFC 6901 JSON Pointer (e.g. `"/users/2/name"`),
+    /// skipping unmatched keys and array elements with zero DOM allocation.
+    /// Returns `Ok(true)` positioned at the target value, or `Ok(false)` if the pointer does not match.
+    pub fn at_pointer(self: &mut Self, ptr: str) Result<bool, tape::JsonError> {
+        let pn = ptr.len();
+        if pn == 0 {
+            self.skip_ws();
+            return Ok(self.pos < self.n);
+        }
+        let pp = ptr.ptr();
+        if unsafe *pp != b'/' {
+            return Ok(false);
+        }
+        let mut i: usize = 1;
+        loop {
+            let start = i;
+            let mut has_tilde = false;
+            while i < pn && unsafe *(pp + i) != b'/' {
+                if unsafe *(pp + i) == b'~' {
+                    has_tilde = true;
+                }
+                i += 1;
+            }
+            let raw = unsafe str::from_raw(pp + start, i - start);
+            let mut unescaped = String::new();
+            let tok: str = if has_tilde {
+                let mut k = start;
+                while k < i {
+                    let c = unsafe *(pp + k);
+                    if c == b'~' {
+                        if k + 1 >= i {
+                            return Ok(false);
+                        }
+                        let nxt = unsafe *(pp + k + 1);
+                        if nxt == b'0' {
+                            unescaped.push_byte(b'~');
+                        } else if nxt == b'1' {
+                            unescaped.push_byte(b'/');
+                        } else {
+                            return Ok(false);
+                        }
+                        k += 2;
+                    } else {
+                        unescaped.push_byte(c);
+                        k += 1;
+                    }
+                }
+                unescaped.as_str()
+            } else {
+                raw
+            };
+            self.skip_ws();
+            if self.pos >= self.n {
+                return Ok(false);
+            }
+            let b = unsafe *(self.p + self.pos);
+            if b == b'{' {
+                if !self.find_field(tok)? {
+                    return Ok(false);
+                }
+            } else if b == b'[' {
+                let idx = switch parse_ptr_array_idx(tok) {
+                    Some(v) => v,
+                    None => {
+                        return Ok(false);
+                    },
+                };
+                self.expect_structural(b'[')?;
+                if self.try_consume_structural(b']') {
+                    return Ok(false);
+                }
+                let mut cur_idx: usize = 0;
+                while cur_idx < idx {
+                    self.skip_value()?;
+                    if !self.try_consume_structural(b',') {
+                        return Ok(false);
+                    }
+                    cur_idx += 1;
+                }
+            } else {
+                return Ok(false);
+            }
+            if i >= pn {
+                break;
+            }
+            i += 1;
+        }
+        return Ok(true);
+    }
+}
+
+/// Validate a strict RFC 8259 JSON number starting at `p[start..n]` and return its exclusive end offset.
+pub(package) const fn scan_json_number_end(p: *const u8, start: usize, n: usize) Option<usize> {
+    let mut i = start;
+    if i >= n {
+        return None;
+    }
+    if unsafe *(p + i) == b'-' {
+        i += 1;
+        if i >= n {
+            return None;
+        }
+    }
+    let d0 = unsafe *(p + i);
+    if d0 == b'0' {
+        i += 1;
+    } else if d0 >= b'1' && d0 <= b'9' {
+        i += 1;
+        while i < n {
+            let c = unsafe *(p + i);
+            if c < b'0' || c > b'9' {
+                break;
+            }
+            i += 1;
+        }
+    } else {
+        return None;
+    }
+    if i < n && unsafe *(p + i) == b'.' {
+        i += 1;
+        if i >= n {
+            return None;
+        }
+        let fd = unsafe *(p + i);
+        if fd < b'0' || fd > b'9' {
+            return None;
+        }
+        i += 1;
+        while i < n {
+            let c = unsafe *(p + i);
+            if c < b'0' || c > b'9' {
+                break;
+            }
+            i += 1;
+        }
+    }
+    if i < n {
+        let e = unsafe *(p + i);
+        if e == b'e' || e == b'E' {
+            i += 1;
+            if i < n {
+                let sgn = unsafe *(p + i);
+                if sgn == b'+' || sgn == b'-' {
+                    i += 1;
+                }
+            }
+            if i >= n {
+                return None;
+            }
+            let ed = unsafe *(p + i);
+            if ed < b'0' || ed > b'9' {
+                return None;
+            }
+            i += 1;
+            while i < n {
+                let c = unsafe *(p + i);
+                if c < b'0' || c > b'9' {
+                    break;
+                }
+                i += 1;
+            }
+        }
+    }
+    return Some(i);
+}
+
+const fn parse_ptr_array_idx(tok: str) Option<usize> {
+    let p = tok.ptr();
+    let n = tok.len();
+    if n == 0 {
+        return None;
+    }
+    let first = unsafe *p;
+    if first == b'0' {
+        if n == 1 {
+            return Some(0usize);
+        }
+        return None;
+    }
+    if first < b'1' || first > b'9' {
+        return None;
+    }
+    let mut acc: usize = (first - b'0') as usize;
+    let mut i: usize = 1;
+    while i < n {
+        let b = unsafe *(p + i);
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let d = (b - b'0') as usize;
+        if acc > (usize::MAX - d) / 10 {
+            return None;
+        }
+        acc = acc * 10 + d;
+        i += 1;
+    }
+    return Some(acc);
 }

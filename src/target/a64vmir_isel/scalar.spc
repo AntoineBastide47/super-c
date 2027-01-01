@@ -3354,7 +3354,7 @@ extend Isel {
                                 fp,
                                 if fp {
                                     sz
-                                } else if sz == 8 {
+                                } else if sz > 4 {
                                     8u8
                                 } else {
                                     4u8
@@ -3365,10 +3365,10 @@ extend Isel {
                             let b_wid = sz as u32 * 8;
                             self.emit_raw1(
                                 mf,
-                                a::bitfield(ps == 8, 2, 0, 0, b_off, b_off + b_wid - 1),
+                                a::bitfield(ps > 4, 2, 0, 0, b_off, b_off + b_wid - 1),
                                 dst,
                                 pvr,
-                                if ps == 8 {
+                                if ps > 4 {
                                     m::AIF_64
                                 } else {
                                     0u16

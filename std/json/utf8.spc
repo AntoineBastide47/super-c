@@ -83,6 +83,30 @@ const INCOMPLETE_THRESH: [u8; 16] = [
     0xBFu8,
 ];
 
+@arch(aarch64)
+@always_inline
+fn chunk16_is_ascii_rt(v: u8x16) bool
+    panics if false
+{
+    return a64::max_u8(v) < 0x80u8;
+}
+
+@arch(x86_64)
+@always_inline
+fn chunk16_is_ascii_rt(v: u8x16) bool
+    panics if false
+{
+    return (v & Simd::<u8, 16>::splat(0x80u8)).equal(Simd::<u8, 16>::splat(0u8)).all();
+}
+
+@arch(wasm32)
+@always_inline
+fn chunk16_is_ascii_rt(v: u8x16) bool
+    panics if false
+{
+    return (v & Simd::<u8, 16>::splat(0x80u8)).equal(Simd::<u8, 16>::splat(0u8)).all();
+}
+
 /// Streaming SIMD UTF-8 validation state across contiguous 16-byte or 64-byte blocks.
 @derive(Copy)
 pub struct Utf8Checker {
@@ -135,11 +159,33 @@ extend Utf8Checker {
 
     @noinline
     const fn check_chunk64_slow(self: &mut Self, v0: u8x16, v1: u8x16, v2: u8x16, v3: u8x16) {
-        self.check_utf8_chunk16(v0);
-        self.check_utf8_chunk16(v1);
-        self.check_utf8_chunk16(v2);
-        self.check_utf8_chunk16(v3);
+        self.check_chunk16(v0);
+        self.check_chunk16(v1);
+        self.check_chunk16(v2);
+        self.check_chunk16(v3);
+    }
+
+    @always_inline
+    fn check_chunk16_rt(self: &mut Self, v: u8x16) {
+        if chunk16_is_ascii_rt(v) {
+            if unlikely(self.has_non_ascii_tail) {
+                self.error = self.error | self.prev_incomplete;
+                self.prev_incomplete = Simd::<u8, 16>::splat(0u8);
+                self.prev_input = Simd::<u8, 16>::splat(0u8);
+                self.has_non_ascii_tail = false;
+            }
+            return;
+        }
+        self.check_utf8_chunk16(v);
         self.has_non_ascii_tail = true;
+    }
+
+    @noinline
+    fn check_chunk64_slow_rt(self: &mut Self, v0: u8x16, v1: u8x16, v2: u8x16, v3: u8x16) {
+        self.check_chunk16_rt(v0);
+        self.check_chunk16_rt(v1);
+        self.check_chunk16_rt(v2);
+        self.check_chunk16_rt(v3);
     }
 
     @always_inline
@@ -248,7 +294,7 @@ unsafe fn is_all_ascii_fast(p: *const u8, n: usize) bool {
 }
 
 @noinline
-const fn validate_utf8_slow(p: *const u8, n: usize) bool {
+fn validate_utf8_slow(p: *const u8, n: usize) bool {
     let mut chk = Utf8Checker::new();
     let mut i: usize = 0;
     while i + 64 <= n {
@@ -256,12 +302,22 @@ const fn validate_utf8_slow(p: *const u8, n: usize) bool {
         let v1 = unsafe load_unaligned::<u8, 16>(p + i + 16);
         let v2 = unsafe load_unaligned::<u8, 16>(p + i + 32);
         let v3 = unsafe load_unaligned::<u8, 16>(p + i + 48);
-        chk.check_chunk64(v0, v1, v2, v3);
+        let combined = v0 | v1 | (v2 | v3);
+        if likely(chunk16_is_ascii_rt(combined)) {
+            if unlikely(chk.has_non_ascii_tail) {
+                chk.error = chk.error | chk.prev_incomplete;
+                chk.prev_incomplete = Simd::<u8, 16>::splat(0u8);
+                chk.prev_input = Simd::<u8, 16>::splat(0u8);
+                chk.has_non_ascii_tail = false;
+            }
+        } else {
+            chk.check_chunk64_slow_rt(v0, v1, v2, v3);
+        }
         i += 64;
     }
     while i + 16 <= n {
         let v = unsafe load_unaligned::<u8, 16>(p + i);
-        chk.check_chunk16(v);
+        chk.check_chunk16_rt(v);
         i += 16;
     }
     if i < n {
@@ -270,7 +326,7 @@ const fn validate_utf8_slow(p: *const u8, n: usize) bool {
         for k in 0..rem {
             tail[k] = unsafe *(p + i + k);
         }
-        chk.check_chunk16(Simd::<u8, 16>::from_array(tail));
+        chk.check_chunk16_rt(Simd::<u8, 16>::from_array(tail));
     }
     return chk.finish();
 }
@@ -284,4 +340,10 @@ pub fn validate_utf8(data: []u8) bool {
         return true;
     }
     return validate_utf8_slow(p, n);
+}
+
+/// Validate a raw byte slice as RFC 3629 UTF-8 directly via the 64-byte SIMD Keiser-Lemire loop
+/// (skipping the initial full-buffer ASCII pre-scan when the caller already observed a non-ASCII byte).
+pub fn validate_utf8_non_ascii(data: []u8) bool {
+    return validate_utf8_slow(data.ptr, data.len());
 }

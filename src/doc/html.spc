@@ -2326,7 +2326,7 @@ fn render_install_page_html(site: &model::DocSite) String {
 fn render_benchmarks_page_html(site: &model::DocSite) String {
     let mut out = String::with_capacity(16384);
     let title = "Benchmarks: Compiler Speed & Native ARM64 Codegen - Super-C";
-    let desc = "Measured 13-kernel native ARM64 a64gen benchmarks vs Clang 23.1.7 -O3 -flto=full (0.82x geomean, 11/13 wins), self-hosted release compiler speed (0.43 s 1-file edit), and std::json throughput and peak RSS vs simdjson, Glaze, yyjson, sonic-rs, Go sonic, and orjson (5.88 GB/s On-Demand, 6.44 GB/s serialize, 14.74 GB/s NDJSON).";
+    let desc = "Measured 13-kernel native ARM64 a64gen benchmarks vs Clang 23.1.7 -O3 -flto=full (0.82x geomean, 11/13 wins), self-hosted release compiler speed (0.43 s 1-file edit), and std::json throughput and peak RSS vs simdjson, Glaze, yyjson, sonic-rs, Go sonic, and orjson (5.54 GB/s On-Demand, 2.61 GB/s Arena DOM, 6.65 GB/s serialize, 15.38 GB/s NDJSON).";
     let jsonld = build_article_jsonld(
         &site.name,
         true,
@@ -4199,6 +4199,7 @@ details[open] > summary .tree-chev::before { transform: rotate(45deg) translate(
 .bench-env-strip strong { color: var(--fg); }
 .bench-pillars { max-width: none; padding: 1.5rem 0 2.5rem; margin-bottom: 2.5rem; }
 .bench-table td { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.bench-table tfoot td[colspan] { white-space: normal; }
 .bench-ratio { display: inline-block; min-width: 3.4rem; font-family: var(--font-mono); font-size: 0.8rem; font-weight: 600; }
 .bench-ratio.win { color: var(--req); }
 .bench-ratio.tie { color: var(--accent); }

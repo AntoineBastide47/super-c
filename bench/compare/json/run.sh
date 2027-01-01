@@ -24,11 +24,16 @@ python3 bench/compare/json/py_json.py --generate "$SC_JSON_DIR" || exit 1
 sz_metrics=$(wc -c < "$SC_JSON_DIR/metrics.json" | tr -d ' ')
 sz_nested=$(wc -c < "$SC_JSON_DIR/nested.json" | tr -d ' ')
 sz_ndjson=$(wc -c < "$SC_JSON_DIR/ndjson.jsonl" | tr -d ' ')
+sz_geo=$(wc -c < "$SC_JSON_DIR/geo_floats.json" | tr -d ' ')
+sz_social=$(wc -c < "$SC_JSON_DIR/social_utf8.json" | tr -d ' ')
+sz_catalog=$(wc -c < "$SC_JSON_DIR/catalog_pretty.json" | tr -d ' ')
 
 printf 'SIMD JSON Cross-Parser Benchmark (%s, %s cores; warmup=%s, iters=%s)\n' \
   "$(uname -sm)" "$(getconf _NPROCESSORS_ONLN)" "$WARMUP" "$ITERS"
-printf '  datasets: metrics=%s B (%s objs), nested=%s B (%s objs), ndjson=%s B (%s lines)\n\n' \
+printf '  datasets: metrics=%s B (%s objs), nested=%s B (%s objs), ndjson=%s B (%s lines)\n' \
   "$sz_metrics" "$N_METRICS" "$sz_nested" "$N_NESTED" "$sz_ndjson" "$N_NDJSON"
+printf '            geo_floats=%s B, social_utf8=%s B, catalog_pretty=%s B\n\n' \
+  "$sz_geo" "$sz_social" "$sz_catalog"
 
 results="$out/results.txt"
 runners="$out/runners.txt"
@@ -54,7 +59,11 @@ elif [ -d /usr/local/include ]; then
   BREW_PREFIX=/usr/local
 fi
 
-CPP_FLAGS="-O3 -std=c++23 -pthread"
+CPP_ARCH_FLAG="-march=native"
+case "$(uname -m)" in
+  arm64|aarch64) CPP_ARCH_FLAG="-mcpu=native" ;;
+esac
+CPP_FLAGS="-O3 -flto=full $CPP_ARCH_FLAG -std=c++23 -pthread"
 if [ -n "$BREW_PREFIX" ]; then
   CPP_FLAGS="$CPP_FLAGS -I$BREW_PREFIX/include -L$BREW_PREFIX/lib -Wl,-rpath,$BREW_PREFIX/lib"
 fi
@@ -208,7 +217,7 @@ with open(results_path, "r", encoding="utf-8") as f:
         wl, lane, med_ms, min_ms, med_mbs, max_mbs, csum = parts
         rows[wl].append((lane, float(med_ms), float(min_ms), float(med_mbs), float(max_mbs), int(csum)))
 
-order = ["stage1", "metrics", "nested", "ndjson", "serialize"]
+order = ["stage1", "metrics", "nested", "ndjson", "serialize", "geo_floats", "social_utf8", "catalog_pretty"]
 failed = False
 
 for wl in order:
@@ -218,9 +227,7 @@ for wl in order:
     ref_csum = items[0][5]
     base_mbs = None
     for lane, _, _, med_mbs, _, _ in items:
-        if wl == "metrics" and lane == "simdjson-dom":
-            base_mbs = med_mbs
-        elif wl == "nested" and lane == "simdjson-dom":
+        if wl in ("metrics", "nested", "geo_floats", "social_utf8", "catalog_pretty") and lane == "simdjson-dom":
             base_mbs = med_mbs
         elif wl == "ndjson" and lane == "simdjson-ndjson-1t":
             base_mbs = med_mbs

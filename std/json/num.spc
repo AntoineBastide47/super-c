@@ -2901,6 +2901,170 @@ pub const fn parse_json_u64_unchecked_15(p: *const u8, start: usize) (bool, u64,
     return true, acc, end, end_b;
 }
 
+/// Constant-advance short decimal parser (`[-]?[0-9]{1..3}\.[0-9]{1..3}`) when the caller
+/// guarantees at least 24 readable bytes at `cur`. Avoids `rbit`/`clz` data-dependent cursor
+/// stalls so out-of-order CPUs speculate field boundaries across flat objects.
+@always_inline
+pub(package) const fn parse_flat_decimal_unchecked(cur: *const u8) (bool, u64, usize, u8)
+    panics if false
+{
+    let mut i: usize = 0;
+    let neg = unsafe *cur == b'-';
+    if neg {
+        i = 1;
+    }
+    let b0 = unsafe *(cur + i);
+    let mut mant: u64 = 0u64;
+    if b0 == b'0' {
+        i = i.wrapping_add(1);
+    } else if likely(b0.wrapping_sub(b'1') <= 8u8) {
+        mant = b0.wrapping_sub(b'0');
+        i = i.wrapping_add(1);
+        let d1 = (unsafe *(cur + i)).wrapping_sub(b'0');
+        if d1 <= 9u8 {
+            mant = mant.wrapping_mul(10u64).wrapping_add(d1);
+            i = i.wrapping_add(1);
+            let d2 = (unsafe *(cur + i)).wrapping_sub(b'0');
+            if d2 <= 9u8 {
+                mant = mant.wrapping_mul(10u64).wrapping_add(d2);
+                i = i.wrapping_add(1);
+            }
+        }
+    } else {
+        return false, 0u64, 0, 0u8;
+    }
+    if unlikely(unsafe *(cur + i) != b'.') {
+        return false, 0u64, 0, 0u8;
+    }
+    i = i.wrapping_add(1);
+    let fd0 = (unsafe *(cur + i)).wrapping_sub(b'0');
+    if unlikely(fd0 > 9u8) {
+        return false, 0u64, 0, 0u8;
+    }
+    mant = mant.wrapping_mul(10u64).wrapping_add(fd0);
+    i = i.wrapping_add(1);
+    let mut nf: usize = 1;
+    let fd1 = (unsafe *(cur + i)).wrapping_sub(b'0');
+    if fd1 <= 9u8 {
+        mant = mant.wrapping_mul(10u64).wrapping_add(fd1);
+        i = i.wrapping_add(1);
+        nf = 2;
+        let fd2 = (unsafe *(cur + i)).wrapping_sub(b'0');
+        if fd2 <= 9u8 {
+            mant = mant.wrapping_mul(10u64).wrapping_add(fd2);
+            i = i.wrapping_add(1);
+            nf = 3;
+            let fd3 = (unsafe *(cur + i)).wrapping_sub(b'0');
+            if unlikely(fd3 <= 9u8) {
+                return false, 0u64, 0, 0u8;
+            }
+        }
+    }
+    let stop_b = unsafe *(cur + i);
+    if unlikely((stop_b | 0x20u8) == b'e') {
+        return false, 0u64, 0, 0u8;
+    }
+    let p10: *const f64 = &EXACT_POW10_F64[0];
+    let mag = mant as f64 / unsafe *(p10 + nf);
+    let bits = mag.to_bits() | neg as u64 << 63u64;
+    return true, bits, i, stop_b;
+}
+
+/// Fast two-load SWAR decimal parser for `[-]?[0-9]{1..7}\.[0-9]{1..7}` (exact IEEE-754 rounding
+/// via Clinger's fast path: `mant <= 10^14 - 1 < 2^53`, `10^nf <= 10^7` exact in `f64`).
+/// Caller guarantees at least 24 readable bytes at `cur`.
+@always_inline
+pub(package) const fn parse_decimal_swar_unchecked(cur: *const u8) (bool, u64, usize, u8)
+    panics if false
+{
+    let neg = unsafe *cur == b'-';
+    let n_off = neg as usize;
+    let base_d = unsafe (cur + n_off);
+    let w0 = unsafe ptr::read_unaligned::<u64>(base_d);
+    let d0 = w0 ^ 0x3030_3030_3030_3030u64;
+    let bad0 = swar_digit_mask(d0);
+    let nd = bad0.trailing_zeros() >> 3;
+    if unlikely(nd == 0 || nd >= 8) {
+        return false, 0u64, 0, 0u8;
+    }
+    let b_first = (w0 & 0xFFu64) as u8;
+    let dot_b = (w0 >> (nd << 3) as u64 & 0xFFu64) as u8;
+    if unlikely(dot_b != b'.' || b_first == b'0' && nd > 1) {
+        return false, 0u64, 0, 0u8;
+    }
+    let wf = unsafe ptr::read_unaligned::<u64>(base_d + nd + 1);
+    let df = wf ^ 0x3030_3030_3030_3030u64;
+    let badf = swar_digit_mask(df);
+    let nf = badf.trailing_zeros() >> 3;
+    if unlikely(nf == 0 || nf >= 8) {
+        return false, 0u64, 0, 0u8;
+    }
+    let stop_b = (wf >> (nf << 3) as u64 & 0xFFu64) as u8;
+    if unlikely((stop_b | 0x20u8) == b'e' || stop_b == b'.') {
+        return false, 0u64, 0, 0u8;
+    }
+    let hi = parse_eight_digits_from_d(d0 << (8usize.wrapping_sub(nd) << 3) as u64);
+    let lo = parse_eight_digits_from_d(df << (8usize.wrapping_sub(nf) << 3) as u64);
+    let mant = hi.wrapping_mul(swar_pow10(nf)).wrapping_add(lo);
+    let p10: *const f64 = &EXACT_POW10_F64[0];
+    let mag = mant as f64 / unsafe *(p10 + nf);
+    let bits = mag.to_bits() | neg as u64 << 63u64;
+    return true, bits, n_off.wrapping_add(nd).wrapping_add(1).wrapping_add(nf), stop_b;
+}
+
+/// Fast decimal mantissa parser for `[-]?[0-9]{1..3}\.[0-9]{1..7}` returning
+/// `(ok, neg, mant, nf, adv, stop_b)` without issuing `ucvtf`/`fdiv` so callers parsing pairs
+/// or arrays can overlap cursor advancement and floating-point divisions across elements.
+/// Caller guarantees at least 24 readable bytes at `cur`.
+@always_inline
+pub(package) const fn parse_decimal_mant_unchecked(cur: *const u8) (bool, bool, u64, usize, usize, u8)
+    panics if false
+{
+    let mut i: usize = 0;
+    let neg = unsafe *cur == b'-';
+    if neg {
+        i = 1;
+    }
+    let b0 = unsafe *(cur + i);
+    let mut int_val: u64 = 0u64;
+    if b0 == b'0' {
+        i = i.wrapping_add(1);
+    } else if likely(b0.wrapping_sub(b'1') <= 8u8) {
+        int_val = b0.wrapping_sub(b'0');
+        i = i.wrapping_add(1);
+        let d1 = (unsafe *(cur + i)).wrapping_sub(b'0');
+        if d1 <= 9u8 {
+            int_val = int_val.wrapping_mul(10u64).wrapping_add(d1);
+            i = i.wrapping_add(1);
+            let d2 = (unsafe *(cur + i)).wrapping_sub(b'0');
+            if d2 <= 9u8 {
+                int_val = int_val.wrapping_mul(10u64).wrapping_add(d2);
+                i = i.wrapping_add(1);
+            }
+        }
+    } else {
+        return false, false, 0u64, 0, 0, 0u8;
+    }
+    if unlikely(unsafe *(cur + i) != b'.') {
+        return false, false, 0u64, 0, 0, 0u8;
+    }
+    i = i.wrapping_add(1);
+    let wf = unsafe ptr::read_unaligned::<u64>(cur + i);
+    let df = wf ^ 0x3030_3030_3030_3030u64;
+    let badf = swar_digit_mask(df);
+    let nf = badf.trailing_zeros() >> 3;
+    if unlikely(nf == 0 || nf >= 8) {
+        return false, false, 0u64, 0, 0, 0u8;
+    }
+    let stop_b = (wf >> (nf << 3) as u64 & 0xFFu64) as u8;
+    if unlikely((stop_b | 0x20u8) == b'e' || stop_b == b'.') {
+        return false, false, 0u64, 0, 0, 0u8;
+    }
+    let lo = parse_eight_digits_from_d(df << (8usize.wrapping_sub(nf) << 3) as u64);
+    let mant = int_val.wrapping_mul(swar_pow10(nf)).wrapping_add(lo);
+    return true, neg, mant, nf, i.wrapping_add(nf), stop_b;
+}
+
 /// Fast bounds-check-free `u64` prefix parser when caller guarantees `start + 24 <= n`
 /// (or a 64-byte zero-padded buffer). Handles 1..15 digits with single-load SWAR + predictable
 /// constant-advance branches, offloading >=16-digit / overflow cases out-of-line.

@@ -1248,7 +1248,7 @@ extend Isel {
                             mf.entry_mask |= bit(pr);
                             let sz: u8 = if pa.v {
                                 pa.size
-                            } else if pa.size == 8 {
+                            } else if pa.size > 4 {
                                 8u8
                             } else {
                                 4u8

@@ -90,17 +90,149 @@ pub struct JsonWriter {
     out_ptr: *mut u8,
     out_len: usize,
     out_cap: usize,
+    indent: u16,
+    depth: u16,
+    pretty: bool,
+    pending_nl: bool,
 }
 
 extend JsonWriter {
-    /// Create an empty [`JsonWriter`].
+    /// Create an empty compact [`JsonWriter`].
     pub fn new() JsonWriter {
-        return JsonWriter { buf: String::new(), out_ptr: null, out_len: 0, out_cap: 0 };
+        return JsonWriter {
+            buf: String::new(),
+            out_ptr: null,
+            out_len: 0,
+            out_cap: 0,
+            indent: 0u16,
+            depth: 0u16,
+            pretty: false,
+            pending_nl: false,
+        };
     }
 
-    /// Wrap an existing `String` buffer in a [`JsonWriter`].
+    /// Create an empty single-pass pretty-printing [`JsonWriter`] indented by `indent` spaces per level.
+    pub fn new_pretty(indent: usize) JsonWriter {
+        let ind = if indent > 256usize {
+            256u16
+        } else {
+            indent as u16
+        };
+        return JsonWriter {
+            buf: String::new(),
+            out_ptr: null,
+            out_len: 0,
+            out_cap: 0,
+            indent: ind,
+            depth: 0u16,
+            pretty: true,
+            pending_nl: false,
+        };
+    }
+
+    /// Wrap an existing `String` buffer in a compact [`JsonWriter`].
     pub const fn from_string(buf: String) JsonWriter {
-        return JsonWriter { buf: buf, out_ptr: null, out_len: 0, out_cap: 0 };
+        return JsonWriter {
+            buf: buf,
+            out_ptr: null,
+            out_len: 0,
+            out_cap: 0,
+            indent: 0u16,
+            depth: 0u16,
+            pretty: false,
+            pending_nl: false,
+        };
+    }
+
+    /// Wrap an existing `String` buffer in a single-pass pretty-printing [`JsonWriter`].
+    pub const fn from_string_pretty(buf: String, indent: usize) JsonWriter {
+        let ind = if indent > 256usize {
+            256u16
+        } else {
+            indent as u16
+        };
+        return JsonWriter {
+            buf: buf,
+            out_ptr: null,
+            out_len: 0,
+            out_cap: 0,
+            indent: ind,
+            depth: 0u16,
+            pretty: true,
+            pending_nl: false,
+        };
+    }
+
+    @noinline
+    fn emit_pending_nl(self: &mut Self) {
+        self.pending_nl = false;
+        let spaces = (self.depth as usize).wrapping_mul(self.indent as usize);
+        let need = 1usize.wrapping_add(spaces);
+        self.ensure_room(need);
+        let pos = self.out_len;
+        let p = self.out_ptr;
+        unsafe *(p + pos) = b'\n';
+        let mut i: usize = 0;
+        let dst = unsafe (p + pos.wrapping_add(1));
+        while i.wrapping_add(8) <= spaces {
+            unsafe ptr::write_unaligned::<u64>(dst + i, 0x2020_2020_2020_2020u64);
+            i = i.wrapping_add(8);
+        }
+        while i < spaces {
+            unsafe *(dst + i) = b' ';
+            i = i.wrapping_add(1);
+        }
+        self.out_len = pos.wrapping_add(need);
+    }
+
+    @noinline
+    fn write_pretty_byte(self: &mut Self, b: u8) {
+        if b == b'{' || b == b'[' {
+            if self.pending_nl {
+                self.emit_pending_nl();
+            }
+            self.ensure_room(1);
+            let pos = self.out_len;
+            unsafe *(self.out_ptr + pos) = b;
+            self.out_len = pos.wrapping_add(1);
+            self.depth = self.depth.wrapping_add(1u16);
+            self.pending_nl = true;
+            return;
+        }
+        if b == b'}' || b == b']' {
+            if self.depth > 0u16 {
+                self.depth = self.depth.wrapping_sub(1u16);
+            }
+            if self.pending_nl {
+                self.pending_nl = false;
+            } else {
+                self.emit_pending_nl();
+            }
+            self.ensure_room(1);
+            let pos = self.out_len;
+            unsafe *(self.out_ptr + pos) = b;
+            self.out_len = pos.wrapping_add(1);
+            return;
+        }
+        if b == b',' {
+            self.ensure_room(1);
+            let pos = self.out_len;
+            unsafe *(self.out_ptr + pos) = b',';
+            self.out_len = pos.wrapping_add(1);
+            self.pending_nl = true;
+            return;
+        }
+        if b == b':' {
+            self.ensure_room(2);
+            let pos = self.out_len;
+            unsafe ptr::write_unaligned::<u16>(self.out_ptr + pos, 0x203Au16);
+            self.out_len = pos.wrapping_add(2);
+            return;
+        }
+        self.ensure_room(1);
+        let pos = self.out_len;
+        unsafe *(self.out_ptr + pos) = b;
+        self.out_len = pos.wrapping_add(1);
     }
 
     @always_inline
@@ -181,6 +313,9 @@ extend JsonWriter {
     /// Write JSON literal `null`.
     @always_inline
     pub fn write_null(self: &mut Self) {
+        if unlikely(self.pending_nl) {
+            self.emit_pending_nl();
+        }
         self.ensure_room(4);
         let pos = self.out_len;
         unsafe ptr::write_unaligned::<u32>(self.out_ptr + pos, 0x6C6C756Eu32);
@@ -190,6 +325,9 @@ extend JsonWriter {
     /// Write JSON boolean literal `true` or `false`.
     @always_inline
     pub fn write_bool(self: &mut Self, v: bool) {
+        if unlikely(self.pending_nl) {
+            self.emit_pending_nl();
+        }
         self.ensure_room(5);
         let pos = self.out_len;
         let p = self.out_ptr;
@@ -208,6 +346,9 @@ extend JsonWriter {
     /// Write signed 64-bit integer `v` as a JSON number directly into the output buffer.
     @always_inline
     pub fn write_i64(self: &mut Self, v: i64) {
+        if unlikely(self.pending_nl) {
+            self.emit_pending_nl();
+        }
         self.ensure_room(24);
         let pos = self.out_len;
         let w = unsafe jnum::format_i64_to_ptr(v, self.out_ptr + pos);
@@ -217,6 +358,9 @@ extend JsonWriter {
     /// Write unsigned 64-bit integer `v` as a JSON number directly into the output buffer.
     @always_inline
     pub fn write_u64(self: &mut Self, v: u64) {
+        if unlikely(self.pending_nl) {
+            self.emit_pending_nl();
+        }
         self.ensure_room(24);
         let pos = self.out_len;
         let w = unsafe jnum::format_u64_to_ptr(v, self.out_ptr + pos);
@@ -226,6 +370,9 @@ extend JsonWriter {
     /// Write finite `v` as exact shortest round-trip JSON via Dragonbox, or `null` for NaN/Infinity.
     @always_inline
     pub fn write_f64(self: &mut Self, v: f64) {
+        if unlikely(self.pending_nl) {
+            self.emit_pending_nl();
+        }
         self.ensure_room(32);
         let pos = self.out_len;
         let w = unsafe jnum::format_f64_to_ptr(v, self.out_ptr + pos);
@@ -235,15 +382,37 @@ extend JsonWriter {
     /// Write finite `v` as exact shortest round-trip `f32` JSON via Dragonbox, or `null` for NaN/Infinity.
     @always_inline
     pub fn write_f32(self: &mut Self, v: f32) {
+        if unlikely(self.pending_nl) {
+            self.emit_pending_nl();
+        }
         self.ensure_room(32);
         let pos = self.out_len;
         let w = unsafe jnum::format_f32_to_ptr(v, self.out_ptr + pos);
         self.out_len = pos.wrapping_add(w);
     }
 
+    /// Write pre-validated raw JSON bytes verbatim (e.g. a preserved `RawNumber` or JSON fragment).
+    @always_inline
+    pub fn write_raw_json(self: &mut Self, raw: str) {
+        if unlikely(self.pending_nl) {
+            self.emit_pending_nl();
+        }
+        let n = raw.len();
+        if n == 0 {
+            return;
+        }
+        self.ensure_room(n);
+        let pos = self.out_len;
+        unsafe ptr::copy_nonoverlapping(raw.ptr(), self.out_ptr + pos, n);
+        self.out_len = pos.wrapping_add(n);
+    }
+
     /// Write `s` as a quoted and RFC 8259-escaped JSON string using 8-byte SWAR scanning.
     @always_inline
     pub fn write_str(self: &mut Self, s: str) {
+        if unlikely(self.pending_nl) {
+            self.emit_pending_nl();
+        }
         let sn = s.len();
         let sp = s.ptr();
         if likely(s1::find_string_special(sp, 0, sn) == sn) {
@@ -267,6 +436,10 @@ extend JsonWriter {
     /// Write a single structural JSON byte (`{`, `}`, `[`, `]`, `,`, `:`).
     @always_inline
     pub fn write_byte(self: &mut Self, b: u8) {
+        if unlikely(self.pretty) {
+            self.write_pretty_byte(b);
+            return;
+        }
         self.ensure_room(1);
         let pos = self.out_len;
         unsafe *(self.out_ptr + pos) = b;
@@ -283,6 +456,11 @@ extend JsonWriter {
     /// Write `{` followed by a pre-validated clean ASCII key `"k":` using minimal unaligned stores.
     @always_inline
     pub fn write_open_brace_key_clean(self: &mut Self, k: str) {
+        if unlikely(self.pretty) {
+            self.write_byte(b'{');
+            self.write_key(k);
+            return;
+        }
         let kn = k.len();
         let kp = k.ptr();
         let need = kn.wrapping_add(4);
@@ -373,6 +551,10 @@ extend JsonWriter {
     /// unaligned stores.
     @always_inline
     pub fn write_key_clean(self: &mut Self, k: str) {
+        if unlikely(self.pretty) {
+            self.write_key(k);
+            return;
+        }
         let kn = k.len();
         let kp = k.ptr();
         let need = kn.wrapping_add(3);
@@ -433,6 +615,11 @@ extend JsonWriter {
     /// using minimal unaligned `u64`/`u32` stores.
     @always_inline
     pub fn write_comma_key_clean(self: &mut Self, k: str) {
+        if unlikely(self.pretty) {
+            self.write_byte(b',');
+            self.write_key(k);
+            return;
+        }
         let kn = k.len();
         let kp = k.ptr();
         let need = kn.wrapping_add(4);
@@ -1018,36 +1205,99 @@ extend<'a> JsonReader<'a> {
         return Ok(val);
     }
 
-    /// Parse and unescape a JSON string (including `\uHHHH` surrogate pairs) using 16-byte SIMD scan.
+    /// Parse and unescape a JSON string (including `\uHHHH` surrogate pairs) using inline 8-byte
+    /// SWAR fast scanning and zero-rescan stack unescaping for short escaped strings.
     ///
     /// Errors: returns [`WireError`] on EOF, type mismatch, unescaped control bytes, or invalid escapes.
+    @always_inline
     pub fn read_string(self: &mut Self) Result<String, WireError> {
-        self.skip_ws();
-        let n = self.src.len();
-        if self.pos >= n {
-            return Err(WireError::new(WireErrorKind::UnexpectedEof, self.pos));
-        }
         let p = self.src.ptr();
-        if unsafe *(p + self.pos) != b'"' {
-            return Err(WireError::new(WireErrorKind::TypeMismatch, self.pos));
+        let n = self.src.len();
+        let mut pos = self.pos;
+        if unlikely(pos >= n || unsafe *(p + pos) != b'"') {
+            self.skip_ws();
+            pos = self.pos;
+            if pos >= n {
+                return Err(WireError::new(WireErrorKind::UnexpectedEof, pos));
+            }
+            if unsafe *(p + pos) != b'"' {
+                return Err(WireError::new(WireErrorKind::TypeMismatch, pos));
+            }
         }
-        let start = self.pos + 1;
+        let start = pos.wrapping_add(1);
+        if likely(start.wrapping_add(16) <= n) {
+            let w0 = unsafe ptr::read_unaligned::<u64>(p + start);
+            let m0 = s1::find_string_special_u64(w0);
+            if likely(m0 != 0u64) {
+                let off = m0.trailing_zeros() >> 3;
+                let hit = start.wrapping_add(off);
+                if likely(unsafe *(p + hit) == b'"') {
+                    self.pos = hit.wrapping_add(1);
+                    return Ok(String::from_str(unsafe str::from_raw(p + start, off)));
+                }
+                return self.read_string_slow(start, hit);
+            }
+            let w1 = unsafe ptr::read_unaligned::<u64>(p + start.wrapping_add(8));
+            let m1 = s1::find_string_special_u64(w1);
+            if likely(m1 != 0u64) {
+                let off = 8usize.wrapping_add(m1.trailing_zeros() >> 3);
+                let hit = start.wrapping_add(off);
+                if likely(unsafe *(p + hit) == b'"') {
+                    self.pos = hit.wrapping_add(1);
+                    return Ok(String::from_str(unsafe str::from_raw(p + start, off)));
+                }
+                return self.read_string_slow(start, hit);
+            }
+            let first = s1::find_string_special(p, start.wrapping_add(16), n);
+            return self.read_string_slow(start, first);
+        }
         let first = s1::find_string_special(p, start, n);
-        if first >= n {
+        return self.read_string_slow(start, first);
+    }
+
+    @noinline
+    fn read_string_slow(self: &mut Self, start: usize, first: usize) Result<String, WireError> {
+        let p = self.src.ptr();
+        let n = self.src.len();
+        if unlikely(first >= n) {
             return Err(WireError::new(WireErrorKind::UnexpectedEof, n));
         }
         let fb = unsafe *(p + first);
         if fb == b'"' {
-            self.pos = first + 1;
-            return Ok(String::from_str(unsafe str::from_raw(p + start, first - start)));
+            self.pos = first.wrapping_add(1);
+            return Ok(String::from_str(unsafe str::from_raw(p + start, first.wrapping_sub(start))));
         }
-        if fb < 0x20u8 {
+        if unlikely(fb < 0x20u8) {
             return Err(WireError::new(WireErrorKind::InvalidSyntax, first));
         }
-        let mut out = String::with_capacity(32);
-        switch s1::unescape_into_string(p, start, n, &mut out) {
+        let rem = n.wrapping_sub(start);
+        if likely(rem >= 16 && first.wrapping_sub(start) <= 112) {
+            let mut stack_buf: [u8; 128] = [0u8; 128];
+            let safe_end = if rem <= 120 {
+                n.wrapping_sub(8)
+            } else {
+                start.wrapping_add(112)
+            };
+            if likely(first < safe_end) {
+                if let Some((close_pos, slen)) = unsafe s1::unescape_into_raw_at(
+                    p,
+                    start,
+                    first,
+                    safe_end,
+                    &mut stack_buf[0],
+                ) {
+                    self.pos = close_pos.wrapping_add(1);
+                    return Ok(String::from_str(unsafe str::from_raw(&stack_buf[0], slen)));
+                }
+            }
+        }
+        let mut out = String::with_capacity(first.wrapping_sub(start).wrapping_add(32));
+        if first > start {
+            out.push_str(unsafe str::from_raw(p + start, first.wrapping_sub(start)));
+        }
+        switch s1::unescape_into_string(p, first, n, &mut out) {
             Some(close_pos) => {
-                self.pos = close_pos + 1;
+                self.pos = close_pos.wrapping_add(1);
                 return Ok(out);
             },
             None => {
@@ -2491,7 +2741,7 @@ pub fn reflect_encode_json<T>(v: &T, w: &mut JsonWriter) {
             max_row_bytes = max_row_bytes.wrapping_add(fname.len()).wrapping_add(28);
         }
     }
-    if all_fast_prim {
+    if all_fast_prim && !w.pretty {
         w.ensure_room(max_row_bytes);
         let dst = w.out_ptr;
         let mut off = w.out_len;
@@ -3492,7 +3742,7 @@ extend<T: Encode> Slice<T> as Encode {
                     );
                 }
             }
-            if all_fast_prim && has_non_skip {
+            if all_fast_prim && has_non_skip && !w.pretty {
                 let init_need = len.wrapping_mul(est_row_bytes).wrapping_add(max_row_bytes).wrapping_add(48);
                 w.reserve(init_need);
                 let mut dst = w.out_ptr;
@@ -3625,6 +3875,58 @@ extend<T: Decode> Vector<T> as Decode {
         } else {
             Vector::<T>::with_capacity(4)
         };
+        let dummy_elem = Uninit::<T> { none: 0 };
+        if is_fast_prim_val(&unsafe dummy_elem.value) {
+            let p_in = r.src.ptr();
+            let n_in = r.src.len();
+            if likely(n_in >= 32) {
+                let safe_end = n_in.wrapping_sub(32);
+                let mut pos = r.pos;
+                let mut out_ptr = out.as_mut_ptr();
+                let mut out_len: usize = 0;
+                let mut out_cap = out.capacity();
+                while pos <= safe_end {
+                    if unlikely(out_len == out_cap) {
+                        unsafe out.set_len(out_len);
+                        out.reserve(out_cap);
+                        out_ptr = out.as_mut_ptr();
+                        out_cap = out.capacity();
+                    }
+                    let dst_elem: &mut T = unsafe &mut *(out_ptr + out_len);
+                    let (ok, end_cur) = unsafe decode_fast_prim_at(dst_elem, p_in, pos);
+                    if unlikely(!ok) {
+                        break;
+                    }
+                    out_len = out_len.wrapping_add(1);
+                    let sep_b = unsafe *(p_in + end_cur);
+                    if likely(sep_b == b',') {
+                        pos = end_cur.wrapping_add(1);
+                        continue;
+                    }
+                    if sep_b == b']' {
+                        unsafe out.set_len(out_len);
+                        r.pos = end_cur.wrapping_add(1);
+                        r.leave();
+                        return Ok(out);
+                    }
+                    unsafe out.set_len(out_len);
+                    r.pos = end_cur;
+                    let sep2 = r.consume_array_sep();
+                    if likely(sep2 == 1u8) {
+                        pos = r.pos;
+                        continue;
+                    }
+                    if sep2 == 2u8 {
+                        r.leave();
+                        return Ok(out);
+                    }
+                    r.leave();
+                    return Err(WireError::new(WireErrorKind::UnexpectedToken, r.offset()));
+                }
+                unsafe out.set_len(out_len);
+                r.pos = pos;
+            }
+        }
         if is_fast_prim_struct::<T>() && r.depth < MAX_DEPTH {
             let p_in = r.src.ptr();
             let n_in = r.src.len();
@@ -4457,6 +4759,14 @@ extend<T: Ord + Decode, A: Allocator + Default> btree::BTreeSet<T, A> as Decode 
 
 extend jval::Value as Encode {
     fn encode_json(self: &Self, w: &mut JsonWriter) {
+        if unlikely(w.pretty) {
+            if w.pending_nl {
+                w.emit_pending_nl();
+            }
+            w.flush();
+            self.dump_pretty_into(&mut w.buf, w.indent as usize, w.depth as usize);
+            return;
+        }
         w.flush();
         self.dump_into(&mut w.buf);
     }
@@ -4502,6 +4812,68 @@ extend jval::Value as Encode {
                 }
             },
         }
+    }
+}
+
+fn encode_arena_val_bin(v: jval::ArenaValue, w: &mut BinWriter) {
+    switch v {
+        jval::ArenaValue::Null => w.write_u8(0),
+        jval::ArenaValue::Bool(b) => {
+            w.write_u8(1);
+            w.write_bool(b);
+        },
+        jval::ArenaValue::Int(i) => {
+            w.write_u8(2);
+            w.write_i64(i);
+        },
+        jval::ArenaValue::Uint(u) => {
+            w.write_u8(3);
+            w.write_u64(u);
+        },
+        jval::ArenaValue::Float(f) => {
+            w.write_u8(4);
+            w.write_f64(f);
+        },
+        jval::ArenaValue::Str(s) => {
+            w.write_u8(5);
+            w.write_str(s.as_str());
+        },
+        jval::ArenaValue::Array(arr) => {
+            w.write_u8(6);
+            w.write_u64(arr.len() as u64);
+            let mut it = arr.iter();
+            while let Some(elem) = it.next() {
+                encode_arena_val_bin(elem, w);
+            }
+        },
+        jval::ArenaValue::Object(obj) => {
+            w.write_u8(7);
+            w.write_u64(obj.len() as u64);
+            let mut it = obj.iter();
+            while let Some((k, ev)) = it.next() {
+                w.write_str(k);
+                encode_arena_val_bin(ev, w);
+            }
+        },
+    }
+}
+
+extend jval::ArenaDoc as Encode {
+    fn encode_json(self: &Self, w: &mut JsonWriter) {
+        if unlikely(w.pretty) {
+            if w.pending_nl {
+                w.emit_pending_nl();
+            }
+            w.flush();
+            self.dump_pretty_into(&mut w.buf, w.indent as usize, w.depth as usize);
+            return;
+        }
+        w.flush();
+        self.dump_into(&mut w.buf);
+    }
+
+    fn encode_bin(self: &Self, w: &mut BinWriter) {
+        encode_arena_val_bin(self.root(), w);
     }
 }
 
@@ -4749,12 +5121,20 @@ pub fn format_json_pretty(compact: str, indent: usize, out: &mut String) {
     }
 }
 
-/// Serialize `v` into a pretty-printed UTF-8 JSON `String` indented by `indent` spaces per level.
+/// Serialize `v` into a pretty-printed UTF-8 JSON `String` indented by `indent` spaces per level
+/// in a single pass directly through [`JsonWriter`].
 pub fn to_json_pretty<T: Encode>(v: &T, indent: usize) String {
-    let compact = to_json(v);
-    let mut out = String::new();
-    format_json_pretty(&compact, indent, &mut out);
-    return out;
+    let mut w = JsonWriter::new_pretty(indent);
+    v.encode_json(&mut w);
+    return w.into_string();
+}
+
+/// Append the pretty-printed UTF-8 JSON encoding of `v` indented by `indent` spaces per level
+/// directly into `out` in a single pass.
+pub fn encode_json_pretty_into<T: Encode>(v: &T, indent: usize, out: &mut String) {
+    let mut w = JsonWriter::from_string_pretty(replace(out, String::new()), indent);
+    v.encode_json(&mut w);
+    *out = w.into_string();
 }
 
 /// Serialize `v` into a compact UTF-8 JSON `String`.

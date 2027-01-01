@@ -3906,7 +3906,7 @@ extend Isel {
             p_fp[q as usize] = pa.v;
             p_sz[q as usize] = if pa.v {
                 pa.size
-            } else if pa.size == 8 {
+            } else if pa.size > 4 {
                 8u8
             } else {
                 4u8
@@ -3929,7 +3929,7 @@ extend Isel {
             if cnt == 0 {
                 let tv = mf.new_vreg(pa.v, p_sz[q as usize]);
                 if !pa.v {
-                    self.emit_movi(mf, tv, 0, pa.size == 8, false);
+                    self.emit_movi(mf, tv, 0, pa.size > 4, false);
                 } else {
                     let mut fi = m::minit(m::AI_FMOVI, pa.size);
                     fi.dst = tv;
@@ -3959,12 +3959,12 @@ extend Isel {
                         },
                     );
                 } else if f0.src0 == a::ZR {
-                    self.emit_movi(mf, tv, 0, pa.size == 8, false);
+                    self.emit_movi(mf, tv, 0, pa.size > 4, false);
                 } else if f0.sz == 1 && pa.size > 1 {
                     self.emit_raw1(mf, a::uxt(0, 0, 8), tv, f0.src0, 0);
                 } else if f0.sz == 2 && pa.size > 2 {
                     self.emit_raw1(mf, a::uxt(0, 0, 16), tv, f0.src0, 0);
-                } else if f0.sz == 4 && pa.size == 8 {
+                } else if f0.sz == 4 && pa.size > 4 {
                     self.emit_raw1(mf, a::uxt(0, 0, 32), tv, f0.src0, 0);
                 } else {
                     self.emit_copy(mf, tv, f0.src0, false, p_sz[q as usize]);
@@ -4016,7 +4016,7 @@ extend Isel {
             }
             if acc == m::NO_REG {
                 let tv = mf.new_vreg(false, p_sz[q as usize]);
-                self.emit_movi(mf, tv, 0, pa.size == 8, false);
+                self.emit_movi(mf, tv, 0, pa.size > 4, false);
                 p_vreg[q as usize] = tv;
             } else {
                 p_vreg[q as usize] = acc;
@@ -4081,7 +4081,7 @@ extend Isel {
                             };
                             let sz: u8 = if pa.v {
                                 pa.size
-                            } else if pa.size == 8 {
+                            } else if pa.size > 4 {
                                 8u8
                             } else {
                                 4u8

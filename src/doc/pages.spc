@@ -393,9 +393,9 @@ pub(package) const fn benchmarks_main_html() str<'static> {
     <p>Minimal native ARM64 release executable compiled and linked in 137 ms with zero external runtime.</p>
   </div>
   <div class="pillar">
-    <div class="pillar-metric"><strong>5.88</strong><em>GB/s</em></div>
+    <div class="pillar-metric"><strong>5.54</strong><em>GB/s</em></div>
     <div class="pillar-title">std::json vs SIMD Parsers</div>
-    <p>Single-threaded <code>std::json</code> On-Demand runs 3.16&times; faster than <code>simdjson 4.6.4</code> (8.1 vs 12.1 MB RSS); serialization hits 6.44 GB/s (3.35&times; vs <code>Glaze</code>) and parallel NDJSON hits 14.74 GB/s.</p>
+    <p>Single-threaded <code>std::json</code> On-Demand runs 2.76&times; faster than <code>simdjson 4.6.4</code> (8.1 vs 11.9 MB RSS); mutable Arena DOM runs 3.43&times; faster than <code>yyjson</code> (8.9 vs 28.9 MB RSS) and serialization hits 6.65 GB/s.</p>
   </div>
 </section>
 
@@ -503,7 +503,7 @@ pub(package) const fn benchmarks_main_html() str<'static> {
 
 <section class="site-section" aria-labelledby="bench-json-h">
   <h2 id="bench-json-h">Library Benchmark: <code>std::json</code> vs SIMD Parsers (C++, C, Rust, Go &amp; Python)</h2>
-  <p class="site-note">Apple M3 Max (14 cores, 25 warm rounds, 58/58 lanes pass exact 64-bit checksum and RFC 8259 / UTF-8 validation; <code>metrics</code> 3.16 MB / 40k objects, <code>ndjson</code> 6.33 MB / 80k lines). All baselines are SIMD: C++ <code>simdjson 4.6.4</code> &amp; <code>Glaze 9.1.0</code> (Clang 23.1.7 <code>-O3 -std=c++23</code>), C <code>yyjson 0.13.0</code>, Rust <code>sonic-rs 0.5.13</code> (<code>rustc 1.98.1 -C target-cpu=native</code>), Go <code>bytedance/sonic 1.16.0</code> (<code>go 1.27.1</code>), and Python <code>orjson 3.13.0</code>. Peak RSS is kernel-measured (<code>wait4</code>) in isolated single-dataset runs.</p>
+  <p class="site-note">Apple M3 Max (14 cores, 25 warm rounds, 84/84 lanes pass exact 64-bit checksum and RFC 8259 / UTF-8 validation; <code>metrics</code> 3.16 MB / 40k objects, <code>ndjson</code> 6.33 MB / 80k lines). All baselines are SIMD with full LTO and native CPU tuning: C++ <code>simdjson 4.6.4</code> &amp; <code>Glaze 9.1.0</code> (Clang 23.1.7 <code>-O3 -flto=full -mcpu=native -std=c++23</code>), C <code>yyjson 0.13.0</code>, Rust <code>sonic-rs 0.5.13</code> (<code>rustc 1.98.1 -C target-cpu=native</code>, fat LTO), Go <code>bytedance/sonic 1.16.0</code> (<code>go 1.27.1</code>), and Python <code>orjson 3.13.0</code>. Peak RSS is kernel-measured (<code>wait4</code>) in isolated single-dataset runs.</p>
   <div class="cmp-table-wrap">
     <table class="cmp-table bench-table">
       <thead>
@@ -518,19 +518,24 @@ pub(package) const fn benchmarks_main_html() str<'static> {
         </tr>
       </thead>
       <tbody>
-        <tr><th scope="row">On-Demand (1T, metrics)</th><td><strong>5,883</strong></td><td>1,862 / 576</td><td>- / 185</td><td>67 / -</td><td><strong>8.1</strong> vs 12.1</td><td><span class="bench-ratio win">3.16&times;</span> vs <code>simdjson</code></td></tr>
-        <tr><th scope="row">Typed / SoA (1T)</th><td><strong>5,410 / 5,292</strong></td><td>1,798 / 1,306</td><td>1,199 / 834</td><td>492 / -</td><td><strong>8.1</strong> vs 13.9</td><td><span class="bench-ratio win">3.01&times;</span> vs <code>simdjson</code></td></tr>
-        <tr><th scope="row">Tape DOM (1T, read-only)</th><td><strong>2,113</strong></td><td>886 / -</td><td>1,224 / -</td><td>- / -</td><td><strong>26.2</strong> vs 16.0</td><td><span class="bench-ratio win">1.73&times;</span> vs <code>yyjson</code></td></tr>
-        <tr><th scope="row">Arena DOM (1T, mutable)</th><td><strong>391</strong></td><td>- / 245</td><td>732 / 446</td><td>284 / 158</td><td><strong>28.9</strong> vs 29.0</td><td><span class="bench-ratio slow">0.53&times;</span> vs <code>yyjson</code></td></tr>
-        <tr><th scope="row">Serialize (1T)</th><td><strong>6,437</strong></td><td>1,116 / 1,919</td><td>1,445 / 804</td><td>402 / 900</td><td><strong>9.7</strong> vs 13.1</td><td><span class="bench-ratio win">3.35&times;</span> vs <code>Glaze</code></td></tr>
-        <tr><th scope="row">Parallel NDJSON (MT)</th><td><strong>14,743</strong></td><td>6,468 / 5,040</td><td>2,218 / 4,682</td><td>1,558 / 118 (1T)</td><td><strong>14.4</strong> vs 29.3</td><td><span class="bench-ratio win">2.28&times;</span> vs <code>simdjson</code></td></tr>
-        <tr><th scope="row">Parallel Array (MT)</th><td><strong>11,619</strong></td><td>- / -</td><td>- / -</td><td>- / -</td><td><strong>9.6</strong> (8.4 reduce)</td><td>22,571 reduce</td></tr>
+        <tr><th scope="row">On-Demand (1T, metrics)</th><td><strong>5,545</strong></td><td>2,008 / 578</td><td>- / 197</td><td>68 / -</td><td><strong>8.1</strong> vs 11.9</td><td><span class="bench-ratio win">2.76&times;</span> vs <code>simdjson</code></td></tr>
+        <tr><th scope="row">Typed / SoA (1T)</th><td><strong>5,505 / 5,390</strong></td><td>1,938 / 1,768</td><td>1,249 / 823</td><td>484 / -</td><td><strong>8.1</strong> vs 13.8</td><td><span class="bench-ratio win">2.84&times;</span> vs <code>simdjson</code></td></tr>
+        <tr><th scope="row">Tape DOM (1T, read-only)</th><td><strong>2,311</strong></td><td>961 / -</td><td>1,275 / -</td><td>- / -</td><td><strong>14.1</strong> vs 15.9</td><td><span class="bench-ratio win">1.81&times;</span> vs <code>yyjson</code></td></tr>
+        <tr><th scope="row">Arena DOM (1T, mutable)</th><td><strong>2,606</strong></td><td>- / 292</td><td>760 / 495</td><td>283 / 158</td><td><strong>8.9</strong> vs 28.9</td><td><span class="bench-ratio win">3.43&times;</span> vs <code>yyjson</code></td></tr>
+        <tr><th scope="row">Serialize (1T)</th><td><strong>6,651</strong></td><td>1,196 / 1,946</td><td>1,436 / 913</td><td>407 / 912</td><td><strong>9.7</strong> vs 13.0</td><td><span class="bench-ratio win">3.42&times;</span> vs <code>Glaze</code></td></tr>
+        <tr><th scope="row">Parallel NDJSON (MT)</th><td><strong>15,385</strong></td><td>7,182 / 6,069</td><td>2,371 / 4,605</td><td>1,537 / 116 (1T)</td><td><strong>14.4</strong> vs 29.2</td><td><span class="bench-ratio win">2.14&times;</span> vs <code>simdjson</code></td></tr>
+        <tr><th scope="row">Parallel Array (MT)</th><td><strong>11,809</strong></td><td>- / -</td><td>- / -</td><td>- / -</td><td><strong>8.1</strong> (8.4 reduce)</td><td>22,808 reduce</td></tr>
       </tbody>
       <tfoot>
         <tr>
           <th scope="row"><code>nested</code> UTF-8 (580 KB)</th>
-          <td colspan="5">On-Demand: <strong>3,481</strong> vs <code>simdjson</code> 1,811 (<strong>1.92&times;</strong>, 3.7 vs 4.0 MB) &middot; Typed: <strong>1,485</strong> vs <code>Glaze</code> 756 (<strong>1.96&times;</strong>) / <code>sonic-rs</code> 603 &middot; Tape DOM: <strong>1,356</strong> vs <code>yyjson</code> 1,368 (<strong>0.99&times;</strong>) / <code>simdjson</code> 991 (<strong>1.37&times;</strong>)</td>
-          <td><span class="bench-ratio win"><strong>58/58 OK</strong></span></td>
+          <td colspan="5">On-Demand <strong>3,730</strong> (1.97&times; <code>simdjson</code>) &middot; Typed <strong>1,637</strong> (1.97&times; <code>Glaze</code>) &middot; Tape <strong>1,724</strong> (1.21&times; <code>yyjson</code>) &middot; Arena <strong>1,416</strong> (1.90&times;)</td>
+          <td><span class="bench-ratio win"><strong>84/84 OK</strong></span></td>
+        </tr>
+        <tr>
+          <th scope="row">Real-world DOM (1T)</th>
+          <td colspan="5"><code>geo_floats</code> <strong>2,181</strong> (1.34&times;) &middot; <code>social_utf8</code> <strong>2,550</strong> (2.10&times;) &middot; <code>catalog_pretty</code> <strong>2,782</strong> (1.23&times;) vs <code>yyjson</code></td>
+          <td><span class="bench-ratio win"><strong>6 / 6 wins</strong></span></td>
         </tr>
       </tfoot>
     </table>

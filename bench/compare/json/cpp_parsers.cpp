@@ -78,6 +78,11 @@ static uint64_t checksum_nested(const std::vector<NestedRecord>& recs) {
     return sum;
 }
 
+static inline uint64_t round_micro(double v) {
+    double scaled = v * 1000000.0 + (v >= 0.0 ? 0.5 : -0.5);
+    return static_cast<uint64_t>(static_cast<int64_t>(scaled));
+}
+
 static std::string read_file(const std::string& path) {
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) {
@@ -695,6 +700,45 @@ static int run_mem_lane(const std::string& spec, const std::string& dir) {
         std::free(json);
         return 0;
     }
+    if (spec == "nested:yyjson-mut-dom") {
+        std::string src = read_file(dir + "/nested.json");
+        yyjson_doc* idoc = yyjson_read(src.data(), src.size(), 0);
+        yyjson_mut_doc* mdoc = yyjson_doc_mut_copy(idoc, nullptr);
+        yyjson_doc_free(idoc);
+        sink = yyjson_mut_arr_size(yyjson_mut_doc_get_root(mdoc));
+        yyjson_mut_doc_free(mdoc);
+        return 0;
+    }
+    if (spec == "geo_floats:yyjson-dom" || spec == "social_utf8:yyjson-dom" || spec == "catalog_pretty:yyjson-dom") {
+        std::string fname = spec.substr(0, spec.find(':')) + ".json";
+        std::string src = read_file(dir + "/" + fname);
+        yyjson_doc* doc = yyjson_read(src.data(), src.size(), 0);
+        sink = doc ? 1 : 0;
+        yyjson_doc_free(doc);
+        return 0;
+    }
+    if (spec == "geo_floats:yyjson-mut-dom" || spec == "social_utf8:yyjson-mut-dom" || spec == "catalog_pretty:yyjson-mut-dom") {
+        std::string fname = spec.substr(0, spec.find(':')) + ".json";
+        std::string src = read_file(dir + "/" + fname);
+        yyjson_doc* idoc = yyjson_read(src.data(), src.size(), 0);
+        yyjson_mut_doc* mdoc = yyjson_doc_mut_copy(idoc, nullptr);
+        yyjson_doc_free(idoc);
+        sink = mdoc ? 1 : 0;
+        yyjson_mut_doc_free(mdoc);
+        return 0;
+    }
+#endif
+#ifdef HAS_SIMDJSON
+    if (spec == "geo_floats:simdjson-dom" || spec == "social_utf8:simdjson-dom" || spec == "catalog_pretty:simdjson-dom") {
+        std::string fname = spec.substr(0, spec.find(':')) + ".json";
+        std::string src = read_file(dir + "/" + fname);
+        simdjson::padded_string pad(src);
+        simdjson::dom::parser parser;
+        simdjson::dom::element doc;
+        auto err = parser.parse(pad).get(doc);
+        sink = err ? 0 : 1;
+        return 0;
+    }
 #endif
     (void)sink;
     return 2;
@@ -713,12 +757,104 @@ int main() {
     std::string metrics_src = read_file(dir + "/metrics.json");
     std::string nested_src = read_file(dir + "/nested.json");
     std::string ndjson_src = read_file(dir + "/ndjson.jsonl");
+    std::string geo_src = read_file(dir + "/geo_floats.json");
+    std::string social_src = read_file(dir + "/social_utf8.json");
+    std::string catalog_src = read_file(dir + "/catalog_pretty.json");
 
 #ifdef HAS_SIMDJSON
     {
         simdjson::padded_string metrics_pad(metrics_src);
         simdjson::padded_string nested_pad(nested_src);
         simdjson::padded_string ndjson_pad(ndjson_src);
+        simdjson::padded_string geo_pad(geo_src);
+        simdjson::padded_string social_pad(social_src);
+        simdjson::padded_string catalog_pad(catalog_src);
+
+        // simdjson DOM on geo_floats.json
+        {
+            simdjson::dom::parser parser;
+            std::vector<double> times;
+            times.reserve(iters);
+            uint64_t csum = 0;
+            for (size_t r = 0; r < warmup + iters; ++r) {
+                auto t0 = Clock::now();
+                simdjson::dom::element doc;
+                auto err = parser.parse(geo_pad).get(doc);
+                if (err) { std::cerr << "simdjson geo error\n"; std::exit(1); }
+                uint64_t sum = 0;
+                for (simdjson::dom::object feat : doc["features"].get_array()) {
+                    for (simdjson::dom::array ring : feat["geometry"]["coordinates"].get_array()) {
+                        for (simdjson::dom::array pt : ring) {
+                            auto it = pt.begin();
+                            double lon = double(*it);
+                            ++it;
+                            double lat = double(*it);
+                            sum += round_micro(lon) ^ round_micro(lat);
+                        }
+                    }
+                }
+                auto t1 = Clock::now();
+                csum = sum;
+                if (r >= warmup) times.push_back(elapsed_ns(t0, t1));
+            }
+            report("geo_floats", "simdjson-dom", geo_src.size(), times, csum);
+        }
+
+        // simdjson DOM on social_utf8.json
+        {
+            simdjson::dom::parser parser;
+            std::vector<double> times;
+            times.reserve(iters);
+            uint64_t csum = 0;
+            for (size_t r = 0; r < warmup + iters; ++r) {
+                auto t0 = Clock::now();
+                simdjson::dom::element doc;
+                auto err = parser.parse(social_pad).get(doc);
+                if (err) { std::cerr << "simdjson social error\n"; std::exit(1); }
+                uint64_t sum = 0;
+                for (simdjson::dom::object st : doc["statuses"].get_array()) {
+                    uint64_t id = uint64_t(st["id"]);
+                    std::string_view txt = std::string_view(st["text"]);
+                    uint64_t rt_cnt = uint64_t(st["retweet_count"]);
+                    uint64_t ver = bool(st["user"]["verified"]) ? 1ULL : 0ULL;
+                    uint64_t rep = 0;
+                    uint64_t rep_v = 0;
+                    if (!st["in_reply_to"].get_uint64().get(rep_v)) rep = rep_v;
+                    sum += id ^ static_cast<uint64_t>(txt.size()) ^ rt_cnt ^ ver ^ rep;
+                }
+                auto t1 = Clock::now();
+                csum = sum;
+                if (r >= warmup) times.push_back(elapsed_ns(t0, t1));
+            }
+            report("social_utf8", "simdjson-dom", social_src.size(), times, csum);
+        }
+
+        // simdjson DOM on catalog_pretty.json
+        {
+            simdjson::dom::parser parser;
+            std::vector<double> times;
+            times.reserve(iters);
+            uint64_t csum = 0;
+            for (size_t r = 0; r < warmup + iters; ++r) {
+                auto t0 = Clock::now();
+                simdjson::dom::element doc;
+                auto err = parser.parse(catalog_pad).get(doc);
+                if (err) { std::cerr << "simdjson catalog error\n"; std::exit(1); }
+                uint64_t sum = 0;
+                for (auto [k, v] : doc["events"].get_object()) {
+                    simdjson::dom::object ev = v.get_object();
+                    uint64_t id = uint64_t(ev["id"]);
+                    uint64_t seats = ev["seats"].get_array().size();
+                    uint64_t act = bool(ev["active"]) ? 1ULL : 0ULL;
+                    std::string_view name = std::string_view(ev["name"]);
+                    sum += id ^ seats ^ act ^ static_cast<uint64_t>(name.size()) ^ static_cast<uint64_t>(k.size());
+                }
+                auto t1 = Clock::now();
+                csum = sum;
+                if (r >= warmup) times.push_back(elapsed_ns(t0, t1));
+            }
+            report("catalog_pretty", "simdjson-dom", catalog_src.size(), times, csum);
+        }
 
         // simdjson DOM on metrics.json
         {
@@ -1210,6 +1346,206 @@ int main() {
             uint64_t scsum = yyjson_checksum_metrics_root(yyjson_doc_get_root(check));
             yyjson_doc_free(check);
             report("serialize", "yyjson-serialize", out_len, times, scsum);
+        }
+
+        // yyjson immutable & mutable DOM on nested.json (mutable) + 3 real-world corpora
+        {
+            std::vector<double> times;
+            times.reserve(iters);
+            uint64_t csum = 0;
+            for (size_t r = 0; r < warmup + iters; ++r) {
+                auto t0 = Clock::now();
+                yyjson_doc* idoc = yyjson_read(nested_src.data(), nested_src.size(), 0);
+                yyjson_mut_doc* mdoc = yyjson_doc_mut_copy(idoc, nullptr);
+                yyjson_doc_free(idoc);
+                yyjson_mut_val* root = yyjson_mut_doc_get_root(mdoc);
+                uint64_t sum = 0;
+                size_t idx, max;
+                yyjson_mut_val* elem;
+                yyjson_mut_arr_foreach(root, idx, max, elem) {
+                    uint64_t id = yyjson_mut_get_uint(yyjson_mut_obj_get(elem, "id"));
+                    size_t nlen = yyjson_mut_get_len(yyjson_mut_obj_get(elem, "name"));
+                    size_t tlen = yyjson_mut_arr_size(yyjson_mut_obj_get(elem, "tags"));
+                    yyjson_mut_val* scores = yyjson_mut_obj_get(elem, "scores");
+                    uint64_t ssum = 0;
+                    size_t si, sm;
+                    yyjson_mut_val* sv;
+                    yyjson_mut_arr_foreach(scores, si, sm, sv) { ssum += yyjson_mut_get_uint(sv); }
+                    yyjson_mut_val* meta = yyjson_mut_obj_get(elem, "meta");
+                    uint64_t tier = yyjson_mut_get_uint(yyjson_mut_obj_get(meta, "tier"));
+                    size_t rlen = yyjson_mut_get_len(yyjson_mut_obj_get(meta, "region"));
+                    uint64_t act = yyjson_mut_get_bool(yyjson_mut_obj_get(meta, "active")) ? 1ULL : 0ULL;
+                    sum += id ^ static_cast<uint64_t>(nlen) ^ static_cast<uint64_t>(tlen) ^ ssum ^ tier ^ static_cast<uint64_t>(rlen) ^ act;
+                }
+                yyjson_mut_doc_free(mdoc);
+                auto t1 = Clock::now();
+                csum = sum;
+                if (r >= warmup) times.push_back(elapsed_ns(t0, t1));
+            }
+            report("nested", "yyjson-mut-dom", nested_src.size(), times, csum);
+        }
+
+        // yyjson immutable & mutable DOM on geo_floats.json
+        {
+            std::vector<double> times;
+            times.reserve(iters);
+            uint64_t csum = 0;
+            for (size_t r = 0; r < warmup + iters; ++r) {
+                auto t0 = Clock::now();
+                yyjson_doc* doc = yyjson_read(geo_src.data(), geo_src.size(), 0);
+                yyjson_val* feats = yyjson_obj_get(yyjson_doc_get_root(doc), "features");
+                uint64_t sum = 0;
+                size_t fi, fm; yyjson_val* feat;
+                yyjson_arr_foreach(feats, fi, fm, feat) {
+                    yyjson_val* coords = yyjson_obj_get(yyjson_obj_get(feat, "geometry"), "coordinates");
+                    size_t ri, rm; yyjson_val* ring;
+                    yyjson_arr_foreach(coords, ri, rm, ring) {
+                        size_t pi, pm; yyjson_val* pt;
+                        yyjson_arr_foreach(ring, pi, pm, pt) {
+                            yyjson_val* v0 = yyjson_arr_get_first(pt);
+                            yyjson_val* v1 = unsafe_yyjson_get_next(v0);
+                            sum += round_micro(yyjson_get_num(v0)) ^ round_micro(yyjson_get_num(v1));
+                        }
+                    }
+                }
+                yyjson_doc_free(doc);
+                auto t1 = Clock::now();
+                csum = sum;
+                if (r >= warmup) times.push_back(elapsed_ns(t0, t1));
+            }
+            report("geo_floats", "yyjson-dom", geo_src.size(), times, csum);
+
+            times.clear();
+            for (size_t r = 0; r < warmup + iters; ++r) {
+                auto t0 = Clock::now();
+                yyjson_doc* idoc = yyjson_read(geo_src.data(), geo_src.size(), 0);
+                yyjson_mut_doc* mdoc = yyjson_doc_mut_copy(idoc, nullptr);
+                yyjson_doc_free(idoc);
+                yyjson_mut_val* feats = yyjson_mut_obj_get(yyjson_mut_doc_get_root(mdoc), "features");
+                uint64_t sum = 0;
+                size_t fi, fm; yyjson_mut_val* feat;
+                yyjson_mut_arr_foreach(feats, fi, fm, feat) {
+                    yyjson_mut_val* coords = yyjson_mut_obj_get(yyjson_mut_obj_get(feat, "geometry"), "coordinates");
+                    size_t ri, rm; yyjson_mut_val* ring;
+                    yyjson_mut_arr_foreach(coords, ri, rm, ring) {
+                        size_t pi, pm; yyjson_mut_val* pt;
+                        yyjson_mut_arr_foreach(ring, pi, pm, pt) {
+                            yyjson_mut_val* v0 = yyjson_mut_arr_get_first(pt);
+                            yyjson_mut_val* v1 = yyjson_mut_arr_get(pt, 1);
+                            sum += round_micro(yyjson_mut_get_num(v0)) ^ round_micro(yyjson_mut_get_num(v1));
+                        }
+                    }
+                }
+                yyjson_mut_doc_free(mdoc);
+                auto t1 = Clock::now();
+                csum = sum;
+                if (r >= warmup) times.push_back(elapsed_ns(t0, t1));
+            }
+            report("geo_floats", "yyjson-mut-dom", geo_src.size(), times, csum);
+        }
+
+        // yyjson immutable & mutable DOM on social_utf8.json
+        {
+            std::vector<double> times;
+            times.reserve(iters);
+            uint64_t csum = 0;
+            for (size_t r = 0; r < warmup + iters; ++r) {
+                auto t0 = Clock::now();
+                yyjson_doc* doc = yyjson_read(social_src.data(), social_src.size(), 0);
+                yyjson_val* statuses = yyjson_obj_get(yyjson_doc_get_root(doc), "statuses");
+                uint64_t sum = 0;
+                size_t si, sm; yyjson_val* st;
+                yyjson_arr_foreach(statuses, si, sm, st) {
+                    uint64_t id = yyjson_get_uint(yyjson_obj_get(st, "id"));
+                    size_t tlen = yyjson_get_len(yyjson_obj_get(st, "text"));
+                    uint64_t rt_cnt = yyjson_get_uint(yyjson_obj_get(st, "retweet_count"));
+                    uint64_t ver = yyjson_get_bool(yyjson_obj_get(yyjson_obj_get(st, "user"), "verified")) ? 1ULL : 0ULL;
+                    yyjson_val* repv = yyjson_obj_get(st, "in_reply_to");
+                    uint64_t rep = repv ? yyjson_get_uint(repv) : 0ULL;
+                    sum += id ^ static_cast<uint64_t>(tlen) ^ rt_cnt ^ ver ^ rep;
+                }
+                yyjson_doc_free(doc);
+                auto t1 = Clock::now();
+                csum = sum;
+                if (r >= warmup) times.push_back(elapsed_ns(t0, t1));
+            }
+            report("social_utf8", "yyjson-dom", social_src.size(), times, csum);
+
+            times.clear();
+            for (size_t r = 0; r < warmup + iters; ++r) {
+                auto t0 = Clock::now();
+                yyjson_doc* idoc = yyjson_read(social_src.data(), social_src.size(), 0);
+                yyjson_mut_doc* mdoc = yyjson_doc_mut_copy(idoc, nullptr);
+                yyjson_doc_free(idoc);
+                yyjson_mut_val* statuses = yyjson_mut_obj_get(yyjson_mut_doc_get_root(mdoc), "statuses");
+                uint64_t sum = 0;
+                size_t si, sm; yyjson_mut_val* st;
+                yyjson_mut_arr_foreach(statuses, si, sm, st) {
+                    uint64_t id = yyjson_mut_get_uint(yyjson_mut_obj_get(st, "id"));
+                    size_t tlen = yyjson_mut_get_len(yyjson_mut_obj_get(st, "text"));
+                    uint64_t rt_cnt = yyjson_mut_get_uint(yyjson_mut_obj_get(st, "retweet_count"));
+                    uint64_t ver = yyjson_mut_get_bool(yyjson_mut_obj_get(yyjson_mut_obj_get(st, "user"), "verified")) ? 1ULL : 0ULL;
+                    yyjson_mut_val* repv = yyjson_mut_obj_get(st, "in_reply_to");
+                    uint64_t rep = repv ? yyjson_mut_get_uint(repv) : 0ULL;
+                    sum += id ^ static_cast<uint64_t>(tlen) ^ rt_cnt ^ ver ^ rep;
+                }
+                yyjson_mut_doc_free(mdoc);
+                auto t1 = Clock::now();
+                csum = sum;
+                if (r >= warmup) times.push_back(elapsed_ns(t0, t1));
+            }
+            report("social_utf8", "yyjson-mut-dom", social_src.size(), times, csum);
+        }
+
+        // yyjson immutable & mutable DOM on catalog_pretty.json
+        {
+            std::vector<double> times;
+            times.reserve(iters);
+            uint64_t csum = 0;
+            for (size_t r = 0; r < warmup + iters; ++r) {
+                auto t0 = Clock::now();
+                yyjson_doc* doc = yyjson_read(catalog_src.data(), catalog_src.size(), 0);
+                yyjson_val* events = yyjson_obj_get(yyjson_doc_get_root(doc), "events");
+                uint64_t sum = 0;
+                size_t ei, em; yyjson_val* ek; yyjson_val* ev;
+                yyjson_obj_foreach(events, ei, em, ek, ev) {
+                    uint64_t id = yyjson_get_uint(yyjson_obj_get(ev, "id"));
+                    size_t seats = yyjson_arr_size(yyjson_obj_get(ev, "seats"));
+                    uint64_t act = yyjson_get_bool(yyjson_obj_get(ev, "active")) ? 1ULL : 0ULL;
+                    size_t nlen = yyjson_get_len(yyjson_obj_get(ev, "name"));
+                    size_t klen = yyjson_get_len(ek);
+                    sum += id ^ static_cast<uint64_t>(seats) ^ act ^ static_cast<uint64_t>(nlen) ^ static_cast<uint64_t>(klen);
+                }
+                yyjson_doc_free(doc);
+                auto t1 = Clock::now();
+                csum = sum;
+                if (r >= warmup) times.push_back(elapsed_ns(t0, t1));
+            }
+            report("catalog_pretty", "yyjson-dom", catalog_src.size(), times, csum);
+
+            times.clear();
+            for (size_t r = 0; r < warmup + iters; ++r) {
+                auto t0 = Clock::now();
+                yyjson_doc* idoc = yyjson_read(catalog_src.data(), catalog_src.size(), 0);
+                yyjson_mut_doc* mdoc = yyjson_doc_mut_copy(idoc, nullptr);
+                yyjson_doc_free(idoc);
+                yyjson_mut_val* events = yyjson_mut_obj_get(yyjson_mut_doc_get_root(mdoc), "events");
+                uint64_t sum = 0;
+                size_t ei, em; yyjson_mut_val* ek; yyjson_mut_val* ev;
+                yyjson_mut_obj_foreach(events, ei, em, ek, ev) {
+                    uint64_t id = yyjson_mut_get_uint(yyjson_mut_obj_get(ev, "id"));
+                    size_t seats = yyjson_mut_arr_size(yyjson_mut_obj_get(ev, "seats"));
+                    uint64_t act = yyjson_mut_get_bool(yyjson_mut_obj_get(ev, "active")) ? 1ULL : 0ULL;
+                    size_t nlen = yyjson_mut_get_len(yyjson_mut_obj_get(ev, "name"));
+                    size_t klen = yyjson_mut_get_len(ek);
+                    sum += id ^ static_cast<uint64_t>(seats) ^ act ^ static_cast<uint64_t>(nlen) ^ static_cast<uint64_t>(klen);
+                }
+                yyjson_mut_doc_free(mdoc);
+                auto t1 = Clock::now();
+                csum = sum;
+                if (r >= warmup) times.push_back(elapsed_ns(t0, t1));
+            }
+            report("catalog_pretty", "yyjson-mut-dom", catalog_src.size(), times, csum);
         }
     }
 #endif

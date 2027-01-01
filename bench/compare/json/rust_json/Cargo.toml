@@ -6,3 +6,8 @@ edition = "2021"
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
 sonic-rs = "0.5"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

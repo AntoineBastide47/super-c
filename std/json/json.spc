@@ -16,6 +16,10 @@ import std::json::ondemand as *;
 import std::json::value as *;
 import std::json::soa as *;
 import std::json::parallel as *;
+import std::json::stream as *;
+import std::json::pointer as *;
+import std::json::relaxed as *;
+import std::json::raw as *;
 import std::wire as wire;
 
 /// Deserialize a `T: wire::Decode` from compact or formatted RFC 8259 JSON `s`.

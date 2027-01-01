@@ -11,10 +11,13 @@
 //    (bit-for-bit identical offsets to single-threaded `stage1::index_padded`).
 import std::collections::soa as soa;
 import std::cpu;
+import std::cpu::detect as detect;
 import std::cpu::topology as topo;
 import std::json::pad as pad;
 import std::json::soa as jsoa;
 import std::json::stage1 as s1;
+import std::json::tape as tape;
+import std::json::value as jval;
 import std::mem::ptr;
 import std::parallel::data as pdata;
 import std::simd as simd;
@@ -238,7 +241,33 @@ unsafe fn count_byte_range(p: *const u8, lo: usize, hi: usize, target: u8) usize
 }
 
 @arch(x86_64)
+@target_feature(cpu::X86_64_V3_PLUS)
+@noinline
+unsafe fn count_byte_x86_avx2(p: *const u8, lo: usize, hi: usize, target: u8) usize {
+    let tgt_v = Simd::<u8, 32>::splat(target);
+    let mut total: usize = 0;
+    let mut pos = lo;
+    while pos + 64 <= hi {
+        let v0 = load_unaligned::<u8, 32>(p + pos);
+        let v1 = load_unaligned::<u8, 32>(p + pos + 32);
+        let m = v0.equal(tgt_v).to_bits() | v1.equal(tgt_v).to_bits() << 32u64;
+        total += m.count_ones();
+        pos += 64;
+    }
+    while pos < hi {
+        if *(p + pos) == target {
+            total += 1;
+        }
+        pos += 1;
+    }
+    return total;
+}
+
+@arch(x86_64)
 unsafe fn count_byte_range(p: *const u8, lo: usize, hi: usize, target: u8) usize {
+    if detect::has_level(cpu::Level::V3Plus) {
+        return count_byte_x86_avx2(p, lo, hi, target);
+    }
     let tgt_v = Simd::<u8, 16>::splat(target);
     let mut total: usize = 0;
     let mut pos = lo;
@@ -1370,8 +1399,133 @@ fn scan_array_spec(p: *const u8, lo: usize, hi: usize, inner_start: usize, out: 
 }
 
 @arch(x86_64)
+@target_feature(cpu::X86_64_V3_PLUS)
+@noinline
+unsafe fn scan_array_spec_x86_avx2(p: *const u8, lo: usize, hi: usize, inner_start: usize, out: &mut ArrayScanChunk) {
+    let q_v = Simd::<u8, 32>::splat(b'"');
+    let bs_v = Simd::<u8, 32>::splat(b'\\');
+    let case_mask = Simd::<u8, 32>::splat(0xDFu8);
+    let open_v = Simd::<u8, 32>::splat(0x5Bu8);
+    let close_v = Simd::<u8, 32>::splat(0x5Du8);
+
+    let mut prev_esc: u64 = 0u64;
+    if lo > inner_start {
+        let mut k = lo;
+        let mut bs_cnt: usize = 0;
+        while k > inner_start && *(p + k - 1) == b'\\' {
+            bs_cnt += 1;
+            k -= 1;
+        }
+        prev_esc = (bs_cnt & 1) as u64;
+    }
+
+    let mut prev_in_str0: u64 = 0u64;
+    let mut d0: i64 = 0;
+    let mut min_d0: i64 = 0;
+    let mut max_d0: i64 = 0;
+    let mut opens0: usize = 0;
+    let mut d1: i64 = 0;
+    let mut min_d1: i64 = 0;
+    let mut max_d1: i64 = 0;
+    let mut opens1: usize = 0;
+
+    let mut pos = lo;
+    while pos.wrapping_add(64) <= hi {
+        let v0 = load_unaligned::<u8, 32>(p + pos);
+        let v1 = load_unaligned::<u8, 32>(p + pos + 32);
+
+        let bs = v0.equal(bs_v).to_bits() | v1.equal(bs_v).to_bits() << 32u64;
+        let quotes = v0.equal(q_v).to_bits() | v1.equal(q_v).to_bits() << 32u64;
+        let m0 = v0 & case_mask;
+        let m1 = v1 & case_mask;
+        let opens = m0.equal(open_v).to_bits() | m1.equal(open_v).to_bits() << 32u64;
+        let closes = m0.equal(close_v).to_bits() | m1.equal(close_v).to_bits() << 32u64;
+
+        let unesc_q = if likely(bs == 0u64 && prev_esc == 0u64) {
+            quotes
+        } else {
+            let escaped = s1::compute_escaped(bs, &mut prev_esc);
+            quotes & ~escaped
+        };
+
+        let in_str0 = s1::prefix_xor_pclmul(unesc_q) ^ prev_in_str0;
+        prev_in_str0 = (in_str0 as i64 >> 63) as u64;
+
+        let op0 = opens & ~in_str0;
+        let cl0 = closes & ~in_str0;
+        let op1 = opens & in_str0;
+        let cl1 = closes & in_str0;
+
+        opens0 = opens0.wrapping_add(op0.count_ones());
+        opens1 = opens1.wrapping_add(op1.count_ones());
+        step_depth_masks(op0, cl0, &mut d0, &mut min_d0, &mut max_d0);
+        step_depth_masks(op1, cl1, &mut d1, &mut min_d1, &mut max_d1);
+
+        pos = pos.wrapping_add(64);
+    }
+
+    let mut in_s0 = prev_in_str0 != 0u64;
+    let mut esc = prev_esc != 0u64;
+    while pos < hi {
+        let b = *(p + pos);
+        if esc {
+            esc = false;
+        } else if b == b'\\' {
+            esc = true;
+        } else if b == b'"' {
+            in_s0 = !in_s0;
+        } else if b == b'{' || b == b'[' {
+            if !in_s0 {
+                opens0 = opens0.wrapping_add(1);
+                d0 += 1;
+                if d0 > max_d0 {
+                    max_d0 = d0;
+                }
+            } else {
+                opens1 = opens1.wrapping_add(1);
+                d1 += 1;
+                if d1 > max_d1 {
+                    max_d1 = d1;
+                }
+            }
+        } else if b == b'}' || b == b']' {
+            if !in_s0 {
+                d0 -= 1;
+                if d0 < min_d0 {
+                    min_d0 = d0;
+                }
+            } else {
+                d1 -= 1;
+                if d1 < min_d1 {
+                    min_d1 = d1;
+                }
+            }
+        }
+        pos = pos.wrapping_add(1);
+    }
+
+    out.flip = if in_s0 {
+        0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        0u64
+    };
+    out.delta0 = d0;
+    out.min_depth0 = min_d0;
+    out.max_depth0 = max_d0;
+    out.opens0 = opens0;
+    out.delta1 = d1;
+    out.min_depth1 = min_d1;
+    out.max_depth1 = max_d1;
+    out.opens1 = opens1;
+}
+
+@arch(x86_64)
 @always_inline
-const fn scan_array_spec(p: *const u8, lo: usize, hi: usize, inner_start: usize, out: &mut ArrayScanChunk) {
+fn scan_array_spec(p: *const u8, lo: usize, hi: usize, inner_start: usize, out: &mut ArrayScanChunk) {
+    if detect::has_level(cpu::Level::V3Plus) && hi - lo >= 64 {
+        unsafe scan_array_spec_x86_avx2(p, lo, hi, inner_start, out);
+        return;
+    }
     scan_array_spec_portable(p, lo, hi, inner_start, out);
 }
 
@@ -2620,4 +2774,502 @@ pub fn index_parallel_with(
     );
 
     return s1::Stage1Error::Ok;
+}
+
+// ============================================================================
+// Parallel Mutable Arena DOM (`ArenaDoc` per chunk, zero lock contention)
+// ============================================================================
+
+struct ArenaChunkTask {
+    lo: usize,
+    hi: usize,
+    doc: Option<Result<jval::ArenaDoc, tape::JsonError>>,
+}
+
+/// Parse a JSONL / NDJSON document across performance cores into independent [`jval::ArenaDoc`]
+/// chunks (each chunk's root is an `ArenaArray` of that chunk's records in exact input order).
+///
+/// Small inputs (< 64 KiB) parse on the calling thread into a single `ArenaDoc`.
+pub fn parse_jsonl_arena_parallel(src: str) Result<Vector<jval::ArenaDoc>, tape::JsonError> {
+    return parse_jsonl_arena_parallel_with(src, default_parallel_options());
+}
+
+/// Parse a JSONL / NDJSON document in parallel into [`jval::ArenaDoc`] chunks with explicit options.
+pub fn parse_jsonl_arena_parallel_with(src: str, opts: pdata::Options) Result<Vector<jval::ArenaDoc>, tape::JsonError> {
+    let n = src.len();
+    let workers = active_workers(opts);
+    if n < NDJSON_PARALLEL_MIN_BYTES || workers < 2 {
+        let doc = jval::ArenaDoc::parse_jsonl(src)?;
+        let mut out = Vector::<jval::ArenaDoc>::with_capacity(1);
+        out.push(doc);
+        return Ok(out);
+    }
+    let p = src.ptr();
+    let num_chunks = tune_chunk_count(n, workers, 32 * 1024, true);
+    if num_chunks <= 1 {
+        let doc = jval::ArenaDoc::parse_jsonl(src)?;
+        let mut out = Vector::<jval::ArenaDoc>::with_capacity(1);
+        out.push(doc);
+        return Ok(out);
+    }
+
+    let step = n / num_chunks;
+    let mut tasks = Vector::<ArenaChunkTask>::with_capacity(num_chunks);
+    let mut cur: usize = 0;
+    let mut ci: usize = 0;
+    while ci < num_chunks && cur < n {
+        let lo = cur;
+        let mut hi = if ci + 1 == num_chunks {
+            n
+        } else {
+            let target = lo + step;
+            if target >= n {
+                n
+            } else {
+                let mut pos = target;
+                while pos < n && unsafe *(p + pos) != b'\n' {
+                    pos += 1;
+                }
+                if pos < n {
+                    pos + 1
+                } else {
+                    n
+                }
+            }
+        };
+        if hi < lo {
+            hi = lo;
+        }
+        tasks.push(ArenaChunkTask { lo: lo, hi: hi, doc: None });
+        cur = hi;
+        ci += 1;
+    }
+
+    let shared = SharedPaddedPtr { ptr: p, total_len: n };
+    let mut run_opts = opts;
+    if run_opts.grain_size == 0 {
+        run_opts.grain_size = 1;
+    }
+    pdata::each_mut_with(
+        &mut tasks,
+        run_opts,
+        |t: &mut ArenaChunkTask| {
+            let chunk = unsafe str::from_raw(shared.ptr + t.lo, t.hi - t.lo);
+            t.doc = Some(jval::ArenaDoc::parse_jsonl(chunk));
+        },
+    );
+
+    let mut out = Vector::<jval::ArenaDoc>::with_capacity(tasks.len());
+    for i in 0..tasks.len() {
+        let mut slot = Option::<Result<jval::ArenaDoc, tape::JsonError>>::None;
+        unsafe ptr::swap(&mut tasks[i].doc, &mut slot);
+        switch slot {
+            Some(Ok(doc)) => out.push(doc),
+            Some(Err(e)) => {
+                return Err(tape::JsonError::new(e.kind, tasks[i].lo + e.offset));
+            },
+            None => {},
+        }
+    }
+    return Ok(out);
+}
+
+/// Parse a top-level JSON array (`[{...},{...},...]`) across performance cores into independent
+/// [`jval::ArenaDoc`] chunks (each chunk's root is an `ArenaArray` of that chunk's elements in
+/// exact input order). Falls back to single-threaded `ArenaDoc::parse` on small or non-array inputs.
+pub fn parse_json_array_arena_parallel(src: str) Result<Vector<jval::ArenaDoc>, tape::JsonError> {
+    return parse_json_array_arena_parallel_with(src, default_parallel_options(), ARRAY_PARALLEL_MIN_BYTES);
+}
+
+/// Parse a top-level JSON array in parallel into [`jval::ArenaDoc`] chunks with explicit options.
+pub fn parse_json_array_arena_parallel_with(src: str, opts: pdata::Options, min_parallel_bytes: usize) Result<
+    Vector<jval::ArenaDoc>,
+    tape::JsonError
+> {
+    let mut ranges = Vector::<ArrayRangeInfo>::new();
+    let has_splits = find_speculative_array_splits(src, opts, min_parallel_bytes, &mut ranges);
+    if !has_splits || ranges.len() <= 1 {
+        let doc = jval::ArenaDoc::parse(src)?;
+        let mut out = Vector::<jval::ArenaDoc>::with_capacity(1);
+        out.push(doc);
+        return Ok(out);
+    }
+
+    let mut tasks = Vector::<ArenaChunkTask>::with_capacity(ranges.len());
+    for i in 0..ranges.len() {
+        tasks.push(ArenaChunkTask { lo: ranges[i].lo, hi: ranges[i].hi, doc: None });
+    }
+    let shared = SharedPaddedPtr { ptr: src.ptr(), total_len: src.len() };
+    let mut run_opts = opts;
+    if run_opts.grain_size == 0 {
+        run_opts.grain_size = 1;
+    }
+    pdata::each_mut_with(
+        &mut tasks,
+        run_opts,
+        |t: &mut ArenaChunkTask| {
+            let chunk = unsafe str::from_raw(shared.ptr + t.lo, t.hi - t.lo);
+            t.doc = Some(jval::ArenaDoc::parse_array_slice(chunk));
+        },
+    );
+
+    let mut all_ok = true;
+    for i in 0..tasks.len() {
+        switch &tasks[i].doc {
+            Some(Ok(_)) => {},
+            _ => {
+                all_ok = false;
+                break;
+            },
+        }
+    }
+    if !all_ok {
+        // Speculative comma cut landed inside a string or nested object; fall back cleanly.
+        let doc = jval::ArenaDoc::parse(src)?;
+        let mut out = Vector::<jval::ArenaDoc>::with_capacity(1);
+        out.push(doc);
+        return Ok(out);
+    }
+
+    let mut out = Vector::<jval::ArenaDoc>::with_capacity(tasks.len());
+    for i in 0..tasks.len() {
+        let mut slot = Option::<Result<jval::ArenaDoc, tape::JsonError>>::None;
+        unsafe ptr::swap(&mut tasks[i].doc, &mut slot);
+        if let Some(Ok(doc)) = slot {
+            out.push(doc);
+        }
+    }
+    return Ok(out);
+}
+
+// ============================================================================
+// Parallel Typed & SoA Serialization (`to_json_parallel`, `to_jsonl_parallel`, `to_json_soa_parallel`)
+// ============================================================================
+
+const SERIALIZE_PARALLEL_MIN_ITEMS: usize = 256;
+
+struct SerializeChunkTask {
+    lo: usize,
+    hi: usize,
+    out_off: usize,
+    buf: String,
+}
+
+@derive(Copy)
+struct SharedSlicePtr<T> {
+    ptr: *const T,
+    len: usize,
+}
+
+unsafe extend<T: Sync> SharedSlicePtr<T> as Send {}
+unsafe extend<T: Sync> SharedSlicePtr<T> as Sync {}
+
+@derive(Copy)
+struct SharedU8Out {
+    ptr: *mut u8,
+}
+
+unsafe extend SharedU8Out as Send {}
+unsafe extend SharedU8Out as Sync {}
+
+@derive(Copy)
+struct SharedSoaPtr<T> {
+    ptr: *const soa::SoA<T>,
+}
+
+unsafe extend<T: Sync> SharedSoaPtr<T> as Send {}
+unsafe extend<T: Sync> SharedSoaPtr<T> as Sync {}
+
+fn join_serialize_chunks(tasks: &mut Vector<SerializeChunkTask>, run_opts: pdata::Options) String {
+    let mut total: usize = 0;
+    for i in 0..tasks.len() {
+        tasks[i].out_off = total;
+        total += tasks[i].buf.len();
+    }
+    let mut out = String::with_capacity(total);
+    if total == 0 {
+        return out;
+    }
+    out.advance_len(total);
+    let dst = SharedU8Out { ptr: out.as_mut_ptr() };
+    if total >= 65536 {
+        pdata::each_mut_with(
+            tasks.as_mut_slice(),
+            run_opts,
+            |t: &mut SerializeChunkTask| {
+                let blen = t.buf.len();
+                if blen > 0 {
+                    unsafe ptr::copy_nonoverlapping(t.buf.as_str().ptr(), dst.ptr + t.out_off, blen);
+                }
+            },
+        );
+    } else {
+        for i in 0..tasks.len() {
+            let blen = tasks[i].buf.len();
+            if blen > 0 {
+                unsafe ptr::copy_nonoverlapping(tasks[i].buf.as_str().ptr(), dst.ptr + tasks[i].out_off, blen);
+            }
+        }
+    }
+    return out;
+}
+
+/// Serialize a slice `items: []T` into a compact JSON array `[{...},...]` in parallel across
+/// performance cores. Produces byte-for-byte identical output to `wire::to_json`.
+pub fn to_json_parallel<T: wire::Encode + Sync>(items: []T) String {
+    return to_json_parallel_with::<T>(items, default_parallel_options());
+}
+
+/// Serialize `items: []T` into a compact JSON array in parallel with explicit options.
+pub fn to_json_parallel_with<T: wire::Encode + Sync>(items: []T, opts: pdata::Options) String {
+    let n = items.len();
+    let workers = active_workers(opts);
+    if n < SERIALIZE_PARALLEL_MIN_ITEMS || workers < 2 {
+        let mut w = wire::JsonWriter::new();
+        w.reserve(n * (sizeof(T) * 2 + 16) + 2);
+        w.write_byte(b'[');
+        for i in 0..n {
+            if i > 0 {
+                w.write_byte(b',');
+            }
+            items[i].encode_json(&mut w);
+        }
+        w.write_byte(b']');
+        return w.into_string();
+    }
+    let num_chunks = if workers < n {
+        workers
+    } else {
+        n
+    };
+    let mut tasks = Vector::<SerializeChunkTask>::with_capacity(num_chunks);
+    let base_step = n / num_chunks;
+    let rem = n % num_chunks;
+    let mut cur: usize = 0;
+    for c in 0..num_chunks {
+        let sz = base_step + if c < rem {
+            1usize
+        } else {
+            0usize
+        };
+        tasks.push(SerializeChunkTask { lo: cur, hi: cur + sz, out_off: 0, buf: String::new() });
+        cur += sz;
+    }
+    let shared = SharedSlicePtr::<T> { ptr: items.as_ptr(), len: n };
+    let mut run_opts = opts;
+    if run_opts.grain_size == 0 {
+        run_opts.grain_size = 1;
+    }
+    pdata::each_mut_with(
+        &mut tasks,
+        run_opts,
+        |t: &mut SerializeChunkTask| {
+            let count = t.hi - t.lo;
+            let mut w = wire::JsonWriter::new();
+            w.reserve(count * (sizeof(T) * 2 + 16) + 4);
+            if t.lo == 0 {
+                w.write_byte(b'[');
+            } else {
+                w.write_byte(b',');
+            }
+            for i in t.lo..t.hi {
+                if i > t.lo {
+                    w.write_byte(b',');
+                }
+                let elem = unsafe &*(shared.ptr + i);
+                elem.encode_json(&mut w);
+            }
+            if t.hi == shared.len {
+                w.write_byte(b']');
+            }
+            t.buf = w.into_string();
+        },
+    );
+    return join_serialize_chunks(&mut tasks, run_opts);
+}
+
+/// Serialize a slice `items: []T` into newline-terminated JSONL in parallel across performance
+/// cores. Produces byte-for-byte identical output to `stream::to_jsonl`.
+pub fn to_jsonl_parallel<T: wire::Encode + Sync>(items: []T) String {
+    return to_jsonl_parallel_with::<T>(items, default_parallel_options());
+}
+
+/// Serialize `items: []T` into newline-terminated JSONL in parallel with explicit options.
+pub fn to_jsonl_parallel_with<T: wire::Encode + Sync>(items: []T, opts: pdata::Options) String {
+    let n = items.len();
+    let workers = active_workers(opts);
+    if n < SERIALIZE_PARALLEL_MIN_ITEMS || workers < 2 {
+        let mut w = wire::JsonWriter::new();
+        w.reserve(n * (sizeof(T) * 2 + 16));
+        for i in 0..n {
+            items[i].encode_json(&mut w);
+            w.write_byte(b'\n');
+        }
+        return w.into_string();
+    }
+    let num_chunks = if workers < n {
+        workers
+    } else {
+        n
+    };
+    let mut tasks = Vector::<SerializeChunkTask>::with_capacity(num_chunks);
+    let base_step = n / num_chunks;
+    let rem = n % num_chunks;
+    let mut cur: usize = 0;
+    for c in 0..num_chunks {
+        let sz = base_step + if c < rem {
+            1usize
+        } else {
+            0usize
+        };
+        tasks.push(SerializeChunkTask { lo: cur, hi: cur + sz, out_off: 0, buf: String::new() });
+        cur += sz;
+    }
+    let shared = SharedSlicePtr::<T> { ptr: items.as_ptr(), len: n };
+    let mut run_opts = opts;
+    if run_opts.grain_size == 0 {
+        run_opts.grain_size = 1;
+    }
+    pdata::each_mut_with(
+        &mut tasks,
+        run_opts,
+        |t: &mut SerializeChunkTask| {
+            let count = t.hi - t.lo;
+            let mut w = wire::JsonWriter::new();
+            w.reserve(count * (sizeof(T) * 2 + 16));
+            for i in t.lo..t.hi {
+                let elem = unsafe &*(shared.ptr + i);
+                elem.encode_json(&mut w);
+                w.write_byte(b'\n');
+            }
+            t.buf = w.into_string();
+        },
+    );
+    return join_serialize_chunks(&mut tasks, run_opts);
+}
+
+/// Serialize a `SoA<T>` container into a compact JSON array `[{...},...]` in parallel across
+/// performance cores. Produces byte-for-byte identical output to `soa::to_json_soa`.
+pub fn to_json_soa_parallel<T: wire::Encode + Copy + Sync>(s: &soa::SoA<T>) String {
+    return to_json_soa_parallel_with::<T>(s, default_parallel_options());
+}
+
+/// Serialize `SoA<T>` into a compact JSON array in parallel with explicit options.
+pub fn to_json_soa_parallel_with<T: wire::Encode + Copy + Sync>(s: &soa::SoA<T>, opts: pdata::Options) String {
+    let n = s.len();
+    let workers = active_workers(opts);
+    if n < SERIALIZE_PARALLEL_MIN_ITEMS || workers < 2 {
+        return jsoa::to_json_soa::<T>(s);
+    }
+    let num_chunks = if workers < n {
+        workers
+    } else {
+        n
+    };
+    let mut tasks = Vector::<SerializeChunkTask>::with_capacity(num_chunks);
+    let base_step = n / num_chunks;
+    let rem = n % num_chunks;
+    let mut cur: usize = 0;
+    for c in 0..num_chunks {
+        let sz = base_step + if c < rem {
+            1usize
+        } else {
+            0usize
+        };
+        tasks.push(SerializeChunkTask { lo: cur, hi: cur + sz, out_off: 0, buf: String::new() });
+        cur += sz;
+    }
+    let shared = SharedSoaPtr::<T> { ptr: s };
+    let mut run_opts = opts;
+    if run_opts.grain_size == 0 {
+        run_opts.grain_size = 1;
+    }
+    pdata::each_mut_with(
+        &mut tasks,
+        run_opts,
+        |t: &mut SerializeChunkTask| {
+            let count = t.hi - t.lo;
+            let soa_ref = unsafe &*shared.ptr;
+            let mut w = wire::JsonWriter::new();
+            w.reserve(count * (sizeof(T) * 2 + 16) + 4);
+            if t.lo == 0 {
+                w.write_byte(b'[');
+            } else {
+                w.write_byte(b',');
+            }
+            for i in t.lo..t.hi {
+                if i > t.lo {
+                    w.write_byte(b',');
+                }
+                let row = soa_ref.get(i);
+                row.encode_json(&mut w);
+            }
+            if t.hi == n {
+                w.write_byte(b']');
+            }
+            t.buf = w.into_string();
+        },
+    );
+    return join_serialize_chunks(&mut tasks, run_opts);
+}
+
+/// Serialize a `SoA<T>` container into newline-terminated JSONL in parallel across performance cores.
+pub fn to_jsonl_soa_parallel<T: wire::Encode + Copy + Sync>(s: &soa::SoA<T>) String {
+    return to_jsonl_soa_parallel_with::<T>(s, default_parallel_options());
+}
+
+/// Serialize `SoA<T>` into newline-terminated JSONL in parallel with explicit options.
+pub fn to_jsonl_soa_parallel_with<T: wire::Encode + Copy + Sync>(s: &soa::SoA<T>, opts: pdata::Options) String {
+    let n = s.len();
+    let workers = active_workers(opts);
+    if n < SERIALIZE_PARALLEL_MIN_ITEMS || workers < 2 {
+        let mut w = wire::JsonWriter::new();
+        w.reserve(n * (sizeof(T) * 2 + 16));
+        for i in 0..n {
+            let row = s.get(i);
+            row.encode_json(&mut w);
+            w.write_byte(b'\n');
+        }
+        return w.into_string();
+    }
+    let num_chunks = if workers < n {
+        workers
+    } else {
+        n
+    };
+    let mut tasks = Vector::<SerializeChunkTask>::with_capacity(num_chunks);
+    let base_step = n / num_chunks;
+    let rem = n % num_chunks;
+    let mut cur: usize = 0;
+    for c in 0..num_chunks {
+        let sz = base_step + if c < rem {
+            1usize
+        } else {
+            0usize
+        };
+        tasks.push(SerializeChunkTask { lo: cur, hi: cur + sz, out_off: 0, buf: String::new() });
+        cur += sz;
+    }
+    let shared = SharedSoaPtr::<T> { ptr: s };
+    let mut run_opts = opts;
+    if run_opts.grain_size == 0 {
+        run_opts.grain_size = 1;
+    }
+    pdata::each_mut_with(
+        &mut tasks,
+        run_opts,
+        |t: &mut SerializeChunkTask| {
+            let count = t.hi - t.lo;
+            let soa_ref = unsafe &*shared.ptr;
+            let mut w = wire::JsonWriter::new();
+            w.reserve(count * (sizeof(T) * 2 + 16));
+            for i in t.lo..t.hi {
+                let row = soa_ref.get(i);
+                row.encode_json(&mut w);
+                w.write_byte(b'\n');
+            }
+            t.buf = w.into_string();
+        },
+    );
+    return join_serialize_chunks(&mut tasks, run_opts);
 }

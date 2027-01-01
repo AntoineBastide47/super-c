@@ -253,7 +253,7 @@ fn prefix_xor_pmull(x: u64) u64
 @target_feature([cpu::Feature::Pclmulqdq])
 @always_inline
 @trusted
-fn prefix_xor_pclmul(x: u64) u64
+pub(package) fn prefix_xor_pclmul(x: u64) u64
     ensures |r| r == prefix_xor_spec(x) && (r ^ r << 1u64) == x
 {
     let a = Simd::<u64, 2>::from_array([x, 0u64]);
@@ -478,7 +478,6 @@ pub const fn bit_lut_entry_u8(m: u8) [u32; 4]
 
 // 256-entry compile-time lookup table mapping an 8-bit structural mask `m` to the lane indices
 // (0..7) of its lowest up to 4 set bits as four `u32` values (4 KiB total, L1d-resident).
-@arch(aarch64)
 const fn make_bit_lut_u32x4() [u32; 1024] {
     let mut tbl: [u32; 1024] = [0u32; 1024];
     for m in 0..256 {
@@ -492,8 +491,76 @@ const fn make_bit_lut_u32x4() [u32; 1024] {
     return tbl;
 }
 
-@arch(aarch64)
 pub const BIT_LUT_U32X4: [u32; 1024] = make_bit_lut_u32x4();
+
+// Portable branchless 8-byte SIMD LUT bit-extractor for x86_64 (SSE2/AVX2/AVX-512) and Wasm SIMD128.
+// Uses SWAR per-byte popcount (`cnts`) and emits 8 independent 16-byte `Simd::<u32, 4>` LUT stores
+// whenever every byte has <= 4 set bits, falling back to exact `extract_bits_64` on dense bytes.
+// Caller must guarantee >= 64 slack `u32` entries past `out`.
+@always_inline
+pub unsafe const fn extract_bits_64_lut_ptr_swar(out: *mut u32, base: u32, bits0: u64, lut: *const u32) *mut u32 {
+    let mut x = bits0;
+    x = x.wrapping_sub(x >> 1u64 & 0x5555_5555_5555_5555u64);
+    x = (x & 0x3333_3333_3333_3333u64).wrapping_add(x >> 2u64 & 0x3333_3333_3333_3333u64);
+    let cnts = x.wrapping_add(x >> 4u64) & 0x0F0F_0F0F_0F0F_0F0Fu64;
+    if likely((cnts.wrapping_add(0x0303_0303_0303_0303u64) & 0x0808_0808_0808_0808u64) == 0u64) {
+        let p0 = out;
+        let p1 = p0 + (cnts & 0xFFu64) as usize;
+        let p2 = p1 + (cnts >> 8u64 & 0xFFu64) as usize;
+        let p3 = p2 + (cnts >> 16u64 & 0xFFu64) as usize;
+        let p4 = p3 + (cnts >> 24u64 & 0xFFu64) as usize;
+        let p5 = p4 + (cnts >> 32u64 & 0xFFu64) as usize;
+        let p6 = p5 + (cnts >> 40u64 & 0xFFu64) as usize;
+        let p7 = p6 + (cnts >> 48u64 & 0xFFu64) as usize;
+        let p8 = p7 + (cnts >> 56u64) as usize;
+
+        let vb0 = Simd::<u32, 4>::splat(base);
+        let v8 = Simd::<u32, 4>::splat(8u32);
+        let vb1 = vb0.wrapping_add(v8);
+        let vb2 = vb1.wrapping_add(v8);
+        let vb3 = vb2.wrapping_add(v8);
+        let vb4 = vb3.wrapping_add(v8);
+        let vb5 = vb4.wrapping_add(v8);
+        let vb6 = vb5.wrapping_add(v8);
+        let vb7 = vb6.wrapping_add(v8);
+
+        store_unaligned::<u32, 4>(
+            p0,
+            load_unaligned::<u32, 4>(lut + ((bits0 & 0xFFu64) as usize << 2)).wrapping_add(vb0),
+        );
+        store_unaligned::<u32, 4>(
+            p1,
+            load_unaligned::<u32, 4>(lut + ((bits0 >> 8u64 & 0xFFu64) as usize << 2)).wrapping_add(vb1),
+        );
+        store_unaligned::<u32, 4>(
+            p2,
+            load_unaligned::<u32, 4>(lut + ((bits0 >> 16u64 & 0xFFu64) as usize << 2)).wrapping_add(vb2),
+        );
+        store_unaligned::<u32, 4>(
+            p3,
+            load_unaligned::<u32, 4>(lut + ((bits0 >> 24u64 & 0xFFu64) as usize << 2)).wrapping_add(vb3),
+        );
+        store_unaligned::<u32, 4>(
+            p4,
+            load_unaligned::<u32, 4>(lut + ((bits0 >> 32u64 & 0xFFu64) as usize << 2)).wrapping_add(vb4),
+        );
+        store_unaligned::<u32, 4>(
+            p5,
+            load_unaligned::<u32, 4>(lut + ((bits0 >> 40u64 & 0xFFu64) as usize << 2)).wrapping_add(vb5),
+        );
+        store_unaligned::<u32, 4>(
+            p6,
+            load_unaligned::<u32, 4>(lut + ((bits0 >> 48u64 & 0xFFu64) as usize << 2)).wrapping_add(vb6),
+        );
+        store_unaligned::<u32, 4>(
+            p7,
+            load_unaligned::<u32, 4>(lut + ((bits0 >> 56u64) as usize << 2)).wrapping_add(vb7),
+        );
+        return p8;
+    }
+    let n = extract_bits_64(out, 0, base, bits0);
+    return out + n;
+}
 
 // Branchless 8-byte SIMD LUT bit-extractor for AArch64 NEON.
 // Uses a single `cnt v.8b, v.8b` to get all 8 per-byte popcounts simultaneously. When every byte
@@ -653,7 +720,6 @@ const fn step_block_masks(
 }
 
 // Canonical specs for full 64-byte state-machine step when `bs == 0 && ws == 0 && ctrl == 0`.
-@arch(aarch64)
 spec fn step_block_clean_mask(op_raw: u64, in_string_raw: u64, quotes: u64, prev_in_str: u64, prev_pseudo_pred: u64) u64 {
     let in_str = in_string_raw ^ prev_in_str;
     let not_in_str = ~in_str;
@@ -666,13 +732,11 @@ spec fn step_block_clean_mask(op_raw: u64, in_string_raw: u64, quotes: u64, prev
     return op | opening_quotes | scalar_starts;
 }
 
-@arch(aarch64)
 spec fn step_block_clean_next_in_str(in_string_raw: u64, prev_in_str: u64) u64 {
     let in_str = in_string_raw ^ prev_in_str;
     return (in_str as i64 >> 63) as u64;
 }
 
-@arch(aarch64)
 spec fn step_block_clean_next_pseudo(op_raw: u64, in_string_raw: u64, quotes: u64, prev_in_str: u64) u64 {
     let in_str = in_string_raw ^ prev_in_str;
     let not_in_str = ~in_str;
@@ -682,7 +746,6 @@ spec fn step_block_clean_next_pseudo(op_raw: u64, in_string_raw: u64, quotes: u6
 
 // Fast inline 64-byte state-machine step when `bs == 0`, `ws == 0`, `ctrl == 0`, `prev_esc == 0`
 // (true for >99% of blocks in compact JSON). Proved equivalent to `step_block_masks_full` on clean blocks.
-@arch(aarch64)
 @always_inline
 const fn step_block_fast_clean(
     op_raw: u64,
@@ -776,7 +839,8 @@ fn ensure_offset_room(idx: &mut Stage1Index, used: usize) *mut u32 {
     return idx.offsets.as_mut_ptr();
 }
 
-// Portable 16-byte SIMD kernel (fallback on all architectures).
+// Portable 16-byte SIMD kernel (fallback on aarch64 and x86_64).
+@arch(aarch64 | x86_64)
 fn stage1_portable(p: *const u8, n: usize, check_utf8: bool, idx: &mut Stage1Index) Stage1Error {
     idx.clear();
     idx.input_len = n;
@@ -1334,8 +1398,10 @@ fn stage1_x86_avx2(p: *const u8, n: usize, check_utf8: bool, idx: &mut Stage1Ind
     let mut prev_pseudo_pred: u64 = 1u64;
     let mut ctrl_err: u64 = 0u64;
     let mut saw_bs = false;
-    let mut utf8_chk = utf8::Utf8Checker::new();
+    let mut non_ascii_acc = Simd::<u8, 16>::splat(0u8);
     let mut used: usize = 0;
+    let lut: *const u32 = &BIT_LUT_U32X4[0];
+    let high_v = Simd::<u8, 16>::splat(0x80u8);
 
     let mut i: usize = 0;
     while i < n {
@@ -1345,7 +1411,7 @@ fn stage1_x86_avx2(p: *const u8, n: usize, check_utf8: bool, idx: &mut Stage1Ind
         let v3 = unsafe load_unaligned::<u8, 16>(p + i + 48);
 
         if check_utf8 {
-            utf8_chk.check_chunk64(v0, v1, v2, v3);
+            non_ascii_acc = non_ascii_acc | (v0 | v1 | (v2 | v3));
         }
 
         let m = classify_block64_16(v0, v1, v2, v3);
@@ -1356,23 +1422,28 @@ fn stage1_x86_avx2(p: *const u8, n: usize, check_utf8: bool, idx: &mut Stage1Ind
             (1u64 << rem as u64) - 1u64
         };
 
-        let escaped = compute_escaped(m.bs & valid_mask, &mut prev_esc);
-        let unescaped_quotes = m.quotes & valid_mask & ~escaped;
-        let in_str_raw = prefix_xor_pclmul(unescaped_quotes);
-
-        let structurals = step_block_masks(
-            m,
-            valid_mask,
-            in_str_raw,
-            unescaped_quotes,
-            &mut prev_in_str,
-            &mut prev_pseudo_pred,
-            &mut ctrl_err,
-            &mut saw_bs,
-        );
-        if structurals != 0u64 {
+        let structurals = if likely(rem >= 64 && m.bs == 0u64 && prev_esc == 0u64 && m.ws == 0u64 && m.ctrl == 0u64) {
+            let in_str_raw = prefix_xor_pclmul(m.quotes);
+            step_block_fast_clean(m.op, in_str_raw, m.quotes, &mut prev_in_str, &mut prev_pseudo_pred)
+        } else {
+            let escaped = compute_escaped(m.bs & valid_mask, &mut prev_esc);
+            let unescaped_quotes = m.quotes & valid_mask & ~escaped;
+            let in_str_raw = prefix_xor_pclmul(unescaped_quotes);
+            step_block_masks(
+                m,
+                valid_mask,
+                in_str_raw,
+                unescaped_quotes,
+                &mut prev_in_str,
+                &mut prev_pseudo_pred,
+                &mut ctrl_err,
+                &mut saw_bs,
+            )
+        };
+        if likely(structurals != 0u64) {
             let dst = ensure_offset_room(idx, used);
-            used = unsafe extract_bits_64(dst, used, i as u32, structurals);
+            let out_end = unsafe extract_bits_64_lut_ptr_swar(dst + used, i as u32, structurals, lut);
+            used = (out_end as usize).wrapping_sub(dst as usize) >> 2;
         }
         i = i.wrapping_add(64);
     }
@@ -1386,8 +1457,10 @@ fn stage1_x86_avx2(p: *const u8, n: usize, check_utf8: bool, idx: &mut Stage1Ind
     if ctrl_err != 0u64 {
         return UnescapedControlChar;
     }
-    if check_utf8 && !utf8_chk.finish() {
-        return InvalidUtf8;
+    if check_utf8 && (non_ascii_acc & high_v).not_equal(Simd::<u8, 16>::splat(0u8)).to_bits() != 0u64 {
+        if !utf8::validate_utf8(unsafe Slice::<u8> { ptr: p, len: n }) {
+            return InvalidUtf8;
+        }
     }
     if used == 0 {
         return Empty;
@@ -1476,7 +1549,8 @@ fn stage1_x86_avx512(p: *const u8, n: usize, check_utf8: bool, idx: &mut Stage1I
         );
         if structurals != 0u64 {
             let dst = ensure_offset_room(idx, used);
-            used = unsafe extract_bits_64(dst, used, i as u32, structurals);
+            let out_end = unsafe extract_bits_64_lut_ptr_swar(dst + used, i as u32, structurals, &BIT_LUT_U32X4[0]);
+            used = (out_end as usize).wrapping_sub(dst as usize) >> 2;
         }
         i = i.wrapping_add(64);
     }
@@ -1499,6 +1573,93 @@ fn stage1_x86_avx512(p: *const u8, n: usize, check_utf8: bool, idx: &mut Stage1I
     return Ok;
 }
 
+@arch(wasm32)
+fn stage1_wasm_simd128(p: *const u8, n: usize, check_utf8: bool, idx: &mut Stage1Index) Stage1Error {
+    idx.clear();
+    idx.input_len = n;
+    if n == 0 {
+        return Empty;
+    }
+    let init_cap = n / 4 + 64;
+    if idx.offsets.len() < init_cap {
+        idx.offsets.resize_default(init_cap);
+    }
+
+    let mut prev_esc: u64 = 0u64;
+    let mut prev_in_str: u64 = 0u64;
+    let mut prev_pseudo_pred: u64 = 1u64;
+    let mut ctrl_err: u64 = 0u64;
+    let mut saw_bs = false;
+    let mut non_ascii_acc = Simd::<u8, 16>::splat(0u8);
+    let mut used: usize = 0;
+    let lut: *const u32 = &BIT_LUT_U32X4[0];
+    let high_v = Simd::<u8, 16>::splat(0x80u8);
+
+    let mut i: usize = 0;
+    while i < n {
+        let v0 = unsafe load_unaligned::<u8, 16>(p + i);
+        let v1 = unsafe load_unaligned::<u8, 16>(p + i + 16);
+        let v2 = unsafe load_unaligned::<u8, 16>(p + i + 32);
+        let v3 = unsafe load_unaligned::<u8, 16>(p + i + 48);
+
+        if check_utf8 {
+            non_ascii_acc = non_ascii_acc | (v0 | v1 | (v2 | v3));
+        }
+
+        let m = classify_block64_16(v0, v1, v2, v3);
+        let rem = n - i;
+        let valid_mask: u64 = if rem >= 64 {
+            0xFFFF_FFFF_FFFF_FFFFu64
+        } else {
+            (1u64 << rem as u64) - 1u64
+        };
+
+        let structurals = if likely(rem >= 64 && m.bs == 0u64 && prev_esc == 0u64 && m.ws == 0u64 && m.ctrl == 0u64) {
+            let in_str_raw = prefix_xor_portable(m.quotes);
+            step_block_fast_clean(m.op, in_str_raw, m.quotes, &mut prev_in_str, &mut prev_pseudo_pred)
+        } else {
+            let escaped = compute_escaped(m.bs & valid_mask, &mut prev_esc);
+            let unescaped_quotes = m.quotes & valid_mask & ~escaped;
+            let in_str_raw = prefix_xor_portable(unescaped_quotes);
+            step_block_masks(
+                m,
+                valid_mask,
+                in_str_raw,
+                unescaped_quotes,
+                &mut prev_in_str,
+                &mut prev_pseudo_pred,
+                &mut ctrl_err,
+                &mut saw_bs,
+            )
+        };
+        if likely(structurals != 0u64) {
+            let dst = ensure_offset_room(idx, used);
+            let out_end = unsafe extract_bits_64_lut_ptr_swar(dst + used, i as u32, structurals, lut);
+            used = (out_end as usize).wrapping_sub(dst as usize) >> 2;
+        }
+        i = i.wrapping_add(64);
+    }
+
+    idx.count = used;
+    idx.has_escapes = saw_bs;
+
+    if prev_in_str != 0u64 {
+        return UnclosedString;
+    }
+    if ctrl_err != 0u64 {
+        return UnescapedControlChar;
+    }
+    if check_utf8 && (non_ascii_acc & high_v).not_equal(Simd::<u8, 16>::splat(0u8)).to_bits() != 0u64 {
+        if !utf8::validate_utf8(unsafe Slice::<u8> { ptr: p, len: n }) {
+            return InvalidUtf8;
+        }
+    }
+    if used == 0 {
+        return Empty;
+    }
+    return Ok;
+}
+
 static mut STAGE1_DISPATCH: detect::Dispatch = detect::Dispatch::new();
 
 @arch(aarch64)
@@ -1513,17 +1674,17 @@ fn resolve_stage1() Stage1Kernel {
 @arch(x86_64)
 fn resolve_stage1() Stage1Kernel {
     if detect::has_level(cpu::Level::V4Plus) {
-        return (unsafe stage1_x86_avx512) as Stage1Kernel;
+        return unsafe stage1_x86_avx512;
     }
     if detect::has_level(cpu::Level::V3Plus) {
-        return (unsafe stage1_x86_avx2) as Stage1Kernel;
+        return unsafe stage1_x86_avx2;
     }
-    return stage1_portable as Stage1Kernel;
+    return stage1_portable;
 }
 
 @arch(wasm32)
 fn resolve_stage1() Stage1Kernel {
-    return stage1_portable;
+    return stage1_wasm_simd128;
 }
 
 /// Run Stage 1 SIMD structural indexing (with optional fused UTF-8 validation) on a padded slice.
@@ -1627,7 +1788,7 @@ const fn zero_mask_u64_b(x: u64) u64
 }
 
 @always_inline
-const fn find_string_special_u64(w: u64) u64
+pub const fn find_string_special_u64(w: u64) u64
     ensures |m| m != 0u64 == has_string_special_u64_spec(w)
     ensures |m| (m & ~0x8080_8080_8080_8080u64) == 0u64
 {
@@ -1697,6 +1858,122 @@ const fn find_string_special_long_padded(p: *const u8, from: usize, to: usize) u
     return to;
 }
 
+@always_inline
+const fn simd_has_high_bit(v: Simd<u8, 16>) bool
+    panics if false
+{
+    let w16 = v.bitcast::<u16, 8>();
+    let folded = (w16 | w16 >> Simd::<u16, 8>::splat(8u16)).narrow_wrapping::<u8>();
+    return (ptr::bit_cast::<u64, Simd<u8, 8>>(folded) & 0x8080_8080_8080_8080u64) != 0u64;
+}
+
+@noinline
+const fn find_string_special_long_padded_ascii(p: *const u8, from: usize, to: usize) (usize, bool)
+    requires from <= to
+    ensures |r| from <= r.0 && r.0 <= to
+{
+    let q_v = Simd::<u8, 16>::splat(b'"');
+    let bs_v = Simd::<u8, 16>::splat(b'\\');
+    let ctrl_v = Simd::<u8, 16>::splat(0x20u8);
+    let ones = Simd::<u8, 16>::splat(1u8);
+    let zeros = Simd::<u8, 16>::splat(0u8);
+    let sh4 = Simd::<u16, 8>::splat(4u16);
+    let mut hi_v = Simd::<u8, 16>::splat(0u8);
+    let mut i = from;
+    while i < to
+        invariant from <= i && i <= to
+        decreases to - i
+    {
+        let v0 = unsafe load_unaligned::<u8, 16>(p + i);
+        let h0 = ones.saturating_sub(v0 ^ q_v) | ones.saturating_sub(v0 ^ bs_v) | ctrl_v.saturating_sub(v0);
+        let raw0 = zeros.wrapping_sub(h0.min(ones));
+        let nib0 = (raw0.bitcast::<u16, 8>() >> sh4).narrow_wrapping::<u8>();
+        let m0 = ptr::bit_cast::<u64, Simd<u8, 8>>(nib0);
+        if m0 != 0u64 {
+            let off = m0.trailing_zeros() >> 2;
+            let hit = if off < to - i {
+                i + off
+            } else {
+                to
+            };
+            if simd_has_high_bit(hi_v) {
+                return hit, true;
+            }
+            let tail = hit - i;
+            let lo = unsafe ptr::read_unaligned::<u64>(p + i);
+            let mut rem_hi: u64 = 0u64;
+            if tail >= 8 {
+                rem_hi = lo & 0x8080_8080_8080_8080u64;
+                let t2 = tail - 8;
+                if t2 > 0 {
+                    let hi = unsafe ptr::read_unaligned::<u64>(p + i + 8);
+                    let m2 = (1u64 << (t2 << 3) as u64).wrapping_sub(1u64);
+                    rem_hi |= hi & m2 & 0x8080_8080_8080_8080u64;
+                }
+            } else if tail > 0 {
+                let m1 = (1u64 << (tail << 3) as u64).wrapping_sub(1u64);
+                rem_hi = lo & m1 & 0x8080_8080_8080_8080u64;
+            }
+            return hit, rem_hi != 0u64;
+        }
+        hi_v = hi_v | v0;
+        if to - i <= 16 {
+            return to, simd_has_high_bit(hi_v);
+        }
+        let i1 = i + 16;
+        let v1 = unsafe load_unaligned::<u8, 16>(p + i1);
+        let h1 = ones.saturating_sub(v1 ^ q_v) | ones.saturating_sub(v1 ^ bs_v) | ctrl_v.saturating_sub(v1);
+        let raw1 = zeros.wrapping_sub(h1.min(ones));
+        let nib1 = (raw1.bitcast::<u16, 8>() >> sh4).narrow_wrapping::<u8>();
+        let m1 = ptr::bit_cast::<u64, Simd<u8, 8>>(nib1);
+        if m1 != 0u64 {
+            let off = m1.trailing_zeros() >> 2;
+            let hit = if off < to - i1 {
+                i1 + off
+            } else {
+                to
+            };
+            if simd_has_high_bit(hi_v) {
+                return hit, true;
+            }
+            let tail = hit - i1;
+            let lo = unsafe ptr::read_unaligned::<u64>(p + i1);
+            let mut rem_hi: u64 = 0u64;
+            if tail >= 8 {
+                rem_hi = lo & 0x8080_8080_8080_8080u64;
+                let t2 = tail - 8;
+                if t2 > 0 {
+                    let hi = unsafe ptr::read_unaligned::<u64>(p + i1 + 8);
+                    let m2 = (1u64 << (t2 << 3) as u64).wrapping_sub(1u64);
+                    rem_hi |= hi & m2 & 0x8080_8080_8080_8080u64;
+                }
+            } else if tail > 0 {
+                let m1 = (1u64 << (tail << 3) as u64).wrapping_sub(1u64);
+                rem_hi = lo & m1 & 0x8080_8080_8080_8080u64;
+            }
+            return hit, rem_hi != 0u64;
+        }
+        hi_v = hi_v | v1;
+        if to - i <= 32 {
+            return to, simd_has_high_bit(hi_v);
+        }
+        i += 32;
+    }
+    return to, simd_has_high_bit(hi_v);
+}
+
+/// Find the first byte in `p[from..to]` that is `'"'`, `'\\'`, or `< 0x20`, returning
+/// `(hit_offset, has_non_ascii_before_hit)`. Requires >= 16 bytes of padding past `to`.
+@always_inline
+pub const fn find_string_special_padded_ascii(p: *const u8, from: usize, to: usize) (usize, bool)
+    ensures |r| (from >= to ==> r.0 == to) && (from < to ==> from <= r.0 && r.0 <= to)
+{
+    if unlikely(from >= to) {
+        return to, false;
+    }
+    return find_string_special_long_padded_ascii(p, from, to);
+}
+
 /// Find the first byte in `p[from..to]` that is `'"'`, `'\\'`, or `< 0x20`.
 /// Checks the first 8 bytes with pure GPR SWAR (zero NEON overhead for short keys/strings <= 8 B),
 /// then switches to 32-byte SIMD `shrn` scanning for longer strings.
@@ -1757,6 +2034,8 @@ pub const fn find_string_special(p: *const u8, from: usize, to: usize) usize
     return to;
 }
 
+const JSON_WS_BITMASK: u64 = 0x0000_0001_0000_2600u64;
+
 @noinline
 const fn skip_ws_slow(p: *const u8, pos0: usize, n: usize) usize
     requires pos0 <= n
@@ -1767,8 +2046,21 @@ const fn skip_ws_slow(p: *const u8, pos0: usize, n: usize) usize
         invariant pos0 <= pos && pos <= n
         decreases n - pos
     {
+        if n - pos >= 8 {
+            let w = unsafe ptr::read_unaligned::<u64>(p + pos);
+            let diff = w ^ 0x2020_2020_2020_2020u64;
+            if diff == 0u64 {
+                pos += 8;
+                continue;
+            }
+            let sp = diff.trailing_zeros() >> 3;
+            if sp > 0 {
+                pos += sp;
+                continue;
+            }
+        }
         let b = unsafe *(p + pos);
-        if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' {
+        if b > 32u8 || (JSON_WS_BITMASK >> b as u64 & 1u64) == 0u64 {
             break;
         }
         pos += 1;
@@ -1777,11 +2069,29 @@ const fn skip_ws_slow(p: *const u8, pos0: usize, n: usize) usize
 }
 
 /// Advance `pos` past JSON ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`) using a fast path.
+/// Handles single space and `\n` + 0..7 spaces inline with zero function call overhead.
 @always_inline
 pub const fn skip_ws_fast(p: *const u8, pos0: usize, n: usize) usize
     ensures |r| (pos0 >= n ==> r == pos0) && (pos0 < n ==> pos0 <= r && r <= n)
 {
     if unlikely(pos0 < n && unsafe *(p + pos0) <= b' ') {
+        let b0 = unsafe *(p + pos0);
+        if b0 == b' ' {
+            let p1 = pos0 + 1;
+            if likely(p1 < n && unsafe *(p + p1) > b' ') {
+                return p1;
+            }
+        } else if b0 == b'\n' && n - pos0 >= 9 {
+            let w = unsafe ptr::read_unaligned::<u64>(p + pos0 + 1);
+            let diff = w ^ 0x2020_2020_2020_2020u64;
+            if diff != 0u64 {
+                let sp = diff.trailing_zeros() >> 3;
+                let nb = (w >> (sp << 3) as u64 & 0xFFu64) as u8;
+                if likely(nb > b' ') {
+                    return pos0 + 1 + sp;
+                }
+            }
+        }
         return skip_ws_slow(p, pos0, n);
     }
     return pos0;
@@ -2493,9 +2803,130 @@ unsafe const fn unescape_unicode_raw(p: *const u8, n: usize, i_ref: &mut usize, 
 /// first special byte at `first_hit` (`start <= first_hit < n`).
 /// Fused 8-byte SWAR load + speculative store + 256-byte LUT unescaper (zero `memcpy` calls).
 /// Requires `p` to have >= 8 bytes padding past `n` and `dst` to have >= `(n - start) + 8` bytes.
-/// Returns `Some((closing_quote_offset, bytes_written))`.
+/// Returns `Some((closing_quote_offset, bytes_written, has_non_ascii))` where `has_non_ascii` is
+/// `true` if any raw input byte inside `p[start..closing_quote_offset]` had bit 7 set (`>= 0x80`).
 @always_inline
-pub unsafe const fn unescape_into_raw_at(p: *const u8, start: usize, first_hit: usize, n: usize, dst: *mut u8) Option<
+pub unsafe const fn unescape_into_raw_at_checked(p: *const u8, start: usize, first_hit: usize, n: usize, dst: *mut u8) Option<
+    (usize, usize, bool)
+> {
+    let mut w: usize = 0;
+    let mut hi_or: u64 = 0u64;
+    if first_hit > start {
+        let prefix = first_hit.wrapping_sub(start);
+        let mut c: usize = 0;
+        while c < prefix {
+            let word = ptr::read_unaligned::<u64>(p + start.wrapping_add(c));
+            ptr::write_unaligned::<u64>(dst + c, word);
+            let rem = prefix.wrapping_sub(c);
+            if rem >= 8 {
+                hi_or |= word;
+            } else {
+                let mask = (1u64 << (rem << 3) as u64).wrapping_sub(1u64);
+                hi_or |= word & mask;
+            }
+            c = c.wrapping_add(8);
+        }
+        w = prefix;
+    }
+    let mut i = first_hit;
+    if unlikely(i >= n) {
+        return None;
+    }
+    let b0 = *(p + i);
+    if unlikely(b0 == b'"') {
+        return Some((i, w, (hi_or & 0x8080_8080_8080_8080u64) != 0u64));
+    }
+    if unlikely(b0 < 0x20u8 || i.wrapping_add(1) >= n) {
+        return None;
+    }
+    let esc0 = *(p + i.wrapping_add(1));
+    let m0 = ESCAPE_TABLE[esc0 as usize];
+    if likely(m0 != 0u8) {
+        *(dst + w) = m0;
+        w = w.wrapping_add(1);
+        i = i.wrapping_add(2);
+    } else if esc0 == b'u' {
+        i = i.wrapping_add(2);
+        if !unescape_unicode_raw(p, n, &mut i, dst, &mut w) {
+            return None;
+        }
+    } else {
+        return None;
+    }
+    while i < n {
+        let b_peek = *(p + i);
+        if b_peek == b'"' {
+            return Some((i, w, (hi_or & 0x8080_8080_8080_8080u64) != 0u64));
+        }
+        if b_peek == b'\\' {
+            if unlikely(i.wrapping_add(1) >= n) {
+                return None;
+            }
+            let esc = *(p + i.wrapping_add(1));
+            let mapped = ESCAPE_TABLE[esc as usize];
+            if likely(mapped != 0u8) {
+                *(dst + w) = mapped;
+                w = w.wrapping_add(1);
+                i = i.wrapping_add(2);
+                continue;
+            }
+            if esc == b'u' {
+                i = i.wrapping_add(2);
+                if !unescape_unicode_raw(p, n, &mut i, dst, &mut w) {
+                    return None;
+                }
+                continue;
+            }
+            return None;
+        }
+        let word = ptr::read_unaligned::<u64>(p + i);
+        ptr::write_unaligned::<u64>(dst + w, word);
+        let mask = find_string_special_u64(word);
+        if mask == 0u64 {
+            hi_or |= word;
+            i = i.wrapping_add(8);
+            w = w.wrapping_add(8);
+            continue;
+        }
+        let k = mask.trailing_zeros() >> 3;
+        let hit = i.wrapping_add(k);
+        if unlikely(hit >= n) {
+            return None;
+        }
+        if k > 0 {
+            let kmask = (1u64 << (k << 3) as u64).wrapping_sub(1u64);
+            hi_or |= word & kmask;
+        }
+        w = w.wrapping_add(k);
+        let b = *(p + hit);
+        if b == b'"' {
+            return Some((hit, w, (hi_or & 0x8080_8080_8080_8080u64) != 0u64));
+        }
+        if unlikely(b < 0x20u8 || hit.wrapping_add(1) >= n) {
+            return None;
+        }
+        let esc = *(p + hit.wrapping_add(1));
+        let mapped = ESCAPE_TABLE[esc as usize];
+        if likely(mapped != 0u8) {
+            *(dst + w) = mapped;
+            w = w.wrapping_add(1);
+            i = hit.wrapping_add(2);
+        } else if esc == b'u' {
+            i = hit.wrapping_add(2);
+            if !unescape_unicode_raw(p, n, &mut i, dst, &mut w) {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    return None;
+}
+
+/// Fast raw unescape when UTF-8 has already been validated (no `hi_or` tracking).
+/// Requires `p` to have >= 8 bytes padding past `n` and `dst` to have >= `(n - start) + 8` bytes.
+@always_inline
+pub unsafe const fn unescape_into_raw_at_fast(p: *const u8, start: usize, first_hit: usize, n: usize, dst: *mut u8) Option<
     (usize, usize)
 > {
     let mut w: usize = 0;
@@ -2503,8 +2934,7 @@ pub unsafe const fn unescape_into_raw_at(p: *const u8, start: usize, first_hit: 
         let prefix = first_hit.wrapping_sub(start);
         let mut c: usize = 0;
         while c < prefix {
-            let word = ptr::read_unaligned::<u64>(p + start.wrapping_add(c));
-            ptr::write_unaligned::<u64>(dst + c, word);
+            ptr::write_unaligned::<u64>(dst + c, ptr::read_unaligned::<u64>(p + start.wrapping_add(c)));
             c = c.wrapping_add(8);
         }
         w = prefix;
@@ -2535,8 +2965,6 @@ pub unsafe const fn unescape_into_raw_at(p: *const u8, start: usize, first_hit: 
         return None;
     }
     while i < n {
-        // Fast path for back-to-back escapes (`\"\n\u00e9`) and immediate closing quote (`"`):
-        // avoids redundant 8-byte SWAR rounds when hit offset would be 0.
         let b_peek = *(p + i);
         if b_peek == b'"' {
             return Some((i, w));
@@ -2599,6 +3027,15 @@ pub unsafe const fn unescape_into_raw_at(p: *const u8, start: usize, first_hit: 
         }
     }
     return None;
+}
+
+/// Requires `p` to have >= 8 bytes padding past `n` and `dst` to have >= `(n - start) + 8` bytes.
+/// Returns `Some((closing_quote_offset, bytes_written))`.
+@always_inline
+pub unsafe const fn unescape_into_raw_at(p: *const u8, start: usize, first_hit: usize, n: usize, dst: *mut u8) Option<
+    (usize, usize)
+> {
+    return unescape_into_raw_at_fast(p, start, first_hit, n, dst);
 }
 
 /// Unescape a JSON string body starting at `p[start..n]` (after opening `"`) straight into a
@@ -3590,9 +4027,9 @@ fn select_spec_chunk_kernel() SpecChunkKernel {
 @arch(x86_64)
 fn select_spec_chunk_kernel() SpecChunkKernel {
     if detect::has_level(cpu::Level::V3Plus) {
-        return (unsafe scan_chunk_spec_x86_avx2) as SpecChunkKernel;
+        return unsafe scan_chunk_spec_x86_avx2;
     }
-    return scan_chunk_spec_portable as SpecChunkKernel;
+    return scan_chunk_spec_portable;
 }
 
 @arch(wasm32)
@@ -4321,9 +4758,9 @@ fn select_spec_chunk_raw_kernel() SpecChunkRawKernel {
 @arch(x86_64)
 fn select_spec_chunk_raw_kernel() SpecChunkRawKernel {
     if detect::has_level(cpu::Level::V3Plus) {
-        return (unsafe scan_chunk_spec_raw_x86_avx2) as SpecChunkRawKernel;
+        return unsafe scan_chunk_spec_raw_x86_avx2;
     }
-    return scan_chunk_spec_raw_portable as SpecChunkRawKernel;
+    return scan_chunk_spec_raw_portable;
 }
 
 @arch(wasm32)
@@ -4409,16 +4846,31 @@ pub unsafe fn extract_masks_chunk(
     base_lo: usize,
     dst: *mut u32,
     out_start: usize,
-    _chunk_tokens: usize,
+    chunk_tokens: usize,
 ) {
-    let mut cursor = out_start;
+    let lut: *const u32 = &BIT_LUT_U32X4[0];
+    let mut out = dst + out_start;
+    let mut b: usize = 0;
     let mut base = base_lo as u32;
-    for b in 0..nblocks {
+    if likely(chunk_tokens >= 72) {
+        let safe_end = out + chunk_tokens.wrapping_sub(72);
+        while b < nblocks && out <= safe_end {
+            let bits = *(masks_ptr + b);
+            if likely(bits != 0u64) {
+                out = extract_bits_64_lut_ptr_swar(out, base, bits, lut);
+            }
+            base = base.wrapping_add(64u32);
+            b = b.wrapping_add(1);
+        }
+    }
+    let mut cursor = (out as usize).wrapping_sub(dst as usize) >> 2;
+    while b < nblocks {
         let bits = *(masks_ptr + b);
         if bits != 0u64 {
             cursor = extract_bits_64(dst, cursor, base, bits);
         }
         base = base.wrapping_add(64u32);
+        b = b.wrapping_add(1);
     }
 }
 
@@ -4429,15 +4881,30 @@ pub unsafe fn extract_masks_chunk(
     base_lo: usize,
     dst: *mut u32,
     out_start: usize,
-    _chunk_tokens: usize,
+    chunk_tokens: usize,
 ) {
-    let mut cursor = out_start;
+    let lut: *const u32 = &BIT_LUT_U32X4[0];
+    let mut out = dst + out_start;
+    let mut b: usize = 0;
     let mut base = base_lo as u32;
-    for b in 0..nblocks {
+    if likely(chunk_tokens >= 72) {
+        let safe_end = out + chunk_tokens.wrapping_sub(72);
+        while b < nblocks && out <= safe_end {
+            let bits = *(masks_ptr + b);
+            if likely(bits != 0u64) {
+                out = extract_bits_64_lut_ptr_swar(out, base, bits, lut);
+            }
+            base = base.wrapping_add(64u32);
+            b = b.wrapping_add(1);
+        }
+    }
+    let mut cursor = (out as usize).wrapping_sub(dst as usize) >> 2;
+    while b < nblocks {
         let bits = *(masks_ptr + b);
         if bits != 0u64 {
             cursor = extract_bits_64(dst, cursor, base, bits);
         }
         base = base.wrapping_add(64u32);
+        b = b.wrapping_add(1);
     }
 }

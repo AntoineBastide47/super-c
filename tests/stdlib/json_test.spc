@@ -601,6 +601,92 @@ fn json_value_arena_key_deduplication_40k_and_reuse() {
 }
 
 @test
+fn json_value_arena_mutation_and_schema_edge_cases() {
+    // 1. Mutating empty and parsed root arrays (`push`, `set_at`, `pop`, growth)
+    let empty_arr = json::parse_value_arena("[]").unwrap();
+    assert(empty_arr.push(json::ArenaValue::Int(10)));
+    assert(empty_arr.push(json::ArenaValue::Int(20)));
+    assert(empty_arr.push(json::ArenaValue::Int(30)));
+    assert(empty_arr.push(json::ArenaValue::Int(40)));
+    assert(empty_arr.push(json::ArenaValue::Int(50)));
+    assert_eq(empty_arr.len(), 5usize);
+    assert(empty_arr.set_at(2, json::ArenaValue::Int(300)));
+    assert(!empty_arr.set_at(9, json::ArenaValue::Int(0)));
+    assert_eq(empty_arr.at(2).unwrap().as_i64().unwrap(), 300);
+    assert_eq(empty_arr.pop().unwrap().as_i64().unwrap(), 50);
+    assert_eq(empty_arr.len(), 4usize);
+
+    // 2. Mutating empty and parsed root objects (`insert`, overwrite, >16 hash spill, `remove`)
+    let empty_obj = json::parse_value_arena("{}").unwrap();
+    assert(empty_obj.insert("first", json::ArenaValue::Int(1)));
+    assert(empty_obj.insert("second", json::ArenaValue::Str(empty_obj.arena().alloc_str("two"))));
+    assert(empty_obj.insert("first", json::ArenaValue::Int(11)));
+    assert_eq(empty_obj.len(), 2usize);
+    assert_eq(empty_obj.get("first").unwrap().as_i64().unwrap(), 11);
+    assert_eq(empty_obj.get("second").unwrap().as_str().unwrap(), "two");
+
+    // Grow past ARENA_OBJ_HASH_THRESHOLD (16) and trigger rehash + order-preserving remove
+    for i in 0..24 {
+        let mut k = String::from_str("field_");
+        json::format_i64_into(i, &mut k);
+        assert(empty_obj.insert(&k, json::ArenaValue::Int(i * 10)));
+    }
+    assert_eq(empty_obj.len(), 26usize);
+    assert(empty_obj.insert("field_7", json::ArenaValue::Int(777)));
+    assert_eq(empty_obj.len(), 26usize);
+    assert_eq(empty_obj.get("field_7").unwrap().as_i64().unwrap(), 777);
+    assert_eq(empty_obj.remove("field_7").unwrap().as_i64().unwrap(), 777);
+    assert(empty_obj.get("field_7").is_none());
+    assert_eq(empty_obj.len(), 25usize);
+    assert_eq(empty_obj.get("field_23").unwrap().as_i64().unwrap(), 230);
+    assert_eq(empty_obj.remove("second").unwrap().as_str().unwrap(), "two");
+    assert_eq(empty_obj.len(), 24usize);
+
+    // 3. Nested mutation via `doc.arena()`
+    let nested = json::parse_value_arena("{\"items\":[1,2],\"meta\":{\"ok\":false}}").unwrap();
+    let a = nested.arena();
+    let items = nested.get("items").unwrap().as_array().unwrap();
+    let _ = a.array_push(items, json::ArenaValue::Int(3));
+    assert(a.array_set(items, 0, json::ArenaValue::Int(100)));
+    let meta = nested.get("meta").unwrap().as_object().unwrap();
+    let _ = a.object_insert(meta, "ok", json::ArenaValue::Bool(true));
+    let _ = a.object_insert(meta, "tag", json::ArenaValue::Str(a.alloc_str("fast")));
+    assert_eq(nested.get("items").unwrap().len(), 3usize);
+    assert_eq(nested.get("items").unwrap().at(0).unwrap().as_i64().unwrap(), 100);
+    assert_eq(nested.get("items").unwrap().at(2).unwrap().as_i64().unwrap(), 3);
+    assert_eq(nested.get("meta").unwrap().get("ok").unwrap().as_bool().unwrap(), true);
+    assert_eq(nested.get("meta").unwrap().get("tag").unwrap().as_str().unwrap(), "fast");
+
+    // 4. Schema-change + duplicate-key + whitespace + escaped-key edge cases for KeyPred
+    let schema_mix = "[{\"a\":1,\"b\":2,\"c\":3},{\"a\":10,\"x\":20,\"b\":30},{\"a\":100,\"b\":200,\"a\":300},{\"a\" : 1 , \"b\" : -0.0 , \"big\" : 18446744073709551615}]";
+    let sm = json::parse_value_arena(schema_mix).unwrap();
+    assert_eq(sm.len(), 4usize);
+    assert_eq(sm.at(1).unwrap().get("x").unwrap().as_i64().unwrap(), 20);
+    assert_eq(sm.at(1).unwrap().get("b").unwrap().as_i64().unwrap(), 30);
+    assert_eq(sm.at(2).unwrap().len(), 2usize);
+    assert_eq(sm.at(2).unwrap().get("a").unwrap().as_i64().unwrap(), 300);
+    assert_eq(sm.at(2).unwrap().get("b").unwrap().as_i64().unwrap(), 200);
+    assert_eq(sm.at(3).unwrap().get("b").unwrap().as_f64().unwrap().to_bits(), 0x8000_0000_0000_0000u64);
+    assert_eq(sm.at(3).unwrap().get("big").unwrap().as_u64().unwrap(), u64::MAX);
+
+    // Escaped key collision deduplication
+    let esc_dup = json::parse_value_arena("{\"a\\nb\":1,\"a\\u000ab\":2}").unwrap();
+    assert_eq(esc_dup.len(), 1usize);
+    assert_eq(esc_dup.get("a\nb").unwrap().as_i64().unwrap(), 2);
+
+    // Malformed JSON edge cases
+    assert(json::parse_value_arena("").is_err());
+    assert(json::parse_value_arena("   ").is_err());
+    assert(json::parse_value_arena("1 2").is_err());
+    assert(json::parse_value_arena("01").is_err());
+    assert(json::parse_value_arena("1.").is_err());
+    assert(json::parse_value_arena("123abc").is_err());
+    assert(json::parse_value_arena("\"unclosed").is_err());
+    assert(json::parse_value_arena("\"bad\\q\"").is_err());
+    assert(json::parse_value_arena("\"raw\nctrl\"").is_err());
+}
+
+@test
 fn json_tape_cursor_shrn_strings_and_wire_fast_prim() {
     let mut tp = json::TapeParser::new();
     // Duplicate keys (`get` last-wins vs `get_fast` first-match), `-0.0` sign bit, `u64::MAX`,
@@ -938,4 +1024,376 @@ fn json_fast_prim_roundtrip_edge_cases() {
         assert_eq(soa.y[i], pts.at(i).y);
         assert_eq(soa.active[i], pts.at(i).active);
     }
+}
+
+struct ChunkedBytesReader {
+    data: Vector<u8>,
+    pos: usize,
+    chunk_limit: usize,
+}
+
+extend ChunkedBytesReader {
+    fn from_str(s: str, chunk_limit: usize) ChunkedBytesReader {
+        let mut v = Vector::<u8>::with_capacity(s.len());
+        v.resize_default(s.len());
+        for i in 0..s.len() {
+            v[i] = unsafe *(s.ptr() + i);
+        }
+        return ChunkedBytesReader { data: v, pos: 0, chunk_limit: chunk_limit };
+    }
+}
+
+extend ChunkedBytesReader as Reader {
+    pub fn read(self: &mut Self, buf: []mut u8) Result<usize, IoError> {
+        let rem = self.data.len() - self.pos;
+        if rem == 0 {
+            return Ok(0usize);
+        }
+        let mut take = rem;
+        if take > self.chunk_limit {
+            take = self.chunk_limit;
+        }
+        if take > buf.len() {
+            take = buf.len();
+        }
+        for i in 0..take {
+            buf[i] = self.data[self.pos + i];
+        }
+        self.pos += take;
+        return Ok(take);
+    }
+}
+
+@test
+fn json_stream_jsonl_and_reader_writer() {
+    // 1. In-memory JSONL lines, typed parse, SoA parse, and serialization
+    let sample_jsonl = "\n  {\"id\":1,\"x\":1.5,\"y\":-2.25,\"active\":true}\r\n\r\n{\"id\":2,\"x\":3.0,\"y\":4.5,\"active\":false}\n   \n{\"id\":3,\"x\":-0.5,\"y\":0.0,\"active\":true}  ";
+    let mut line_count: usize = 0;
+    for _ in json::jsonl_lines(sample_jsonl) {
+        line_count += 1;
+    }
+    assert_eq(line_count, 3usize);
+
+    let parsed = json::parse_jsonl::<Particle>(sample_jsonl).unwrap();
+    assert_eq(parsed.len(), 3usize);
+    assert_eq(parsed[0].id, 1u32);
+    assert_eq(parsed[1].x, 3.0);
+    assert_eq(parsed[2].active, true);
+
+    let soa_p = json::parse_jsonl_soa::<Particle>(sample_jsonl).unwrap();
+    assert_eq(soa_p.len(), 3usize);
+    assert_eq(soa_p.id[2], 3u32);
+
+    let emitted = json::to_jsonl(&parsed);
+    let emitted_soa = json::to_jsonl_soa(&soa_p);
+    assert_eq(emitted.as_str(), emitted_soa.as_str());
+    let mut into_buf = String::new();
+    json::to_jsonl_into(&parsed, &mut into_buf);
+    assert_eq(into_buf.as_str(), emitted.as_str());
+
+    // 2. Chunked streaming JsonlReader (3 bytes per read -> crosses every buffer boundary)
+    let mut r1 = json::JsonlReader::<ChunkedBytesReader>::with_capacity(
+        ChunkedBytesReader::from_str(sample_jsonl, 3),
+        256,
+    );
+    let collected = r1.collect_decoded::<Particle>().unwrap();
+    assert_eq(collected.len(), 3usize);
+    assert_eq(collected[1], parsed[1]);
+
+    // Stream as Value, ArenaDoc, and TapeRef
+    let mut r2 = json::JsonlReader::<ChunkedBytesReader>::new(ChunkedBytesReader::from_str(sample_jsonl, 7));
+    let v0 = r2.next_value().unwrap().unwrap();
+    assert_eq(v0.get("id").unwrap().as_u64().unwrap(), 1u64);
+    let a1 = r2.next_arena().unwrap().unwrap();
+    assert_eq(a1.get("id").unwrap().as_u64().unwrap(), 2u64);
+    let mut tp = json::TapeParser::new();
+    let t2 = r2.next_tape(&mut tp).unwrap().unwrap();
+    assert_eq(t2.get("id").unwrap().as_u64().unwrap(), 3u64);
+    assert(r2.next_line().unwrap().is_none());
+
+    // 3. Streaming JsonlWriter into String (implements Writer)
+    let mut jw = json::JsonlWriter::<String>::with_capacity(String::new(), 256);
+    jw.write_record(&parsed[0]).unwrap();
+    jw.write_value(&v0).unwrap();
+    jw.write_arena(&a1).unwrap();
+    jw.write_tape(t2).unwrap();
+    jw.write_raw_line("{\"raw\":true}").unwrap();
+    jw.flush().unwrap();
+    let written = jw.get_ref().as_str();
+    let mut count_written: usize = 0;
+    for _ in json::jsonl_lines(written) {
+        count_written += 1;
+    }
+    assert_eq(count_written, 5usize);
+    jw.finish().unwrap();
+
+    // 4. Whole-document from_reader / parse_value_reader / parse_arena_reader / to_writer / to_writer_pretty
+    let mut doc_out = String::new();
+    json::to_writer(&mut doc_out, &parsed).unwrap();
+    let mut cr = ChunkedBytesReader::from_str(&doc_out, 5);
+    let rt_vec = json::from_reader::<Vector<Particle>, ChunkedBytesReader>(&mut cr).unwrap();
+    assert_eq(rt_vec.len(), 3usize);
+    assert_eq(rt_vec[2], parsed[2]);
+
+    let mut pretty_out = String::new();
+    json::to_writer_pretty(&mut pretty_out, &parsed[0], 2).unwrap();
+    assert(pretty_out.len() > json::to_json(&parsed[0]).len());
+    let mut cr_v = ChunkedBytesReader::from_str(&pretty_out, 4);
+    let val_r = json::parse_value_reader(&mut cr_v).unwrap();
+    assert_eq(val_r.get("id").unwrap().as_u64().unwrap(), 1u64);
+    let mut cr_a = ChunkedBytesReader::from_str(&pretty_out, 4);
+    let arena_r = json::parse_arena_reader(&mut cr_a).unwrap();
+    assert_eq(arena_r.get("x").unwrap().as_f64().unwrap(), 1.5);
+}
+
+@test
+fn json_pointer_merge_patch_and_json_patch() {
+    // 1. RFC 6901 JSON Pointer across Value, ArenaDoc, TapeRef, and OnDemandCursor
+    let doc_src = "{\"foo\":[\"bar\",\"baz\"],\"\":0,\"a/b\":1,\"c%d\":2,\"m~n\":8,\"~1\":9,\"nested\":{\"k\":[10,20,30]}}";
+    let mut val = json::parse_value(doc_src).unwrap();
+    let arena_doc = json::parse_value_arena(doc_src).unwrap();
+    let mut tp = json::TapeParser::new();
+    let tref = tp.parse(doc_src).unwrap();
+
+    // Root pointer ""
+    assert(json::value_at_pointer(&val, "").unwrap().as_object().is_some());
+    assert_eq(json::value_at_pointer(&val, "/foo/0").unwrap().as_str().unwrap(), "bar");
+    assert_eq(json::value_at_pointer(&val, "/foo/1").unwrap().as_str().unwrap(), "baz");
+    assert_eq(json::value_at_pointer(&val, "/").unwrap().as_u64().unwrap(), 0u64);
+    assert_eq(json::value_at_pointer(&val, "/a~1b").unwrap().as_u64().unwrap(), 1u64);
+    assert_eq(json::value_at_pointer(&val, "/m~0n").unwrap().as_u64().unwrap(), 8u64);
+    // ~01 MUST decode to "~1", NOT "/"!
+    assert_eq(json::value_at_pointer(&val, "/~01").unwrap().as_u64().unwrap(), 9u64);
+    assert_eq(json::value_at_pointer(&val, "/nested/k/2").unwrap().as_u64().unwrap(), 30u64);
+    // Invalid pointers rejected
+    assert(json::value_at_pointer(&val, "foo").is_none());
+    assert(json::value_at_pointer(&val, "/foo/01").is_none());
+    assert(json::value_at_pointer(&val, "/foo/2").is_none());
+    assert(json::value_at_pointer(&val, "/~2").is_none());
+
+    // Arena + Tape + OnDemand parity
+    assert_eq(json::arena_at_pointer(arena_doc.root(), "/a~1b").unwrap().as_u64().unwrap(), 1u64);
+    assert_eq(json::arena_at_pointer(arena_doc.root(), "/nested/k/1").unwrap().as_u64().unwrap(), 20u64);
+    assert_eq(json::tape_at_pointer(tref, "/m~0n").unwrap().as_u64().unwrap(), 8u64);
+    assert_eq(json::tape_at_pointer(tref, "/nested/k/2").unwrap().as_u64().unwrap(), 30u64);
+
+    let mut od = json::OnDemandParser::new();
+    let mut cur = od.iterate(doc_src).unwrap();
+    assert(cur.at_pointer("/nested/k/2").unwrap());
+    assert_eq(cur.read_u64().unwrap(), 30u64);
+    let mut cur2 = od.iterate(doc_src).unwrap();
+    assert(cur2.at_pointer("/a~1b").unwrap());
+    assert_eq(cur2.read_u64().unwrap(), 1u64);
+
+    // Mutable pointer update
+    if let Some(slot) = json::value_at_pointer_mut(&mut val, "/nested/k/0") {
+        *slot = json::Value::Int(999);
+    }
+    assert_eq(json::value_at_pointer(&val, "/nested/k/0").unwrap().as_i64().unwrap(), 999i64);
+
+    // 2. RFC 7396 Merge Patch (Value + ArenaDoc)
+    let mut mp_target = json::parse_value(
+        "{\"title\":\"Goodbye!\",\"author\":{\"givenName\":\"John\",\"familyName\":\"Doe\"},\"tags\":[\"example\",\"sample\"],\"content\":\"This will be unchanged\"}",
+    ).unwrap();
+    let mp_patch = json::parse_value(
+        "{\"title\":\"Hello!\",\"phoneNumber\":\"+01-123-456-7890\",\"author\":{\"familyName\":null},\"tags\":[\"example\"]}",
+    ).unwrap();
+    json::merge_patch_value(&mut mp_target, &mp_patch);
+    assert_eq(json::value_at_pointer(&mp_target, "/title").unwrap().as_str().unwrap(), "Hello!");
+    assert_eq(json::value_at_pointer(&mp_target, "/phoneNumber").unwrap().as_str().unwrap(), "+01-123-456-7890");
+    assert(json::value_at_pointer(&mp_target, "/author/familyName").is_none());
+    assert_eq(json::value_at_pointer(&mp_target, "/author/givenName").unwrap().as_str().unwrap(), "John");
+    assert_eq(json::value_at_pointer(&mp_target, "/tags").unwrap().len(), 1usize);
+
+    let mp_arena = json::parse_value_arena("{\"a\":\"b\",\"c\":{\"d\":\"e\",\"f\":\"g\"}}").unwrap();
+    json::merge_patch_doc(&mp_arena, "{\"a\":\"z\",\"c\":{\"f\":null,\"h\":42}}").unwrap();
+    assert_eq(json::arena_at_pointer(mp_arena.root(), "/a").unwrap().as_str().unwrap(), "z");
+    assert(json::arena_at_pointer(mp_arena.root(), "/c/f").is_none());
+    assert_eq(json::arena_at_pointer(mp_arena.root(), "/c/h").unwrap().as_u64().unwrap(), 42u64);
+
+    // 3. RFC 6902 JSON Patch + atomicity + diff_values
+    let mut doc = json::parse_value("{\"a\":\"foo\",\"b\":[1,2,3]}").unwrap();
+    let patch_s = "[{\"op\":\"test\",\"path\":\"/a\",\"value\":\"foo\"},{\"op\":\"replace\",\"path\":\"/a\",\"value\":\"bar\"},{\"op\":\"add\",\"path\":\"/b/-\",\"value\":4},{\"op\":\"copy\",\"from\":\"/a\",\"path\":\"/c\"},{\"op\":\"move\",\"from\":\"/b/0\",\"path\":\"/moved\"},{\"op\":\"remove\",\"path\":\"/b/0\"}]";
+    json::apply_patch_str(&mut doc, patch_s).unwrap();
+    assert_eq(json::value_at_pointer(&doc, "/a").unwrap().as_str().unwrap(), "bar");
+    assert_eq(json::value_at_pointer(&doc, "/c").unwrap().as_str().unwrap(), "bar");
+    assert_eq(json::value_at_pointer(&doc, "/moved").unwrap().as_u64().unwrap(), 1u64);
+    assert_eq(json::value_at_pointer(&doc, "/b").unwrap().len(), 2usize);
+    assert_eq(json::value_at_pointer(&doc, "/b/0").unwrap().as_u64().unwrap(), 3u64);
+
+    // Atomic rollback when a later op fails
+    let before = doc.clone();
+    let failing_patch = "[{\"op\":\"replace\",\"path\":\"/a\",\"value\":\"mutated\"},{\"op\":\"test\",\"path\":\"/a\",\"value\":\"wrong\"}]";
+    let err = json::apply_patch_str(&mut doc, failing_patch).unwrap_err();
+    assert_eq(err.kind, json::PatchErrorKind::TestFailed);
+    assert_eq(err.op_index, 1usize);
+    assert(doc.equals(&before));
+
+    // Move into self rejected
+    let bad_move = "[{\"op\":\"move\",\"from\":\"/b\",\"path\":\"/b/0\"}]";
+    assert_eq(json::apply_patch_str(&mut doc, bad_move).unwrap_err().kind, json::PatchErrorKind::MoveIntoSelf);
+
+    // diff_values round-trip
+    let from_v = json::parse_value("{\"keep\":1,\"drop\":2,\"arr\":[10,20,30],\"obj\":{\"x\":1,\"y\":2}}").unwrap();
+    let to_v = json::parse_value("{\"keep\":1,\"add\":\"hi\",\"arr\":[10,99],\"obj\":{\"x\":1,\"z\":3}}").unwrap();
+    let diff = json::diff_values(&from_v, &to_v);
+    let mut patched = from_v.clone();
+    json::apply_patch_value(&mut patched, &diff).unwrap();
+    assert(patched.equals(&to_v));
+}
+
+@test
+fn json_relaxed_jsonc_and_json5() {
+    let jsonc_doc = "{\n  // line comment with \"quotes\" and }\n  \"url\": \"https://example.com/*not-comment*/\",\n  /* block\n     comment */\n  \"arr\": [1, 2, 3,],\n}\n";
+    // Strict rejects JSONC
+    assert(json::parse_value_with(jsonc_doc, json::ParseOptions::strict()).is_err());
+    let v_jsonc = json::parse_value_with(jsonc_doc, json::ParseOptions::jsonc()).unwrap();
+    assert_eq(v_jsonc.get("url").unwrap().as_str().unwrap(), "https://example.com/*not-comment*/");
+    assert_eq(v_jsonc.get("arr").unwrap().len(), 3usize);
+
+    let a_jsonc = json::parse_arena_with(jsonc_doc, json::ParseOptions::jsonc()).unwrap();
+    assert_eq(a_jsonc.get("arr").unwrap().len(), 3usize);
+
+    // JSON5: unquoted keys, single quotes, trailing commas, hex, +num, .5, 5., NaN, Infinity, -Infinity
+    let json5_doc = "{ unquoted_key: 'it\\'s \"quoted\"', $hex: 0xFF, plus: +42, lead: .5, trail: 5., nan: NaN, inf: Infinity, ninf: -Infinity, }";
+    let v5 = json::parse_value_with(json5_doc, json::ParseOptions::json5()).unwrap();
+    assert_eq(v5.get("unquoted_key").unwrap().as_str().unwrap(), "it's \"quoted\"");
+    assert_eq(v5.get("$hex").unwrap().as_i64().unwrap(), 255i64);
+    assert_eq(v5.get("plus").unwrap().as_i64().unwrap(), 42i64);
+    assert_eq(v5.get("lead").unwrap().as_f64().unwrap(), 0.5);
+    assert_eq(v5.get("trail").unwrap().as_f64().unwrap(), 5.0);
+    assert(v5.get("nan").unwrap().as_f64().unwrap().is_nan());
+    assert(v5.get("inf").unwrap().as_f64().unwrap().is_infinite());
+    assert(v5.get("ninf").unwrap().as_f64().unwrap() < 0.0);
+
+    let a5 = json::parse_arena_with(json5_doc, json::ParseOptions::json5()).unwrap();
+    assert(a5.get("nan").unwrap().as_f64().unwrap().is_nan());
+    assert(a5.get("inf").unwrap().as_f64().unwrap().is_infinite());
+
+    // Typed from_json_with and TapeParser parse_tape_with on JSONC/JSON5 finite subset
+    let typed_src = "{ /* comment */ id: 7, x: +.5, y: -2., active: true, }";
+    let p = json::from_json_with::<Particle>(typed_src, json::ParseOptions::json5()).unwrap();
+    assert_eq(p.id, 7u32);
+    assert_eq(p.x, 0.5);
+    assert_eq(p.y, -2.0);
+    assert(p.active);
+
+    let mut tp = json::TapeParser::new();
+    let tr = json::parse_tape_with(&mut tp, typed_src, json::ParseOptions::json5()).unwrap();
+    assert_eq(tr.get("id").unwrap().as_u64().unwrap(), 7u64);
+}
+
+@derive(Eq, Encode, Decode)
+struct FinancialEnvelope {
+    pub amount: json::RawNumber,
+    pub payload: json::RawJson,
+}
+
+@test
+fn json_raw_number_raw_json_and_dom_serialize() {
+    // 1. RawNumber + RawJson exact preservation across JSON and Binary codecs
+    let raw_src = "{\"amount\":999999999999999999999999.1234500,\"payload\":{\"nested\":[1,true,\"ok\"]}}";
+    let env = json::from_json::<FinancialEnvelope>(raw_src).unwrap();
+    assert_eq(env.amount.as_str(), "999999999999999999999999.1234500");
+    assert_eq(env.payload.as_str(), "{\"nested\":[1,true,\"ok\"]}");
+    let re_json = json::to_json(&env);
+    assert_eq(re_json.as_str(), raw_src);
+
+    let rn_int = json::RawNumber::parse("-42").unwrap();
+    assert_eq(rn_int.parse_i64().unwrap(), -42i64);
+    assert(rn_int.parse_u64().is_none());
+    assert_eq(rn_int.parse_f64().unwrap(), -42.0);
+    assert(json::RawNumber::parse("01").is_none());
+    assert(json::RawNumber::parse("1.").is_none());
+
+    let p_raw = json::RawJson::parse("{\"id\":5,\"x\":1.25,\"y\":2.5,\"active\":true}").unwrap();
+    let p_dec = p_raw.decode::<Particle>().unwrap();
+    assert_eq(p_dec.id, 5u32);
+
+    // 2. OnDemandCursor::read_raw_number and read_raw_json (zero-copy)
+    let mut od = json::OnDemandParser::new();
+    let mut cur = od.iterate(raw_src).unwrap();
+    assert(cur.find_field("amount").unwrap());
+    assert_eq(cur.read_raw_number().unwrap(), "999999999999999999999999.1234500");
+    let mut cur2 = od.iterate(raw_src).unwrap();
+    assert(cur2.find_field("payload").unwrap());
+    assert_eq(cur2.read_raw_json().unwrap(), "{\"nested\":[1,true,\"ok\"]}");
+
+    // 3. TapeRef::dump_into / to_string_pretty / raw_str and ArenaDoc wire::Encode
+    let mut tp = json::TapeParser::new();
+    let tref = tp.parse(raw_src).unwrap();
+    assert_eq(tref.get("payload").unwrap().get("nested").unwrap().at(2).unwrap().raw_str().unwrap(), "ok");
+    assert(tref.get("amount").unwrap().raw_str().is_none());
+    let mut dumped = String::new();
+    tref.dump_into(&mut dumped);
+    let reparsed_val = json::parse_value(&dumped).unwrap();
+    assert(reparsed_val.get("payload").is_some());
+    let pretty_tape = tref.to_string_pretty(2);
+    assert(pretty_tape.len() > dumped.len());
+
+    let adoc = json::parse_value_arena("{\"a\":1,\"b\":[true,\"hi\"]}").unwrap();
+    let enc_adoc = json::to_json(&adoc);
+    assert_eq(enc_adoc.as_str(), adoc.to_string().as_str());
+    let pretty_typed = json::to_json_pretty(&env, 2);
+    assert(pretty_typed.len() > re_json.len());
+    let env2 = json::from_json::<FinancialEnvelope>(&pretty_typed).unwrap();
+    assert_eq(env2, env);
+}
+
+@test
+fn json_parallel_arena_dom_and_parallel_serialize() {
+    let n_rows: usize = 2000;
+    let mut pts = Vector::<Particle>::with_capacity(n_rows);
+    for i in 0..n_rows {
+        pts.push(
+            Particle { id: i as u32, x: (i % 100) as f64 * 0.25, y: -((i % 50) as f64) * 0.5, active: (i & 1) == 0 },
+        );
+    }
+
+    // Parallel array serialize matches single-threaded `to_json` byte-for-byte
+    let seq_arr = json::to_json(&pts);
+    let par_arr = json::to_json_parallel(&pts);
+    assert_eq(par_arr.as_str(), seq_arr.as_str());
+    assert(par_arr.len() > 65536usize);
+
+    // Parallel JSONL serialize matches single-threaded `to_jsonl` byte-for-byte
+    let seq_jsonl = json::to_jsonl(&pts);
+    let par_jsonl = json::to_jsonl_parallel(&pts);
+    assert_eq(par_jsonl.as_str(), seq_jsonl.as_str());
+
+    // Parallel SoA serialize matches single-threaded `to_json_soa` / `to_jsonl_soa` byte-for-byte
+    let soa_pts = json::from_json_soa::<Particle>(&seq_arr).unwrap();
+    assert_eq(json::to_json_soa_parallel(&soa_pts).as_str(), json::to_json_soa(&soa_pts).as_str());
+    assert_eq(json::to_jsonl_soa_parallel(&soa_pts).as_str(), json::to_jsonl_soa(&soa_pts).as_str());
+
+    // Parallel Arena DOM over JSONL and JSON array
+    let jsonl_chunks = json::parse_jsonl_arena_parallel(&par_jsonl).unwrap();
+    let mut total_jsonl: usize = 0;
+    let mut id_sum_jsonl: u64 = 0;
+    for c in 0..jsonl_chunks.len() {
+        let arr = jsonl_chunks[c].root().as_array().unwrap();
+        let mut it = arr.iter();
+        while let Some(item) = it.next() {
+            id_sum_jsonl += item.get("id").unwrap().as_u64().unwrap();
+            total_jsonl += 1;
+        }
+    }
+    assert_eq(total_jsonl, n_rows);
+    let expected_sum = n_rows as u64 * (n_rows - 1) as u64 / 2u64;
+    assert_eq(id_sum_jsonl, expected_sum);
+
+    let arr_chunks = json::parse_json_array_arena_parallel(&par_arr).unwrap();
+    let mut total_arr: usize = 0;
+    let mut id_sum_arr: u64 = 0;
+    for c in 0..arr_chunks.len() {
+        let arr = arr_chunks[c].root().as_array().unwrap();
+        let mut it = arr.iter();
+        while let Some(item) = it.next() {
+            id_sum_arr += item.get("id").unwrap().as_u64().unwrap();
+            total_arr += 1;
+        }
+    }
+    assert_eq(total_arr, n_rows);
+    assert_eq(id_sum_arr, expected_sum);
+    rt::shutdown();
 }

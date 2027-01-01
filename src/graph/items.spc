@@ -57,6 +57,36 @@ const fn cache_none() Cache {
     return Cache { m: NONE, item: NONE, s: 0, e: 0, leaf: false };
 }
 
+const fn sort_spans(s: &mut Vector<u32>, e: &mut Vector<u32>, id: &mut Vector<u32>) {
+    let n = s.len();
+    let mut sorted = true;
+    for i in 1..n {
+        if s[i] < s[i - 1] {
+            sorted = false;
+            break;
+        }
+    }
+    if sorted {
+        return;
+    }
+    // Insertion sort: synthesized items only append a few out-of-order entries at the tail.
+    for i in 1..n {
+        let ks = s[i];
+        let ke = e[i];
+        let ki = id[i];
+        let mut j = i;
+        while j > 0 && s[j - 1] > ks {
+            s.set(j, s[j - 1]);
+            e.set(j, e[j - 1]);
+            id.set(j, id[j - 1]);
+            j -= 1;
+        }
+        s.set(j, ks);
+        e.set(j, ke);
+        id.set(j, ki);
+    }
+}
+
 fn spans_of(p: &loader::Package, m: usize) Spans {
     let mut sp = Spans {
         top_s: Vector::<u32>::new(),
@@ -72,7 +102,13 @@ fn spans_of(p: &loader::Package, m: usize) Spans {
     let a = p.modules.at(m).ast.get_ref();
     for i in p.idx().mod_items[m] as usize..p.idx().mod_items[m + 1] as usize {
         let it = p.idx().items.at(i);
+        if p.is_gen_synth(m as ModuleId, it.node) {
+            continue;
+        }
         let s = a.at_const(it.node).span;
+        if s.start >= s.end {
+            continue;
+        }
         if it.owner == loader::ITEM_NONE {
             sp.top_s.push(s.start);
             sp.top_e.push(s.end);
@@ -83,6 +119,8 @@ fn spans_of(p: &loader::Package, m: usize) Spans {
             sp.mem_id.push(i as u32);
         }
     }
+    sort_spans(&mut sp.top_s, &mut sp.top_e, &mut sp.top_id);
+    sort_spans(&mut sp.mem_s, &mut sp.mem_e, &mut sp.mem_id);
     return sp;
 }
 
@@ -158,9 +196,15 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
     let mut opened = Vector::<bool>::new();
     opened.resize_default(nl);
     let mut prev: u32 = 0;
+    let decl_end = a.decl_end;
+    let mut synth_k = i1;
     for k in i0..i1 {
         let it = p.sched.by_node[k];
         let meta = *p.idx().items.at(it as usize);
+        if decl_end != 0 && meta.node >= decl_end {
+            synth_k = k;
+            break;
+        }
         if meta.owner != loader::ITEM_NONE && !opened[(meta.owner - i0 as u32) as usize] {
             let he = ext_head(p, meta.owner);
             rs.push(Range { s: prev, e: he, o: meta.owner });
@@ -175,6 +219,50 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
             mend.set((it - i0 as u32) as usize, meta.node);
         }
         prev = meta.node + 1;
+    }
+    if decl_end != 0 {
+        let mut pin_prev = decl_end;
+        for k in i0..synth_k {
+            let it = p.sched.by_node[k];
+            let meta = *p.idx().items.at(it as usize);
+            let nd = a.at_const(meta.node);
+            let mut pmax: u32 = 0;
+            if nd.kind == NodeKind::NODE_FUNCTION {
+                pmax = pinned_body(a, meta.node);
+            } else if nd.kind == NodeKind::NODE_INTERFACE {
+                let ms = a.ext(meta.node).interface_def.items;
+                for j in 0..ms.len {
+                    pmax = pmax.max(pinned_body(a, a.list(ms)[j as usize]));
+                }
+            }
+            if pmax >= pin_prev {
+                rs.push(Range { s: pin_prev, e: pmax, o: it });
+                pin_prev = pmax + 1;
+            }
+        }
+        prev = prev.max(pin_prev);
+        for k in synth_k..i1 {
+            let it = p.sched.by_node[k];
+            let meta = *p.idx().items.at(it as usize);
+            if meta.owner != loader::ITEM_NONE && !opened[(meta.owner - i0 as u32) as usize] {
+                let he = ext_head(p, meta.owner);
+                if he >= prev {
+                    rs.push(Range { s: prev, e: he, o: meta.owner });
+                    mstart.set((meta.owner - i0 as u32) as usize, prev);
+                    mend.set((meta.owner - i0 as u32) as usize, he);
+                    prev = he + 1;
+                }
+                opened.set((meta.owner - i0 as u32) as usize, true);
+            }
+            if meta.node >= prev {
+                rs.push(Range { s: prev, e: meta.node, o: it });
+                if meta.owner == loader::ITEM_NONE && !opened[(it - i0 as u32) as usize] {
+                    mstart.set((it - i0 as u32) as usize, prev);
+                    mend.set((it - i0 as u32) as usize, meta.node);
+                }
+                prev = meta.node + 1;
+            }
+        }
     }
     let mut bs = Vector::<Range>::new();
     let mut bstart = Vector::<u32>::new();

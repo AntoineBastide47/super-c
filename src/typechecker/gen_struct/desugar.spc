@@ -738,7 +738,7 @@ fn ensure_mod_calls(p: &loader::Package, m: ModuleId, mc: &mut ModDiscCache) {
 // Transitively instantiate all concrete generative struct types reachable through generic
 // calls, `call_info` method dispatches, struct fields, and `Free::free` impls.
 // Seeds from concrete `MonoUse` sites and newly interned `TYPE_INSTANCE` entries since `prev_tt_len`,
-// then runs a bounded BFS (`<= 8192` pops) substituting into `Package.tt` for `discover_new_gen_tys`.
+// then runs a bounded BFS (`<= 131072` pops) substituting into `Package.tt` for `discover_new_gen_tys`.
 fn discover_transitive(
     p: &mut loader::Package,
     visited_mono: &mut Set<u64>,
@@ -769,7 +769,10 @@ fn discover_transitive(
                 continue;
             }
             let tgt = mono_target_def(a, u.node);
-            if tgt.node == NODE_NONE {
+            if tgt.node == NODE_NONE || tgt.module as usize >= p.modules.len() || !p.modules[tgt.module as usize].has_ast {
+                continue;
+            }
+            if p.modules[tgt.module as usize].ast.get_ref().at_const(tgt.node).kind != NodeKind::NODE_FUNCTION {
                 continue;
             }
             let mut concrete = true;
@@ -903,7 +906,7 @@ fn discover_transitive(
     }
     // Bounded BFS propagating concrete generic arguments through callee bodies and nested calls.
     let mut wi: usize = 0;
-    while wi < work_mu.len() && wi < 8192 {
+    while wi < work_mu.len() && wi < 131072 {
         let tgt = *work_def.at(wi);
         let u = *work_mu.at(wi);
         wi += 1;

@@ -181,7 +181,7 @@ spec fn remove_dot_byte_spec(d8: u64, dot_byte: u8) u64
 
 @refines(remove_dot_byte_spec)
 @always_inline
-const fn remove_dot_byte(d8: u64, dot_byte: u8) u64
+pub(package) const fn remove_dot_byte(d8: u64, dot_byte: u8) u64
     requires dot_byte < 7u8
 {
     let dot_bit = (dot_byte as u64 & 7u64) << 3u64;
@@ -190,24 +190,29 @@ const fn remove_dot_byte(d8: u64, dot_byte: u8) u64
     return (d8 & lo_mask) << 8u64 | d8 & hi_mask;
 }
 
-// Proves that when `bad = swar_digit_mask(d8)` has all bytes below `dot_byte` equal to 0,
-// `(bad >> (dot_byte * 8)) <= 0xFF` is bit-for-bit equivalent to `bad` having no non-zero byte
-// outside `dot_byte`.
-spec fn single_bad_byte_spec(bad: u64, dot_byte: u8) bool {
-    let shift = (dot_byte as u64 & 7u64) * 8u64;
-    return (bad & ~(0xFFu64 << shift)) == 0u64;
+const TAPE_FLAT_INT: u8 = 0u8;
+const TAPE_FLAT_FLOAT: u8 = 1u8;
+const TAPE_FLAT_BOOL: u8 = 2u8;
+const TAPE_FLAT_NULL: u8 = 3u8;
+
+@derive(Copy)
+struct TapeFlatFieldMask {
+    w0: u64,
+    mask0: u64,
+    w1: u64,
+    mask1: u64,
+    raw_len: u8,
+    key_len: u8,
+    kind: u8,
+    _pad: u8,
 }
 
 @always_inline
-const fn single_bad_byte_after_tz(bad: u64, dot_byte: u8) bool
-    requires dot_byte < 7u8
-    ensures |r| (bad & (1u64 << ((dot_byte as u64 & 7u64) << 3u64)).wrapping_sub(1u64)) == 0u64 ==> r == single_bad_byte_spec(
-        bad,
-        dot_byte,
-    )
-{
-    let dot_bit = (dot_byte as u64 & 7u64) << 3u64;
-    return bad >> dot_bit <= 0xFFu64;
+const fn tape_byte_mask_u64(len: usize) u64 {
+    if len >= 8usize {
+        return 0xFFFF_FFFF_FFFF_FFFFu64;
+    }
+    return (1u64 << (len << 3) as u64).wrapping_sub(1u64);
 }
 
 // Overflow-free capacity calculation for initial tape sizing (`n / 4 + 64`).
@@ -240,6 +245,18 @@ const fn calc_tape_grow(cur: usize, min_cap: usize) usize
         best = cur;
     }
     return best;
+}
+
+// Compact per-depth key predictor entry for `"key":` or `"key": ` (<= 16 raw bytes).
+@derive(Copy)
+struct TapeKeyPredEntry {
+    w0: u64,
+    mask0: u64,
+    w1: u64,
+    mask1: u64,
+    raw_len: u8,
+    key_len: u8,
+    _pad: [u8; 6],
 }
 
 // Fast inline whitespace skip over a 64-byte zero-padded buffer.
@@ -360,11 +377,10 @@ extend JsonError {
 
 /// Reusable compact flat-tape JSON parser (zero allocations after warmup; zero string
 /// copies for unescaped strings; 8-byte inline integers for 56-bit signed values).
-/// Uses branchless SIMD Stage 1 structural indexing + compact Stage 2 tape construction on
-/// documents >= 256 bytes, and a direct zero-buffer single-pass parser on smaller documents.
+/// Uses a single-pass SWAR + constant-advance flat-object parser over a 64-byte padded buffer,
+/// eliminating Stage 1 offset buffers to minimize Peak RSS while keeping O(1) reuse.
 pub struct TapeParser {
     pad_buf: pad::PaddedBuf,
-    stage1: s1::Stage1Index,
     tape: Vector<u64>,
     tape_used: usize,
     strings: Vector<u8>,
@@ -380,7 +396,6 @@ extend TapeParser {
     pub fn new() TapeParser {
         return TapeParser {
             pad_buf: pad::PaddedBuf::new(),
-            stage1: s1::Stage1Index::new(),
             tape: Vector::<u64>::new(),
             tape_used: 0,
             strings: Vector::<u8>::new(),
@@ -406,7 +421,6 @@ extend TapeParser {
         stack.resize_default(TAPE_MAX_DEPTH);
         return TapeParser {
             pad_buf: pad::PaddedBuf::new(),
-            stage1: s1::Stage1Index::with_capacity(approx_bytes / 3 + 64),
             tape: tape,
             tape_used: 0,
             strings: Vector::<u8>::new(),
@@ -528,6 +542,8 @@ extend TapeParser {
 
     // Cold path for escaped strings, >16MB strings, non-ASCII strings, or control-char/unclosed
     // errors when the first special byte at `hit` is already known.
+    // On the first non-ASCII byte when `*need_utf8` is true, validates the entire input once via
+    // SIMD `utf8::validate_utf8` and clears `*need_utf8` so subsequent strings skip per-string checks.
     @noinline
     fn parse_string_special_slow(
         self: &mut Self,
@@ -535,7 +551,7 @@ extend TapeParser {
         start: usize,
         hit0: usize,
         n: usize,
-        check_utf8: bool,
+        need_utf8: &mut bool,
         tp: *mut u64,
         tlen: usize,
     ) Result<ParsePos, JsonError> {
@@ -546,6 +562,12 @@ extend TapeParser {
         }
         let mut hb = unsafe *(p + hit);
         if hb >= 0x80u8 {
+            if *need_utf8 {
+                if unlikely(!utf8::validate_utf8_non_ascii(unsafe Slice::<u8> { ptr: p, len: n })) {
+                    return Err(JsonError::new(JsonErrorKind::InvalidUtf8, 0));
+                }
+                *need_utf8 = false;
+            }
             hit = s1::find_string_special_padded(p, hit.wrapping_add(1), n);
             if unlikely(hit >= n) {
                 return Err(JsonError::new(JsonErrorKind::UnclosedString, start));
@@ -554,9 +576,6 @@ extend TapeParser {
         }
         if hb == b'"' {
             let slen = hit.wrapping_sub(body);
-            if check_utf8 && unlikely(!utf8::validate_utf8(unsafe Slice::<u8> { ptr: p + body, len: slen })) {
-                return Err(JsonError::new(JsonErrorKind::InvalidUtf8, body));
-            }
             if likely(body <= 0xFFFF_FFFFusize && slen < 0x0100_0000usize) {
                 unsafe *(tp + tlen) = make_word(TAG_RAW_STR, slen as u64 << 32u64 | body as u64);
                 return Ok(ParsePos { pos: hit.wrapping_add(1), tlen: tlen.wrapping_add(1) });
@@ -581,12 +600,27 @@ extend TapeParser {
         };
         if likely(hit < safe_end) {
             let dst = unsafe (self.strings.as_mut_ptr() + str_off);
-            let res = unsafe s1::unescape_into_raw_at(p, body, hit, safe_end, dst + 4);
-            if let Some((close_pos, slen)) = res {
-                if check_utf8 && unlikely(
-                    !utf8::validate_utf8(unsafe Slice::<u8> { ptr: p + body, len: close_pos.wrapping_sub(body) }),
-                ) {
-                    return Err(JsonError::new(JsonErrorKind::InvalidUtf8, body));
+            if !*need_utf8 {
+                if let Some((close_pos, slen)) = unsafe s1::unescape_into_raw_at_fast(p, body, hit, safe_end, dst + 4) {
+                    unsafe {
+                        ptr::write_unaligned::<u32>(dst, slen as u32);
+                        self.strings.set_len(str_off.wrapping_add(4).wrapping_add(slen));
+                        *(tp + tlen) = make_word(TAG_STRING, str_off as u64);
+                    }
+                    return Ok(ParsePos { pos: close_pos.wrapping_add(1), tlen: tlen.wrapping_add(1) });
+                }
+            } else if let Some((close_pos, slen, has_non_ascii)) = unsafe s1::unescape_into_raw_at_checked(
+                p,
+                body,
+                hit,
+                safe_end,
+                dst + 4,
+            ) {
+                if unlikely(has_non_ascii) {
+                    if unlikely(!utf8::validate_utf8_non_ascii(unsafe Slice::<u8> { ptr: p, len: n })) {
+                        return Err(JsonError::new(JsonErrorKind::InvalidUtf8, 0));
+                    }
+                    *need_utf8 = false;
                 }
                 unsafe {
                     ptr::write_unaligned::<u32>(dst, slen as u32);
@@ -596,46 +630,123 @@ extend TapeParser {
                 return Ok(ParsePos { pos: close_pos.wrapping_add(1), tlen: tlen.wrapping_add(1) });
             }
         }
-        return self.parse_string_unescape_retry(p, start, hit, n, check_utf8, tp, tlen);
+        return self.parse_string_unescape_retry(p, start, hit, n, *need_utf8, tp, tlen);
     }
 
-    // Cold path for strings > 7 bytes (where the initial 8-byte SWAR load had no special byte).
+    // Out-of-line fast continuation for unescaped strings >= 16 bytes (keeps `parse_string_inline`
+    // compact in I-cache for 1..15 byte keys & values while avoiding `validate_utf8` on clean ASCII).
     @noinline
-    fn parse_string_long_slow(
-        self: &mut Self,
-        p: *const u8,
-        start: usize,
-        n: usize,
-        check_utf8: bool,
-        tp: *mut u64,
-        tlen: usize,
-    ) Result<ParsePos, JsonError> {
-        let scan_from = start.wrapping_add(9);
-        let hit = s1::find_string_special_padded(p, scan_from, n);
-        return self.parse_string_special_slow(p, start, hit, n, check_utf8, tp, tlen);
-    }
-
-    // Fast inline string parser: handles all unescaped ASCII strings <= 7 bytes in a single
-    // unaligned u64 SWAR read with fused UTF-8 proof (`w & highs`), ZERO secondary `ldrb`,
-    // ZERO `hit < n` check (0x00 padding triggers `mc`, never `mq`), and ZERO `&mut` spills.
-    @always_inline
-    fn parse_string_inline(
+    fn parse_string_long_fast(
         self: &mut Self,
         p: *const u8,
         start: usize,
         n: usize,
         small_doc: bool,
-        check_utf8: bool,
+        need_utf8: &mut bool,
         tp: *mut u64,
         tlen: usize,
     ) Result<ParsePos, JsonError> {
         let body = start.wrapping_add(1);
-        let w = unsafe ptr::read_unaligned::<u64>(p + body);
+        let na_mask = 0u64.wrapping_sub((*need_utf8) as u64);
         let ones = 0x0101_0101_0101_0101u64;
         let highs = 0x8080_8080_8080_8080u64;
+        let w3 = unsafe ptr::read_unaligned::<u64>(p + body.wrapping_add(16));
+        let xq3 = w3 ^ 0x2222_2222_2222_2222u64;
+        let mq3 = xq3.wrapping_sub(ones) & (~xq3 & highs);
+        let mc_na3 = (w3.wrapping_sub(0x2020_2020_2020_2020u64) & ~w3 | w3 & na_mask) & highs;
+        let xb3 = w3 ^ 0x5C5C_5C5C_5C5C_5C5Cu64;
+        let mb3 = xb3.wrapping_sub(ones) & (~xb3 & highs);
+        let m_other3 = mc_na3 | mb3;
+        let m_all3 = mq3 | m_other3;
+        if likely(swar_quote_is_first(mq3, m_other3) && small_doc) {
+            let slen = 16usize.wrapping_add(mq3.trailing_zeros() >> 3);
+            unsafe *(tp + tlen) = TAG_RAW_STR as u64 << 56u64 | slen as u64 << 32u64 | body as u64;
+            return Ok(ParsePos { pos: body.wrapping_add(slen).wrapping_add(1), tlen: tlen.wrapping_add(1) });
+        }
+        if m_all3 == 0u64 {
+            if *need_utf8 {
+                let (hit, has_na) = s1::find_string_special_padded_ascii(p, body.wrapping_add(24), n);
+                if likely(hit < n && unsafe *(p + hit) == b'"' && small_doc) {
+                    if unlikely(has_na) {
+                        if unlikely(!utf8::validate_utf8_non_ascii(unsafe Slice::<u8> { ptr: p, len: n })) {
+                            return Err(JsonError::new(JsonErrorKind::InvalidUtf8, 0));
+                        }
+                        *need_utf8 = false;
+                    }
+                    let slen = hit.wrapping_sub(body);
+                    unsafe *(tp + tlen) = TAG_RAW_STR as u64 << 56u64 | slen as u64 << 32u64 | body as u64;
+                    return Ok(ParsePos { pos: hit.wrapping_add(1), tlen: tlen.wrapping_add(1) });
+                }
+                return self.parse_string_special_slow(p, start, hit, n, need_utf8, tp, tlen);
+            }
+            let hit = s1::find_string_special_padded(p, body.wrapping_add(24), n);
+            if likely(hit < n) {
+                let hb = unsafe *(p + hit);
+                if likely(hb == b'"' && small_doc) {
+                    let slen = hit.wrapping_sub(body);
+                    unsafe *(tp + tlen) = TAG_RAW_STR as u64 << 56u64 | slen as u64 << 32u64 | body as u64;
+                    return Ok(ParsePos { pos: hit.wrapping_add(1), tlen: tlen.wrapping_add(1) });
+                }
+                if likely(hb == b'\\') {
+                    let str_off = self.strings.len();
+                    let mut avail = self.strings.capacity().wrapping_sub(str_off);
+                    if unlikely(avail < 128) {
+                        self.strings.reserve(4096);
+                        avail = self.strings.capacity().wrapping_sub(str_off);
+                    }
+                    let max_len = avail.wrapping_sub(16);
+                    let rem = n.wrapping_sub(body);
+                    let safe_end = if rem <= max_len {
+                        n
+                    } else {
+                        body.wrapping_add(max_len)
+                    };
+                    if likely(hit < safe_end) {
+                        let dst = unsafe (self.strings.as_mut_ptr() + str_off);
+                        if let Some((close_pos, slen)) = unsafe s1::unescape_into_raw_at_fast(
+                            p,
+                            body,
+                            hit,
+                            safe_end,
+                            dst + 4,
+                        ) {
+                            unsafe {
+                                ptr::write_unaligned::<u32>(dst, slen as u32);
+                                self.strings.set_len(str_off.wrapping_add(4).wrapping_add(slen));
+                                *(tp + tlen) = make_word(TAG_STRING, str_off as u64);
+                            }
+                            return Ok(ParsePos { pos: close_pos.wrapping_add(1), tlen: tlen.wrapping_add(1) });
+                        }
+                    }
+                }
+            }
+            return self.parse_string_special_slow(p, start, hit, n, need_utf8, tp, tlen);
+        }
+        let hit3 = body.wrapping_add(16).wrapping_add(m_all3.trailing_zeros() >> 3);
+        return self.parse_string_special_slow(p, start, hit3, n, need_utf8, tp, tlen);
+    }
+
+    // Inline 3-word (0..23 byte) string parser used for object string values (handles `"Symphony Hall #N"`
+    // and typical short text fields without a `@noinline` call while keeping key/array paths compact).
+    @always_inline
+    fn parse_string_val_inline(
+        self: &mut Self,
+        p: *const u8,
+        start: usize,
+        n: usize,
+        small_doc: bool,
+        need_utf8: &mut bool,
+        tp: *mut u64,
+        tlen: usize,
+    ) Result<ParsePos, JsonError> {
+        let body = start.wrapping_add(1);
+        let na_mask = 0u64.wrapping_sub((*need_utf8) as u64);
+        let ones = 0x0101_0101_0101_0101u64;
+        let highs = 0x8080_8080_8080_8080u64;
+        let w = unsafe ptr::read_unaligned::<u64>(p + body);
         let xq = w ^ 0x2222_2222_2222_2222u64;
         let mq = xq.wrapping_sub(ones) & (~xq & highs);
-        let mc_na = (w.wrapping_sub(0x2020_2020_2020_2020u64) | w) & highs;
+        let mc_na = (w.wrapping_sub(0x2020_2020_2020_2020u64) & ~w | w & na_mask) & highs;
         let xb = w ^ 0x5C5C_5C5C_5C5C_5C5Cu64;
         let mb = xb.wrapping_sub(ones) & (~xb & highs);
         let m_other = mc_na | mb;
@@ -646,10 +757,98 @@ extend TapeParser {
             return Ok(ParsePos { pos: body.wrapping_add(slen).wrapping_add(1), tlen: tlen.wrapping_add(1) });
         }
         if m_all == 0u64 {
-            return self.parse_string_long_slow(p, start, n, check_utf8, tp, tlen);
+            let w2 = unsafe ptr::read_unaligned::<u64>(p + body.wrapping_add(8));
+            let xq2 = w2 ^ 0x2222_2222_2222_2222u64;
+            let mq2 = xq2.wrapping_sub(ones) & (~xq2 & highs);
+            let mc_na2 = (w2.wrapping_sub(0x2020_2020_2020_2020u64) & ~w2 | w2 & na_mask) & highs;
+            let xb2 = w2 ^ 0x5C5C_5C5C_5C5C_5C5Cu64;
+            let mb2 = xb2.wrapping_sub(ones) & (~xb2 & highs);
+            let m_other2 = mc_na2 | mb2;
+            let m_all2 = mq2 | m_other2;
+            if likely(swar_quote_is_first(mq2, m_other2) && small_doc) {
+                let slen = 8usize.wrapping_add(mq2.trailing_zeros() >> 3);
+                unsafe *(tp + tlen) = TAG_RAW_STR as u64 << 56u64 | slen as u64 << 32u64 | body as u64;
+                return Ok(ParsePos { pos: body.wrapping_add(slen).wrapping_add(1), tlen: tlen.wrapping_add(1) });
+            }
+            if m_all2 == 0u64 {
+                let w3 = unsafe ptr::read_unaligned::<u64>(p + body.wrapping_add(16));
+                let xq3 = w3 ^ 0x2222_2222_2222_2222u64;
+                let mq3 = xq3.wrapping_sub(ones) & (~xq3 & highs);
+                let mc_na3 = (w3.wrapping_sub(0x2020_2020_2020_2020u64) & ~w3 | w3 & na_mask) & highs;
+                let xb3 = w3 ^ 0x5C5C_5C5C_5C5C_5C5Cu64;
+                let mb3 = xb3.wrapping_sub(ones) & (~xb3 & highs);
+                let m_other3 = mc_na3 | mb3;
+                let m_all3 = mq3 | m_other3;
+                if likely(swar_quote_is_first(mq3, m_other3) && small_doc) {
+                    let slen = 16usize.wrapping_add(mq3.trailing_zeros() >> 3);
+                    unsafe *(tp + tlen) = TAG_RAW_STR as u64 << 56u64 | slen as u64 << 32u64 | body as u64;
+                    return Ok(ParsePos { pos: body.wrapping_add(slen).wrapping_add(1), tlen: tlen.wrapping_add(1) });
+                }
+                if m_all3 == 0u64 {
+                    return self.parse_string_long_fast(p, start, n, small_doc, need_utf8, tp, tlen);
+                }
+                let hit3 = body.wrapping_add(16).wrapping_add(m_all3.trailing_zeros() >> 3);
+                return self.parse_string_special_slow(p, start, hit3, n, need_utf8, tp, tlen);
+            }
+            let hit2 = body.wrapping_add(8).wrapping_add(m_all2.trailing_zeros() >> 3);
+            return self.parse_string_special_slow(p, start, hit2, n, need_utf8, tp, tlen);
         }
         let hit = body.wrapping_add(m_all.trailing_zeros() >> 3);
-        return self.parse_string_special_slow(p, start, hit, n, check_utf8, tp, tlen);
+        return self.parse_string_special_slow(p, start, hit, n, need_utf8, tp, tlen);
+    }
+
+    // Compact inline string parser: handles unescaped strings <= 15 bytes in 1..2 unaligned u64
+    // SWAR reads with branchless `na_mask` (once full-doc UTF-8 is validated, bytes >= 0x80 stay inline).
+    @always_inline
+    fn parse_string_inline(
+        self: &mut Self,
+        p: *const u8,
+        start: usize,
+        n: usize,
+        small_doc: bool,
+        need_utf8: &mut bool,
+        tp: *mut u64,
+        tlen: usize,
+    ) Result<ParsePos, JsonError> {
+        let body = start.wrapping_add(1);
+        let na_mask = 0u64.wrapping_sub((*need_utf8) as u64);
+        let w = unsafe ptr::read_unaligned::<u64>(p + body);
+        let ones = 0x0101_0101_0101_0101u64;
+        let highs = 0x8080_8080_8080_8080u64;
+        let xq = w ^ 0x2222_2222_2222_2222u64;
+        let mq = xq.wrapping_sub(ones) & (~xq & highs);
+        let mc_na = (w.wrapping_sub(0x2020_2020_2020_2020u64) & ~w | w & na_mask) & highs;
+        let xb = w ^ 0x5C5C_5C5C_5C5C_5C5Cu64;
+        let mb = xb.wrapping_sub(ones) & (~xb & highs);
+        let m_other = mc_na | mb;
+        let m_all = mq | m_other;
+        if likely(swar_quote_is_first(mq, m_other) && small_doc) {
+            let slen = mq.trailing_zeros() >> 3;
+            unsafe *(tp + tlen) = TAG_RAW_STR as u64 << 56u64 | slen as u64 << 32u64 | body as u64;
+            return Ok(ParsePos { pos: body.wrapping_add(slen).wrapping_add(1), tlen: tlen.wrapping_add(1) });
+        }
+        if m_all == 0u64 {
+            let w2 = unsafe ptr::read_unaligned::<u64>(p + body.wrapping_add(8));
+            let xq2 = w2 ^ 0x2222_2222_2222_2222u64;
+            let mq2 = xq2.wrapping_sub(ones) & (~xq2 & highs);
+            let mc_na2 = (w2.wrapping_sub(0x2020_2020_2020_2020u64) & ~w2 | w2 & na_mask) & highs;
+            let xb2 = w2 ^ 0x5C5C_5C5C_5C5C_5C5Cu64;
+            let mb2 = xb2.wrapping_sub(ones) & (~xb2 & highs);
+            let m_other2 = mc_na2 | mb2;
+            let m_all2 = mq2 | m_other2;
+            if likely(swar_quote_is_first(mq2, m_other2) && small_doc) {
+                let slen = 8usize.wrapping_add(mq2.trailing_zeros() >> 3);
+                unsafe *(tp + tlen) = TAG_RAW_STR as u64 << 56u64 | slen as u64 << 32u64 | body as u64;
+                return Ok(ParsePos { pos: body.wrapping_add(slen).wrapping_add(1), tlen: tlen.wrapping_add(1) });
+            }
+            if m_all2 == 0u64 {
+                return self.parse_string_long_fast(p, start, n, small_doc, need_utf8, tp, tlen);
+            }
+            let hit2 = body.wrapping_add(8).wrapping_add(m_all2.trailing_zeros() >> 3);
+            return self.parse_string_special_slow(p, start, hit2, n, need_utf8, tp, tlen);
+        }
+        let hit = body.wrapping_add(m_all.trailing_zeros() >> 3);
+        return self.parse_string_special_slow(p, start, hit, n, need_utf8, tp, tlen);
     }
 
     // Cold path for exponents, >=12-digit integers, >4-frac-digit / >2^53 decimals, and malformed
@@ -807,19 +1006,20 @@ extend TapeParser {
                     let r = TapeParser::parse_number_slow(p, start, n, tp, tlen)?;
                     return Ok(ScalarStep { pos: r.pos, tlen: r.tlen, next_b: unsafe *(p + r.pos) });
                 }
-                // Single-load decimal (`A.B` where total bytes <= 7, so delimiter `nb2` is also in `w`).
-                if likely(nd <= 6 && (b_first != b'0' || nd == 1)) {
-                    let bad_after = bad >> (nd.wrapping_add(1) << 3) as u64;
-                    if likely(bad_after != 0u64) {
-                        let nf = bad_after.trailing_zeros() >> 3;
-                        let total = nd.wrapping_add(1).wrapping_add(nf);
-                        let nb2 = (w >> (total << 3) as u64 & 0xFFu64) as u8;
-                        if likely(nf >= 1 && (nb2 | 0x20u8) != b'e' && nb2 != b'.') {
-                            let d_aligned = d << (8usize.wrapping_sub(total) << 3) as u64;
-                            let digits_only = remove_dot_byte(d_aligned, 7usize.wrapping_sub(nf) as u8);
-                            let acc = jnum::parse_eight_digits_from_d(digits_only);
+                // Uniform two-load SWAR decimal (`[0-9]{1..7}.[0-9]{1..7}`, exact via Clinger's fast path).
+                if likely(b_first != b'0' || nd == 1) {
+                    let wf = unsafe ptr::read_unaligned::<u64>(base_d + nd.wrapping_add(1));
+                    let df = wf ^ 0x3030_3030_3030_3030u64;
+                    let badf = jnum::swar_digit_mask(df);
+                    let nf = badf.trailing_zeros() >> 3;
+                    if likely(nf >= 1 && nf < 8) {
+                        let nb2 = (wf >> (nf << 3) as u64 & 0xFFu64) as u8;
+                        if likely((nb2 | 0x20u8) != b'e' && nb2 != b'.') {
+                            let hi = jnum::parse_eight_digits_from_d(d << (8usize.wrapping_sub(nd) << 3) as u64);
+                            let lo = jnum::parse_eight_digits_from_d(df << (8usize.wrapping_sub(nf) << 3) as u64);
+                            let mant = hi.wrapping_mul(jnum::swar_pow10(nf)).wrapping_add(lo);
                             let p10: *const f64 = &jnum::EXACT_POW10_F64[0];
-                            let mag = acc as f64 / unsafe *(p10 + nf);
+                            let mag = mant as f64 / unsafe *(p10 + nf);
                             let bits = mag.to_bits() | neg as u64 << 63u64;
                             unsafe {
                                 *(tp + tlen) = make_word(TAG_DOUBLE, 0u64);
@@ -827,7 +1027,7 @@ extend TapeParser {
                             }
                             return Ok(
                                 ScalarStep {
-                                    pos: start.wrapping_add(neg).wrapping_add(total),
+                                    pos: start.wrapping_add(neg).wrapping_add(nd).wrapping_add(1).wrapping_add(nf),
                                     tlen: tlen.wrapping_add(2),
                                     next_b: nb2,
                                 },
@@ -922,15 +1122,83 @@ extend TapeParser {
         b: u8,
         n: usize,
         small_doc: bool,
-        check_utf8: bool,
+        need_utf8: &mut bool,
         tp: *mut u64,
         tlen: usize,
     ) Result<ParsePos, JsonError> {
         if b == b'"' {
-            return self.parse_string_inline(p, pos, n, small_doc, check_utf8, tp, tlen);
+            return self.parse_string_inline(p, pos, n, small_doc, need_utf8, tp, tlen);
         }
         let sr = TapeParser::parse_scalar_inline(p, pos, b, n, tp, tlen)?;
         return Ok(ParsePos { pos: sr.pos, tlen: sr.tlen });
+    }
+
+    // Tight zero-dispatch loop for homogeneous arrays of decimal coordinate pairs (`[lon,lat],[lon,lat],...`).
+    // Commits each pair only after verifying `]`; breaks cleanly back to the general parser on any deviation.
+    @noinline
+    fn parse_flat_pair_array_tape(
+        self: &mut Self,
+        p: *const u8,
+        n: usize,
+        pos0: usize,
+        tlen0: usize,
+        parent_slot: *mut u64,
+    ) (usize, usize) {
+        let mut tp = self.tape.as_mut_ptr();
+        let mut tlimit = self.tape.len().wrapping_sub(16);
+        let mut cur = unsafe (p + pos0);
+        let p_end = unsafe (p + n);
+        let mut tlen = tlen0;
+        let mut parent_frame = unsafe *parent_slot;
+
+        let p10: *const f64 = &jnum::EXACT_POW10_F64[0];
+        loop {
+            if unlikely(cur as usize + 2usize > p_end as usize || unsafe ptr::read_unaligned::<u16>(cur) != 0x5B2Cu16) {
+                break;
+            }
+            if unlikely(tlen > tlimit) {
+                tp = self.grow_tape(tlen.wrapping_add(16));
+                tlimit = self.tape.len().wrapping_sub(16);
+            }
+            let c1 = unsafe (cur + 2);
+            let (ok1, neg1, mant1, nf1, adv1, nb1) = jnum::parse_decimal_mant_unchecked(c1);
+            if unlikely(!ok1 || nb1 != b',') {
+                break;
+            }
+            let c2 = unsafe (c1 + adv1.wrapping_add(1));
+            let (ok2, neg2, mant2, nf2, adv2, nb2) = jnum::parse_decimal_mant_unchecked(c2);
+            if unlikely(!ok2 || nb2 != b']') {
+                break;
+            }
+            let m1 = mant1 as f64 / unsafe *(p10 + nf1);
+            let m2 = mant2 as f64 / unsafe *(p10 + nf2);
+            let f1 = if neg1 {
+                -m1
+            } else {
+                m1
+            };
+            let f2 = if neg2 {
+                -m2
+            } else {
+                m2
+            };
+            let open_idx = tlen;
+            let close_idx = open_idx.wrapping_add(5);
+            unsafe {
+                *(tp + open_idx) = make_container_open(TAG_ARR_OPEN, close_idx, 2u32);
+                *(tp + open_idx.wrapping_add(1)) = make_word(TAG_DOUBLE, 0u64);
+                *(tp + open_idx.wrapping_add(2)) = f1.to_bits();
+                *(tp + open_idx.wrapping_add(3)) = make_word(TAG_DOUBLE, 0u64);
+                *(tp + open_idx.wrapping_add(4)) = f2.to_bits();
+                *(tp + close_idx) = make_word(TAG_ARR_CLOSE, open_idx as u64);
+            }
+            tlen = close_idx.wrapping_add(1);
+            parent_frame = frame_inc_count(parent_frame);
+            cur = unsafe (c2 + adv2.wrapping_add(1));
+        }
+
+        unsafe *parent_slot = parent_frame;
+        return (cur as usize).wrapping_sub(p as usize), tlen;
     }
 
     @noinline
@@ -942,781 +1210,171 @@ extend TapeParser {
         return e;
     }
 
-    @always_inline
-    const fn ws_only_range(p: *const u8, start: usize, end: usize) bool
-        requires start <= end
-    {
-        let mut i = start;
-        while i < end
-            invariant i >= start && i <= end
-            decreases end - i
-        {
-            let b = unsafe *(p + i);
-            if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' {
-                return false;
-            }
-            i = i + 1;
-        }
-        return true;
-    }
-
-    // Proved-terminating backward whitespace trimmer locating the closing '"' of a string token
-    // inside `(spos, npos]`. Returns `Some(close_quote_pos)` or `None` on non-ws/missing quote.
-    @always_inline
-    const fn find_closing_quote_backward(p: *const u8, spos: usize, npos: usize) Option<usize>
-        requires spos < npos
-        ensures |r| switch r {
-            Some(q) => q > spos && q < npos,
-            None => true,
-        }
-    {
-        let limit = spos + 1;
-        let mut end = npos;
-        while end > limit
-            invariant end >= limit && end <= npos
-            decreases end - limit
-        {
-            let idx = end - 1;
-            let prev = unsafe *(p + idx);
-            if prev == b'"' {
-                return Some(idx);
-            }
-            if prev != b' ' && prev != b'\t' && prev != b'\n' && prev != b'\r' {
-                return None;
-            }
-            end = idx;
-        }
-        return None;
-    }
-
-    // Cold Stage 2 string helper: handles trailing whitespace before the next structural,
-    // escaped strings (when `has_escapes`), and strings >= 16 MiB.
+    // Compact zero-spill constant-advance fast loop for homogeneous arrays of flat scalar
+    // objects (`1..=16` fields). Emits flat tape words directly with rollback on any schema,
+    // type, or boundary deviation so `parse_padded_inner` resumes cleanly.
     @noinline
-    fn parse_string_stage2_slow(
+    fn parse_flat_object_array_tape(
         self: &mut Self,
         p: *const u8,
-        spos: usize,
-        npos: usize,
         n: usize,
-        has_escapes: bool,
-        small_doc: bool,
-        tp: *mut u64,
-        tlen: usize,
-    ) Result<usize, JsonError> {
-        if has_escapes {
-            let r = self.parse_string_inline(p, spos, n, small_doc, false, tp, tlen)?;
-            if unlikely(r.pos > npos || !TapeParser::ws_only_range(p, r.pos, npos)) {
-                return Err(JsonError::new(JsonErrorKind::UnexpectedToken, r.pos));
-            }
-            return Ok(r.tlen);
+        pos0: usize,
+        tlen0: usize,
+        masks_ptr: *const TapeFlatFieldMask,
+        pred_len: usize,
+        parent_slot: *mut u64,
+    ) (usize, usize) {
+        if n < 24usize || pred_len == 0 || pred_len > 16 {
+            return pos0, tlen0;
         }
-        if unlikely(spos >= npos) {
-            return Err(JsonError::new(JsonErrorKind::UnclosedString, spos));
-        }
-        switch TapeParser::find_closing_quote_backward(p, spos, npos) {
-            Some(qpos) => {
-                let body = spos.wrapping_add(1);
-                let slen = qpos.wrapping_sub(body);
-                if likely(body <= 0xFFFF_FFFFusize && slen < 0x0100_0000usize) {
-                    unsafe *(tp + tlen) = TAG_RAW_STR as u64 << 56u64 | slen as u64 << 32u64 | body as u64;
-                    return Ok(tlen.wrapping_add(1));
-                }
-                let str_off = self.strings.len();
-                self.strings.reserve(4usize.wrapping_add(slen));
-                let dst = unsafe (self.strings.as_mut_ptr() + str_off);
-                unsafe {
-                    ptr::write_unaligned::<u32>(dst, slen as u32);
-                    let mut j: usize = 0;
-                    while j < slen {
-                        *(dst + 4 + j) = *(p + body + j);
-                        j = j.wrapping_add(1);
-                    }
-                    self.strings.set_len(str_off.wrapping_add(4).wrapping_add(slen));
-                    *(tp + tlen) = make_word(TAG_STRING, str_off as u64);
-                }
-                return Ok(tlen.wrapping_add(1));
-            },
-            None => {
-                return Err(JsonError::new(JsonErrorKind::UnexpectedToken, npos.wrapping_sub(1)));
-            },
-        }
-    }
-
-    // Cold Stage 2 scalar helper: handles whitespace-padded literals/numbers, exponents,
-    // >19-digit numbers, 64-bit integer overflow, and malformed token errors.
-    @noinline
-    @cold
-    fn parse_scalar_stage2_slow(p: *const u8, start: usize, npos: usize, n: usize, tp: *mut u64, tlen: usize) Result<
-        usize,
-        JsonError
-    > {
-        let base = unsafe (p + start);
-        let b0 = unsafe *base;
-        if b0 == b't' {
-            if npos >= 4 && start <= npos - 4 && unsafe ptr::read_unaligned::<u32>(base) == 0x6575_7274u32 && TapeParser::ws_only_range(
-                p,
-                start + 4,
-                npos,
-            ) {
-                unsafe *(tp + tlen) = make_word(TAG_TRUE, 0u64);
-                return Ok(tlen.wrapping_add(1));
-            }
-            return Err(JsonError::new(JsonErrorKind::UnexpectedToken, start));
-        }
-        if b0 == b'f' {
-            if npos >= 5 && start <= npos - 5 && unsafe ptr::read_unaligned::<u32>(base) == 0x736C_6166u32 && unsafe *(base + 4) == b'e' && TapeParser::ws_only_range(
-                p,
-                start + 5,
-                npos,
-            ) {
-                unsafe *(tp + tlen) = make_word(TAG_FALSE, 0u64);
-                return Ok(tlen.wrapping_add(1));
-            }
-            return Err(JsonError::new(JsonErrorKind::UnexpectedToken, start));
-        }
-        if b0 == b'n' {
-            if npos >= 4 && start <= npos - 4 && unsafe ptr::read_unaligned::<u32>(base) == 0x6C6C_756Eu32 && TapeParser::ws_only_range(
-                p,
-                start + 4,
-                npos,
-            ) {
-                unsafe *(tp + tlen) = make_word(TAG_NULL, 0u64);
-                return Ok(tlen.wrapping_add(1));
-            }
-            return Err(JsonError::new(JsonErrorKind::UnexpectedToken, start));
-        }
-        if b0 == b'-' || b0.wrapping_sub(b'0') <= 9u8 {
-            let r = TapeParser::parse_number_slow(p, start, n, tp, tlen)?;
-            if unlikely(r.pos > npos || !TapeParser::ws_only_range(p, r.pos, npos)) {
-                return Err(JsonError::new(JsonErrorKind::InvalidNumber, start));
-            }
-            return Ok(r.tlen);
-        }
-        return Err(JsonError::new(JsonErrorKind::UnexpectedToken, start));
-    }
-
-    // Branchless-length SWAR Stage 2 scalar parser: exploits Stage 1's exact token span `vlen = npos - start`
-    // to parse ALL 1..8-digit integers, 1..8-byte decimals (e.g. `52.75`, `-1.25`, `0.5`), and 9..16-digit
-    // integers (e.g. 10-digit Unix timestamps) with ZERO digit-count loops, ZERO shift-overflow checks,
-    // and ZERO far branches on 10-digit ints or booleans.
-    @always_inline
-    fn parse_scalar_stage2(
-        p: *const u8,
-        start: usize,
-        npos: usize,
-        w0: u64,
-        b0: u8,
-        n: usize,
-        tp: *mut u64,
-        tlen: usize,
-    ) Result<usize, JsonError> {
-        let base = unsafe (p + start);
-        let vlen = npos.wrapping_sub(start);
-        let is_neg = b0 == b'-';
-        if b0.wrapping_sub(b'0') <= 9u8 || is_neg {
-            let neg = is_neg as usize;
-            let dlen = vlen.wrapping_sub(neg);
-            if dlen >= 1 && dlen <= 8 {
-                let w8 = if unlikely(is_neg && dlen == 8) {
-                    unsafe ptr::read_unaligned::<u64>(base + 1)
-                } else {
-                    w0 >> (neg << 3) as u64
-                };
-                let b_first = (w8 & 0xFFu64) as u8;
-                let shift = (8usize.wrapping_sub(dlen) << 3) as u64;
-                let d8 = (w8 ^ 0x3030_3030_3030_3030u64) << shift;
-                let bad = jnum::swar_digit_mask(d8);
-                if bad == 0u64 {
-                    if likely(b_first != b'0' || dlen == 1) {
-                        let val = jnum::parse_eight_digits_from_d(d8);
-                        if unlikely(is_neg) {
-                            if likely(val != 0u64) {
-                                unsafe *(tp + tlen) = make_word(TAG_INLINE_INT, 0u64.wrapping_sub(val));
-                                return Ok(tlen.wrapping_add(1));
-                            }
-                            unsafe {
-                                *(tp + tlen) = make_word(TAG_DOUBLE, 0u64);
-                                *(tp + tlen.wrapping_add(1)) = 0x8000_0000_0000_0000u64;
-                            }
-                            return Ok(tlen.wrapping_add(2));
-                        }
-                        unsafe *(tp + tlen) = TAG_INLINE_INT as u64 << 56u64 | val;
-                        return Ok(tlen.wrapping_add(1));
-                    }
-                    return TapeParser::parse_scalar_stage2_slow(p, start, npos, n, tp, tlen);
-                }
-                // Branchless 1..8-byte decimal (`A.B`): `bad` locates the single '.' byte in `d8`,
-                // verifies `(bad >> dot_bit) <= 0xFF` (all other bytes are valid digits, zero second
-                // `swar_digit_mask`), removes '.' in 6 ops, and divides once by 10^frac.
-                let tz = bad.trailing_zeros();
-                let dot_byte = tz >> 3;
-                let dot_bit = (tz & 56usize) as u64;
-                let pad_bytes = 8usize.wrapping_sub(dlen);
-                let orig_dot = dot_byte.wrapping_sub(pad_bytes);
-                if likely(
-                    dot_byte < 7 && orig_dot >= 1 && single_bad_byte_after_tz(bad, dot_byte as u8) && (d8 >> dot_bit & 0xFFu64) == 0x1Eu64 && (b_first != b'0' || orig_dot == 1),
-                ) {
-                    let digits_only = remove_dot_byte(d8, dot_byte as u8);
-                    let acc = jnum::parse_eight_digits_from_d(digits_only);
-                    let frac_digits = 7usize.wrapping_sub(dot_byte);
-                    let p10: *const f64 = &jnum::EXACT_POW10_F64[0];
-                    let mag = acc as f64 / unsafe *(p10 + frac_digits);
-                    let bits = mag.to_bits() | neg as u64 << 63u64;
-                    unsafe {
-                        *(tp + tlen) = make_word(TAG_DOUBLE, 0u64);
-                        *(tp + tlen.wrapping_add(1)) = bits;
-                    }
-                    return Ok(tlen.wrapping_add(2));
-                }
-                return TapeParser::parse_scalar_stage2_slow(p, start, npos, n, tp, tlen);
-            }
-            if likely(dlen >= 9 && dlen <= 16) {
-                let hi_len = dlen.wrapping_sub(8);
-                let base_d = unsafe (base + neg);
-                let w_hi = if unlikely(is_neg) {
-                    unsafe ptr::read_unaligned::<u64>(base_d)
-                } else {
-                    w0
-                };
-                let b_first = (w_hi & 0xFFu64) as u8;
-                let w_lo = unsafe ptr::read_unaligned::<u64>(base_d + hi_len);
-                let d_lo = w_lo ^ 0x3030_3030_3030_3030u64;
-                if likely(hi_len <= 4) {
-                    let d_hi32 = (w_hi as u32 ^ 0x3030_3030u32) << (4usize.wrapping_sub(hi_len) << 3) as u32;
-                    let bad_hi = (d_hi32 | d_hi32.wrapping_add(0x0606_0606u32)) & 0xF0F0_F0F0u32;
-                    if likely(b_first != b'0' && bad_hi == 0u32 && jnum::swar_digit_mask(d_lo) == 0u64) {
-                        let val = jnum::parse_four_digits_from_d(d_hi32).wrapping_mul(100_000_000u64).wrapping_add(
-                            jnum::parse_eight_digits_from_d(d_lo),
-                        );
-                        let encoded = if unlikely(is_neg) {
-                            make_word(TAG_INLINE_INT, 0u64.wrapping_sub(val))
-                        } else {
-                            TAG_INLINE_INT as u64 << 56u64 | val
-                        };
-                        unsafe *(tp + tlen) = encoded;
-                        return Ok(tlen.wrapping_add(1));
-                    }
-                } else {
-                    let d_hi = (w_hi ^ 0x3030_3030_3030_3030u64) << (8usize.wrapping_sub(hi_len) << 3) as u64;
-                    if likely(b_first != b'0' && (jnum::swar_digit_mask(d_hi) | jnum::swar_digit_mask(d_lo)) == 0u64) {
-                        let val = jnum::parse_eight_digits_from_d(d_hi).wrapping_mul(100_000_000u64).wrapping_add(
-                            jnum::parse_eight_digits_from_d(d_lo),
-                        );
-                        let encoded = if unlikely(is_neg) {
-                            make_word(TAG_INLINE_INT, 0u64.wrapping_sub(val))
-                        } else {
-                            TAG_INLINE_INT as u64 << 56u64 | val
-                        };
-                        unsafe *(tp + tlen) = encoded;
-                        return Ok(tlen.wrapping_add(1));
-                    }
-                }
-            }
-            return TapeParser::parse_scalar_stage2_slow(p, start, npos, n, tp, tlen);
-        }
-        if b0 == b't' || b0 == b'f' {
-            let is_t = b0 == b't';
-            let want_len: usize = if is_t {
-                4
-            } else {
-                5
-            };
-            let mask: u64 = if is_t {
-                0x0000_0000_FFFF_FFFFu64
-            } else {
-                0x0000_00FF_FFFF_FFFFu64
-            };
-            let want_val: u64 = if is_t {
-                0x0000_0000_6575_7274u64
-            } else {
-                0x0000_0065_736C_6166u64
-            };
-            if likely(vlen == want_len && (w0 & mask) == want_val) {
-                let tw = if is_t {
-                    make_word(TAG_TRUE, 0u64)
-                } else {
-                    make_word(TAG_FALSE, 0u64)
-                };
-                unsafe *(tp + tlen) = tw;
-                return Ok(tlen.wrapping_add(1));
-            }
-            return TapeParser::parse_scalar_stage2_slow(p, start, npos, n, tp, tlen);
-        }
-        if b0 == b'n' {
-            if likely(vlen == 4 && (w0 & 0xFFFF_FFFFu64) == 0x6C6C_756Eu64) {
-                unsafe *(tp + tlen) = make_word(TAG_NULL, 0u64);
-                return Ok(tlen.wrapping_add(1));
-            }
-            return TapeParser::parse_scalar_stage2_slow(p, start, npos, n, tp, tlen);
-        }
-        return Err(JsonError::new(JsonErrorKind::UnexpectedToken, start));
-    }
-
-    @noinline
-    fn parse_scalar_stage2_outlined(
-        p: *const u8,
-        start: usize,
-        npos: usize,
-        b0: u8,
-        n: usize,
-        tp: *mut u64,
-        tlen: usize,
-    ) Result<usize, JsonError> {
-        let w0 = unsafe ptr::read_unaligned::<u64>(p + start);
-        return TapeParser::parse_scalar_stage2(p, start, npos, w0, b0, n, tp, tlen);
-    }
-
-    // Check whether a string body of length `slen` might contain a backslash (`\\`) when the
-    // document has escapes (`HAS_ESCAPES == 1`). Fast O(1) SWAR check for `slen <= 16`.
-    @always_inline
-    unsafe const fn maybe_has_backslash(p: *const u8, body: usize, slen: usize) bool {
-        if unlikely(slen > 16) {
-            return true;
-        }
-        if slen <= 8 {
-            let w = ptr::read_unaligned::<u64>(p + body);
-            let mask = if slen == 8 {
-                0xFFFF_FFFF_FFFF_FFFFu64
-            } else {
-                (1u64 << ((slen & 7usize) << 3) as u64).wrapping_sub(1u64)
-            };
-            let xb = w ^ 0x5C5C_5C5C_5C5C_5C5Cu64 | ~mask;
-            return (xb.wrapping_sub(0x0101_0101_0101_0101u64) & ~xb & 0x8080_8080_8080_8080u64) != 0u64;
-        }
-        let w0 = ptr::read_unaligned::<u64>(p + body);
-        let w1 = ptr::read_unaligned::<u64>(p + body + slen.wrapping_sub(8));
-        let x0 = w0 ^ 0x5C5C_5C5C_5C5C_5C5Cu64;
-        let x1 = w1 ^ 0x5C5C_5C5C_5C5C_5C5Cu64;
-        let h0 = x0.wrapping_sub(0x0101_0101_0101_0101u64) & ~x0;
-        let h1 = x1.wrapping_sub(0x0101_0101_0101_0101u64) & ~x1;
-        return ((h0 | h1) & 0x8080_8080_8080_8080u64) != 0u64;
-    }
-
-    // Specialized register-resident Stage 2 tape builder for documents `< 16 MiB`:
-    // - `HAS_ESCAPES == 0`: constant-folds out all backslash checks (zero hot-loop spills).
-    // - `HAS_ESCAPES == 1`: checks `maybe_has_backslash` inline for <=8-byte strings and only
-    //   unescapes strings containing `\\` or >8 bytes.
-    // Pre-sizes `self.tape` to `count + 16` (mathematically proved upper bound `tape_used <= count + 3`
-    // for all valid JSON), eliminating all capacity checks and `grow_tape` calls from the hot loop.
-    @noinline
-    fn parse_stage2_tape_fast<'a, const HAS_ESCAPES: usize>(
-        self: &'a mut Self,
-        p: *const u8,
-        n: usize,
-        idx_p: *const u32,
-        count: usize,
-    ) Result<TapeRef<'a>, JsonError> {
-        self.src_ptr = p;
-        self.strings.clear_copy();
-        let need_tape = count.wrapping_add(16);
-        if unlikely(self.tape.len() < need_tape) {
-            self.tape.resize_default(need_tape);
-        }
-        if unlikely(self.stack.len() < TAPE_MAX_DEPTH) {
-            self.stack.resize_default(TAPE_MAX_DEPTH);
-        }
-        let tp = self.tape.as_mut_ptr();
-        let st_p = self.stack.as_mut_ptr();
-        unsafe *tp = make_word(TAG_ROOT, 0u64);
-        let mut tlen: usize = 1;
-        let mut depth: usize = 0;
-        let mut cur_i: *const u32 = idx_p;
-        let idx_end: *const u32 = unsafe (idx_p + count);
-        // state 0: expect value, state 1: after value, state 2: expect key or '}', state 3: expect key
-        let mut state: u8 = 0u8;
+        let safe24_end = unsafe (p + (n - 24usize));
+        let p_end = unsafe (p + n);
+        let max_obj_words = 2usize.wrapping_add(pred_len.wrapping_mul(3usize));
+        let mut tp = self.tape.as_mut_ptr();
+        let mut tcap = self.tape.len();
+        let mut committed = unsafe (p + pos0);
+        let mut committed_tlen = tlen0;
+        let mut parent_frame = unsafe *parent_slot;
 
         loop {
-            if state == 2u8 || state == 3u8 {
-                if unlikely(cur_i >= idx_end) {
-                    return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
-                }
-                let mut kpos = (unsafe *cur_i) as usize;
-                let b = unsafe *(p + kpos);
-                if state == 2u8 && b == b'}' {
-                    depth = depth.wrapping_sub(1);
-                    let open_idx = frame_open(unsafe *(st_p + depth));
-                    let close_idx = tlen;
-                    tlen = close_idx.wrapping_add(1);
-                    unsafe {
-                        *(tp + close_idx) = make_word(TAG_OBJ_CLOSE, open_idx as u64);
-                        *(tp + open_idx) = make_container_open(TAG_OBJ_OPEN, close_idx, 0u32);
-                    }
-                    cur_i = unsafe (cur_i + 1);
-                    state = 1u8;
-                    continue;
-                }
-                if unlikely(b != b'"') {
-                    return Err(JsonError::new(JsonErrorKind::UnexpectedToken, kpos));
-                }
-                let mut cur_frame = unsafe *(st_p + depth.wrapping_sub(1));
-                let parent_slot: *mut u64 = if depth >= 2 && !frame_is_obj(unsafe *(st_p + depth.wrapping_sub(2))) {
-                    unsafe (st_p + depth.wrapping_sub(2))
-                } else {
-                    null
-                };
-                loop {
-                    if unlikely(unsafe (cur_i + 3) >= idx_end) {
-                        return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
-                    }
-                    let cpos = (unsafe *(cur_i + 1)) as usize;
-                    let vpos = (unsafe *(cur_i + 2)) as usize;
-                    let npos = (unsafe *(cur_i + 3)) as usize;
-                    // Single u16 check verifies both closing '"' of key and ':' immediately after.
-                    let klen = cpos.wrapping_sub(kpos).wrapping_sub(2);
-                    let kbody = kpos.wrapping_add(1);
-                    if likely(
-                        unsafe ptr::read_unaligned::<u16>(p + cpos.wrapping_sub(1)) == 0x3A22u16 && (HAS_ESCAPES == 0 || !unsafe TapeParser::maybe_has_backslash(
-                            p,
-                            kbody,
-                            klen,
-                        )),
-                    ) {
-                        unsafe *(tp + tlen) = TAG_RAW_STR as u64 << 56u64 | klen as u64 << 32u64 | kbody as u64;
-                        tlen = tlen.wrapping_add(1);
-                    } else {
-                        if unlikely(unsafe *(p + cpos) != b':') {
-                            return Err(JsonError::new(JsonErrorKind::UnexpectedToken, cpos));
-                        }
-                        tlen = self.parse_string_stage2_slow(p, kpos, cpos, n, HAS_ESCAPES != 0, true, tp, tlen)?;
-                    }
-                    cur_frame = frame_inc_count(cur_frame);
-
-                    let val_w0 = unsafe ptr::read_unaligned::<u64>(p + vpos);
-                    let val_b = (val_w0 & 0xFFu64) as u8;
-                    if val_b == b'"' {
-                        let vbody = vpos.wrapping_add(1);
-                        let vlen = npos.wrapping_sub(vpos).wrapping_sub(2);
-                        if likely(
-                            unsafe *(p + npos.wrapping_sub(1)) == b'"' && (HAS_ESCAPES == 0 || !unsafe TapeParser::maybe_has_backslash(
-                                p,
-                                vbody,
-                                vlen,
-                            )),
-                        ) {
-                            unsafe *(tp + tlen) = TAG_RAW_STR as u64 << 56u64 | vlen as u64 << 32u64 | vbody as u64;
-                            tlen = tlen.wrapping_add(1);
-                        } else {
-                            tlen = self.parse_string_stage2_slow(p, vpos, npos, n, HAS_ESCAPES != 0, true, tp, tlen)?;
-                        }
-                    } else if val_b == b'{' || val_b == b'[' {
-                        unsafe *(st_p + depth.wrapping_sub(1)) = cur_frame;
-                        cur_i = unsafe (cur_i + 2);
-                        state = 0u8;
-                        break;
-                    } else {
-                        tlen = TapeParser::parse_scalar_stage2(p, vpos, npos, val_w0, val_b, n, tp, tlen)?;
-                    }
-
-                    let sep_b = unsafe *(p + npos);
-                    if sep_b == b',' {
-                        cur_i = unsafe (cur_i + 4);
-                        // Sentinel at `idx_p[count..count+3] == n` (`*(p + n) == 0 != '"'`),
-                        // so `cur_i >= idx_end` only needs to be checked on the cold mismatch path.
-                        kpos = (unsafe *cur_i) as usize;
-                        if likely(unsafe *(p + kpos) == b'"') {
-                            continue;
-                        }
-                        if cur_i >= idx_end {
-                            return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
-                        }
-                        return Err(JsonError::new(JsonErrorKind::UnexpectedToken, kpos));
-                    }
-                    if sep_b == b'}' {
-                        let open_idx = frame_open(cur_frame);
-                        let obj_cnt = frame_count(cur_frame);
-                        let close_idx = tlen;
-                        tlen = close_idx.wrapping_add(1);
-                        unsafe {
-                            *(tp + close_idx) = make_word(TAG_OBJ_CLOSE, open_idx as u64);
-                            *(tp + open_idx) = make_container_open(TAG_OBJ_OPEN, close_idx, obj_cnt);
-                        }
-                        // Fast array-of-objects transition (`},{"`): single u32 check verifies all
-                        // 4 bytes at once; whitespace-separated `}, { "` falls through to Stage 1 check.
-                        if likely(parent_slot != null) {
-                            if likely(unsafe ptr::read_unaligned::<u32>(p + npos) == 0x227B_2C7Du32) {
-                                let next_open = tlen;
-                                tlen = next_open.wrapping_add(1);
-                                unsafe {
-                                    *parent_slot = frame_inc_count(*parent_slot);
-                                }
-                                cur_frame = pack_frame(next_open, true, 0u32);
-                                cur_i = unsafe (cur_i + 6);
-                                kpos = npos.wrapping_add(3);
-                                continue;
-                            }
-                            if unsafe (cur_i + 6) < idx_end {
-                                let c_pos = (unsafe *(cur_i + 4)) as usize;
-                                let o_pos = (unsafe *(cur_i + 5)) as usize;
-                                if unsafe *(p + c_pos) == b',' && unsafe *(p + o_pos) == b'{' {
-                                    let nk = (unsafe *(cur_i + 6)) as usize;
-                                    if unsafe *(p + nk) == b'"' {
-                                        let next_open = tlen;
-                                        tlen = next_open.wrapping_add(1);
-                                        unsafe {
-                                            *parent_slot = frame_inc_count(*parent_slot);
-                                        }
-                                        cur_frame = pack_frame(next_open, true, 0u32);
-                                        cur_i = unsafe (cur_i + 6);
-                                        kpos = nk;
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                        depth = depth.wrapping_sub(1);
-                        cur_i = unsafe (cur_i + 4);
-                        state = 1u8;
-                        break;
-                    }
-                    return Err(JsonError::new(JsonErrorKind::UnexpectedToken, npos));
-                }
-                continue;
-            }
-
-            if state == 0u8 {
-                if unlikely(cur_i >= idx_end) {
-                    return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
-                }
-                let pos = (unsafe *cur_i) as usize;
-                let b = unsafe *(p + pos);
-                if depth > 0 {
-                    let top = depth.wrapping_sub(1);
-                    let pf = unsafe *(st_p + top);
-                    if !frame_is_obj(pf) {
-                        unsafe *(st_p + top) = frame_inc_count(pf);
-                    }
-                }
-                if b == b'{' {
-                    if unlikely(depth >= TAPE_MAX_DEPTH) {
-                        return Err(JsonError::new(JsonErrorKind::DepthLimit, pos));
-                    }
-                    let open_idx = tlen;
-                    tlen = open_idx.wrapping_add(1);
-                    unsafe *(st_p + depth) = pack_frame(open_idx, true, 0u32);
-                    depth = depth.wrapping_add(1);
-                    cur_i = unsafe (cur_i + 1);
-                    state = 2u8;
-                    continue;
-                }
-                if b == b'[' {
-                    if unlikely(depth >= TAPE_MAX_DEPTH) {
-                        return Err(JsonError::new(JsonErrorKind::DepthLimit, pos));
-                    }
-                    let open_idx = tlen;
-                    tlen = open_idx.wrapping_add(1);
-                    cur_i = unsafe (cur_i + 1);
-                    if unlikely(cur_i >= idx_end) {
-                        return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
-                    }
-                    let mut epos = (unsafe *cur_i) as usize;
-                    let mut eb = unsafe *(p + epos);
-                    if eb == b']' {
-                        let close_idx = tlen;
-                        tlen = close_idx.wrapping_add(1);
-                        unsafe {
-                            *(tp + close_idx) = make_word(TAG_ARR_CLOSE, open_idx as u64);
-                            *(tp + open_idx) = make_container_open(TAG_ARR_OPEN, close_idx, 0u32);
-                        }
-                        cur_i = unsafe (cur_i + 1);
-                        state = 1u8;
-                        continue;
-                    }
-                    let mut arr_frame = pack_frame(open_idx, false, 0u32);
-                    unsafe *(st_p + depth) = arr_frame;
-                    depth = depth.wrapping_add(1);
-                    loop {
-                        if eb == b'{' || eb == b'[' {
-                            unsafe *(st_p + depth.wrapping_sub(1)) = arr_frame;
-                            state = 0u8;
-                            break;
-                        }
-                        let npos = (unsafe *(cur_i + 1)) as usize;
-                        if eb == b'"' {
-                            let vbody = epos.wrapping_add(1);
-                            let vlen = npos.wrapping_sub(epos).wrapping_sub(2);
-                            if likely(
-                                unsafe *(p + npos.wrapping_sub(1)) == b'"' && (HAS_ESCAPES == 0 || !unsafe TapeParser::maybe_has_backslash(
-                                    p,
-                                    vbody,
-                                    vlen,
-                                )),
-                            ) {
-                                unsafe *(tp + tlen) = TAG_RAW_STR as u64 << 56u64 | vlen as u64 << 32u64 | vbody as u64;
-                                tlen = tlen.wrapping_add(1);
-                            } else {
-                                tlen = self.parse_string_stage2_slow(p, epos, npos, n, HAS_ESCAPES != 0, true, tp, tlen)?;
-                            }
-                        } else if eb.wrapping_sub(b'0') <= 9u8 {
-                            let dlen = npos.wrapping_sub(epos);
-                            if likely(dlen >= 1 && dlen <= 8 && (eb != b'0' || dlen == 1)) {
-                                let w8 = unsafe ptr::read_unaligned::<u64>(p + epos);
-                                let d8 = (w8 ^ 0x3030_3030_3030_3030u64) << (8usize.wrapping_sub(dlen) << 3) as u64;
-                                if likely(jnum::swar_digit_mask(d8) == 0u64) {
-                                    let val = jnum::parse_eight_digits_from_d(d8);
-                                    unsafe *(tp + tlen) = TAG_INLINE_INT as u64 << 56u64 | val;
-                                    tlen = tlen.wrapping_add(1);
-                                } else {
-                                    tlen = TapeParser::parse_scalar_stage2_outlined(p, epos, npos, eb, n, tp, tlen)?;
-                                }
-                            } else {
-                                tlen = TapeParser::parse_scalar_stage2_outlined(p, epos, npos, eb, n, tp, tlen)?;
-                            }
-                        } else {
-                            tlen = TapeParser::parse_scalar_stage2_outlined(p, epos, npos, eb, n, tp, tlen)?;
-                        }
-                        arr_frame = frame_inc_count(arr_frame);
-                        cur_i = unsafe (cur_i + 1);
-                        if unlikely(cur_i >= idx_end) {
-                            return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
-                        }
-                        let sep_b = unsafe *(p + npos);
-                        if sep_b == b',' {
-                            cur_i = unsafe (cur_i + 1);
-                            if unlikely(cur_i >= idx_end) {
-                                return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
-                            }
-                            epos = (unsafe *cur_i) as usize;
-                            eb = unsafe *(p + epos);
-                            continue;
-                        }
-                        if sep_b == b']' {
-                            depth = depth.wrapping_sub(1);
-                            let close_idx = tlen;
-                            tlen = close_idx.wrapping_add(1);
-                            unsafe {
-                                *(tp + close_idx) = make_word(TAG_ARR_CLOSE, open_idx as u64);
-                                *(tp + open_idx) = make_container_open(TAG_ARR_OPEN, close_idx, frame_count(arr_frame));
-                            }
-                            cur_i = unsafe (cur_i + 1);
-                            state = 1u8;
-                            break;
-                        }
-                        return Err(JsonError::new(JsonErrorKind::UnexpectedToken, npos));
-                    }
-                    continue;
-                }
-                let npos = (unsafe *(cur_i + 1)) as usize;
-                if b == b'"' {
-                    tlen = self.parse_string_stage2_slow(p, pos, npos, n, HAS_ESCAPES != 0, true, tp, tlen)?;
-                } else {
-                    tlen = TapeParser::parse_scalar_stage2_slow(p, pos, npos, n, tp, tlen)?;
-                }
-                cur_i = unsafe (cur_i + 1);
-                state = 1u8;
-                continue;
-            }
-
-            // state == 1u8: after a completed value
-            if depth == 0 {
-                if unlikely(cur_i < idx_end) {
-                    return Err(JsonError::new(JsonErrorKind::TrailingData, (unsafe *cur_i) as usize));
-                }
+            if unlikely(committed as usize >= p_end as usize || unsafe *committed != b',') {
                 break;
             }
-            if unlikely(cur_i >= idx_end) {
-                return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
+            let obj_start = unsafe (committed + 1);
+            if unlikely(obj_start as usize > safe24_end as usize || unsafe *obj_start != b'{') {
+                break;
             }
-            let pos = (unsafe *cur_i) as usize;
-            let b = unsafe *(p + pos);
-            let pf = unsafe *(st_p + depth.wrapping_sub(1));
-            let in_obj = frame_is_obj(pf);
-            if likely(b == b',') {
-                cur_i = unsafe (cur_i + 1);
-                state = if in_obj {
-                    3u8
+            if unlikely(committed_tlen.wrapping_add(max_obj_words) > tcap) {
+                tp = self.grow_tape(committed_tlen.wrapping_add(max_obj_words));
+                tcap = self.tape.len();
+            }
+
+            let open_idx = committed_tlen;
+            let mut tlen = open_idx.wrapping_add(1);
+            let mut cur = unsafe (obj_start + 1);
+            let mut ok = true;
+            let mut i: usize = 0;
+
+            while i < pred_len {
+                if unlikely(cur as usize > safe24_end as usize) {
+                    ok = false;
+                    break;
+                }
+                let fm = unsafe (masks_ptr + i);
+                let in0 = unsafe ptr::read_unaligned::<u64>(cur);
+                let in1 = unsafe ptr::read_unaligned::<u64>(cur + 8);
+                let diff = in0 & unsafe (*fm).mask0 ^ unsafe (*fm).w0 | in1 & unsafe (*fm).mask1 ^ unsafe (*fm).w1;
+                if unlikely(diff != 0u64) {
+                    ok = false;
+                    break;
+                }
+                let kbody = (cur as usize).wrapping_sub(p as usize).wrapping_add(1);
+                let klen = (unsafe (*fm).key_len) as usize;
+                unsafe *(tp + tlen) = TAG_RAW_STR as u64 << 56u64 | klen as u64 << 32u64 | kbody as u64;
+                tlen = tlen.wrapping_add(1);
+
+                cur = unsafe (cur + (*fm).raw_len as usize);
+                if unlikely(cur as usize > safe24_end as usize) {
+                    ok = false;
+                    break;
+                }
+
+                let kind = unsafe (*fm).kind;
+                let mut next_b: u8 = 0u8;
+                if kind == TAPE_FLAT_INT {
+                    if likely(unsafe *cur != b'-') {
+                        let (nok, nv, adv, eb) = jnum::parse_json_u64_unchecked_15(cur, 0);
+                        if unlikely(!nok || nv > INLINE_INT_MAX_POS) {
+                            ok = false;
+                            break;
+                        }
+                        unsafe *(tp + tlen) = TAG_INLINE_INT as u64 << 56u64 | nv;
+                        tlen = tlen.wrapping_add(1);
+                        cur = unsafe (cur + adv);
+                        next_b = eb;
+                    } else {
+                        let (nok, nv, adv, eb) = jnum::parse_json_u64_unchecked_15(unsafe (cur + 1), 0);
+                        if unlikely(!nok || nv == 0u64 || nv > INLINE_INT_MAX_NEG) {
+                            ok = false;
+                            break;
+                        }
+                        unsafe *(tp + tlen) = make_word(TAG_INLINE_INT, 0u64.wrapping_sub(nv));
+                        tlen = tlen.wrapping_add(1);
+                        cur = unsafe (cur + adv.wrapping_add(1));
+                        next_b = eb;
+                    }
+                } else if kind == TAPE_FLAT_FLOAT {
+                    let (fok, fbits, adv, eb) = jnum::parse_flat_decimal_unchecked(cur);
+                    if unlikely(!fok) {
+                        ok = false;
+                        break;
+                    }
+                    unsafe {
+                        *(tp + tlen) = make_word(TAG_DOUBLE, 0u64);
+                        *(tp + tlen.wrapping_add(1)) = fbits;
+                    }
+                    tlen = tlen.wrapping_add(2);
+                    cur = unsafe (cur + adv);
+                    next_b = eb;
+                } else if kind == TAPE_FLAT_BOOL {
+                    let w = unsafe ptr::read_unaligned::<u64>(cur);
+                    if w as u32 == 0x6575_7274u32 {
+                        unsafe *(tp + tlen) = make_word(TAG_TRUE, 0u64);
+                        tlen = tlen.wrapping_add(1);
+                        next_b = (w >> 32u64) as u8;
+                        cur = unsafe (cur + 4);
+                    } else if likely((w & 0x0000_00FF_FFFF_FFFFu64) == 0x0000_0065_736C_6166u64) {
+                        unsafe *(tp + tlen) = make_word(TAG_FALSE, 0u64);
+                        tlen = tlen.wrapping_add(1);
+                        next_b = (w >> 40u64) as u8;
+                        cur = unsafe (cur + 5);
+                    } else {
+                        ok = false;
+                        break;
+                    }
                 } else {
-                    0u8
+                    let w = unsafe ptr::read_unaligned::<u64>(cur);
+                    if unlikely(w as u32 != 0x6C6C_756Eu32) {
+                        ok = false;
+                        break;
+                    }
+                    unsafe *(tp + tlen) = make_word(TAG_NULL, 0u64);
+                    tlen = tlen.wrapping_add(1);
+                    next_b = (w >> 32u64) as u8;
+                    cur = unsafe (cur + 4);
+                }
+
+                let want_delim = if i + 1 < pred_len {
+                    b','
+                } else {
+                    b'}'
                 };
-                continue;
-            }
-            if in_obj && b == b'}' {
-                depth = depth.wrapping_sub(1);
-                let open_idx = frame_open(pf);
-                let cnt = frame_count(pf);
-                let close_idx = tlen;
-                tlen = close_idx.wrapping_add(1);
-                unsafe {
-                    *(tp + close_idx) = make_word(TAG_OBJ_CLOSE, open_idx as u64);
-                    *(tp + open_idx) = make_container_open(TAG_OBJ_OPEN, close_idx, cnt);
+                if unlikely(next_b != want_delim) {
+                    ok = false;
+                    break;
                 }
-                cur_i = unsafe (cur_i + 1);
-                state = 1u8;
-                continue;
+                cur = unsafe (cur + 1);
+                i = i.wrapping_add(1);
             }
-            if !in_obj && b == b']' {
-                depth = depth.wrapping_sub(1);
-                let open_idx = frame_open(pf);
-                let cnt = frame_count(pf);
-                let close_idx = tlen;
-                tlen = close_idx.wrapping_add(1);
-                unsafe {
-                    *(tp + close_idx) = make_word(TAG_ARR_CLOSE, open_idx as u64);
-                    *(tp + open_idx) = make_container_open(TAG_ARR_OPEN, close_idx, cnt);
-                }
-                cur_i = unsafe (cur_i + 1);
-                state = 1u8;
-                continue;
+
+            if unlikely(!ok) {
+                break;
             }
-            return Err(JsonError::new(JsonErrorKind::UnexpectedToken, pos));
+            let close_idx = tlen;
+            unsafe {
+                *(tp + close_idx) = make_word(TAG_OBJ_CLOSE, open_idx as u64);
+                *(tp + open_idx) = make_container_open(TAG_OBJ_OPEN, close_idx, pred_len as u32);
+            }
+            parent_frame = frame_inc_count(parent_frame);
+            committed = cur;
+            committed_tlen = close_idx.wrapping_add(1);
         }
 
-        let end_idx = tlen;
-        unsafe {
-            *(tp + end_idx) = make_word(TAG_ROOT, 0u64);
-            *tp = make_word(TAG_ROOT, end_idx as u64);
-        }
-        self.tape_used = end_idx.wrapping_add(1);
-        self.tape_ptr = tp;
-        self.str_ptr = self.strings.as_ptr();
-        return Ok(TapeRef::<'a> { parser: self, idx: 1 });
-    }
-
-    @noinline
-    fn parse_stage1_tape<'a>(self: &'a mut Self, p: *const u8, n: usize, check_utf8: bool) Result<
-        TapeRef<'a>,
-        JsonError
-    > {
-        let s1_err = s1::index_padded(unsafe pad::PaddedSlice::from_raw(p, n), check_utf8, &mut self.stage1);
-        if unlikely(s1_err != s1::Stage1Error::Ok) {
-            return switch s1_err {
-                Empty => Err(JsonError::new(JsonErrorKind::Empty, 0)),
-                InvalidUtf8 => Err(JsonError::new(JsonErrorKind::InvalidUtf8, 0)),
-                UnclosedString => Err(JsonError::new(JsonErrorKind::UnclosedString, n)),
-                UnescapedControlChar => Err(JsonError::new(JsonErrorKind::UnescapedControlChar, 0)),
-                Ok => Err(JsonError::new(JsonErrorKind::InvalidSyntax, 0)),
-            };
-        }
-        let count = self.stage1.count;
-        if unlikely(count == 0) {
-            return Err(JsonError::new(JsonErrorKind::Empty, 0));
-        }
-        // Documents >= 16 MiB run directly through the single-pass SWAR parser with UTF-8
-        // already validated by Stage 1.
-        if unlikely(n >= 0x0100_0000usize) {
-            return self.parse_padded_inner(p, n, false);
-        }
-        if unlikely(count.wrapping_add(4) > self.stage1.offsets.len()) {
-            self.stage1.offsets.resize_default(count.wrapping_add(4));
-        }
-        let idx_mut = self.stage1.offsets.as_mut_ptr();
-        let n32 = n as u32;
-        unsafe {
-            *(idx_mut + count) = n32;
-            *(idx_mut + count.wrapping_add(1)) = n32;
-            *(idx_mut + count.wrapping_add(2)) = n32;
-            *(idx_mut + count.wrapping_add(3)) = n32;
-        }
-        let idx_p: *const u32 = idx_mut;
-        if unlikely(self.stage1.has_escapes) {
-            return self.parse_stage2_tape_fast::<1>(p, n, idx_p, count);
-        }
-        return self.parse_stage2_tape_fast::<0>(p, n, idx_p, count);
+        unsafe *parent_slot = parent_frame;
+        return (committed as usize).wrapping_sub(p as usize), committed_tlen;
     }
 
     fn parse_padded_raw<'a>(self: &'a mut Self, p: *const u8, n: usize, check_utf8: bool) Result<TapeRef<'a>, JsonError> {
-        if likely(n >= 256 && n < 0xFFFF_FF00usize) {
-            return self.parse_stage1_tape(p, n, check_utf8);
-        }
         switch self.parse_padded_inner(p, n, check_utf8) {
             Ok(root) => {
                 return Ok(root);
@@ -1746,6 +1404,7 @@ extend TapeParser {
         self.src_ptr = p;
         self.strings.clear_copy();
         let small_doc = n < 0x0100_0000usize;
+        let mut need_utf8 = check_utf8;
 
         let need_tape = n / 4 + 64;
         if unlikely(self.tape.len() < need_tape) {
@@ -1767,6 +1426,26 @@ extend TapeParser {
         // state 2: expect object key or '}' (start of object)
         // state 3: expect object key (after ',' in object)
         let mut state: u8 = 0u8;
+        let mut flat_masks: [TapeFlatFieldMask; 16] = [TapeFlatFieldMask {
+            w0: 0u64,
+            mask0: 0u64,
+            w1: 0u64,
+            mask1: 0u64,
+            raw_len: 0u8,
+            key_len: 0u8,
+            kind: 0u8,
+            _pad: 0u8,
+        }; 16];
+        let mut key_preds: [[TapeKeyPredEntry; 16]; 4] = [[TapeKeyPredEntry {
+            w0: 0u64,
+            mask0: 0u64,
+            w1: 0u64,
+            mask1: 0u64,
+            raw_len: 0u8,
+            key_len: 0u8,
+            _pad: [0u8; 6],
+        }; 16]; 4];
+        let mut key_pred_len: [u8; 4] = [0u8; 4];
 
         loop {
             if state == 2u8 || state == 3u8 {
@@ -1798,55 +1477,277 @@ extend TapeParser {
                     return Err(JsonError::new(JsonErrorKind::UnexpectedToken, pos));
                 }
                 let mut cur_frame = unsafe *(st_p + depth.wrapping_sub(1));
-                let parent_is_arr = depth >= 2 && !frame_is_obj(unsafe *(st_p + depth.wrapping_sub(2)));
+                let mut parent_is_arr = depth >= 2 && !frame_is_obj(unsafe *(st_p + depth.wrapping_sub(2)));
+                let mut train_flat = parent_is_arr && small_doc && state == 2u8 && frame_count(
+                    unsafe *(st_p + depth.wrapping_sub(2)),
+                ) == 1u32;
+                let mut flat_cnt: usize = 0;
                 loop {
                     if unlikely(tlen > tlimit) {
                         tp = self.grow_tape(tlen.wrapping_add(8));
                         tlimit = self.tape.len().wrapping_sub(8);
                     }
-                    let kr = self.parse_string_inline(p, pos, n, small_doc, check_utf8, tp, tlen)?;
-                    pos = kr.pos;
-                    tlen = kr.tlen;
-                    cur_frame = frame_inc_count(cur_frame);
-
-                    let mut cb = unsafe *(p + pos);
-                    if unlikely(cb != b':') {
-                        pos = unsafe skip_ws_inline(p, pos, n);
-                        if unlikely(pos >= n) {
-                            return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
-                        }
-                        cb = unsafe *(p + pos);
-                        if unlikely(cb != b':') {
-                            return Err(JsonError::new(JsonErrorKind::UnexpectedToken, pos));
+                    let key_start = pos;
+                    let f_idx = frame_count(cur_frame) as usize;
+                    let d_slot = depth.wrapping_sub(1);
+                    let mut key_word: u64 = 0u64;
+                    let mut colon_direct = true;
+                    let mut raw_key_len: usize = 0;
+                    let mut matched_pred = false;
+                    if likely(small_doc && !train_flat && d_slot < 4usize && f_idx < key_pred_len[d_slot] as usize) {
+                        let kp = &key_preds[d_slot][f_idx];
+                        let rl = kp.raw_len as usize;
+                        let in0 = unsafe ptr::read_unaligned::<u64>(p + pos);
+                        let ok_pred = if likely(rl <= 8usize) {
+                            (in0 & kp.mask0) == kp.w0
+                        } else {
+                            let in1 = unsafe ptr::read_unaligned::<u64>(p + pos.wrapping_add(8));
+                            (in0 & kp.mask0 ^ kp.w0 | in1 & kp.mask1 ^ kp.w1) == 0u64
+                        };
+                        if likely(ok_pred) {
+                            unsafe *(tp + tlen) = TAG_RAW_STR as u64 << 56u64 | kp.key_len as u64 << 32u64 | pos.wrapping_add(
+                                1,
+                            ) as u64;
+                            tlen = tlen.wrapping_add(1);
+                            cur_frame = frame_inc_count(cur_frame);
+                            pos = pos.wrapping_add(rl);
+                            matched_pred = true;
                         }
                     }
-                    pos = pos.wrapping_add(1);
-                    let mut val_b = unsafe *(p + pos);
-                    if unlikely(val_b <= b' ') {
-                        pos = unsafe skip_ws_inline(p, pos, n);
-                        if unlikely(pos >= n) {
-                            return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
-                        }
+                    let mut val_b: u8;
+                    if likely(matched_pred) {
                         val_b = unsafe *(p + pos);
+                        if unlikely(val_b <= b' ') {
+                            pos = unsafe skip_ws_inline(p, pos, n);
+                            if unlikely(pos >= n) {
+                                return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
+                            }
+                            val_b = unsafe *(p + pos);
+                        }
+                    } else {
+                        let kr = self.parse_string_inline(p, pos, n, small_doc, &mut need_utf8, tp, tlen)?;
+                        key_word = unsafe *(tp + tlen);
+                        pos = kr.pos;
+                        tlen = kr.tlen;
+                        cur_frame = frame_inc_count(cur_frame);
+
+                        let mut cb = unsafe *(p + pos);
+                        if unlikely(cb != b':') {
+                            colon_direct = false;
+                            pos = unsafe skip_ws_inline(p, pos, n);
+                            if unlikely(pos >= n) {
+                                return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
+                            }
+                            cb = unsafe *(p + pos);
+                            if unlikely(cb != b':') {
+                                return Err(JsonError::new(JsonErrorKind::UnexpectedToken, pos));
+                            }
+                        }
+                        pos = pos.wrapping_add(1);
+                        raw_key_len = pos.wrapping_sub(key_start);
+                        val_b = unsafe *(p + pos);
+                        let mut pred_raw_len = raw_key_len;
+                        if unlikely(val_b <= b' ') {
+                            train_flat = false;
+                            if val_b == b' ' {
+                                pos = pos.wrapping_add(1);
+                                pred_raw_len = raw_key_len.wrapping_add(1);
+                                val_b = unsafe *(p + pos);
+                                if unlikely(val_b <= b' ') {
+                                    pos = unsafe skip_ws_inline(p, pos, n);
+                                    if unlikely(pos >= n) {
+                                        return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
+                                    }
+                                    val_b = unsafe *(p + pos);
+                                }
+                            } else {
+                                pos = unsafe skip_ws_inline(p, pos, n);
+                                if unlikely(pos >= n) {
+                                    return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
+                                }
+                                val_b = unsafe *(p + pos);
+                            }
+                        }
+                        if small_doc && colon_direct && d_slot < 4usize && f_idx < 16usize && (key_word >> 56u64) as u8 == TAG_RAW_STR && pred_raw_len >= 3usize && pred_raw_len <= 16usize {
+                            let m0 = tape_byte_mask_u64(pred_raw_len);
+                            let w0 = unsafe ptr::read_unaligned::<u64>(p + key_start) & m0;
+                            let mut m1: u64 = 0u64;
+                            let mut w1: u64 = 0u64;
+                            if pred_raw_len > 8usize {
+                                m1 = tape_byte_mask_u64(pred_raw_len.wrapping_sub(8));
+                                w1 = unsafe ptr::read_unaligned::<u64>(p + key_start.wrapping_add(8)) & m1;
+                            }
+                            key_preds[d_slot][f_idx] = TapeKeyPredEntry {
+                                w0: w0,
+                                mask0: m0,
+                                w1: w1,
+                                mask1: m1,
+                                raw_len: pred_raw_len as u8,
+                                key_len: raw_key_len.wrapping_sub(3) as u8,
+                                _pad: [0u8; 6],
+                            };
+                            if f_idx >= key_pred_len[d_slot] as usize {
+                                key_pred_len[d_slot] = f_idx.wrapping_add(1) as u8;
+                            }
+                        }
                     }
                     let mut sep_b: u8;
                     if val_b == b'"' {
-                        let vr = self.parse_string_inline(p, pos, n, small_doc, check_utf8, tp, tlen)?;
+                        train_flat = false;
+                        let vr = self.parse_string_val_inline(p, pos, n, small_doc, &mut need_utf8, tp, tlen)?;
                         pos = vr.pos;
                         tlen = vr.tlen;
                         sep_b = unsafe *(p + pos);
-                    } else if val_b == b'{' || val_b == b'[' {
+                    } else if val_b == b'{' {
                         unsafe *(st_p + depth.wrapping_sub(1)) = cur_frame;
-                        state = 0u8;
+                        if unlikely(depth >= TAPE_MAX_DEPTH) {
+                            return Err(JsonError::new(JsonErrorKind::DepthLimit, pos));
+                        }
+                        if unlikely(tlen > tlimit) {
+                            tp = self.grow_tape(tlen.wrapping_add(8));
+                            tlimit = self.tape.len().wrapping_sub(8);
+                        }
+                        let next_open = tlen;
+                        tlen = next_open.wrapping_add(1);
+                        let child_frame = pack_frame(next_open, true, 0u32);
+                        unsafe *(st_p + depth) = child_frame;
+                        depth = depth.wrapping_add(1);
+                        pos = unsafe skip_ws_inline(p, pos.wrapping_add(1), n);
+                        if likely(pos < n && unsafe *(p + pos) == b'"') {
+                            cur_frame = child_frame;
+                            parent_is_arr = false;
+                            train_flat = false;
+                            continue;
+                        }
+                        state = 2u8;
                         break;
+                    } else if val_b == b'[' {
+                        let ab0 = unsafe *(p + pos.wrapping_add(1));
+                        if likely(ab0.wrapping_sub(b'0') <= 9u8 || ab0 == b'-') && likely(depth < TAPE_MAX_DEPTH) {
+                            // Inline fast scalar-array path inside object loop (e.g. `"seats": [100, 101, 102, 103]`).
+                            let arr_open = tlen;
+                            tlen = arr_open.wrapping_add(1);
+                            let mut arr_cnt: u32 = 0u32;
+                            let mut ap = pos.wrapping_add(1);
+                            let mut aeb = ab0;
+                            let mut fell_back = false;
+                            loop {
+                                if unlikely(tlen > tlimit) {
+                                    tp = self.grow_tape(tlen.wrapping_add(8));
+                                    tlimit = self.tape.len().wrapping_sub(8);
+                                }
+                                let ar = TapeParser::parse_scalar_inline(p, ap, aeb, n, tp, tlen)?;
+                                ap = ar.pos;
+                                tlen = ar.tlen;
+                                arr_cnt = arr_cnt.wrapping_add(1u32);
+                                let mut asep = ar.next_b;
+                                if unlikely(asep <= b' ') {
+                                    ap = unsafe skip_ws_inline(p, ap, n);
+                                    if unlikely(ap >= n) {
+                                        return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
+                                    }
+                                    asep = unsafe *(p + ap);
+                                }
+                                if asep == b',' {
+                                    ap = ap.wrapping_add(1);
+                                    aeb = unsafe *(p + ap);
+                                    if aeb == b' ' {
+                                        ap = ap.wrapping_add(1);
+                                        aeb = unsafe *(p + ap);
+                                    } else if unlikely(aeb <= b' ') {
+                                        ap = unsafe skip_ws_inline(p, ap, n);
+                                        if unlikely(ap >= n) {
+                                            return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
+                                        }
+                                        aeb = unsafe *(p + ap);
+                                    }
+                                    if likely(
+                                        aeb.wrapping_sub(b'0') <= 9u8 || aeb == b'-' || aeb == b't' || aeb == b'f' || aeb == b'n',
+                                    ) {
+                                        continue;
+                                    }
+                                    unsafe {
+                                        *(st_p + depth.wrapping_sub(1)) = cur_frame;
+                                        *(st_p + depth) = pack_frame(arr_open, false, arr_cnt);
+                                    }
+                                    depth = depth.wrapping_add(1);
+                                    pos = ap;
+                                    state = 0u8;
+                                    fell_back = true;
+                                    break;
+                                }
+                                if likely(asep == b']') {
+                                    if unlikely(tlen > tlimit) {
+                                        tp = self.grow_tape(tlen.wrapping_add(8));
+                                        tlimit = self.tape.len().wrapping_sub(8);
+                                    }
+                                    let arr_close = tlen;
+                                    tlen = arr_close.wrapping_add(1);
+                                    unsafe {
+                                        *(tp + arr_close) = make_word(TAG_ARR_CLOSE, arr_open as u64);
+                                        *(tp + arr_open) = make_container_open(TAG_ARR_OPEN, arr_close, arr_cnt);
+                                    }
+                                    pos = ap.wrapping_add(1);
+                                    break;
+                                }
+                                return Err(JsonError::new(JsonErrorKind::UnexpectedToken, ap));
+                            }
+                            if unlikely(fell_back) {
+                                break;
+                            }
+                            train_flat = false;
+                            sep_b = unsafe *(p + pos);
+                        } else {
+                            unsafe *(st_p + depth.wrapping_sub(1)) = cur_frame;
+                            state = 0u8;
+                            break;
+                        }
                     } else {
+                        let val_tidx = tlen;
                         let vr = TapeParser::parse_scalar_inline(p, pos, val_b, n, tp, tlen)?;
                         pos = vr.pos;
                         tlen = vr.tlen;
                         sep_b = vr.next_b;
+                        if train_flat {
+                            let ktag = (key_word >> 56u64) as u8;
+                            let vtag = (unsafe *(tp + val_tidx) >> 56u64) as u8;
+                            if colon_direct && ktag == TAG_RAW_STR && raw_key_len >= 3 && raw_key_len <= 16 && flat_cnt < 16 && (vtag == TAG_INLINE_INT || vtag == TAG_DOUBLE || vtag == TAG_TRUE || vtag == TAG_FALSE || vtag == TAG_NULL) {
+                                let w0 = unsafe ptr::read_unaligned::<u64>(p + key_start);
+                                let m0 = tape_byte_mask_u64(raw_key_len);
+                                let mut w1: u64 = 0u64;
+                                let mut m1: u64 = 0u64;
+                                if raw_key_len > 8 {
+                                    m1 = tape_byte_mask_u64(raw_key_len.wrapping_sub(8));
+                                    w1 = unsafe ptr::read_unaligned::<u64>(p + key_start.wrapping_add(8)) & m1;
+                                }
+                                let fkind = if vtag == TAG_INLINE_INT {
+                                    TAPE_FLAT_INT
+                                } else if vtag == TAG_DOUBLE {
+                                    TAPE_FLAT_FLOAT
+                                } else if vtag == TAG_TRUE || vtag == TAG_FALSE {
+                                    TAPE_FLAT_BOOL
+                                } else {
+                                    TAPE_FLAT_NULL
+                                };
+                                flat_masks[flat_cnt] = TapeFlatFieldMask {
+                                    w0: w0 & m0,
+                                    mask0: m0,
+                                    w1: w1,
+                                    mask1: m1,
+                                    raw_len: raw_key_len as u8,
+                                    key_len: raw_key_len.wrapping_sub(3) as u8,
+                                    kind: fkind,
+                                    _pad: 0u8,
+                                };
+                                flat_cnt = flat_cnt.wrapping_add(1);
+                            } else {
+                                train_flat = false;
+                            }
+                        }
                     }
 
                     if unlikely(sep_b <= b' ') {
+                        train_flat = false;
                         pos = unsafe skip_ws_inline(p, pos, n);
                         if unlikely(pos >= n) {
                             return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
@@ -1859,6 +1760,7 @@ extend TapeParser {
                         if likely(kb == b'"') {
                             continue;
                         }
+                        train_flat = false;
                         if likely(kb <= b' ') {
                             pos = unsafe skip_ws_inline(p, pos, n);
                             if unlikely(pos >= n) {
@@ -1880,6 +1782,26 @@ extend TapeParser {
                             *(tp + open_idx) = make_container_open(TAG_OBJ_OPEN, close_idx, obj_cnt);
                         }
                         pos = pos.wrapping_add(1);
+                        // Fast homogeneous flat-object array loop when the first element trained cleanly.
+                        if train_flat && flat_cnt >= 1 && (unsafe ptr::read_unaligned::<u32>(p + pos) & 0x00FF_FFFFu32) == 0x0022_7B2Cu32 {
+                            let parent_slot = unsafe (st_p + depth.wrapping_sub(2));
+                            let (npos, ntlen) = self.parse_flat_object_array_tape(
+                                p,
+                                n,
+                                pos,
+                                tlen,
+                                &flat_masks[0],
+                                flat_cnt,
+                                parent_slot,
+                            );
+                            pos = npos;
+                            tlen = ntlen;
+                            tp = self.tape.as_mut_ptr();
+                            tlimit = self.tape.len().wrapping_sub(8);
+                            depth = depth.wrapping_sub(1);
+                            state = 1u8;
+                            break;
+                        }
                         // Fast array-of-objects transition: `},{"` stays inside this inner loop with one u32 load
                         // and unchanged `depth`!
                         if likely(parent_is_arr) {
@@ -1893,6 +1815,7 @@ extend TapeParser {
                                 }
                                 cur_frame = pack_frame(next_open, true, 0u32);
                                 pos = pos.wrapping_add(2);
+                                train_flat = false;
                                 continue;
                             }
                             if likely((next3 & 0xFFFFu32) == 0x7B2Cu32) {
@@ -1907,6 +1830,19 @@ extend TapeParser {
                                 unsafe *(st_p + depth.wrapping_sub(1)) = cur_frame;
                                 state = 2u8;
                                 break;
+                            }
+                        }
+                        // Fast parent-object sibling transition: `}, <ws> "` stays inside this loop
+                        // for nested object maps (e.g. pretty-printed key->object catalogs).
+                        if !parent_is_arr && depth >= 2 && unsafe *(p + pos) == b',' {
+                            let npos = unsafe skip_ws_inline(p, pos.wrapping_add(1), n);
+                            if likely(npos < n && unsafe *(p + npos) == b'"') {
+                                depth = depth.wrapping_sub(1);
+                                cur_frame = unsafe *(st_p + depth.wrapping_sub(1));
+                                parent_is_arr = depth >= 2 && !frame_is_obj(unsafe *(st_p + depth.wrapping_sub(2)));
+                                train_flat = false;
+                                pos = npos;
+                                continue;
                             }
                         }
                         depth = depth.wrapping_sub(1);
@@ -1951,7 +1887,7 @@ extend TapeParser {
                     if unlikely(depth >= TAPE_MAX_DEPTH) {
                         return Err(JsonError::new(JsonErrorKind::DepthLimit, pos));
                     }
-                    let open_idx = tlen;
+                    let mut open_idx = tlen;
                     tlen = open_idx.wrapping_add(1);
                     pos = unsafe skip_ws_inline(p, pos.wrapping_add(1), n);
                     if unlikely(pos >= n) {
@@ -1986,7 +1922,7 @@ extend TapeParser {
                         }
                         let mut sep_b: u8;
                         if eb == b'"' {
-                            let er = self.parse_string_inline(p, pos, n, small_doc, check_utf8, tp, tlen)?;
+                            let er = self.parse_string_inline(p, pos, n, small_doc, &mut need_utf8, tp, tlen)?;
                             pos = er.pos;
                             tlen = er.tlen;
                             sep_b = unsafe *(p + pos);
@@ -2018,6 +1954,7 @@ extend TapeParser {
                             continue;
                         }
                         if sep_b == b']' {
+                            let elem_cnt = frame_count(arr_frame);
                             depth = depth.wrapping_sub(1);
                             if unlikely(tlen > tlimit) {
                                 tp = self.grow_tape(tlen.wrapping_add(8));
@@ -2027,9 +1964,74 @@ extend TapeParser {
                             tlen = close_idx.wrapping_add(1);
                             unsafe {
                                 *(tp + close_idx) = make_word(TAG_ARR_CLOSE, open_idx as u64);
-                                *(tp + open_idx) = make_container_open(TAG_ARR_OPEN, close_idx, frame_count(arr_frame));
+                                *(tp + open_idx) = make_container_open(TAG_ARR_OPEN, close_idx, elem_cnt);
                             }
                             pos = pos.wrapping_add(1);
+                            if depth > 0 {
+                                let pf = unsafe *(st_p + depth.wrapping_sub(1));
+                                let next2 = unsafe ptr::read_unaligned::<u16>(p + pos);
+                                if frame_is_obj(pf) {
+                                    if (next2 & 0xFFu16) == b',' as u16 {
+                                        pos = pos.wrapping_add(1);
+                                        state = 3u8;
+                                        break;
+                                    }
+                                } else if next2 == 0x5B2Cu16 {
+                                    // Fast nested coordinate-pair / numeric-array sibling transition: `],[`
+                                    if elem_cnt == 2u32 {
+                                        let nb0 = unsafe *(p + pos.wrapping_add(2));
+                                        if nb0 == b'-' || nb0.wrapping_sub(b'0') <= 9u8 {
+                                            let parent_slot = unsafe (st_p + depth.wrapping_sub(1));
+                                            let (npos, ntlen) = self.parse_flat_pair_array_tape(
+                                                p,
+                                                n,
+                                                pos,
+                                                tlen,
+                                                parent_slot,
+                                            );
+                                            pos = npos;
+                                            tlen = ntlen;
+                                            tp = self.tape.as_mut_ptr();
+                                            tlimit = self.tape.len().wrapping_sub(8);
+                                            state = 1u8;
+                                            break;
+                                        }
+                                    }
+                                    if unlikely(tlen > tlimit) {
+                                        tp = self.grow_tape(tlen.wrapping_add(8));
+                                        tlimit = self.tape.len().wrapping_sub(8);
+                                    }
+                                    let parent_slot = unsafe (st_p + depth.wrapping_sub(1));
+                                    unsafe *parent_slot = frame_inc_count(pf);
+                                    open_idx = tlen;
+                                    tlen = open_idx.wrapping_add(1);
+                                    arr_frame = pack_frame(open_idx, false, 0u32);
+                                    unsafe *(st_p + depth) = arr_frame;
+                                    depth = depth.wrapping_add(1);
+                                    pos = pos.wrapping_add(2);
+                                    eb = unsafe *(p + pos);
+                                    if unlikely(eb <= b' ') {
+                                        pos = unsafe skip_ws_inline(p, pos, n);
+                                        if unlikely(pos >= n) {
+                                            return Err(JsonError::new(JsonErrorKind::UnexpectedEof, n));
+                                        }
+                                        eb = unsafe *(p + pos);
+                                    }
+                                    if unlikely(eb == b']') {
+                                        let cidx = tlen;
+                                        tlen = cidx.wrapping_add(1);
+                                        depth = depth.wrapping_sub(1);
+                                        unsafe {
+                                            *(tp + cidx) = make_word(TAG_ARR_CLOSE, open_idx as u64);
+                                            *(tp + open_idx) = make_container_open(TAG_ARR_OPEN, cidx, 0u32);
+                                        }
+                                        pos = pos.wrapping_add(1);
+                                        state = 1u8;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
                             state = 1u8;
                             break;
                         }
@@ -2037,7 +2039,7 @@ extend TapeParser {
                     }
                     continue;
                 }
-                let sr = self.parse_state0_scalar_or_str(p, pos, b, n, small_doc, check_utf8, tp, tlen)?;
+                let sr = self.parse_state0_scalar_or_str(p, pos, b, n, small_doc, &mut need_utf8, tp, tlen)?;
                 pos = sr.pos;
                 tlen = sr.tlen;
                 state = 1u8;
@@ -2082,6 +2084,25 @@ extend TapeParser {
                     *(tp + open_idx) = make_container_open(TAG_OBJ_OPEN, close_idx, cnt);
                 }
                 pos = pos.wrapping_add(1);
+                if depth > 0 && !frame_is_obj(unsafe *(st_p + depth.wrapping_sub(1))) && (unsafe ptr::read_unaligned::<
+                    u32
+                >(p + pos) & 0x00FF_FFFFu32) == 0x0022_7B2Cu32 {
+                    if unlikely(tlen > tlimit) {
+                        tp = self.grow_tape(tlen.wrapping_add(8));
+                        tlimit = self.tape.len().wrapping_sub(8);
+                    }
+                    let parent = depth.wrapping_sub(1);
+                    let next_open = tlen;
+                    tlen = next_open.wrapping_add(1);
+                    unsafe {
+                        *(st_p + parent) = frame_inc_count(*(st_p + parent));
+                        *(st_p + depth) = pack_frame(next_open, true, 0u32);
+                    }
+                    depth = depth.wrapping_add(1);
+                    pos = pos.wrapping_add(2);
+                    state = 2u8;
+                    continue;
+                }
                 state = 1u8;
                 continue;
             }
@@ -2100,6 +2121,25 @@ extend TapeParser {
                     *(tp + open_idx) = make_container_open(TAG_ARR_OPEN, close_idx, cnt);
                 }
                 pos = pos.wrapping_add(1);
+                if depth > 0 && !frame_is_obj(unsafe *(st_p + depth.wrapping_sub(1))) && (unsafe ptr::read_unaligned::<
+                    u32
+                >(p + pos) & 0x00FF_FFFFu32) == 0x0022_7B2Cu32 {
+                    if unlikely(tlen > tlimit) {
+                        tp = self.grow_tape(tlen.wrapping_add(8));
+                        tlimit = self.tape.len().wrapping_sub(8);
+                    }
+                    let parent = depth.wrapping_sub(1);
+                    let next_open = tlen;
+                    tlen = next_open.wrapping_add(1);
+                    unsafe {
+                        *(st_p + parent) = frame_inc_count(*(st_p + parent));
+                        *(st_p + depth) = pack_frame(next_open, true, 0u32);
+                    }
+                    depth = depth.wrapping_add(1);
+                    pos = pos.wrapping_add(2);
+                    state = 2u8;
+                    continue;
+                }
                 state = 1u8;
                 continue;
             }
@@ -2347,57 +2387,145 @@ extend<'a> TapeRef<'a> {
         return None;
     }
 
-    /// Serialize this tape subtree back into compact RFC 8259 JSON.
-    pub fn dump_into(self: Self, out: &mut String) {
+    /// Return the unescaped raw source slice for a `TAG_RAW_STR` tape node without copying,
+    /// or `None` if this node is an escaped string or non-string value.
+    @always_inline
+    pub const fn raw_str(self: Self) Option<str<'a>> {
+        let w = unsafe *(self.parser.tape_ptr + self.idx);
+        if word_tag(w) == TAG_RAW_STR {
+            return Some(read_tape_str(self.parser, w));
+        }
+        return None;
+    }
+
+    fn dump_into_buf(self: Self, b: &mut DomBuf) {
         let tp = self.parser.tape_ptr;
         let w = unsafe *(tp + self.idx);
         let tag = word_tag(w);
         switch tag {
-            0x00u8 => out.push_str("null"), // TAG_NULL
-            0x04u8 => out.push_str("true"), // TAG_TRUE
-            0x08u8 => out.push_str("false"), // TAG_FALSE
-            0x0Cu8 => jnum::format_i64_into(decode_inline_int(w), out), // TAG_INLINE_INT
-            0x01u8 => jnum::format_i64_into((unsafe *(tp + self.idx + 1)) as i64, out), // TAG_INT64
-            0x05u8 => jnum::format_u64_into(unsafe *(tp + self.idx + 1), out), // TAG_UINT64
-            0x09u8 => jnum::format_f64_into(f64::from_bits(unsafe *(tp + self.idx + 1)), out), // TAG_DOUBLE
-            0x10u8 => s1::write_escaped_str(read_tape_str(self.parser, w), out), // TAG_RAW_STR
-            0x14u8 => s1::write_escaped_str(read_tape_str(self.parser, w), out), // TAG_STRING
+            0x00u8 => b.write_null(),
+            0x04u8 => b.write_bool(true),
+            0x08u8 => b.write_bool(false),
+            0x0Cu8 => b.write_i64(decode_inline_int(w)),
+            0x01u8 => b.write_i64((unsafe *(tp + self.idx + 1)) as i64),
+            0x05u8 => b.write_u64(unsafe *(tp + self.idx + 1)),
+            0x09u8 => b.write_f64(f64::from_bits(unsafe *(tp + self.idx + 1))),
+            0x10u8 => b.write_clean_quoted(read_tape_str(self.parser, w)),
+            0x14u8 => b.write_escaped_str(read_tape_str(self.parser, w)),
             0x02u8 => {
-                // TAG_ARR_OPEN
-                out.push_byte(b'[');
+                b.write_byte(b'[');
                 let end = container_close_idx(w);
                 let mut cur = self.idx + 1;
                 let mut first = true;
                 while cur < end {
                     if !first {
-                        out.push_byte(b',');
+                        b.write_byte(b',');
                     }
                     first = false;
                     let elem = TapeRef::<'a> { parser: self.parser, idx: cur };
-                    elem.dump_into(out);
+                    elem.dump_into_buf(b);
                     cur = next_tape_idx(tp, cur);
                 }
-                out.push_byte(b']');
+                b.write_byte(b']');
             },
             0x06u8 => {
-                // TAG_OBJ_OPEN
-                out.push_byte(b'{');
+                b.write_byte(b'{');
                 let end = container_close_idx(w);
                 let mut cur = self.idx + 1;
                 let mut first = true;
                 while cur < end {
                     if !first {
-                        out.push_byte(b',');
+                        b.write_byte(b',');
                     }
                     first = false;
                     let kw = unsafe *(tp + cur);
-                    s1::write_escaped_str(read_tape_str(self.parser, kw), out);
-                    out.push_byte(b':');
+                    if likely(word_tag(kw) == TAG_RAW_STR) {
+                        b.write_clean_key_colon(read_tape_str(self.parser, kw));
+                    } else {
+                        b.write_escaped_str(read_tape_str(self.parser, kw));
+                        b.write_byte(b':');
+                    }
                     let val_idx = cur + 1;
                     let val = TapeRef::<'a> { parser: self.parser, idx: val_idx };
-                    val.dump_into(out);
+                    val.dump_into_buf(b);
                     cur = next_tape_idx(tp, val_idx);
                 }
+                b.write_byte(b'}');
+            },
+            _ => {},
+        }
+    }
+
+    /// Serialize this tape subtree back into compact RFC 8259 JSON using direct-pointer writes.
+    pub fn dump_into(self: Self, out: &mut String) {
+        let mut b = DomBuf::from_string(replace(out, String::new()));
+        self.dump_into_buf(&mut b);
+        *out = b.into_string();
+    }
+
+    /// Serialize this tape subtree as indented pretty-printed JSON into `out`.
+    pub fn dump_pretty_into(self: Self, out: &mut String, indent: usize, level: usize) {
+        let tp = self.parser.tape_ptr;
+        let w = unsafe *(tp + self.idx);
+        let tag = word_tag(w);
+        switch tag {
+            0x00u8 => out.push_str("null"),
+            0x04u8 => out.push_str("true"),
+            0x08u8 => out.push_str("false"),
+            0x0Cu8 => jnum::format_i64_into(decode_inline_int(w), out),
+            0x01u8 => jnum::format_i64_into((unsafe *(tp + self.idx + 1)) as i64, out),
+            0x05u8 => jnum::format_u64_into(unsafe *(tp + self.idx + 1), out),
+            0x09u8 => jnum::format_f64_into(f64::from_bits(unsafe *(tp + self.idx + 1)), out),
+            0x10u8 => s1::write_escaped_str(read_tape_str(self.parser, w), out),
+            0x14u8 => s1::write_escaped_str(read_tape_str(self.parser, w), out),
+            0x02u8 => {
+                let end = container_close_idx(w);
+                if self.idx + 1 >= end {
+                    out.push_str("[]");
+                    return;
+                }
+                out.push_str("[\n");
+                let mut cur = self.idx + 1;
+                let mut first = true;
+                while cur < end {
+                    if !first {
+                        out.push_str(",\n");
+                    }
+                    first = false;
+                    tape_push_spaces(out, (level + 1) * indent);
+                    let elem = TapeRef::<'a> { parser: self.parser, idx: cur };
+                    elem.dump_pretty_into(out, indent, level + 1);
+                    cur = next_tape_idx(tp, cur);
+                }
+                out.push_byte(b'\n');
+                tape_push_spaces(out, level * indent);
+                out.push_byte(b']');
+            },
+            0x06u8 => {
+                let end = container_close_idx(w);
+                if self.idx + 1 >= end {
+                    out.push_str("{}");
+                    return;
+                }
+                out.push_str("{\n");
+                let mut cur = self.idx + 1;
+                let mut first = true;
+                while cur < end {
+                    if !first {
+                        out.push_str(",\n");
+                    }
+                    first = false;
+                    tape_push_spaces(out, (level + 1) * indent);
+                    let kw = unsafe *(tp + cur);
+                    s1::write_escaped_str(read_tape_str(self.parser, kw), out);
+                    out.push_str(": ");
+                    let val_idx = cur + 1;
+                    let val = TapeRef::<'a> { parser: self.parser, idx: val_idx };
+                    val.dump_pretty_into(out, indent, level + 1);
+                    cur = next_tape_idx(tp, val_idx);
+                }
+                out.push_byte(b'\n');
+                tape_push_spaces(out, level * indent);
                 out.push_byte(b'}');
             },
             _ => {},
@@ -2408,6 +2536,181 @@ extend<'a> TapeRef<'a> {
         let mut out = String::with_capacity(64);
         self.dump_into(&mut out);
         return out;
+    }
+
+    pub fn to_string_pretty(self: Self, indent: usize) String {
+        let mut out = String::with_capacity(128);
+        self.dump_pretty_into(&mut out, indent, 0);
+        return out;
+    }
+}
+
+fn tape_push_spaces(out: &mut String, count: usize) {
+    for _ in 0..count {
+        out.push_byte(b' ');
+    }
+}
+
+/// Direct-pointer compact JSON serializer shared by `TapeRef`, `Value`, and `ArenaDoc`.
+pub(package) struct DomBuf {
+    buf: String,
+    out_ptr: *mut u8,
+    out_len: usize,
+    out_cap: usize,
+}
+
+extend DomBuf {
+    pub(package) const fn from_string(buf: String) DomBuf {
+        return DomBuf { buf: buf, out_ptr: null, out_len: 0, out_cap: 0 };
+    }
+
+    @always_inline
+    const fn sync_len(self: &mut Self) {
+        let cur_len = self.buf.len();
+        let cap = self.buf.capacity();
+        if self.out_len > cur_len && self.out_len <= cap {
+            self.buf.advance_len(self.out_len - cur_len);
+        }
+    }
+
+    @noinline
+    const fn flush(self: &mut Self) {
+        if self.out_cap > 0 {
+            self.sync_len();
+            self.out_ptr = null;
+            self.out_len = 0;
+            self.out_cap = 0;
+        }
+    }
+
+    @noinline
+    fn grow_slow(self: &mut Self, need: usize) {
+        if self.out_cap > 0 {
+            self.sync_len();
+        }
+        let min_add = if self.buf.capacity() < 64 && need < 256 {
+            256
+        } else {
+            need
+        };
+        self.buf.reserve(min_add);
+        self.out_ptr = self.buf.as_mut_ptr();
+        self.out_len = self.buf.len();
+        self.out_cap = self.buf.capacity();
+    }
+
+    @always_inline
+    pub(package) fn ensure_room(self: &mut Self, need: usize) {
+        if unlikely(self.out_len.wrapping_add(need) > self.out_cap) {
+            self.grow_slow(need);
+        }
+    }
+
+    pub(package) fn into_string(self: Self) String {
+        let mut s = self;
+        s.flush();
+        return replace(&mut s.buf, String::new());
+    }
+
+    @always_inline
+    pub(package) fn write_byte(self: &mut Self, b: u8) {
+        self.ensure_room(1);
+        let pos = self.out_len;
+        unsafe *(self.out_ptr + pos) = b;
+        self.out_len = pos.wrapping_add(1);
+    }
+
+    @always_inline
+    pub(package) fn write_null(self: &mut Self) {
+        self.ensure_room(4);
+        let pos = self.out_len;
+        unsafe ptr::write_unaligned::<u32>(self.out_ptr + pos, 0x6C6C_756Eu32);
+        self.out_len = pos.wrapping_add(4);
+    }
+
+    @always_inline
+    pub(package) fn write_bool(self: &mut Self, v: bool) {
+        self.ensure_room(5);
+        let pos = self.out_len;
+        let p = self.out_ptr;
+        if v {
+            unsafe ptr::write_unaligned::<u32>(p + pos, 0x6575_7274u32);
+            self.out_len = pos.wrapping_add(4);
+        } else {
+            unsafe {
+                ptr::write_unaligned::<u32>(p + pos, 0x736C_6166u32);
+                *(p + pos.wrapping_add(4)) = b'e';
+            }
+            self.out_len = pos.wrapping_add(5);
+        }
+    }
+
+    @always_inline
+    pub(package) fn write_i64(self: &mut Self, v: i64) {
+        self.ensure_room(24);
+        let pos = self.out_len;
+        let w = unsafe jnum::format_i64_to_ptr(v, self.out_ptr + pos);
+        self.out_len = pos.wrapping_add(w);
+    }
+
+    @always_inline
+    pub(package) fn write_u64(self: &mut Self, v: u64) {
+        self.ensure_room(24);
+        let pos = self.out_len;
+        let w = unsafe jnum::format_u64_to_ptr(v, self.out_ptr + pos);
+        self.out_len = pos.wrapping_add(w);
+    }
+
+    @always_inline
+    pub(package) fn write_f64(self: &mut Self, v: f64) {
+        self.ensure_room(32);
+        let pos = self.out_len;
+        let w = unsafe jnum::format_f64_to_ptr(v, self.out_ptr + pos);
+        self.out_len = pos.wrapping_add(w);
+    }
+
+    @always_inline
+    pub(package) fn write_clean_quoted(self: &mut Self, s: str) {
+        let n = s.len();
+        self.ensure_room(n.wrapping_add(2));
+        let pos = self.out_len;
+        let p = self.out_ptr;
+        unsafe {
+            *(p + pos) = b'"';
+            if n > 0 {
+                ptr::copy_nonoverlapping(s.ptr(), p + pos.wrapping_add(1), n);
+            }
+            *(p + pos.wrapping_add(1).wrapping_add(n)) = b'"';
+        }
+        self.out_len = pos.wrapping_add(n).wrapping_add(2);
+    }
+
+    @always_inline
+    pub(package) fn write_clean_key_colon(self: &mut Self, k: str) {
+        let n = k.len();
+        self.ensure_room(n.wrapping_add(3));
+        let pos = self.out_len;
+        let p = self.out_ptr;
+        unsafe {
+            *(p + pos) = b'"';
+            if n > 0 {
+                ptr::copy_nonoverlapping(k.ptr(), p + pos.wrapping_add(1), n);
+            }
+            ptr::write_unaligned::<u16>(p + pos.wrapping_add(1).wrapping_add(n), 0x3A22u16);
+        }
+        self.out_len = pos.wrapping_add(n).wrapping_add(3);
+    }
+
+    @always_inline
+    pub(package) fn write_escaped_str(self: &mut Self, s: str) {
+        let n = s.len();
+        let sp = s.ptr();
+        if likely(s1::find_string_special(sp, 0, n) == n) {
+            self.write_clean_quoted(s);
+            return;
+        }
+        self.flush();
+        s1::write_escaped_str(s, &mut self.buf);
     }
 }
 
