@@ -42,7 +42,6 @@ pub(package) struct Run {
     pre_insts: Vector<u32>,
     always: Vector<bool>,
     sole: Vector<bool>,
-    pre_rare: Vector<bool>,
     unit: Vector<u32>,
     bunit: Vector<u32>,
     bsym: Vector<u32>,
@@ -314,10 +313,8 @@ extend Run {
             bsym.push(hd.syms[k - held as usize]);
         }
         // Phase 3: run top-down interprocedural facts, duplicate-body dedup, and initialize worker scratch/summaries.
-        let mut pre_rare = Vector::<bool>::new();
-        pre_rare_callees(p, &bodies, held, &order, &bsym, &mut pre_rare);
         prop_top_down(p, &mut bodies, held, &bsym);
-        let dup = duplicates(p, &bodies, held, &bsym, &shape, &always, &sole, &pre_rare, &bunit, &unit, &level, cf.jobs);
+        let dup = duplicates(p, &bodies, held, &bsym, &shape, &always, &sole, &bunit, &unit, &level, cf.jobs);
         for k in 0..held as usize {
             if dup[k] != NONE {
                 edges.push(dup[k] as u64 << 32 | k as u64);
@@ -390,7 +387,6 @@ extend Run {
             unit: unit,
             always: always,
             sole: sole,
-            pre_rare: pre_rare,
             bunit: bunit,
             bsym: bsym,
             level: level,
@@ -604,12 +600,7 @@ extend Run {
             null
         };
         sc.il.events.truncate(0);
-        let cold_fn = r.pre_rare[j as usize];
-        let inl_bu = if cold_fn && r.cf.inline.warm > il::SIZE.warm {
-            il::SIZE
-        } else {
-            r.cf.inline
-        };
+        let inl_bu = r.cf.inline;
         let c_always = r.bsym[j as usize] != NONE && p.syms[r.bsym[j as usize] as usize].always;
         let acyc1 = sc.o.known_acyclic();
         let inlined = sc.il.run(p, &rd, &r.level, &r.unit, j, r.sole[j as usize], c_always, acyc1, inl_bu, b);
@@ -690,25 +681,11 @@ extend Run {
         if sc.o.tail_self(p, b, j) {
             let _ = sc.o.run(p, b, true);
         }
-        if r.inline && !cold_fn && b.insts.len() as u32 <= il::SELF_PEEL_INIT && sc.il.peel_self(p, j, inl_bu, b) {
+        if r.inline && b.insts.len() as u32 <= il::SELF_PEEL_INIT && sc.il.peel_self(p, j, inl_bu, b) {
             sc.o.forget();
             let _ = sc.o.run(p, b, true);
         }
-        let bu = if cold_fn {
-            lu::Budgets {
-                peel: 0,
-                partial: 0,
-                version: 0,
-                version_checks: 0,
-                unswitch: 0,
-                rotate: r.cf.loops.rotate,
-                vector: 0,
-                interleave: 0,
-                fin: r.cf.loops.fin,
-            }
-        } else {
-            r.cf.loops
-        };
+        let bu = r.cf.loops;
         if sc.o.narrow_ints(p, b, bu.vector != 0) {
             let _ = sc.o.run(p, b, true);
         }
@@ -1082,9 +1059,7 @@ extend Run {
 
     fn key_of(self: &Self, p: &Package, j: u32, b: &Body, ins: &mut Vector<u32>) u128 {
         let mut h = ch::Hash128 { a: (self.oc.cfg >> 64) as u64, b: self.oc.cfg as u64 };
-        h.w(
-            self.shape[j as usize] as u64 | self.always[j as usize] as u64 << 1 | self.sole[j as usize] as u64 << 2 | self.pre_rare[j as usize] as u64 << 3,
-        );
+        h.w(self.shape[j as usize] as u64 | self.always[j as usize] as u64 << 1 | self.sole[j as usize] as u64 << 2);
         ch::body_hash(&mut h, p, b, false, self.lines, ins);
         return h.key();
     }
@@ -1524,6 +1499,7 @@ extend Run {
         symbol_tables(pk, finals);
         zero_fill_bodies(pk, finals, &mut sc.o, self.cf.jobs);
         direct_calls(pk);
+        dedup_dispatch(pk, finals, self.held, &mut sc.o);
         let mut dae_touched = Vector::<u32>::new();
         let mut dae_pass = Vector::<u32>::new();
         for _ in 0..4 {
@@ -1997,199 +1973,6 @@ fn sync_switch_counts(b: &mut Body, nb0: usize) {
         let k = q[qi] as usize;
         qi += 1;
         propagate(k, b, &mut edges, &mut queued, &mut q);
-    }
-}
-
-const fn is_init_fini_section(s: str) bool {
-    return s.starts_with(".init_array") || s.starts_with(".fini_array") || s.starts_with(".CRT$XC") || s.starts_with(
-        ".CRT$XT",
-    ) || s.starts_with(".ctors") || s.starts_with(".dtors") || s.find("__mod_init_func") >= 0 || s.find(
-        "mod_init_funcs",
-    ) >= 0 || s.find("__mod_term_func") >= 0 || s.find("mod_term_funcs") >= 0;
-}
-
-fn pre_rare_callees(
-    pk: &Package,
-    bodies: &Vector<Body>,
-    held: u32,
-    order: &Vector<u32>,
-    bsym: &Vector<u32>,
-    pre_rare: &mut Vector<bool>,
-) {
-    let n = bodies.len();
-    let nb = (held as usize).min(n);
-    let ns = pk.syms.len();
-    fill(pre_rare, n, false);
-    if nb == 0 || ns == 0 {
-        return;
-    }
-    let nd = pk.data.len();
-    let mut data_init = Vector::<bool>::new();
-    let mut data_unit = Vector::<u32>::new();
-    fill(&mut data_init, nd, false);
-    fill(&mut data_unit, nd, NONE);
-    for s in 0..ns {
-        let y = pk.syms[s];
-        if y.kind != SK_FUNC && y.def != NONE && y.def as usize < nd {
-            data_unit[y.def as usize] = y.unit;
-            if y.sect != NONE && is_init_fini_section(pk.spell(y.sect)) {
-                data_init[y.def as usize] = true;
-            }
-        }
-    }
-    let mut bad = Vector::<bool>::new();
-    let mut init_root = Vector::<bool>::new();
-    let mut own_data_bad = Vector::<bool>::new();
-    fill(&mut bad, ns, false);
-    fill(&mut init_root, ns, false);
-    fill(&mut own_data_bad, ns, false);
-    for d in 0..nd {
-        let dt = pk.data[d];
-        let du = data_unit[d];
-        if data_init[d] {
-            for r in dt.relocs..dt.relocs + dt.nrelocs {
-                let rs = pk.relocs[r as usize].sym as usize;
-                if rs < ns && (!pk.syms[rs].own || du == pk.syms[rs].unit) {
-                    init_root[rs] = true;
-                }
-            }
-        } else {
-            for r in dt.relocs..dt.relocs + dt.nrelocs {
-                let rs = pk.relocs[r as usize].sym as usize;
-                if rs < ns {
-                    bad[rs] = true;
-                    if pk.syms[rs].own && du == pk.syms[rs].unit {
-                        own_data_bad[rs] = true;
-                    }
-                }
-            }
-        }
-    }
-    for c in 0..pk.held.calls.len() {
-        bad[pk.held.calls[c] as usize] = true;
-    }
-    for k in 0..nb {
-        let s = bsym[k];
-        if s != NONE {
-            let y = pk.syms[s as usize];
-            if y.cold || init_root[s as usize] && !y.hot && ast::pick(
-                y.own,
-                !own_data_bad[s as usize],
-                !bad[s as usize],
-            ) {
-                pre_rare[k] = true;
-            }
-        }
-    }
-    let mut disp = Vector::<u64>::new();
-    for s in 0..ns {
-        let y = pk.syms[s];
-        let own_priv = y.own && (y.linkage == SL_LOCAL || y.internal && pk.unit_closed(y.unit));
-        if y.kind != SK_FUNC || y.def == NONE || y.def >= held || y.own && !own_priv {
-            bad[s] = true;
-            continue;
-        }
-        if !(y.internal || y.pkg_internal || y.linkage == SL_LOCAL) || y.ext || y.used || y.sect != NONE || pk.spell(
-            y.name,
-        ) == "main" {
-            bad[s] = true;
-            continue;
-        }
-        let b = &bodies[y.def as usize];
-        if b.naked || b.tail_call || b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 {
-            bad[s] = true;
-            continue;
-        }
-        disp.truncate(0);
-        let _ = il::dispatch_of(pk, b, true, &mut disp);
-        if disp.len() != 0 {
-            bad[s] = true;
-            continue;
-        }
-    }
-    let mut seen_call = Vector::<bool>::new();
-    let mut warm_call = Vector::<bool>::new();
-    fill(&mut seen_call, ns, false);
-    fill(&mut warm_call, ns, false);
-    let mut warm_edges = Vector::<u64>::new();
-    let mut idx = order.len();
-    while idx != 0 {
-        idx -= 1;
-        let bi = order[idx] as usize;
-        if bi >= nb {
-            continue;
-        }
-        let b = &bodies[bi];
-        if b.syms.len() == 0 {
-            continue;
-        }
-        let caller_sym = bsym[bi];
-        let caller_own = caller_sym != NONE && pk.syms[caller_sym as usize].own;
-        let caller_unit = if caller_sym != NONE {
-            pk.syms[caller_sym as usize].unit
-        } else {
-            NONE
-        };
-        let caller_cold = pre_rare[bi];
-        let nbl = b.blocks.len();
-        for k in 0..nbl {
-            let bk = b.blocks[k];
-            let is_panic = bk.len != 0 && b.insts[(bk.start + bk.len - 1) as usize].op == O_PANIC;
-            let is_cold = caller_cold || (bk.flags & (BLOCK_COLD | BLOCK_UNLIKELY | BLOCK_RARE)) != 0 || is_panic;
-            for i in bk.start..bk.start + bk.len {
-                let t = b.insts[i as usize];
-                if t.op == O_SYMADDR {
-                    bad[b.syms[t.a as usize] as usize] = true;
-                } else if t.op == O_CALL {
-                    let cs = b.syms[t.a as usize] as usize;
-                    let csy = pk.syms[cs];
-                    let cs_same_priv = csy.own && (csy.linkage == SL_LOCAL || csy.internal && csy.unit == caller_unit && pk.unit_closed(
-                        caller_unit,
-                    ));
-                    if caller_own && !cs_same_priv || !caller_own && csy.own {
-                        bad[cs] = true;
-                    } else {
-                        seen_call[cs] = true;
-                        if (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
-                            bad[cs] = true;
-                        } else if !is_cold {
-                            warm_call[cs] = true;
-                            if !bad[cs] {
-                                warm_edges.push(bi as u64 << 32 | cs as u64);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for round in 0..4u32 {
-        if round != 0 {
-            for s in 0..ns {
-                warm_call[s] = false;
-            }
-            for e in 0..warm_edges.len() {
-                let edge = warm_edges[e];
-                let bi = (edge >> 32) as usize;
-                let cs = (edge & 0xFFFFFFFF) as usize;
-                if !pre_rare[bi] {
-                    warm_call[cs] = true;
-                }
-            }
-        }
-        let mut flipped = false;
-        for s in 0..ns {
-            if !bad[s] && seen_call[s] && !warm_call[s] {
-                let d = pk.syms[s].def as usize;
-                if d < nb && !pre_rare[d] {
-                    pre_rare[d] = true;
-                    flipped = true;
-                }
-            }
-        }
-        if !flipped {
-            break;
-        }
     }
 }
 

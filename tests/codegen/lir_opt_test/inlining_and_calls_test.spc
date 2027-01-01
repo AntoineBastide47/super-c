@@ -2759,7 +2759,7 @@ b2:
 }
 
 @test
-fn top_down_pre_rare_skips_speed_unroll_on_cold_callee() {
+fn cold_callee_gets_same_loop_opt_as_warm_callee() {
     let lir = M"(lir ptr 8
 sym @cold_loop fn local noinline
 sym @warm_loop fn local noinline
@@ -2832,8 +2832,8 @@ b2:
     verified(&after);
     let tc = text_of(&after, "cold_loop");
     let tw = text_of(&after, "warm_loop");
-    // Cold-only callee skips full peeling/unrolling (keeps its loop back-edge); warm callee peels completely.
-    assert(tc.contains("icmp.ult"), tc.as_str());
+    // Cold/noinline callees follow the same loop optimization rules as warm callees while staying out of line.
+    assert(!tc.contains("icmp.ult"), tc.as_str());
     assert(!tw.contains("icmp.ult"), tw.as_str());
 }
 
@@ -3067,12 +3067,9 @@ b2:
     assert_eq(text_of(&inc, "indirect_leaf").as_str(), clean_leaf.as_str());
 }
 
-// Top-down `pre_rare_callees` must agree between a clean build and a TUC-replayed build: a non-`own`
-// callee called from a cold block of an `own` caller cannot be marked `pre_rare` (the `own` caller
-// is absent on TUC replay), while a non-`own` callee called only from cold non-`own` blocks stays
-// `pre_rare` in both builds.
+// Cold callees receive the same loop optimizations in clean builds and TUC-replayed builds.
 @test
-fn top_down_pre_rare_matches_tuc_replay() {
+fn cold_callee_opt_matches_tuc_replay() {
     let lir_clean = M"(lir ptr 8
 sym @from_own fn global noinline
 sym @from_non_own fn global noinline
@@ -3177,7 +3174,7 @@ b2:
     let clean_from_own = text_of(&clean, "from_own");
     let clean_from_non_own = text_of(&clean, "from_non_own");
     assert(!clean_from_own.contains("icmp.ult"), clean_from_own.as_str());
-    assert(clean_from_non_own.contains("icmp.ult"), clean_from_non_own.as_str());
+    assert(!clean_from_non_own.contains("icmp.ult"), clean_from_non_own.as_str());
 
     let lir_inc = M"(lir ptr 8
 sym @from_own fn global noinline

@@ -19,6 +19,62 @@ import lir::eval as le;
 import lir::verify as lv;
 import ast::ast as ast;
 
+const THREAD_MERGE_MAX: u32 = 16;
+
+const fn const_edge_bits(b: &Body, ptr: u32, v0: Value) Option<u64> {
+    return cond_edge_bits(b, ptr, v0, VNONE, 0);
+}
+
+const fn cond_edge_bits(b: &Body, ptr: u32, v0: Value, cond: Value, holds: u64) Option<u64> {
+    let mut ops: [u8; 4] = [0; 4];
+    let mut froms: [u8; 4] = [0; 4];
+    let mut tos: [u8; 4] = [0; 4];
+    let mut n: usize = 0;
+    let mut v = v0;
+    for _ in 0..5 {
+        if v == cond && cond != VNONE {
+            let mut val = holds;
+            while n > 0 {
+                n -= 1;
+                let mut r: u64 = 0;
+                if !le::scalar_convert(ops[n], 0, froms[n], tos[n], ptr, val, &mut r) {
+                    return None;
+                }
+                val = r;
+            }
+            return Some(val);
+        }
+        if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+            return None;
+        }
+        let t = b.insts[v as usize];
+        if t.op == O_ICONST {
+            let mut val = t.b as u64 << 32 | t.a as u64;
+            while n > 0 {
+                n -= 1;
+                let mut r: u64 = 0;
+                if !le::scalar_convert(ops[n], 0, froms[n], tos[n], ptr, val, &mut r) {
+                    return None;
+                }
+                val = r;
+            }
+            return Some(val);
+        }
+        if (t.op == O_TRUNC || t.op == O_ZEXT || t.op == O_SEXT) && t.a != VNONE && (t.a & VFLAG) == 0 && is_int(t.ty) && t.ty != T_I128 && is_int(
+            b.type_of(t.a),
+        ) && b.type_of(t.a) != T_I128 && n < 4 {
+            ops[n] = t.op;
+            froms[n] = b.type_of(t.a);
+            tos[n] = t.ty;
+            n += 1;
+            v = t.a;
+            continue;
+        }
+        return None;
+    }
+    return None;
+}
+
 extend Opt {
     pub(module) fn forward_params(self: &mut Self, b: &Body, k: u32) bool {
         let bk = b.blocks[k as usize];
@@ -146,11 +202,16 @@ extend Opt {
                     v = a;
                 }
                 if same_c {
-                    if let Some(kc) = int_bits(b, a) {
+                    let kc = if a != VNONE && (a & VFLAG) == 0 && is_int(b.type_of(a)) && b.type_of(a) != T_I128 {
+                        const_edge_bits(b, 8, a)
+                    } else {
+                        int_bits(b, a)
+                    };
+                    if let Some(kc_v) = kc {
                         if !has_c {
                             has_c = true;
-                            cval = kc;
-                        } else if kc != cval {
+                            cval = kc_v;
+                        } else if kc_v != cval {
                             same_c = false;
                         }
                     } else {
@@ -255,12 +316,10 @@ extend Opt {
                         let pc = self.pcount[q];
                         self.pcount[q] = pc + (pc < 2) as u8;
                         self.puser[q] = i;
-                        if self.pblock[q] != k32 {
+                        if self.pblock[q] != k32 && k_reach {
                             let old = self.preader[q];
                             if old != k32 && old != MULTI {
-                                self.preader[q] = if !k_reach {
-                                    MULTI
-                                } else if old == NONE {
+                                self.preader[q] = if old == NONE {
                                     k32
                                 } else {
                                     self.reader(old, k32)
@@ -273,12 +332,10 @@ extend Opt {
                             let ic = self.icount[x];
                             self.icount[x] = ic + (ic < 2) as u8;
                         }
-                        if self.blk_of[x] != k32 {
+                        if self.blk_of[x] != k32 && k_reach {
                             let old = self.ireader[x];
                             if old != k32 && old != MULTI {
-                                self.ireader[x] = if !k_reach {
-                                    MULTI
-                                } else if old == NONE {
+                                self.ireader[x] = if old == NONE {
                                     k32
                                 } else {
                                     self.reader(old, k32)
@@ -376,38 +433,61 @@ extend Opt {
                     if q != NONE && !self.diamond_side(pk, b, k as u32, t.a, j) {
                         let jt = term(b, j);
                         let mut a = b.edge_arg(t.a, q);
-                        let ok = if tty == T_NONE {
-                            true
-                        } else if (a & (VPARAM | VFLAG)) == 0 && a != VNONE && b.insts[a as usize].op == O_ZEXT && b.type_of(
-                            b.insts[a as usize].a,
-                        ) == tty {
-                            a = b.insts[a as usize].a;
-                            true
+                        let cv_opt = const_edge_bits(b, pk.ptr_bytes, a);
+                        if tty != T_NONE && cv_opt.is_some() {
+                            let bits = type_bits(tty, pk.ptr_bytes);
+                            let cond_val = (cv_opt.unwrap() & mask_of(bits)) != 0;
+                            let taken = cond_val != inv;
+                            let se = ast::pick(taken, jt.b, jt.c);
+                            t.a = self.thread_edge(b, t.a, j, se);
                         } else {
-                            false
-                        };
-                        if ok {
-                            let eb = self.thread_edge(b, t.a, j, jt.b);
-                            let ec = self.thread_edge(b, t.a, j, jt.c);
-                            let aux = if inv && jt.aux != 0 {
-                                (BR_ODDS + 2 - jt.aux as u32) as u16
+                            let ok = if tty == T_NONE {
+                                true
+                            } else if (a & (VPARAM | VFLAG)) == 0 && a != VNONE && b.insts[a as usize].op == O_ZEXT && b.type_of(
+                                b.insts[a as usize].a,
+                            ) == tty {
+                                a = b.insts[a as usize].a;
+                                true
                             } else {
-                                jt.aux
+                                false
                             };
-                            t = Inst {
-                                op: O_BR,
-                                ty: T_NONE,
-                                aux: aux,
-                                a: a,
-                                b: ast::pick(inv, ec, eb),
-                                c: ast::pick(inv, eb, ec),
-                            };
+                            if ok {
+                                let eb = self.thread_edge(b, t.a, j, jt.b);
+                                let ec = self.thread_edge(b, t.a, j, jt.c);
+                                let aux = if inv && jt.aux != 0 {
+                                    (BR_ODDS + 2 - jt.aux as u32) as u16
+                                } else {
+                                    jt.aux
+                                };
+                                t = Inst {
+                                    op: O_BR,
+                                    ty: T_NONE,
+                                    aux: aux,
+                                    a: a,
+                                    b: ast::pick(inv, ec, eb),
+                                    c: ast::pick(inv, eb, ec),
+                                };
+                            }
+                        }
+                    } else {
+                        let ce = self.clone_through_edge(pk, b, k as u32, t.a, VNONE, 0);
+                        if ce != NONE {
+                            t.a = ce;
                         }
                     }
                 },
                 ir::O_BR => {
-                    t.b = self.follow(pk, b, k as u32, t.b, ast::pick(zero_one(b, t.a, ZO_DEPTH), t.a, VNONE), 1);
+                    let c_true = ast::pick(zero_one(b, t.a, ZO_DEPTH), t.a, VNONE);
+                    t.b = self.follow(pk, b, k as u32, t.b, c_true, 1);
                     t.c = self.follow(pk, b, k as u32, t.c, t.a, 0);
+                    let ceb = self.clone_through_edge(pk, b, k as u32, t.b, c_true, 1);
+                    if ceb != NONE {
+                        t.b = ceb;
+                    }
+                    let cec = self.clone_through_edge(pk, b, k as u32, t.c, t.a, 0);
+                    if cec != NONE {
+                        t.c = cec;
+                    }
                     t.b = self.dead_rep(b, k as u32, t.b);
                     t.c = self.dead_rep(b, k as u32, t.c);
                     if same_edge(b, t.b, t.c) || b.edge_nargs(t.b) == 0 && b.edge_nargs(t.c) == 0 && twins(
@@ -423,7 +503,8 @@ extend Opt {
                         let at = (t.c + q) as usize;
                         let e = b.pool[at];
                         let ne0 = self.follow(pk, b, k as u32, e, VNONE, 0);
-                        let ne = self.dead_rep(b, k as u32, ne0);
+                        let ne1 = self.clone_through_edge(pk, b, k as u32, ne0, VNONE, 0);
+                        let ne = self.dead_rep(b, k as u32, ast::pick(ne1 != NONE, ne1, ne0));
                         if ne != e {
                             self.settle.push(at as u32);
                             self.settle.push(ne);
@@ -446,15 +527,27 @@ extend Opt {
             b.insts[self.tterm_i[x] as usize] = self.tterm_v[x];
         }
         if any {
+            let nb_now = b.blocks.len();
+            let ni0 = if self.ops_at.len() != 0 {
+                (self.ops_at.len() - 1) as u32
+            } else {
+                0u32
+            };
             self.cfg(b);
-            self.pred_lists(nb);
+            self.pred_lists(nb_now);
             for _ in self.blk_of.len()..b.insts.len() {
                 self.blk_of.push(NONE);
             }
+            for _ in self.blk_ops.len()..nb_now {
+                self.blk_ops.push(0);
+            }
             self.lsort.truncate(0);
-            for k in 0..nb {
+            for k in 0..nb_now {
                 let bk = b.blocks[k];
-                self.lsort.push(bk.start + bk.len - 1);
+                let ti = bk.start + bk.len - 1;
+                if ti < ni0 {
+                    self.lsort.push(ti);
+                }
             }
             self.lsort.extend_copy(&self.tdirty);
             self.lsort.sort();
@@ -496,7 +589,7 @@ extend Opt {
                     done.push(ed);
                 }
                 let a = b.edge_arg(ed, q);
-                let c = int_bits(b, a);
+                let c = const_edge_bits(b, pk.ptr_bytes, a);
                 let sel = c.is_none() && (a & (VPARAM | VFLAG)) == 0 && b.insts[a as usize].op == O_SELECT && self.icount[a as usize] == 1 && int_bits(
                     b,
                     b.insts[a as usize].b,
@@ -583,6 +676,614 @@ extend Opt {
         }
         let op = b.insts[(bx.start + bx.len - 1) as usize].op;
         return op == O_UNREACHABLE || op == O_PANIC;
+    }
+
+    const fn cold_ret_inst_ok(op: u8) bool {
+        if const_like(op) {
+            return true;
+        }
+        return op == O_LOAD || op == O_STORE || op == O_MEMCPY || op == O_MEMSET || op == O_PTRADD || op == O_ZEXT || op == O_SEXT || op == O_TRUNC || op == O_BITCAST || op == O_ADD || op == O_SUB || op == O_OR || op == O_AND || op == O_XOR || op == O_SHL || op == O_LSHR || op == O_CALL || op == O_RET;
+    }
+
+    const fn cold_ret_scalar(ty: u8) bool {
+        return ty == T_I8 || ty == T_I16 || ty == T_I32 || ty == T_I64 || ty == T_F32 || ty == T_F64 || ty == T_PTR;
+    }
+
+    const fn cold_ret_def_blk(self: &Self, v: Value) u32 {
+        if v == VNONE || (v & VFLAG) != 0 {
+            return NONE;
+        }
+        if (v & VPARAM) != 0 {
+            let p = (v & ~VPARAM) as usize;
+            return if p < self.pblock.len() {
+                self.pblock[p]
+            } else {
+                NONE
+            };
+        }
+        return if v as usize < self.blk_of.len() {
+            self.blk_of[v as usize]
+        } else {
+            NONE
+        };
+    }
+
+    const fn cold_ret_hash(b: &Body, x: u32) u64 {
+        let bx = b.blocks[x as usize];
+        let mut h: u64 = 0x97;
+        for j in 0..bx.len {
+            let t = b.insts[(bx.start + j) as usize];
+            if const_like(t.op) {
+                continue;
+            }
+            h = mix(h, t.op as u64 | t.ty as u64 << 8 | t.aux as u64 << 16);
+            let f = op_form(t.op);
+            if f == F_CALL {
+                h = mix(h, t.a);
+            } else if !lv::operand_c(f) {
+                h = mix(h, t.c);
+            }
+        }
+        return h | 1;
+    }
+
+    // Match block `x` against template block `a`, allowing up to 2 differing scalar/pointer external
+    // SSA operands (including distinct local `O_SLOTADDR`s) to become block parameters of a merged
+    // cold `O_RET` block.
+    fn cold_ret_match(
+        self: &Self,
+        b: &Body,
+        a: u32,
+        x: u32,
+        axs: &Vector<u32>,
+        xxs: &Vector<u32>,
+        pa: &mut [Value; 2],
+        px: &mut [Value; 2],
+        np: &mut usize,
+    ) bool {
+        if axs.len() != xxs.len() {
+            return false;
+        }
+        let ba = b.blocks[a as usize];
+        let bx = b.blocks[x as usize];
+        let mut fixed_a = StaticVector::<Value, 32>::new();
+        let match_v = |va: Value, vx: Value, pa2: &mut [Value; 2], px2: &mut [Value; 2], np2: &mut usize, fa: &mut StaticVector<
+            Value,
+            32
+        >| {
+            if va == VNONE || vx == VNONE {
+                return va == vx;
+            }
+            if ((va | vx) & VFLAG) != 0 {
+                return false;
+            }
+            for q in 0..*np2 {
+                if pa2[q] == va {
+                    return px2[q] == vx;
+                }
+            }
+            let ina = (va & VPARAM) == 0 && va >= ba.start && va < ba.start + ba.len;
+            let inx = (vx & VPARAM) == 0 && vx >= bx.start && vx < bx.start + bx.len;
+            if ina && inx {
+                let ta = b.insts[va as usize];
+                let tx = b.insts[vx as usize];
+                if const_like(ta.op) && const_like(tx.op) {
+                    if ta.op == tx.op && ta.ty == tx.ty && ta.aux == tx.aux && ta.a == tx.a && ta.b == tx.b {
+                        let mut seen = false;
+                        for q in 0..fa.len() {
+                            if fa[q] == va {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        if !seen {
+                            if fa.len() >= 32 {
+                                return false;
+                            }
+                            fa.push(va);
+                        }
+                        return true;
+                    }
+                    // Different `O_SLOTADDR` or scalar constants become a parameterized operand.
+                } else if !const_like(ta.op) && !const_like(tx.op) {
+                    for q in 0..axs.len() {
+                        if axs[q] == va {
+                            return xxs[q] == vx;
+                        }
+                    }
+                    return false;
+                } else {
+                    return false;
+                }
+            } else if ina && !const_like(b.insts[va as usize].op) || inx && !const_like(b.insts[vx as usize].op) {
+                return false;
+            }
+            if va == vx && !ina && !inx {
+                let db = self.cold_ret_def_blk(va);
+                if db != NONE && self.dominates(db, a) && self.dominates(db, x) {
+                    let mut seen = false;
+                    for q in 0..fa.len() {
+                        if fa[q] == va {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if !seen {
+                        if fa.len() >= 32 {
+                            return false;
+                        }
+                        fa.push(va);
+                    }
+                    return true;
+                }
+            }
+            let tya = b.type_of(va);
+            let tyx = b.type_of(vx);
+            if tya != tyx || !Opt::cold_ret_scalar(tya) {
+                return false;
+            }
+            for q in 0..fa.len() {
+                if fa[q] == va {
+                    return false;
+                }
+            }
+            if *np2 >= 2 {
+                return false;
+            }
+            pa2[*np2] = va;
+            px2[*np2] = vx;
+            *np2 += 1;
+            return true;
+        };
+        for j in 0..axs.len() {
+            let sa = b.insts[axs[j] as usize];
+            let sx = b.insts[xxs[j] as usize];
+            if sa.op != sx.op || sa.ty != sx.ty || sa.aux != sx.aux {
+                return false;
+            }
+            let f = op_form(sa.op);
+            if f == F_CALL {
+                if sa.a != sx.a || !same_call_sig(b, sa.b, sx.b) {
+                    return false;
+                }
+                for q in 0..sa.aux as u32 {
+                    if !match_v(b.pool[(sa.c + q) as usize], b.pool[(sx.c + q) as usize], pa, px, np, &mut fixed_a) {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            let oka = !lv::operand_a(f) && sa.a == sx.a || lv::operand_a(f) && match_v(
+                sa.a,
+                sx.a,
+                pa,
+                px,
+                np,
+                &mut fixed_a,
+            );
+            let okb = !lv::operand_b(f) && sa.b == sx.b || lv::operand_b(f) && match_v(
+                sa.b,
+                sx.b,
+                pa,
+                px,
+                np,
+                &mut fixed_a,
+            );
+            let okc = !lv::operand_c(f) && sa.c == sx.c || lv::operand_c(f) && match_v(
+                sa.c,
+                sx.c,
+                pa,
+                px,
+                np,
+                &mut fixed_a,
+            );
+            if !oka || !okb || !okc {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Tail-merge cold `O_RET` blocks (such as `?` error-propagation paths with `O_MEMCPY` into
+    // `sret` or `O_STORE` tag+payload + `O_RET`) that share the same instruction template up to
+    // 2 differing scalar/pointer operands, passing the differing operands as block parameters.
+    pub(module) fn merge_cold_rets(self: &mut Self, pk: &Package, b: &mut Body) bool {
+        if b.naked || b.blocks.len() < 4 {
+            return false;
+        }
+        self.tables(pk, b, K_NEST);
+        let nb = b.blocks.len();
+        let have_counts = b.counts.len() == nb && b.counts[0] != 0;
+        let mut cands = Vector::<u32>::new();
+        let mut chash = Vector::<u64>::new();
+        let mut is_rare = Vector::<bool>::new();
+        for k in 1..nb {
+            if self.rpo[k] == NONE || self.inner[k] != NONE {
+                continue;
+            }
+            let bk = b.blocks[k];
+            if bk.param_len != 0 || bk.len < 2 || bk.len > TWIN_MAX {
+                continue;
+            }
+            if b.insts[(bk.start + bk.len - 1) as usize].op != O_RET {
+                continue;
+            }
+            let mut nreal: u32 = 0;
+            let mut has_heavy = false;
+            let mut ok_ops = true;
+            for i in bk.start..bk.start + bk.len - 1 {
+                let op = b.insts[i as usize].op;
+                if !Opt::cold_ret_inst_ok(op) {
+                    ok_ops = false;
+                    break;
+                }
+                if !const_like(op) {
+                    nreal += 1;
+                    has_heavy = has_heavy || op == O_MEMCPY || op == O_MEMSET || op == O_CALL;
+                }
+            }
+            if !ok_ops || nreal == 0 {
+                continue;
+            }
+            let rare = (bk.flags & BLOCK_RARE) != 0 || have_counts && b.counts[k] * 16 <= b.counts[0];
+            if !rare {
+                if !has_heavy && nreal < 3 {
+                    continue;
+                }
+                let p0 = self.pred_at[k];
+                let p1 = self.pred_at[k + 1];
+                if p0 == p1 {
+                    continue;
+                }
+                let mut cond_only = true;
+                for pi in p0..p1 {
+                    let pb = b.blocks[self.preds[pi as usize] as usize];
+                    let top = b.insts[(pb.start + pb.len - 1) as usize].op;
+                    if top != O_BR && top != O_SWITCH {
+                        cond_only = false;
+                        break;
+                    }
+                }
+                if !cond_only {
+                    continue;
+                }
+            }
+            cands.push(k as u32);
+            chash.push(Opt::cold_ret_hash(b, k as u32));
+            is_rare.push(rare);
+        }
+        if cands.len() < 2 {
+            return false;
+        }
+        let mut used = Vector::<bool>::new();
+        used.resize_default(cands.len());
+        let mut axs = Vector::<u32>::new();
+        let mut xxs = Vector::<u32>::new();
+        let mut changed = false;
+        for ci in 0..cands.len() {
+            if used[ci] {
+                continue;
+            }
+            let a = cands[ci];
+            let ha = chash[ci];
+            let ba = b.blocks[a as usize];
+            axs.truncate(0);
+            for i in ba.start..ba.start + ba.len {
+                if !const_like(b.insts[i as usize].op) {
+                    axs.push(i);
+                }
+            }
+            let mut grp = Vector::<u32>::new();
+            let mut g_p0 = Vector::<Value>::new();
+            let mut g_p1 = Vector::<Value>::new();
+            let mut np_grp: usize = 0;
+            let mut pa_grp: [Value; 2] = [VNONE, VNONE];
+            grp.push(a);
+            g_p0.push(VNONE);
+            g_p1.push(VNONE);
+            let mut grp_idxs = Vector::<usize>::new();
+            grp_idxs.push(ci);
+            let mut any_rare = is_rare[ci];
+            for cj in ci + 1..cands.len() {
+                if used[cj] || chash[cj] != ha {
+                    continue;
+                }
+                let x = cands[cj];
+                let bx = b.blocks[x as usize];
+                xxs.truncate(0);
+                for i in bx.start..bx.start + bx.len {
+                    if !const_like(b.insts[i as usize].op) {
+                        xxs.push(i);
+                    }
+                }
+                let mut pa: [Value; 2] = [VNONE, VNONE];
+                let mut px: [Value; 2] = [VNONE, VNONE];
+                let mut np: usize = 0;
+                if !self.cold_ret_match(b, a, x, &axs, &xxs, &mut pa, &mut px, &mut np) {
+                    continue;
+                }
+                // Reconcile parameter slots across the group: every member must agree on the same `pa_grp[0..np_grp]`.
+                if grp.len() == 1 {
+                    np_grp = np;
+                    pa_grp[0] = pa[0];
+                    pa_grp[1] = pa[1];
+                    g_p0[0] = pa[0];
+                    g_p1[0] = pa[1];
+                    grp.push(x);
+                    g_p0.push(px[0]);
+                    g_p1.push(px[1]);
+                    grp_idxs.push(cj);
+                    any_rare = any_rare || is_rare[cj];
+                } else {
+                    // Check if `pa[0..np]` is a subset of `pa_grp[0..np_grp]` (or extends it up to 2).
+                    let mut x0 = pa_grp[0];
+                    let mut x1 = pa_grp[1];
+                    let mut ok_rec = true;
+                    let mut new_np = np_grp;
+                    let mut new_pa = pa_grp;
+                    for q in 0..np {
+                        if new_np > 0 && new_pa[0] == pa[q] {
+                            x0 = px[q];
+                        } else if new_np > 1 && new_pa[1] == pa[q] {
+                            x1 = px[q];
+                        } else if new_np < 2 && ((pa[q] & VPARAM) != 0 || pa[q] < ba.start || pa[q] >= ba.start + ba.len) {
+                            let slot = new_np;
+                            new_pa[slot] = pa[q];
+                            new_np += 1;
+                            if slot == 0 {
+                                x0 = px[q];
+                            } else {
+                                x1 = px[q];
+                            }
+                        } else {
+                            ok_rec = false;
+                            break;
+                        }
+                    }
+                    if !ok_rec {
+                        continue;
+                    }
+                    if new_np > np_grp {
+                        // Backfill prior members (they all agreed with `a` on this operand).
+                        for r in 0..grp.len() {
+                            if np_grp == 0 {
+                                g_p0[r] = new_pa[0];
+                                if new_np == 2 {
+                                    g_p1[r] = new_pa[1];
+                                }
+                            } else {
+                                g_p1[r] = new_pa[1];
+                            }
+                        }
+                        np_grp = new_np;
+                        pa_grp = new_pa;
+                    }
+                    grp.push(x);
+                    g_p0.push(x0);
+                    g_p1.push(x1);
+                    grp_idxs.push(cj);
+                    any_rare = any_rare || is_rare[cj];
+                }
+            }
+            if grp.len() < 2 || !any_rare && grp.len() < 3 {
+                continue;
+            }
+            // Verify every shared external (non-parameterized, non-in-`a`) operand dominates EVERY block in `grp`.
+            let mut dom_ok = true;
+            for j in 0..axs.len() {
+                let sa = b.insts[axs[j] as usize];
+                lv::uses(b, sa, &mut self.duse);
+                for u in 0..self.duse.len() {
+                    let v = self.duse[u];
+                    if v == VNONE {
+                        continue;
+                    }
+                    if np_grp > 0 && v == pa_grp[0] || np_grp > 1 && v == pa_grp[1] {
+                        continue;
+                    }
+                    if (v & VPARAM) == 0 && v >= ba.start && v < ba.start + ba.len {
+                        continue;
+                    }
+                    let db = self.cold_ret_def_blk(v);
+                    if db == NONE {
+                        dom_ok = false;
+                        break;
+                    }
+                    for r in 0..grp.len() {
+                        if !self.dominates(db, grp[r]) {
+                            dom_ok = false;
+                            break;
+                        }
+                    }
+                    if !dom_ok {
+                        break;
+                    }
+                }
+                if !dom_ok {
+                    break;
+                }
+            }
+            if !dom_ok {
+                continue;
+            }
+            // Verify every member's param args dominate that member (or are `const_like` inside it or `ba`).
+            for r in 0..grp.len() {
+                let br = b.blocks[grp[r] as usize];
+                for q in 0..np_grp {
+                    let av = ast::pick(q == 0, g_p0[r], g_p1[r]);
+                    let in_r = (av & VPARAM) == 0 && av >= br.start && av < br.start + br.len;
+                    let in_a_const = (av & VPARAM) == 0 && av >= ba.start && av < ba.start + ba.len && const_like(
+                        b.insts[av as usize].op,
+                    );
+                    if in_r || in_a_const {
+                        if !const_like(b.insts[av as usize].op) {
+                            dom_ok = false;
+                            break;
+                        }
+                    } else {
+                        let db = self.cold_ret_def_blk(av);
+                        if db == NONE || !self.dominates(db, grp[r]) {
+                            dom_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !dom_ok {
+                    break;
+                }
+            }
+            if !dom_ok {
+                continue;
+            }
+            for u in 0..grp_idxs.len() {
+                used[grp_idxs[u]] = true;
+            }
+            // Build merged cold `O_RET` block `m`.
+            let mut ptys: [u8; 2] = [T_NONE, T_NONE];
+            for q in 0..np_grp {
+                ptys[q] = b.type_of(pa_grp[q]);
+            }
+            let m = b.add_block(ptys[0..np_grp]);
+            b.blocks.index_mut(m as usize).flags = ba.flags | BLOCK_UNLIKELY;
+            if b.counts.len() + 1 == b.blocks.len() {
+                let mut sum_c: u64 = 0;
+                for r in 0..grp.len() {
+                    sum_c = sum_c.saturating_add(b.counts[grp[r] as usize]);
+                }
+                b.counts.push(sum_c);
+            }
+            let mp0 = b.blocks[m as usize].param_start;
+            let loc_a = b.locs[ba.start as usize];
+            let has_inl = b.inl.len() != 0;
+            let inl_a = if has_inl {
+                b.inl[ba.start as usize]
+            } else {
+                0
+            };
+            b.begin(m);
+            let mut cmap_k = Vector::<Value>::new();
+            let mut cmap_v = Vector::<Value>::new();
+            for i in ba.start..ba.start + ba.len {
+                let t = b.insts[i as usize];
+                if !const_like(t.op) {
+                    continue;
+                }
+                if np_grp > 0 && i == pa_grp[0] || np_grp > 1 && i == pa_grp[1] {
+                    continue;
+                }
+                let nv = b.emit(t, loc_a);
+                if has_inl {
+                    b.inl.push(inl_a);
+                }
+                cmap_k.push(i);
+                cmap_v.push(nv);
+            }
+            let mut imap = Vector::<Value>::new();
+            fill(&mut imap, axs.len(), VNONE);
+            let map_op = |v: Value, ck: &Vector<Value>, cv: &Vector<Value>, ax: &Vector<u32>, im: &Vector<Value>| {
+                if v == VNONE {
+                    return VNONE;
+                }
+                if np_grp > 0 && v == pa_grp[0] {
+                    return VPARAM | mp0;
+                }
+                if np_grp > 1 && v == pa_grp[1] {
+                    return VPARAM | mp0 + 1;
+                }
+                for q in 0..ck.len() {
+                    if ck[q] == v {
+                        return cv[q];
+                    }
+                }
+                for q in 0..ax.len() {
+                    if ax[q] == v {
+                        return im[q];
+                    }
+                }
+                return v;
+            };
+            for j in 0..axs.len() {
+                let mut t = b.insts[axs[j] as usize];
+                let f = op_form(t.op);
+                if f == F_CALL {
+                    let na = t.aux as u32;
+                    let ap0 = b.pool.len() as u32;
+                    for q in 0..na {
+                        let mv = map_op(b.pool[(t.c + q) as usize], &cmap_k, &cmap_v, &axs, &imap);
+                        b.pool.push(mv);
+                    }
+                    t.c = ap0;
+                } else {
+                    if lv::operand_a(f) {
+                        t.a = map_op(t.a, &cmap_k, &cmap_v, &axs, &imap);
+                    }
+                    if lv::operand_b(f) {
+                        t.b = map_op(t.b, &cmap_k, &cmap_v, &axs, &imap);
+                    }
+                    if lv::operand_c(f) {
+                        t.c = map_op(t.c, &cmap_k, &cmap_v, &axs, &imap);
+                    }
+                }
+                let nv = b.emit(t, b.locs[axs[j] as usize]);
+                if has_inl {
+                    b.inl.push(b.inl[axs[j] as usize]);
+                }
+                imap[j] = nv;
+            }
+            // Rewrite each member block `grp[r]` into `[needed const_like args..., O_JMP(m, args)]`.
+            for r in 0..grp.len() {
+                let rk = grp[r];
+                let br = b.blocks[rk as usize];
+                let loc_r = b.locs[br.start as usize];
+                let inl_r = if has_inl {
+                    b.inl[br.start as usize]
+                } else {
+                    0
+                };
+                let mut eargs: [Value; 2] = [VNONE, VNONE];
+                let st = b.insts.len() as u32;
+                let mut cnt: u32 = 0;
+                for q in 0..np_grp {
+                    let av = ast::pick(q == 0, g_p0[r], g_p1[r]);
+                    let in_r = (av & VPARAM) == 0 && av >= br.start && av < br.start + br.len;
+                    let in_a_const = (av & VPARAM) == 0 && av >= ba.start && av < ba.start + ba.len && const_like(
+                        b.insts[av as usize].op,
+                    );
+                    if in_r || in_a_const {
+                        if q == 1 && g_p1[r] == g_p0[r] {
+                            eargs[1] = eargs[0];
+                        } else {
+                            let ci2 = b.insts.len() as u32;
+                            b.insts.push(b.insts[av as usize]);
+                            b.locs.push(loc_r);
+                            if has_inl {
+                                b.inl.push(inl_r);
+                            }
+                            eargs[q] = ci2;
+                            cnt += 1;
+                        }
+                    } else {
+                        eargs[q] = av;
+                    }
+                }
+                let je = b.edge(m, eargs[0..np_grp]);
+                b.insts.push(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: je, b: 0, c: 0 });
+                b.locs.push(loc_r);
+                if has_inl {
+                    b.inl.push(inl_r);
+                }
+                cnt += 1;
+                b.blocks.set(
+                    rk as usize,
+                    Block { start: st, len: cnt, param_start: br.param_start, param_len: br.param_len, flags: br.flags },
+                );
+            }
+            changed = true;
+        }
+        if changed {
+            self.renumber(pk, b);
+        }
+        return changed;
     }
 
     fn dead_hash(self: &mut Self, b: &Body, x: u32) u64 {
@@ -851,7 +1552,7 @@ extend Opt {
             if s == NONE {
                 return e;
             }
-            e = self.thread_edge(b, e, j, s);
+            e = self.thread_edge_thru(pk, b, k, e, j, s, cond, holds);
         }
         return e;
     }
@@ -865,16 +1566,99 @@ extend Opt {
         return true;
     }
 
+    // Evaluates `v` (computed inside `j` or a parameter of `j`) along incoming edge `e` from `k`.
+    // Returns `(val, is_const, bits)`: if `is_const`, `bits` holds the constant bits for `b.type_of(v)`;
+    // otherwise `val != VNONE` is a value defined outside `j`; `(VNONE, false, 0)` if unfoldable.
+    fn thru_eval(
+        self: &Self,
+        pk: &Package,
+        b: &Body,
+        k: u32,
+        j: u32,
+        e: u32,
+        cond: Value,
+        holds: u64,
+        v: Value,
+        depth: u32,
+    ) (Value, bool, u64) {
+        if v == VNONE {
+            return (VNONE, false, 0);
+        }
+        if (v & VPARAM) != 0 {
+            let jb = b.blocks[j as usize];
+            let p = v & ~VPARAM;
+            if p >= jb.param_start && p < jb.param_start + jb.param_len as u32 {
+                return (b.edge_arg(e, p - jb.param_start), false, 0);
+            }
+            return (v, false, 0);
+        }
+        if (v & VFLAG) != 0 {
+            return if self.made_in(v & ~VFLAG, j) {
+                (VNONE, false, 0)
+            } else {
+                (v, false, 0)
+            };
+        }
+        if !self.made_in(v, j) {
+            return (v, false, 0);
+        }
+        let ty = b.type_of(v);
+        if is_int(ty) && ty != T_I128 || ty == T_PTR {
+            if let Some(cv) = self.decide(pk, b, k, j, e, v, cond, holds, THREAD_DEPTH) {
+                if ty != T_PTR || cv == 0 {
+                    return (VNONE, true, cv);
+                }
+            }
+        }
+        if depth == 0 {
+            return (VNONE, false, 0);
+        }
+        let si = b.insts[v as usize];
+        if si.op == O_SELECT {
+            if let Some(c) = self.decide(pk, b, k, j, e, si.a, cond, holds, THREAD_DEPTH) {
+                let arm = ast::pick(c != 0, si.b, si.c);
+                return self.thru_eval(pk, b, k, j, e, cond, holds, arm, depth - 1);
+            }
+            return (VNONE, false, 0);
+        }
+        if si.op == O_TRUNC {
+            let (iv, ic, ib) = self.thru_eval(pk, b, k, j, e, cond, holds, si.a, depth - 1);
+            if ic && is_int(si.ty) && si.ty != T_I128 && is_int(b.type_of(si.a)) && b.type_of(si.a) != T_I128 {
+                let mut r: u64 = 0;
+                if le::scalar_convert(O_TRUNC, 0, b.type_of(si.a), si.ty, pk.ptr_bytes, ib, &mut r) {
+                    return (VNONE, true, r);
+                }
+            }
+            if !ic && iv != VNONE && (iv & (VPARAM | VFLAG)) == 0 && b.insts[iv as usize].op == O_ZEXT {
+                let za = b.insts[iv as usize].a;
+                if za != VNONE && (za & VFLAG) == 0 && b.type_of(za) == si.ty {
+                    return (za, false, 0);
+                }
+            }
+            return (VNONE, false, 0);
+        }
+        if (si.op == O_PTRTOINT || si.op == O_INTTOPTR) && type_bits(si.ty, pk.ptr_bytes) == pk.ptr_bytes * 8 && type_bits(
+            b.type_of(si.a),
+            pk.ptr_bytes,
+        ) == pk.ptr_bytes * 8 {
+            let (iv, ic, ib) = self.thru_eval(pk, b, k, j, e, cond, holds, si.a, depth - 1);
+            if !ic && iv != VNONE && b.type_of(iv) == si.ty {
+                return (iv, false, 0);
+            }
+        }
+        return (VNONE, false, 0);
+    }
+
     fn through(self: &Self, pk: &Package, b: &Body, k: u32, e: u32, cond: Value, holds: u64) u32 {
         let j = b.edge_target(e);
         let jb = b.blocks[j as usize];
         let jt = term(b, j);
-        if j == k || j == 0 || self.hdr[j as usize] || jt.op != O_BR && jt.op != O_SWITCH || jb.len > THREAD_BLOCK_MAX {
+        if j == k || j == 0 || self.hdr[j as usize] || jt.op != O_BR && jt.op != O_SWITCH || jb.len > THREAD_MERGE_MAX {
             return NONE;
         }
         for i in jb.start..jb.start + jb.len - 1 {
             let si = b.insts[i as usize];
-            if !pure_op(si.op) && !(si.op == O_LOAD && (si.aux & MEM_VOLATILE) == 0) {
+            if !pure_op(si.op) && !(si.op == O_LOAD && (si.aux & MEM_VOLATILE) == 0 && jb.len <= THREAD_BLOCK_MAX) {
                 return NONE;
             }
         }
@@ -897,7 +1681,13 @@ extend Opt {
         for q in 0..b.edge_nargs(s) {
             let a = b.edge_arg(s, q);
             if (a & VPARAM) == 0 && a != VNONE && self.made_in(a & ~VFLAG, j) {
-                return NONE;
+                if (a & VFLAG) != 0 {
+                    return NONE;
+                }
+                let (ev, ec, _) = self.thru_eval(pk, b, k, j, e, cond, holds, a, THREAD_DEPTH);
+                if !ec && ev == VNONE {
+                    return NONE;
+                }
             }
         }
         for q in jb.param_start..jb.param_start + jb.param_len as u32 {
@@ -2069,13 +2859,10 @@ extend Opt {
                 return None;
             }
             let a = b.edge_arg(cx.e, p - jb.param_start);
-            if a == cx.cond && cx.cond != VNONE {
-                return Some(cx.holds);
-            }
-            return int_bits(b, a);
+            return cond_edge_bits(b, pk.ptr_bytes, a, cx.cond, cx.holds);
         }
         if (v & VFLAG) != 0 || self.blk_of[v as usize] != cx.j || depth == 0 {
-            return int_bits(b, v);
+            return const_edge_bits(b, pk.ptr_bytes, v);
         }
         return self.decide_inst(pk, b, cx, v, depth);
     }
@@ -2353,7 +3140,7 @@ extend Opt {
                     break;
                 }
                 let a = b.edge_arg(pt.a, bp);
-                if (a & (VPARAM | VFLAG)) == 0 && a != VNONE && b.insts[a as usize].op == O_ZEXT && b.type_of(
+                if const_edge_bits(b, 8, a).is_some() || (a & (VPARAM | VFLAG)) == 0 && a != VNONE && b.insts[a as usize].op == O_ZEXT && b.type_of(
                     b.insts[a as usize].a,
                 ) == tty {
                     has_jmp = true;
@@ -2379,6 +3166,15 @@ extend Opt {
             if b0_only && (rd == b0 || self.dominates(b0, rd)) && p0.len() < 8 {
                 p0.push(q);
             } else if b1_only && (rd == b1 || self.dominates(b1, rd)) && p1.len() < 8 {
+                p1.push(q);
+            } else if rd == j && b0_only && b1_only && p0.len() < 8 && p1.len() < 8 && !self.subtree_uses_outside(
+                b,
+                j,
+                VPARAM | q,
+                b0,
+                b1,
+            ) {
+                p0.push(q);
                 p1.push(q);
             } else {
                 return false;
@@ -2605,10 +3401,175 @@ extend Opt {
         return true;
     }
 
+    fn subtree_uses_outside(self: &mut Self, b: &Body, j: u32, val: Value, ex0: u32, ex1: u32) bool {
+        return self.subtree_uses_outside_3(b, j, val, ex0, ex1, NONE);
+    }
+
+    fn subtree_uses_outside_3(self: &mut Self, b: &Body, j: u32, val: Value, ex0: u32, ex1: u32, ex2: u32) bool {
+        self.stack.truncate(0);
+        for ci in self.kid_at[j as usize]..self.kid_at[j as usize + 1] {
+            let c = self.kids[ci as usize];
+            if c != ex0 && c != ex1 && c != ex2 {
+                self.stack.push(c);
+            }
+        }
+        for _ in 0..b.blocks.len() {
+            if self.stack.len() == 0 {
+                break;
+            }
+            let k = self.stack.pop().unwrap() as u32;
+            for ci in self.kid_at[k as usize]..self.kid_at[k as usize + 1] {
+                self.stack.push(self.kids[ci as usize]);
+            }
+            if self.rpo[k as usize] == NONE {
+                continue;
+            }
+            let bk = b.blocks[k as usize];
+            for ix in bk.start..bk.start + bk.len {
+                lv::uses_edges(b, b.insts[ix as usize], &mut self.duse);
+                for u in 0..self.duse.len() {
+                    if self.duse[u] == val {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    fn reloc_block_params(self: &mut Self, b: &mut Body, blk: u32) {
+        let kb = b.blocks[blk as usize];
+        let old_len = kb.param_len as u32;
+        if old_len == 0 || kb.param_start + old_len == b.params.len() as u32 {
+            return;
+        }
+        let old_ps = kb.param_start;
+        let new_ps = b.params.len() as u32;
+        for r in 0..old_len {
+            let op = (old_ps + r) as usize;
+            b.params.push(b.params[op]);
+            self.pblock.push(blk);
+            self.pcount.push(self.pcount[op]);
+            self.puser.push(self.puser[op]);
+            self.preader.push(self.preader[op]);
+            self.preader[op] = NONE;
+        }
+        b.blocks.index_mut(blk as usize).param_start = new_ps;
+        self.stack.truncate(0);
+        self.stack.push(blk);
+        for _ in 0..b.blocks.len() {
+            if self.stack.len() == 0 {
+                break;
+            }
+            let k = self.stack.pop().unwrap() as u32;
+            for ci in self.kid_at[k as usize]..self.kid_at[k as usize + 1] {
+                self.stack.push(self.kids[ci as usize]);
+            }
+            let bk = b.blocks[k as usize];
+            for ix in bk.start..bk.start + bk.len {
+                let mut u = b.insts[ix as usize];
+                let fm = op_form(u.op);
+                let mut ch = false;
+                if lv::operand_a(fm) && (u.a & VPARAM) != 0 {
+                    let q = u.a & ~VPARAM;
+                    if q >= old_ps && q < old_ps + old_len {
+                        u.a = VPARAM | new_ps + (q - old_ps);
+                        ch = true;
+                    }
+                }
+                if lv::operand_b(fm) && (u.b & VPARAM) != 0 {
+                    let q = u.b & ~VPARAM;
+                    if q >= old_ps && q < old_ps + old_len {
+                        u.b = VPARAM | new_ps + (q - old_ps);
+                        ch = true;
+                    }
+                }
+                if lv::operand_c(fm) && (u.c & VPARAM) != 0 {
+                    let q = u.c & ~VPARAM;
+                    if q >= old_ps && q < old_ps + old_len {
+                        u.c = VPARAM | new_ps + (q - old_ps);
+                        ch = true;
+                    }
+                }
+                if fm == F_CALL || fm == F_CALLIND {
+                    for m in 0..u.aux as u32 {
+                        let v = b.pool[(u.c + m) as usize];
+                        if (v & VPARAM) != 0 {
+                            let q = v & ~VPARAM;
+                            if q >= old_ps && q < old_ps + old_len {
+                                b.pool[(u.c + m) as usize] = VPARAM | new_ps + (q - old_ps);
+                                ch = true;
+                            }
+                        }
+                    }
+                } else if fm == F_VOP || fm == F_ASM {
+                    for m in 0..u.b {
+                        let v = b.pool[(u.a + m) as usize];
+                        if (v & VPARAM) != 0 {
+                            let q = v & ~VPARAM;
+                            if q >= old_ps && q < old_ps + old_len {
+                                b.pool[(u.a + m) as usize] = VPARAM | new_ps + (q - old_ps);
+                                ch = true;
+                            }
+                        }
+                    }
+                }
+                if u.op == O_JMP || u.op == O_BR || u.op == O_SWITCH {
+                    b.succ_edges(u, &mut self.edges);
+                    for ei in 0..self.edges.len() {
+                        let e = self.edges[ei];
+                        let na = b.edge_nargs(e);
+                        let mut ech = false;
+                        for m in 0..na {
+                            let v = b.edge_arg(e, m);
+                            if (v & VPARAM) != 0 {
+                                let q = v & ~VPARAM;
+                                if q >= old_ps && q < old_ps + old_len {
+                                    ech = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if ech {
+                            self.uses.truncate(0);
+                            for m in 0..na {
+                                let mut v = b.edge_arg(e, m);
+                                if (v & VPARAM) != 0 {
+                                    let q = v & ~VPARAM;
+                                    if q >= old_ps && q < old_ps + old_len {
+                                        v = VPARAM | new_ps + (q - old_ps);
+                                    }
+                                }
+                                self.uses.push(v);
+                            }
+                            let ne = b.edge(b.edge_target(e), &self.uses);
+                            if u.op == O_JMP {
+                                u.a = ne;
+                            } else if u.op == O_BR {
+                                if ei == 0 {
+                                    u.b = ne;
+                                } else {
+                                    u.c = ne;
+                                }
+                            } else {
+                                b.pool[(u.c + ei as u32) as usize] = ne;
+                            }
+                            ch = true;
+                        }
+                    }
+                }
+                if ch {
+                    b.insts[ix as usize] = u;
+                    self.tdirty.push(ix);
+                }
+            }
+        }
+    }
+
     fn push_through_params(self: &mut Self, pk: &Package, b: &mut Body, j: u32) bool {
         let jb = b.blocks[j as usize];
         let jt = term(b, j);
-        if j == 0 || self.hdr[j as usize] || jb.param_len == 0 || jb.len > THREAD_BLOCK_MAX || jt.op != O_BR && jt.op != O_SWITCH {
+        if j == 0 || self.hdr[j as usize] || jb.param_len == 0 || jb.len > THREAD_MERGE_MAX || jt.op != O_BR && jt.op != O_SWITCH {
             return false;
         }
         if self.pred_at[j as usize + 1] - self.pred_at[j as usize] > 32 {
@@ -2619,6 +3580,14 @@ extend Opt {
             if self.preader[q as usize] != NONE {
                 any_live = true;
                 break;
+            }
+        }
+        if !any_live {
+            for i in jb.start..jb.start + jb.len - 1 {
+                if self.ireader[i as usize] != NONE {
+                    any_live = true;
+                    break;
+                }
             }
         }
         if !any_live {
@@ -2656,25 +3625,19 @@ extend Opt {
                 continue;
             }
             let dst_b = b.blocks[dst as usize];
-            if dst_b.param_len != 0 && dst_b.param_start + dst_b.param_len as u32 != b.params.len() as u32 {
-                continue;
-            }
-            let mut insts_ok = true;
-            for i in jb.start..jb.start + jb.len - 1 {
-                if !self.apart(b, j, s, self.ireader[i as usize]) {
-                    insts_ok = false;
-                    break;
-                }
-            }
-            if !insts_ok {
-                continue;
-            }
             let mut args_ok = true;
             for q in 0..b.edge_nargs(s) {
                 let a = b.edge_arg(s, q);
                 if (a & VPARAM) == 0 && a != VNONE && self.made_in(a & ~VFLAG, j) {
-                    args_ok = false;
-                    break;
+                    if (a & VFLAG) != 0 {
+                        args_ok = false;
+                        break;
+                    }
+                    let (ev, ec, _) = self.thru_eval(pk, b, pr, j, ed, cond, holds, a, THREAD_DEPTH);
+                    if !ec && ev == VNONE {
+                        args_ok = false;
+                        break;
+                    }
                 }
             }
             if !args_ok {
@@ -2695,7 +3658,7 @@ extend Opt {
             if !self.apart(b, j, s, extra_rd) {
                 continue;
             }
-            let other_side = if jt.op == O_BR && b.edge_target(jt.b) != b.edge_target(jt.c) && self.kid_at[j as usize + 1] - self.kid_at[j as usize] == 2 {
+            let other_side = if jt.op == O_BR && b.edge_target(jt.b) != b.edge_target(jt.c) {
                 let o = b.edge_target(other_edge(jt, s));
                 if self.idom[dst as usize] == j && self.idom[o as usize] == j && self.pred_at[o as usize + 1] - self.pred_at[o as usize] == 1 && self.preds[self.pred_at[o as usize] as usize] == j {
                     o
@@ -2705,8 +3668,24 @@ extend Opt {
             } else {
                 NONE
             };
-            let mut push_q = StaticVector::<u32, 8>::new();
+            let nkids = self.kid_at[j as usize + 1] - self.kid_at[j as usize];
+            let mut after = NONE;
+            if other_side != NONE && nkids == 3 {
+                for ci in self.kid_at[j as usize]..self.kid_at[j as usize + 1] {
+                    let ch = self.kids[ci as usize];
+                    if ch != dst && ch != other_side {
+                        let ap0 = self.pred_at[ch as usize];
+                        let ap1 = self.pred_at[ch as usize + 1];
+                        if ch != 0 && !self.hdr[ch as usize] && ap1 > ap0 && ap1 - ap0 <= 8 {
+                            after = ch;
+                        }
+                        break;
+                    }
+                }
+            }
+            let mut push_v = StaticVector::<Value, 8>::new();
             let mut rem_rd = StaticVector::<u32, 8>::new();
+            let mut to_after = StaticVector::<bool, 8>::new();
             let mut ok = true;
             for q in jb.param_start..jb.param_start + jb.param_len as u32 {
                 let rd = self.preader[q as usize];
@@ -2717,9 +3696,14 @@ extend Opt {
                     ok = false;
                     break;
                 }
+                let val = VPARAM | q;
+                let mut need_after = false;
                 let base_rem = if rd == dst || self.dominates(dst, rd) {
                     NONE
-                } else if rd == j && other_side != NONE {
+                } else if other_side != NONE && !self.subtree_uses_outside(b, j, val, dst, other_side) {
+                    other_side
+                } else if after != NONE && !self.subtree_uses_outside_3(b, j, val, dst, other_side, after) {
+                    need_after = true;
                     other_side
                 } else {
                     MULTI
@@ -2735,43 +3719,125 @@ extend Opt {
                 } else {
                     self.reader(base_rem, extra_rd)
                 };
-                if !self.apart(b, j, s, nr) || push_q.len() >= 8 || dst_b.param_len as u32 + push_q.len() as u32 + 1 > lv::MAX_ARGS {
+                if !self.apart(b, j, s, nr) || push_v.len() >= 8 || dst_b.param_len as u32 + push_v.len() as u32 + 1 > lv::MAX_ARGS {
                     ok = false;
                     break;
                 }
-                push_q.push(q);
+                push_v.push(val);
                 rem_rd.push(nr);
+                to_after.push(need_after);
             }
-            if !ok || push_q.len() == 0 {
+            if !ok {
                 continue;
             }
-            self.push_params_to_block(b, dst, &push_q, &rem_rd);
+            for i in jb.start..jb.start + jb.len - 1 {
+                let rd = self.ireader[i as usize];
+                if self.apart(b, j, s, rd) {
+                    continue;
+                }
+                if rd == MULTI {
+                    ok = false;
+                    break;
+                }
+                let op = b.insts[i as usize].op;
+                if op >= O_ADDO && op <= O_MULO {
+                    ok = false;
+                    break;
+                }
+                let (ev, ec, _) = self.thru_eval(pk, b, pr, j, ed, cond, holds, i, THREAD_DEPTH);
+                if !ec && ev == VNONE {
+                    ok = false;
+                    break;
+                }
+                let mut need_after = false;
+                let base_rem = if rd == dst || self.dominates(dst, rd) {
+                    NONE
+                } else if other_side != NONE && !self.subtree_uses_outside(b, j, i, dst, other_side) {
+                    other_side
+                } else if after != NONE && !self.subtree_uses_outside_3(b, j, i, dst, other_side, after) {
+                    need_after = true;
+                    other_side
+                } else {
+                    MULTI
+                };
+                if base_rem == MULTI {
+                    ok = false;
+                    break;
+                }
+                let nr = if extra_rd == NONE {
+                    base_rem
+                } else if base_rem == NONE {
+                    extra_rd
+                } else {
+                    self.reader(base_rem, extra_rd)
+                };
+                if !self.apart(b, j, s, nr) || push_v.len() >= 8 || dst_b.param_len as u32 + push_v.len() as u32 + 1 > lv::MAX_ARGS {
+                    ok = false;
+                    break;
+                }
+                push_v.push(i);
+                rem_rd.push(nr);
+                to_after.push(need_after);
+            }
+            if !ok || push_v.len() == 0 {
+                continue;
+            }
+            let mut n_after: u32 = 0;
+            for r in 0..to_after.len() {
+                if to_after[r] {
+                    n_after += 1;
+                }
+            }
+            if n_after != 0 && (after == NONE || b.blocks[after as usize].param_len as u32 + n_after > lv::MAX_ARGS) {
+                continue;
+            }
+            self.reloc_block_params(b, dst);
+            let dst_new_ps = b.params.len() as u32;
+            self.push_params_to_block(b, dst, &push_v, &rem_rd);
+            if n_after != 0 {
+                self.reloc_block_params(b, after);
+                let mut after_v = StaticVector::<Value, 8>::new();
+                let mut after_dst_v = StaticVector::<Value, 8>::new();
+                let mut after_rd = StaticVector::<u32, 8>::new();
+                for r in 0..push_v.len() {
+                    if to_after[r] {
+                        after_v.push(push_v[r]);
+                        after_dst_v.push(VPARAM | dst_new_ps + r as u32);
+                        after_rd.push(rem_rd[r]);
+                    }
+                }
+                self.push_params_to_after(b, after, dst, &after_v, &after_dst_v, &after_rd);
+            }
             return true;
         }
         return false;
     }
 
-    // Appends parameters `push_q` to `dst`, threads them onto every incoming edge to `dst`, and
-    // rewrites all uses inside `dst`'s dominator subtree from the old parameter IDs to the new ones.
-    // Updates `pblock`/`pcount`/`preader` incrementally so subsequent threading steps remain sound.
+    // Appends parameters `push_v` (either `VPARAM | q` or instruction `i`) to `dst`, threads them
+    // onto every incoming edge to `dst`, and rewrites all uses inside `dst`'s dominator subtree.
+    // Updates `pblock`/`pcount`/`preader`/`ireader` incrementally so subsequent steps stay sound.
     fn push_params_to_block(
         self: &mut Self,
         b: &mut Body,
         dst: u32,
-        push_q: &StaticVector<u32, 8>,
+        push_v: &StaticVector<Value, 8>,
         rem_rd: &StaticVector<u32, 8>,
     ) {
-        let n = push_q.len();
+        let n = push_v.len();
         let old_len = b.blocks[dst as usize].param_len as u32;
         let ps = b.params.len() as u32;
         for r in 0..n {
-            let q = push_q[r];
-            b.params.push(b.params[q as usize]);
+            let v = push_v[r];
+            b.params.push(b.type_of(v));
             self.pblock.push(dst);
             self.pcount.push(2);
             self.puser.push(NONE);
             self.preader.push(NONE);
-            self.preader[q as usize] = rem_rd[r];
+            if (v & VPARAM) != 0 {
+                self.preader[(v & ~VPARAM) as usize] = rem_rd[r];
+            } else {
+                self.ireader[v as usize] = rem_rd[r];
+            }
         }
         if old_len == 0 {
             b.blocks.index_mut(dst as usize).param_start = ps;
@@ -2798,7 +3864,7 @@ extend Opt {
                     self.uses.push(b.edge_arg(e, m));
                 }
                 for r in 0..n {
-                    self.uses.push(VPARAM | push_q[r]);
+                    self.uses.push(push_v[r]);
                 }
                 let ne = b.edge(dst, &self.uses);
                 if u.op == O_JMP {
@@ -2818,8 +3884,103 @@ extend Opt {
                 b.insts[pi as usize] = u;
             }
         }
+        self.rewrite_subtree_params(b, dst, dst, ps, push_v);
+    }
+
+    fn push_params_to_after(
+        self: &mut Self,
+        b: &mut Body,
+        after: u32,
+        dst: u32,
+        push_v: &StaticVector<Value, 8>,
+        dst_v: &StaticVector<Value, 8>,
+        rem_rd: &StaticVector<u32, 8>,
+    ) {
+        let n = push_v.len();
+        let old_len = b.blocks[after as usize].param_len as u32;
+        let ps = b.params.len() as u32;
+        for r in 0..n {
+            let v = push_v[r];
+            b.params.push(b.type_of(v));
+            self.pblock.push(after);
+            self.pcount.push(2);
+            self.puser.push(NONE);
+            self.preader.push(NONE);
+            if (v & VPARAM) != 0 {
+                self.preader[(v & ~VPARAM) as usize] = rem_rd[r];
+            } else {
+                self.ireader[v as usize] = rem_rd[r];
+            }
+        }
+        if old_len == 0 {
+            b.blocks.index_mut(after as usize).param_start = ps;
+        }
+        b.blocks.index_mut(after as usize).param_len = (old_len + n as u32) as u16;
+        let dp0 = self.pred_at[after as usize];
+        let dp1 = self.pred_at[after as usize + 1];
+        for px in dp0..dp1 {
+            let p = self.preds[px as usize];
+            if px > dp0 && self.preds[px as usize - 1] == p {
+                continue;
+            }
+            let in_dst = p == dst || self.dominates(dst, p);
+            let pi = b.blocks[p as usize].start + b.blocks[p as usize].len - 1;
+            let mut u = b.insts[pi as usize];
+            b.succ_edges(u, &mut self.edges);
+            let mut changed = false;
+            for ei in 0..self.edges.len() {
+                let e = self.edges[ei];
+                if b.edge_target(e) != after || b.edge_nargs(e) != old_len {
+                    continue;
+                }
+                self.uses.truncate(0);
+                for m in 0..old_len {
+                    self.uses.push(b.edge_arg(e, m));
+                }
+                for r in 0..n {
+                    let av = if in_dst {
+                        dst_v[r]
+                    } else {
+                        push_v[r]
+                    };
+                    self.uses.push(av);
+                    if in_dst && p != dst {
+                        let idx = (dst_v[r] & ~VPARAM) as usize;
+                        self.preader[idx] = self.reader(self.preader[idx], p);
+                    }
+                }
+                let ne = b.edge(after, &self.uses);
+                if u.op == O_JMP {
+                    u.a = ne;
+                } else if u.op == O_BR {
+                    if ei == 0 {
+                        u.b = ne;
+                    } else {
+                        u.c = ne;
+                    }
+                } else {
+                    b.pool[(u.c + ei as u32) as usize] = ne;
+                }
+                changed = true;
+            }
+            if changed {
+                b.insts[pi as usize] = u;
+            }
+        }
+        self.rewrite_subtree_params(b, after, after, ps, push_v);
+    }
+
+    fn rewrite_subtree_params(
+        self: &mut Self,
+        b: &mut Body,
+        root: u32,
+        blk: u32,
+        ps: u32,
+        push_v: &StaticVector<Value, 8>,
+    ) {
+        let n = push_v.len();
         self.stack.truncate(0);
-        self.stack.push(dst);
+        self.stack.push(root);
         for _ in 0..b.blocks.len() {
             if self.stack.len() == 0 {
                 break;
@@ -2834,10 +3995,9 @@ extend Opt {
                 let mut u = b.insts[ix as usize];
                 let fm = op_form(u.op);
                 let mut ch = false;
-                if lv::operand_a(fm) && (u.a & VPARAM) != 0 {
-                    let q = u.a & ~VPARAM;
+                if lv::operand_a(fm) && u.a != VNONE {
                     for r in 0..n {
-                        if q == push_q[r] {
+                        if u.a == push_v[r] {
                             u.a = VPARAM | ps + r as u32;
                             used_k |= 1u8 << r as u8;
                             ch = true;
@@ -2845,10 +4005,9 @@ extend Opt {
                         }
                     }
                 }
-                if lv::operand_b(fm) && (u.b & VPARAM) != 0 {
-                    let q = u.b & ~VPARAM;
+                if lv::operand_b(fm) && u.b != VNONE {
                     for r in 0..n {
-                        if q == push_q[r] {
+                        if u.b == push_v[r] {
                             u.b = VPARAM | ps + r as u32;
                             used_k |= 1u8 << r as u8;
                             ch = true;
@@ -2856,10 +4015,9 @@ extend Opt {
                         }
                     }
                 }
-                if lv::operand_c(fm) && (u.c & VPARAM) != 0 {
-                    let q = u.c & ~VPARAM;
+                if lv::operand_c(fm) && u.c != VNONE {
                     for r in 0..n {
-                        if q == push_q[r] {
+                        if u.c == push_v[r] {
                             u.c = VPARAM | ps + r as u32;
                             used_k |= 1u8 << r as u8;
                             ch = true;
@@ -2870,10 +4028,9 @@ extend Opt {
                 if fm == F_CALL || fm == F_CALLIND {
                     for m in 0..u.aux as u32 {
                         let v = b.pool[(u.c + m) as usize];
-                        if (v & VPARAM) != 0 {
-                            let q = v & ~VPARAM;
+                        if v != VNONE {
                             for r in 0..n {
-                                if q == push_q[r] {
+                                if v == push_v[r] {
                                     b.pool[(u.c + m) as usize] = VPARAM | ps + r as u32;
                                     used_k |= 1u8 << r as u8;
                                     ch = true;
@@ -2885,10 +4042,9 @@ extend Opt {
                 } else if fm == F_VOP || fm == F_ASM {
                     for m in 0..u.b {
                         let v = b.pool[(u.a + m) as usize];
-                        if (v & VPARAM) != 0 {
-                            let q = v & ~VPARAM;
+                        if v != VNONE {
                             for r in 0..n {
-                                if q == push_q[r] {
+                                if v == push_v[r] {
                                     b.pool[(u.a + m) as usize] = VPARAM | ps + r as u32;
                                     used_k |= 1u8 << r as u8;
                                     ch = true;
@@ -2906,10 +4062,9 @@ extend Opt {
                         let mut ech = false;
                         for m in 0..na {
                             let v = b.edge_arg(e, m);
-                            if (v & VPARAM) != 0 {
-                                let q = v & ~VPARAM;
+                            if v != VNONE {
                                 for r in 0..n {
-                                    if q == push_q[r] {
+                                    if v == push_v[r] {
                                         ech = true;
                                         break;
                                     }
@@ -2923,10 +4078,9 @@ extend Opt {
                             self.uses.truncate(0);
                             for m in 0..na {
                                 let mut v = b.edge_arg(e, m);
-                                if (v & VPARAM) != 0 {
-                                    let q = v & ~VPARAM;
+                                if v != VNONE {
                                     for r in 0..n {
-                                        if q == push_q[r] {
+                                        if v == push_v[r] {
                                             v = VPARAM | ps + r as u32;
                                             used_k |= 1u8 << r as u8;
                                             break;
@@ -2956,7 +4110,7 @@ extend Opt {
                     self.tdirty.push(ix);
                 }
             }
-            if used_k != 0 && k != dst {
+            if used_k != 0 && k != blk {
                 for r in 0..n {
                     if (used_k >> r as u8 & 1) != 0 {
                         let idx = (ps + r as u32) as usize;
@@ -3003,6 +4157,210 @@ extend Opt {
             );
         }
         return b.edge(b.edge_target(s), &self.uses);
+    }
+
+    fn thread_edge_thru(
+        self: &mut Self,
+        pk: &Package,
+        b: &mut Body,
+        k: u32,
+        e: u32,
+        j: u32,
+        s: u32,
+        cond: Value,
+        holds: u64,
+    ) u32 {
+        let jb = b.blocks[j as usize];
+        let na = b.edge_nargs(s);
+        self.uses.truncate(0);
+        for q in 0..na {
+            let x = b.edge_arg(s, q);
+            let p = x & ~VPARAM;
+            if (x & VPARAM) != 0 && p >= jb.param_start && p < jb.param_start + jb.param_len as u32 {
+                self.uses.push(b.edge_arg(e, p - jb.param_start));
+            } else if (x & (VPARAM | VFLAG)) == 0 && x != VNONE && self.made_in(x, j) {
+                let (ev, ec, eb) = self.thru_eval(pk, b, k, j, e, cond, holds, x, THREAD_DEPTH);
+                self.uses.push(
+                    if ec {
+                        self.tconst(b, b.type_of(x), eb)
+                    } else {
+                        ev
+                    },
+                );
+            } else {
+                self.uses.push(x);
+            }
+        }
+        return b.edge(b.edge_target(s), &self.uses);
+    }
+
+    fn clone_through_edge(self: &mut Self, pk: &Package, b: &mut Body, k: u32, e: u32, cond: Value, holds: u64) u32 {
+        let j = b.edge_target(e);
+        let jb = b.blocks[j as usize];
+        let jt = term(b, j);
+        if j == k || j == 0 || j as usize < self.hdr.len() && self.hdr[j as usize] || jt.op != O_BR && jt.op != O_SWITCH || jb.len > 12 || jb.len < 2 || b.blocks.len() >= 4096 {
+            return NONE;
+        }
+        for i in jb.start..jb.start + jb.len - 1 {
+            let si = b.insts[i as usize];
+            if !pure_op(si.op) || si.op >= O_ADDO && si.op <= O_MULO {
+                return NONE;
+            }
+        }
+        if self.diamond_side(pk, b, k, e, j) {
+            return NONE;
+        }
+        let c = self.decide(pk, b, k, j, e, jt.a, cond, holds, THREAD_DEPTH);
+        if c.is_none() {
+            return NONE;
+        }
+        let s = decided(b, jt, c.unwrap());
+        let dst = b.edge_target(s);
+        if dst as usize < self.hdr.len() && self.hdr[dst as usize] || b.edge_nargs(s) == 0 {
+            return NONE;
+        }
+        for i in jb.start..jb.start + jb.len - 1 {
+            if !self.apart(b, j, s, self.ireader[i as usize]) {
+                return NONE;
+            }
+        }
+        for q in jb.param_start..jb.param_start + jb.param_len as u32 {
+            if !self.apart(b, j, s, self.preader[q as usize]) {
+                return NONE;
+            }
+        }
+        let n_insts = (jb.len - 1) as usize;
+        let mut need: [bool; 12] = [false; 12];
+        let mut sub_v: [Value; 12] = [VNONE; 12];
+        for q in 0..b.edge_nargs(s) {
+            let a = b.edge_arg(s, q);
+            if (a & VPARAM) == 0 && a != VNONE && self.made_in(a & ~VFLAG, j) {
+                if (a & VFLAG) != 0 {
+                    return NONE;
+                }
+                need[(a - jb.start) as usize] = true;
+            }
+        }
+        let mut idx = n_insts;
+        while idx > 0 {
+            idx -= 1;
+            if !need[idx] {
+                continue;
+            }
+            let si = b.insts[jb.start as usize + idx];
+            let fm = op_form(si.op);
+            if fm >= F_CALL {
+                return NONE;
+            }
+            let (ev, ec, _) = self.thru_eval(pk, b, k, j, e, cond, holds, jb.start + idx as u32, THREAD_DEPTH);
+            if ec || ev != VNONE {
+                continue;
+            }
+            let ops_v: [Value; 3] = [
+                ast::pick(lv::operand_a(fm), si.a, VNONE),
+                ast::pick(lv::operand_b(fm), si.b, VNONE),
+                ast::pick(lv::operand_c(fm), si.c, VNONE),
+            ];
+            for v in ops_v {
+                if v != VNONE && (v & VPARAM) == 0 && self.made_in(v & ~VFLAG, j) {
+                    if (v & VFLAG) != 0 {
+                        return NONE;
+                    }
+                    need[(v - jb.start) as usize] = true;
+                }
+            }
+        }
+        for m in 0..n_insts {
+            if !need[m] {
+                continue;
+            }
+            let orig = jb.start + m as u32;
+            let orig_ty = b.type_of(orig);
+            let (ev, ec, eb) = self.thru_eval(pk, b, k, j, e, cond, holds, orig, THREAD_DEPTH);
+            if ec && is_int(orig_ty) && orig_ty != T_I128 {
+                sub_v[m] = self.tconst(b, orig_ty, eb);
+            } else if ev != VNONE {
+                sub_v[m] = ev;
+            }
+        }
+        let c_blk = b.blocks.len() as u32;
+        let have_counts = b.counts.len() == b.blocks.len();
+        for _ in self.blk_of.len()..b.insts.len() {
+            self.blk_of.push(NONE);
+        }
+        let start = b.insts.len() as u32;
+        for m in 0..n_insts {
+            if !need[m] || sub_v[m] != VNONE {
+                continue;
+            }
+            let orig = jb.start + m as u32;
+            let mut si = b.insts[orig as usize];
+            let fm = op_form(si.op);
+            if lv::operand_a(fm) && si.a != VNONE {
+                si.a = self.clone_map_val(b, jb, e, j, &sub_v, si.a);
+            }
+            if lv::operand_b(fm) && si.b != VNONE {
+                si.b = self.clone_map_val(b, jb, e, j, &sub_v, si.b);
+            }
+            if lv::operand_c(fm) && si.c != VNONE {
+                si.c = self.clone_map_val(b, jb, e, j, &sub_v, si.c);
+            }
+            let nv = b.push_at(si, orig);
+            self.blk_of.push(c_blk);
+            if self.ireader.len() < b.insts.len() {
+                self.ireader.push(NONE);
+            }
+            sub_v[m] = nv;
+        }
+        self.uses.truncate(0);
+        for q in 0..b.edge_nargs(s) {
+            let x = b.edge_arg(s, q);
+            let p = x & ~VPARAM;
+            if (x & VPARAM) != 0 && p >= jb.param_start && p < jb.param_start + jb.param_len as u32 {
+                self.uses.push(b.edge_arg(e, p - jb.param_start));
+            } else if (x & (VPARAM | VFLAG)) == 0 && x != VNONE && self.made_in(x, j) {
+                self.uses.push(sub_v[(x - jb.start) as usize]);
+            } else {
+                self.uses.push(x);
+            }
+        }
+        let je = b.edge(dst, &self.uses);
+        let _ = b.push_at(jump(je), jb.start + jb.len - 1);
+        self.blk_of.push(c_blk);
+        if self.ireader.len() < b.insts.len() {
+            self.ireader.push(NONE);
+        }
+        b.blocks.push(
+            Block {
+                start: start,
+                len: b.insts.len() as u32 - start,
+                param_start: 0,
+                param_len: 0,
+                flags: b.blocks[k as usize].flags,
+            },
+        );
+        if have_counts {
+            b.counts.push(b.counts[k as usize]);
+        }
+        self.rpo.push(0);
+        self.hdr.push(false);
+        self.dhash.push(0);
+        let none: []Value = [];
+        return b.edge(c_blk, none);
+    }
+
+    const fn clone_map_val(self: &Self, b: &Body, jb: Block, e: u32, j: u32, sub_v: &[Value; 12], v: Value) Value {
+        if (v & VPARAM) != 0 {
+            let p = v & ~VPARAM;
+            if p >= jb.param_start && p < jb.param_start + jb.param_len as u32 {
+                return b.edge_arg(e, p - jb.param_start);
+            }
+            return v;
+        }
+        if (v & VFLAG) == 0 && v != VNONE && self.made_in(v, j) {
+            return sub_v[(v - jb.start) as usize];
+        }
+        return v;
     }
 }
 

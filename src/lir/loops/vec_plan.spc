@@ -678,7 +678,7 @@ extend LoopOpt {
                     ) == type_bytes(t.ty, ptr) && (t.aux & MEM_VOLATILE) == 0 && self.plan_lanes() * type_bytes(
                         t.ty,
                         ptr,
-                    ) <= self.vmax && slot_root(b, t.a) == VNONE {
+                    ) <= self.vmax && slot_root(b, t.a) == VNONE && !self.vblk_align_false(b, h, p, ptr, ka, t) {
                         self.vblk.push(self.vacc[x]);
                         continue;
                     }
@@ -778,7 +778,12 @@ extend LoopOpt {
         } else {
             self.plan_lanes()
         };
-        if !one && h as usize < self.rem_cap.len() && self.rem_cap[h as usize] != 0 && self.rem_cap[h as usize] < self.vlanes {
+        if !one && (h as usize < self.rem_cap.len() && self.rem_cap[h as usize] != 0 && self.rem_cap[h as usize] < self.vlanes || self.max_trips_ubound(
+            b,
+            h,
+            p,
+            ptr,
+        ) < self.vlanes as u64) {
             return self.no("its remaining trip count is smaller than one vector", 0);
         }
         if self.vpsp.len() != 0 {
@@ -913,6 +918,143 @@ extend LoopOpt {
             }
         }
         return NONE;
+    }
+
+    const fn entry_init_edge(self: &Self, b: &Body, h: u32, p: u32) u32 {
+        if p == NONE || p as usize >= b.blocks.len() {
+            return NONE;
+        }
+        let pt = term(b, p);
+        if pt.op == O_JMP && b.edge_target(pt.a) == h {
+            return pt.a;
+        }
+        if pt.op == O_BR && b.edge_target(pt.b) == h != (b.edge_target(pt.c) == h) {
+            return ast::pick(b.edge_target(pt.b) == h, pt.b, pt.c);
+        }
+        return NONE;
+    }
+
+    // Returns true when a speculative-load runtime alignment guard (`(edge & (gb - 1)) == 0`)
+    // is statically false because `edge = base + const_off` with aligned base and misaligned offset.
+    const fn vblk_align_false(self: &Self, b: &Body, h: u32, p: u32, ptr: u32, ka: u8, t: Inst) bool {
+        if ka != VK_ADDR || (t.a & (VPARAM | VFLAG)) != 0 || t.a == VNONE {
+            return false;
+        }
+        let req = (self.plan_lanes() * type_bytes(t.ty, ptr)) as u64;
+        if req < 2 || !req.is_power_of_two() {
+            return false;
+        }
+        let pe = self.entry_init_edge(b, h, p);
+        if pe == NONE {
+            return false;
+        }
+        let hb = b.blocks[h as usize];
+        let init = b.edge_arg(pe, (self.viv & ~VPARAM) - hb.param_start);
+        if !is_const(b, init) {
+            return false;
+        }
+        let a = b.insts[t.a as usize];
+        let mut off: i64 = (a.c as i32) as i64 + (t.c as i32) as i64;
+        let is_sext = (a.b & (VPARAM | VFLAG)) == 0 && a.b != VNONE && b.insts[a.b as usize].op == O_SEXT;
+        let ibits = type_bits(b.type_of(self.viv), ptr);
+        let i0 = if is_sext {
+            sign_extend(raw_const(b, init), ibits)
+        } else {
+            (raw_const(b, init) & mask_of(ibits)) as i64
+        };
+        off = off.wrapping_add(i0.wrapping_mul(scale_of(a)));
+        let mut cur = a.a;
+        let mut base_align: u64 = 0;
+        for _ in 0..16u32 {
+            if cur == VNONE || (cur & (VPARAM | VFLAG)) != 0 {
+                break;
+            }
+            let ct = b.insts[cur as usize];
+            if ct.op == O_PTRADD && ct.b == VNONE {
+                off = off.wrapping_add(ct.c as i32);
+                cur = ct.a;
+                continue;
+            }
+            if ct.op == O_SLOTADDR {
+                base_align = 1u64 << (b.slots[ct.a as usize].align_log2 as u64).min(12);
+            } else if ct.op == O_CALL && ct.ty == T_PTR && ct.a < 64 && (self.alloc_fresh_mask >> ct.a as u64 & 1) != 0 {
+                base_align = ast::pick(ptr == 8, 16u64, 8u64);
+            }
+            break;
+        }
+        if base_align < 2 {
+            return false;
+        }
+        let g = base_align.min(req);
+        return (off as u64 & g - 1) != 0;
+    }
+
+    const fn max_trips_ubound(self: &Self, b: &Body, h: u32, p: u32, ptr: u32) u64 {
+        let pe = self.entry_init_edge(b, h, p);
+        if pe == NONE {
+            return u64::MAX;
+        }
+        let hb = b.blocks[h as usize];
+        let init = b.edge_arg(pe, (self.viv & ~VPARAM) - hb.param_start);
+        let qt = b.type_of(self.viv);
+        let bits = type_bits(qt, ptr);
+        let m = mask_of(bits);
+        let qk = self.vqk as u64;
+        if qk == 0 {
+            return u64::MAX;
+        }
+        if !self.vrev {
+            let mut max_span = u64::MAX;
+            if is_const(b, self.vn) && is_const(b, init) {
+                if !self.vsigned {
+                    let i0 = raw_const(b, init) & m;
+                    let lim = raw_const(b, self.vn) & m;
+                    if lim <= i0 {
+                        return if self.vne && lim < i0 {
+                            u64::MAX
+                        } else {
+                            0u64
+                        };
+                    }
+                    max_span = lim - i0;
+                } else {
+                    let i0s = sign_extend(raw_const(b, init), bits);
+                    let lims = sign_extend(raw_const(b, self.vn), bits);
+                    if lims <= i0s {
+                        return if self.vne && lims < i0s {
+                            u64::MAX
+                        } else {
+                            0u64
+                        };
+                    }
+                    max_span = (lims as u64).wrapping_sub(i0s as u64);
+                }
+                if self.vne && max_span % qk != 0 {
+                    return u64::MAX;
+                }
+            } else {
+                let init_zero = is_const(b, init) && (raw_const(b, init) & m) == 0;
+                if self.vne && (!init_zero || qk != 1) {
+                    return u64::MAX;
+                }
+                max_span = assumed_trip_bounds(b, p, init, self.vn, self.vsigned, bits).1;
+                if init_zero {
+                    let vu = Self::value_ubound(b, p, self.vn, 4);
+                    if vu < max_span {
+                        max_span = vu;
+                    }
+                }
+            }
+            if max_span < u64::MAX {
+                return max_span / qk + ast::pick(max_span % qk != 0, 1u64, 0u64);
+            }
+        } else if !self.vne && is_const(b, self.vn) && (raw_const(b, self.vn) & m) == 0 {
+            let vu = Self::value_ubound(b, p, init, 4);
+            if vu < u64::MAX && (!self.vsigned || vu <= type_max(bits, true)) {
+                return vu / qk + ast::pick(vu % qk != 0, 1u64, 0u64);
+            }
+        }
+        return u64::MAX;
     }
 
     pub(module) const fn const_cap(self: &Self, b: &Body, h: u32, p: u32, n: u32) u32 {
@@ -1511,10 +1653,13 @@ extend LoopOpt {
         }
         if op == O_ICMP || op == O_FCMP {
             let ot = b.type_of(t.a);
-            if !(is_int(ot) && ot != T_I128 || is_float(ot)) || op == O_FCMP && !vcmp_ok(t.aux, ot) && !(t.aux == C_UNO && t.a == t.b) || !self.lane_size(
+            if !(is_int(ot) && ot != T_I128 || is_float(ot)) || !self.vcmp_supported(
+                op,
+                t.aux,
                 ot,
-                ptr,
-            ) {
+                t.a == t.b,
+                !self.vone,
+            ) || !self.lane_size(ot, ptr) {
                 return 0;
             }
             let k = self.lane_operands(b, u, t, false);
@@ -1613,6 +1758,16 @@ extend LoopOpt {
             self.vctr = true;
         }
         return k;
+    }
+
+    const fn vcmp_supported(self: &Self, op: u8, c: u16, ot: u8, same_ab: bool, vec_cmp: bool) bool {
+        if op == O_FCMP {
+            return vcmp_ok(c, ot) || c == C_UNO && same_ab;
+        }
+        if !vcmp_ok(c, ot) {
+            return false;
+        }
+        return !(vec_cmp && self.vops == VOPS_SOME && self.vmsk && self.vmax < 32 && ot == T_I64 && c != C_EQ && c != C_NE);
     }
 
     const fn lane_operands(self: &Self, b: &Body, u: u32, t: Inst, unary: bool) u8 {
@@ -3115,7 +3270,7 @@ extend LoopOpt {
             ) && (t.op == O_FADD || t.op == O_FSUB || t.op == O_FMUL));
             let cmp = (t.op == O_ICMP && is_int(ty) || t.op == O_FCMP && is_float(ty)) && b.type_of(t.a) == ty && b.type_of(
                 t.b,
-            ) == ty && vcmp_ok(t.aux, ty) && i == tb.a;
+            ) == ty && self.vcmp_supported(t.op, t.aux, ty, t.a == t.b, true) && i == tb.a;
             let k = if t.op == O_PTRADD && t.b == pi && t.c == 0 && !self.defined_in(t.a) && scale_of(t) == e {
                 bases.push(t.a);
                 SK_ADDR

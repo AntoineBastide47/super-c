@@ -3993,4 +3993,671 @@ extend LoopOpt {
         b.blocks.index_mut(h as usize).flags |= BLOCK_PREFETCHED;
         return true;
     }
+
+    // Incrementalize an overlapping-prefix reduction nest (`O(n^3) -> O(n^2)`):
+    // when middle loop `ho` steps `j` by `+1` from `start` or `start + 1`, and inner loop `h`
+    // computes a pure additive reduction (`O_ADD` or checked `O_ADDO`, init `0`) over an immutable
+    // `base[k]` for `k in start..j` whose only live-out is the final sum (and optional overflow trap),
+    // carry `acc` in `ho` and replace the inner loop with a single `acc += base[j - 1]` step.
+    pub(module) fn incrementalize_prefix_sum(
+        self: &mut Self,
+        b: &mut Body,
+        ptr: u32,
+        inner: []u32,
+        lparent: []u32,
+        preh: []u32,
+        h: u32,
+        u: u32,
+        lb_at: []u64,
+        lbs: []u32,
+        cl: Classes,
+    ) bool {
+        let ho = lparent[h as usize];
+        if ho == NONE || ho == h {
+            return false;
+        }
+        let po = preh[ho as usize];
+        let pi = preh[h as usize];
+        if po == NONE || pi == NONE || inner[pi as usize] != ho {
+            return false;
+        }
+        if self.lblocks.len() != 2 && self.lblocks.len() != 3 {
+            return false;
+        }
+        let tpi = term(b, pi);
+        let tpo = term(b, po);
+        if tpi.op != O_JMP || b.edge_target(tpi.a) != h || tpo.op != O_JMP || b.edge_target(tpo.a) != ho {
+            return false;
+        }
+        let hb = b.blocks[h as usize];
+        if hb.param_len != 2 {
+            return false;
+        }
+        let th = term(b, h);
+        if th.op != O_BR || (th.a & (VPARAM | VFLAG)) != 0 || !self.defined_in(th.a) || b.insts[th.a as usize].op != O_ICMP {
+            return false;
+        }
+        let th_tin = self.inl[b.edge_target(th.b) as usize];
+        let th_fin = self.inl[b.edge_target(th.c) as usize];
+        if th_tin == th_fin {
+            return false;
+        }
+        let in_ed = ast::pick(th_tin, th.b, th.c);
+        let ex_ed = ast::pick(th_tin, th.c, th.b);
+        let in_blk = b.edge_target(in_ed);
+        let ex_blk = b.edge_target(ex_ed);
+        if in_blk == h || b.edge_nargs(in_ed) != 0 || b.blocks[in_blk as usize].param_len != 0 || inner[ex_blk as usize] != ho {
+            return false;
+        }
+        if b.edge_nargs(ex_ed) > 1 {
+            return false;
+        }
+        // Trace the inner body (`in_blk` alone or `in_blk -> u`), allowing at most one `O_ADDO` panic exit.
+        let mut body_blks: [u32; 2] = [in_blk, NONE];
+        let mut nbb: usize = 1;
+        let mut panic_blk = NONE;
+        let mut ov_addo = VNONE;
+        let mut be_i = NONE;
+        if in_blk == u {
+            let tu = term(b, u);
+            if tu.op == O_JMP && b.edge_target(tu.a) == h {
+                be_i = tu.a;
+            } else if tu.op == O_BR && (tu.a & VFLAG) != 0 {
+                let tb = b.edge_target(tu.b);
+                let tc = b.edge_target(tu.c);
+                let pt = term(b, tb).op;
+                if tc == h && (pt == O_PANIC || pt == O_UNREACHABLE) && b.blocks[tb as usize].param_len == 0 && b.edge_nargs(
+                    tu.b,
+                ) == 0 {
+                    panic_blk = tb;
+                    ov_addo = tu.a & ~VFLAG;
+                    be_i = tu.c;
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        } else {
+            if self.lblocks.len() != 3 || b.blocks[u as usize].param_len != 0 {
+                return false;
+            }
+            let t1 = term(b, in_blk);
+            if t1.op != O_BR || (t1.a & VFLAG) == 0 {
+                return false;
+            }
+            let tb = b.edge_target(t1.b);
+            let tc = b.edge_target(t1.c);
+            let pt = term(b, tb).op;
+            if tc != u || pt != O_PANIC && pt != O_UNREACHABLE || b.blocks[tb as usize].param_len != 0 || b.edge_nargs(
+                t1.b,
+            ) != 0 || b.edge_nargs(t1.c) != 0 {
+                return false;
+            }
+            let tu = term(b, u);
+            if tu.op != O_JMP || b.edge_target(tu.a) != h {
+                return false;
+            }
+            panic_blk = tb;
+            ov_addo = t1.a & ~VFLAG;
+            be_i = tu.a;
+            body_blks[1] = u;
+            nbb = 2;
+        }
+        if nbb + 1 != self.lblocks.len() {
+            return false;
+        }
+        // Header must be pure and test `k_iv < j_iv` (`C_SLT` or `C_ULT`).
+        for i in hb.start..hb.start + hb.len - 1 {
+            if !cf_pure(b, b.insts[i as usize]) {
+                return false;
+            }
+        }
+        let ci = b.insts[th.a as usize];
+        let p_stay = ast::pick(th_tin, ci.aux, opposite(ci.aux));
+        let (kv, jv, stay_k) = if self.defined_in(ci.a) && !self.defined_in(ci.b) {
+            (ci.a, ci.b, p_stay)
+        } else if self.defined_in(ci.b) && !self.defined_in(ci.a) {
+            (ci.b, ci.a, mirror(p_stay))
+        } else {
+            return false;
+        };
+        if stay_k != C_SLT && stay_k != C_ULT || !self.header_param(kv) {
+            return false;
+        }
+        let hob = b.blocks[ho as usize];
+        if (jv & VPARAM) == 0 || (jv & VFLAG) != 0 || (jv & ~VPARAM) < hob.param_start || (jv & ~VPARAM) >= hob.param_start + hob.param_len as u32 {
+            return false;
+        }
+        let q_k = (kv & ~VPARAM) - hb.param_start;
+        let q_acc: u32 = 1 - q_k;
+        let acc_iv = VPARAM | hb.param_start + q_acc;
+        let k_ty = b.params[(hb.param_start + q_k) as usize];
+        let acc_ty = b.params[(hb.param_start + q_acc) as usize];
+        if k_ty != T_I32 && k_ty != T_I64 || !is_int(acc_ty) || acc_ty == T_I128 {
+            return false;
+        }
+        let start_v = b.edge_arg(tpi.a, q_k);
+        let acc0 = b.edge_arg(tpi.a, q_acc);
+        if !is_const(b, acc0) || raw_const(b, acc0) != 0 {
+            return false;
+        }
+        // Check `k_next = k + 1` and `acc_next = acc + elem` (with optional `O_ADDO` matching `ov_addo`).
+        let k_next = b.edge_arg(be_i, q_k);
+        let acc_next = b.edge_arg(be_i, q_acc);
+        if k_next == VNONE || (k_next & (VPARAM | VFLAG)) != 0 || !self.defined_in(k_next) || acc_next == VNONE || (acc_next & (VPARAM | VFLAG)) != 0 || !self.defined_in(
+            acc_next,
+        ) {
+            return false;
+        }
+        let kt = b.insts[k_next as usize];
+        if kt.op != O_ADD && kt.op != O_ADDO || !(kt.a == kv && is_const(b, kt.b) && raw_const(b, kt.b) == 1 || kt.b == kv && is_const(
+            b,
+            kt.a,
+        ) && raw_const(b, kt.a) == 1) {
+            return false;
+        }
+        if kt.op == O_ADDO && ov_addo == k_next {
+            return false;
+        }
+        let at_i = b.insts[acc_next as usize];
+        let is_checked = at_i.op == O_ADDO;
+        if at_i.op != O_ADD && !is_checked {
+            return false;
+        }
+        if is_checked && ov_addo != acc_next || !is_checked && ov_addo != VNONE {
+            return false;
+        }
+        let elem_v = if at_i.a == acc_iv {
+            at_i.b
+        } else if at_i.b == acc_iv {
+            at_i.a
+        } else {
+            return false;
+        };
+        if elem_v == VNONE || (elem_v & (VPARAM | VFLAG)) != 0 || !self.defined_in(elem_v) {
+            return false;
+        }
+        // Inspect every instruction in the inner body: require pure ops + exactly one non-volatile `O_LOAD`.
+        let mut ld_idx = NONE;
+        for bi in 0..nbb {
+            let bk = b.blocks[body_blks[bi] as usize];
+            for i in bk.start..bk.start + bk.len - 1 {
+                let t = b.insts[i as usize];
+                if t.op == O_LOAD && (t.aux & MEM_VOLATILE) == 0 {
+                    if ld_idx != NONE {
+                        return false;
+                    }
+                    ld_idx = i;
+                } else if t.op == O_ADDO && i == acc_next {
+                    continue;
+                } else if !cf_pure(b, t) {
+                    return false;
+                }
+            }
+        }
+        if ld_idx == NONE {
+            return false;
+        }
+        // Verify `elem_v` is `ld_idx` (or `O_ZEXT`/`O_SEXT` of `ld_idx`), and `ld_idx` loads `ptradd(base, k_iv, scale, off)`.
+        let mut elem_ext_op: u8 = 0;
+        let ld_check = if elem_v == ld_idx {
+            ld_idx
+        } else {
+            let et = b.insts[elem_v as usize];
+            if (et.op == O_ZEXT || et.op == O_SEXT) && et.a == ld_idx {
+                elem_ext_op = et.op;
+                ld_idx
+            } else {
+                return false;
+            }
+        };
+        let ld_inst = b.insts[ld_check as usize];
+        if ld_inst.a == VNONE || (ld_inst.a & (VPARAM | VFLAG)) != 0 || !self.defined_in(ld_inst.a) {
+            return false;
+        }
+        let pa_inst = b.insts[ld_inst.a as usize];
+        if pa_inst.op != O_PTRADD || pa_inst.a == VNONE || pa_inst.b == VNONE {
+            return false;
+        }
+        let base_v = pa_inst.a;
+        let mut idx_ext_op: u8 = 0;
+        let mut idx_ext_ty: u8 = T_NONE;
+        if pa_inst.b != kv {
+            if (pa_inst.b & (VPARAM | VFLAG)) != 0 || !self.defined_in(pa_inst.b) {
+                return false;
+            }
+            let ie = b.insts[pa_inst.b as usize];
+            if (ie.op == O_ZEXT || ie.op == O_SEXT) && ie.a == kv {
+                idx_ext_op = ie.op;
+                idx_ext_ty = ie.ty;
+            } else {
+                return false;
+            }
+        }
+        // Check that `acc_iv` is the ONLY live-out of inner loop `h`.
+        if b.edge_nargs(ex_ed) == 1 && b.edge_arg(ex_ed, 0) != acc_iv {
+            return false;
+        }
+        let mut acc_direct_uses = Vector::<u32>::new();
+        for k in 0..b.blocks.len() {
+            if self.inl[k] {
+                continue;
+            }
+            let bk = b.blocks[k];
+            for i in bk.start..bk.start + bk.len {
+                lv::uses_edges(b, b.insts[i as usize], &mut self.uses);
+                for qi in 0..self.uses.len() {
+                    let v = self.uses[qi];
+                    if v == VNONE || !self.defined_in(v) {
+                        continue;
+                    }
+                    if v != acc_iv {
+                        return false;
+                    }
+                    acc_direct_uses.push(i);
+                }
+            }
+        }
+        // Build outer loop `ho` block membership set and find unique outer latch `uo`.
+        let nb = b.blocks.len();
+        let mut in_ho = Vector::<bool>::new();
+        in_ho.resize_default(nb);
+        let ro = lb_at[ho as usize];
+        for q in (ro >> 32) as u32..ro as u32 {
+            in_ho[lbs[q as usize] as usize] = true;
+        }
+        for q in 0..self.lblocks.len() {
+            in_ho[self.lblocks[q] as usize] = true;
+        }
+        let mut uo = NONE;
+        let mut be_o = NONE;
+        let mut ho_preds: u32 = 0;
+        for k in 0..nb as u32 {
+            b.succ_edges(term(b, k), &mut self.edges);
+            for ei in 0..self.edges.len() {
+                let ed = self.edges[ei];
+                if b.edge_target(ed) != ho {
+                    continue;
+                }
+                ho_preds += 1;
+                if k == po {
+                    continue;
+                }
+                if !in_ho[k as usize] || uo != NONE {
+                    return false;
+                }
+                uo = k;
+                be_o = ed;
+            }
+        }
+        if ho_preds != 2 || uo == NONE || be_o == NONE {
+            return false;
+        }
+        // Verify `base_v` and `start_v` are invariant in outer loop `ho`.
+        let in_outer_v = |v: Value, ih: &Vector<bool>| {
+            if v == VNONE || (v & VFLAG) != 0 {
+                return false;
+            }
+            if (v & VPARAM) != 0 {
+                let p_i = (v & ~VPARAM) as usize;
+                return p_i < self.powner.len() && self.powner[p_i] != NONE && ih[self.powner[p_i] as usize];
+            }
+            return v as usize < self.owner.len() && self.owner[v as usize] != NONE && ih[self.owner[v as usize] as usize];
+        };
+        if in_outer_v(base_v, &in_ho) || in_outer_v(start_v, &in_ho) {
+            return false;
+        }
+        // Verify outer IV `jv` starts at `start_v` (case 0) or `start_v + 1` (case 1) and steps by `+1`.
+        let q_j = (jv & ~VPARAM) - hob.param_start;
+        if b.params[(hob.param_start + q_j) as usize] != k_ty {
+            return false;
+        }
+        let j_init = b.edge_arg(tpo.a, q_j);
+        let j_next = b.edge_arg(be_o, q_j);
+        if j_next == VNONE || (j_next & (VPARAM | VFLAG)) != 0 || !in_outer_v(j_next, &in_ho) {
+            return false;
+        }
+        let jnt = b.insts[j_next as usize];
+        if jnt.op != O_ADD && jnt.op != O_ADDO || !(jnt.a == jv && is_const(b, jnt.b) && raw_const(b, jnt.b) == 1 || jnt.b == jv && is_const(
+            b,
+            jnt.a,
+        ) && raw_const(b, jnt.a) == 1) {
+            return false;
+        }
+        let mut is_start_plus_one = false;
+        let same_start = j_init == start_v || is_const(b, j_init) && is_const(b, start_v) && raw_const(b, j_init) == raw_const(
+            b,
+            start_v,
+        );
+        if !same_start {
+            if is_const(b, j_init) && is_const(b, start_v) {
+                let s0 = raw_const(b, start_v);
+                let j0 = raw_const(b, j_init);
+                let w = type_bits(k_ty, ptr);
+                let max_u = mask_of(w);
+                if (s0 & max_u) != max_u && (s0 + 1 & max_u) == (j0 & max_u) {
+                    is_start_plus_one = true;
+                }
+            } else if j_init != VNONE && (j_init & (VPARAM | VFLAG)) == 0 {
+                let ji = b.insts[j_init as usize];
+                if (ji.op == O_ADD || ji.op == O_ADDO) && (ji.a == start_v && is_const(b, ji.b) && raw_const(b, ji.b) == 1 || ji.b == start_v && is_const(
+                    b,
+                    ji.a,
+                ) && raw_const(b, ji.a) == 1) {
+                    is_start_plus_one = true;
+                }
+            }
+            if !is_start_plus_one {
+                return false;
+            }
+        }
+        // Verify no store/call in outer loop `ho` (outside inner loop `h`) aliases `ld_idx`.
+        for k in 0..nb {
+            if !in_ho[k] || self.inl[k] {
+                continue;
+            }
+            let bk = b.blocks[k];
+            let tk = b.insts[(bk.start + bk.len - 1) as usize].op;
+            let is_trap_blk = (bk.flags & BLOCK_COLD) != 0 && (tk == O_UNREACHABLE || tk == O_PANIC);
+            for i in bk.start..bk.start + bk.len - 1 {
+                let t = b.insts[i as usize];
+                if !writes_memory(t) {
+                    continue;
+                }
+                if is_trap_blk {
+                    continue;
+                }
+                if t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 && self.apart(cl, ld_idx, i) {
+                    continue;
+                }
+                return false;
+            }
+        }
+        // Verify EVERY path from `ho` to outer latch `uo` passes through `pi` (no `continue` skipping `h`),
+        // and `ex_blk` cannot loop back to `pi` without returning to `ho`.
+        let mut vis = Vector::<bool>::new();
+        vis.resize_default(nb);
+        let mut stk = Vector::<u32>::new();
+        b.succ_edges(term(b, ho), &mut self.edges);
+        for ei in 0..self.edges.len() {
+            let s = b.edge_target(self.edges[ei]);
+            if in_ho[s as usize] && s != ho && s != pi {
+                vis[s as usize] = true;
+                stk.push(s);
+            }
+        }
+        while stk.len() != 0 {
+            let cur = stk.pop().unwrap();
+            if cur == uo {
+                return false;
+            }
+            b.succ_edges(term(b, cur), &mut self.edges);
+            for ei in 0..self.edges.len() {
+                let s = b.edge_target(self.edges[ei]);
+                if !in_ho[s as usize] || s == pi || s == ho || self.inl[s as usize] {
+                    continue;
+                }
+                if !vis[s as usize] {
+                    vis[s as usize] = true;
+                    stk.push(s);
+                }
+            }
+        }
+        // Check `ex_blk` cannot reach `pi` inside `ho` without going through `ho`.
+        fill(&mut vis, nb, false);
+        stk.truncate(0);
+        vis[ex_blk as usize] = true;
+        stk.push(ex_blk);
+        while stk.len() != 0 {
+            let cur = stk.pop().unwrap();
+            b.succ_edges(term(b, cur), &mut self.edges);
+            for ei in 0..self.edges.len() {
+                let s = b.edge_target(self.edges[ei]);
+                if s == pi {
+                    return false;
+                }
+                if !in_ho[s as usize] || s == ho || self.inl[s as usize] {
+                    continue;
+                }
+                if !vis[s as usize] {
+                    vis[s as usize] = true;
+                    stk.push(s);
+                }
+            }
+        }
+        // All checks passed: transform outer loop `ho` to carry `acc_outer` and replace inner loop `h`!
+        let ni_old = b.insts.len();
+        let npar_old = b.params.len();
+        let old_p0 = hob.param_start;
+        let old_np = hob.param_len as u32;
+        let new_p0 = b.params.len() as u32;
+        for q in 0..old_np {
+            let pt = b.params[(old_p0 + q) as usize];
+            b.params.push(pt);
+        }
+        b.params.push(acc_ty);
+        let acc_outer = VPARAM | new_p0 + old_np;
+        let jv_new = VPARAM | new_p0 + q_j;
+        b.blocks.index_mut(ho as usize).param_start = new_p0;
+        b.blocks.index_mut(ho as usize).param_len = (old_np + 1) as u16;
+        // Remap old `ho` params to `new_p0 + q` across the body.
+        let mut pmap = Vector::<Value>::new();
+        fill(&mut pmap, ni_old + npar_old, NONE);
+        for q in 0..old_np {
+            pmap[ni_old + (old_p0 + q) as usize] = VPARAM | new_p0 + q;
+        }
+        let mut es2 = Vector::<u32>::new();
+        for k in 0..nb {
+            let bk = b.blocks[k];
+            for i in bk.start..bk.start + bk.len {
+                let t = piv_mapped(b, b.insts[i as usize], &pmap, ni_old, npar_old, &mut es2);
+                b.insts[i as usize] = t;
+            }
+        }
+        // Create pre-entry block `po_new` to pass `acc_init = 0` into `ho`.
+        let none_tys: []u8 = [];
+        let po_loc = b.blocks[po as usize].start + b.blocks[po as usize].len - 1;
+        let po_new = b.add_block(none_tys);
+        push_count(b, po);
+        b.begin(po_new);
+        let acc_init = b.push_at(iconst_of(acc_ty, 0), po_loc);
+        b.blocks.index_mut(po_new as usize).len += 1;
+        let mut po_args = Vector::<Value>::with_capacity(old_np as usize + 1);
+        for q in 0..old_np {
+            po_args.push(b.edge_arg(tpo.a, q));
+        }
+        po_args.push(acc_init);
+        let e_po_ho = b.edge(ho, &po_args);
+        let _ = b.push_at(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_po_ho, b: 0, c: 0 }, po_loc);
+        b.blocks.index_mut(po_new as usize).len += 1;
+        let e_po_new = b.edge(po_new, []);
+        b.insts[po_loc as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_po_new, b: 0, c: 0 };
+        // Build `step_blk` (replacing inner loop `h`) computing `acc_res`.
+        let pi_loc = b.blocks[pi as usize].start + b.blocks[pi as usize].len - 1;
+        let step_blk = b.add_block(none_tys);
+        push_count(b, pi);
+        let acc_res = if is_start_plus_one {
+            // Case S1 (`j_init == start + 1`): unconditionally compute `acc_outer + base[j - 1]`.
+            b.begin(step_blk);
+            let one = b.push_at(iconst_of(k_ty, 1), pi_loc);
+            b.blocks.index_mut(step_blk as usize).len += 1;
+            let jm1 = b.push_at(bin(O_SUB, k_ty, jv_new, one), pi_loc);
+            b.blocks.index_mut(step_blk as usize).len += 1;
+            let idx_v = if idx_ext_op != 0 {
+                let ev = b.push_at(Inst { op: idx_ext_op, ty: idx_ext_ty, aux: 0, a: jm1, b: VNONE, c: VNONE }, pi_loc);
+                b.blocks.index_mut(step_blk as usize).len += 1;
+                ev
+            } else {
+                jm1
+            };
+            let addr = b.push_at(
+                Inst { op: O_PTRADD, ty: T_PTR, aux: pa_inst.aux, a: base_v, b: idx_v, c: pa_inst.c },
+                pi_loc,
+            );
+            b.blocks.index_mut(step_blk as usize).len += 1;
+            let ld = b.push_at(
+                Inst { op: O_LOAD, ty: ld_inst.ty, aux: ld_inst.aux, a: addr, b: VNONE, c: ld_inst.c },
+                pi_loc,
+            );
+            b.blocks.index_mut(step_blk as usize).len += 1;
+            let ev2 = if elem_ext_op != 0 {
+                let w = b.push_at(Inst { op: elem_ext_op, ty: acc_ty, aux: 0, a: ld, b: VNONE, c: VNONE }, pi_loc);
+                b.blocks.index_mut(step_blk as usize).len += 1;
+                w
+            } else {
+                ld
+            };
+            let sum = b.push_at(Inst { op: at_i.op, ty: acc_ty, aux: at_i.aux, a: acc_outer, b: ev2, c: 0 }, pi_loc);
+            b.blocks.index_mut(step_blk as usize).len += 1;
+            let ex_new = if b.edge_nargs(ex_ed) == 1 {
+                let one_a: [Value; 1] = [sum];
+                b.edge(ex_blk, one_a[0..1])
+            } else {
+                b.edge(ex_blk, [])
+            };
+            if is_checked {
+                let e_pan = b.edge(panic_blk, []);
+                let _ = b.push_at(Inst { op: O_BR, ty: T_NONE, aux: 0, a: VFLAG | sum, b: e_pan, c: ex_new }, pi_loc);
+            } else {
+                let _ = b.push_at(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: ex_new, b: 0, c: 0 }, pi_loc);
+            }
+            b.blocks.index_mut(step_blk as usize).len += 1;
+            sum
+        } else {
+            // Case S0 (`j_init == start`): skip load/add when `j == start`, else compute `acc_outer + base[j - 1]`.
+            let do_blk = b.add_block(none_tys);
+            push_count(b, pi);
+            let jtys: [u8; 1] = [acc_ty];
+            let join_blk = b.add_block(jtys[0..1]);
+            push_count(b, pi);
+            let jp = VPARAM | b.blocks[join_blk as usize].param_start;
+            b.begin(step_blk);
+            let is_first = b.push_at(Inst { op: O_ICMP, ty: T_I8, aux: C_EQ, a: jv_new, b: start_v, c: VNONE }, pi_loc);
+            b.blocks.index_mut(step_blk as usize).len += 1;
+            let j_skip_a: [Value; 1] = [acc_outer];
+            let e_skip = b.edge(join_blk, j_skip_a[0..1]);
+            let e_do = b.edge(do_blk, []);
+            let _ = b.push_at(Inst { op: O_BR, ty: T_NONE, aux: 0, a: is_first, b: e_skip, c: e_do }, pi_loc);
+            b.blocks.index_mut(step_blk as usize).len += 1;
+            b.begin(do_blk);
+            let one = b.push_at(iconst_of(k_ty, 1), pi_loc);
+            b.blocks.index_mut(do_blk as usize).len += 1;
+            let jm1 = b.push_at(bin(O_SUB, k_ty, jv_new, one), pi_loc);
+            b.blocks.index_mut(do_blk as usize).len += 1;
+            let idx_v = if idx_ext_op != 0 {
+                let ev = b.push_at(Inst { op: idx_ext_op, ty: idx_ext_ty, aux: 0, a: jm1, b: VNONE, c: VNONE }, pi_loc);
+                b.blocks.index_mut(do_blk as usize).len += 1;
+                ev
+            } else {
+                jm1
+            };
+            let addr = b.push_at(
+                Inst { op: O_PTRADD, ty: T_PTR, aux: pa_inst.aux, a: base_v, b: idx_v, c: pa_inst.c },
+                pi_loc,
+            );
+            b.blocks.index_mut(do_blk as usize).len += 1;
+            let ld = b.push_at(
+                Inst { op: O_LOAD, ty: ld_inst.ty, aux: ld_inst.aux, a: addr, b: VNONE, c: ld_inst.c },
+                pi_loc,
+            );
+            b.blocks.index_mut(do_blk as usize).len += 1;
+            let ev2 = if elem_ext_op != 0 {
+                let w = b.push_at(Inst { op: elem_ext_op, ty: acc_ty, aux: 0, a: ld, b: VNONE, c: VNONE }, pi_loc);
+                b.blocks.index_mut(do_blk as usize).len += 1;
+                w
+            } else {
+                ld
+            };
+            let sum = b.push_at(Inst { op: at_i.op, ty: acc_ty, aux: at_i.aux, a: acc_outer, b: ev2, c: 0 }, pi_loc);
+            b.blocks.index_mut(do_blk as usize).len += 1;
+            let j_do_a: [Value; 1] = [sum];
+            let e_jdo = b.edge(join_blk, j_do_a[0..1]);
+            if is_checked {
+                let e_pan = b.edge(panic_blk, []);
+                let _ = b.push_at(Inst { op: O_BR, ty: T_NONE, aux: 0, a: VFLAG | sum, b: e_pan, c: e_jdo }, pi_loc);
+            } else {
+                let _ = b.push_at(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_jdo, b: 0, c: 0 }, pi_loc);
+            }
+            b.blocks.index_mut(do_blk as usize).len += 1;
+            b.begin(join_blk);
+            let ex_new = if b.edge_nargs(ex_ed) == 1 {
+                let one_a: [Value; 1] = [jp];
+                b.edge(ex_blk, one_a[0..1])
+            } else {
+                b.edge(ex_blk, [])
+            };
+            let _ = b.push_at(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: ex_new, b: 0, c: 0 }, pi_loc);
+            b.blocks.index_mut(join_blk as usize).len += 1;
+            jp
+        };
+        // Retarget `pi -> step_blk`.
+        let e_pi_step = b.edge(step_blk, []);
+        b.insts[pi_loc as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_pi_step, b: 0, c: 0 };
+        // Update outer backedge `be_o` in `uo` to pass `acc_res` as the new `acc_outer` param.
+        let mut beo_args = Vector::<Value>::with_capacity(old_np as usize + 1);
+        for q in 0..old_np {
+            beo_args.push(b.edge_arg(be_o, q));
+        }
+        beo_args.push(acc_res);
+        let be_o_new = b.edge(ho, &beo_args);
+        let uob = b.blocks[uo as usize];
+        let uo_ti = (uob.start + uob.len - 1) as usize;
+        let tuo = b.insts[uo_ti];
+        if tuo.op == O_JMP {
+            b.insts.index_mut(uo_ti).a = be_o_new;
+        } else if tuo.op == O_BR && tuo.b == be_o {
+            b.insts.index_mut(uo_ti).b = be_o_new;
+        } else if tuo.op == O_BR && tuo.c == be_o {
+            b.insts.index_mut(uo_ti).c = be_o_new;
+        }
+        // Replace any direct outside-`h` uses of `acc_iv` with `acc_res`.
+        for qi in 0..acc_direct_uses.len() {
+            let inst_i = acc_direct_uses[qi];
+            let mut ti = b.insts[inst_i as usize];
+            let f = op_form(ti.op);
+            if lv::operand_a(f) && ti.a == acc_iv {
+                ti.a = acc_res;
+            }
+            if lv::operand_b(f) && ti.b == acc_iv {
+                ti.b = acc_res;
+            }
+            if lv::operand_c(f) && ti.c == acc_iv {
+                ti.c = acc_res;
+            }
+            b.insts[inst_i as usize] = ti;
+            if f == F_CALL || f == F_CALLIND {
+                for q in ti.c..ti.c + ti.aux as u32 {
+                    if b.pool[q as usize] == acc_iv {
+                        b.pool[q as usize] = acc_res;
+                    }
+                }
+            } else if f == F_VOP {
+                for q in ti.a..ti.a + ti.b {
+                    if b.pool[q as usize] == acc_iv {
+                        b.pool[q as usize] = acc_res;
+                    }
+                }
+            }
+            b.succ_edges(ti, &mut es2);
+            for ei in 0..es2.len() {
+                let ed = es2[ei];
+                for q in 0..b.edge_nargs(ed) {
+                    if b.edge_arg(ed, q) == acc_iv {
+                        b.pool[(ed + 2 + q) as usize] = acc_res;
+                    }
+                }
+            }
+        }
+        while self.inl.len() < b.blocks.len() {
+            self.inl.push(false);
+        }
+        while self.owner.len() < b.insts.len() {
+            self.owner.push(NONE);
+        }
+        while self.powner.len() < b.params.len() {
+            self.powner.push(NONE);
+        }
+        return true;
+    }
 }

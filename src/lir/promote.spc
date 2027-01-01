@@ -3369,7 +3369,7 @@ extend Promoter {
                 let fl = self.flds[sf as usize];
                 if fl.off - doff == offs[c] as i64 && size_of(fl.ty, self.ptr) == cs as i64 && (fl.ty == T_PTR || is_int(
                     fl.ty,
-                )) {
+                ) || is_float(fl.ty)) {
                     lty = fl.ty;
                 }
             }

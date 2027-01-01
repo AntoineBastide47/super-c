@@ -8,6 +8,17 @@ import lir::ir as *;
 import lir::verify as lv;
 import ast::ast as ast;
 
+struct NoFullBound {
+    iv0: Value,
+    bound: Value,
+    has_tc: bool,
+    tc: u64,
+    signed: bool,
+    bits: u32,
+}
+
+const EMPTY_NFB: NoFullBound = NoFullBound { iv0: VNONE, bound: VNONE, has_tc: false, tc: 0, signed: false, bits: 0 };
+
 extend LoopOpt {
     // Eliminates loop-carried store-to-load memory forwarding (`a[i + d] = v; ... = a[i]` with small
     // constant lag `d`) by preloading initial elements in a new preheader block and threading the
@@ -1933,28 +1944,238 @@ extend LoopOpt {
         ) == 1;
     }
 
-    const fn nofull_val_ge_trips(b: &Body, v: Value, bound: Value, iv0: Value, has_tc: bool, tc: u64) bool {
-        if v == VNONE {
+    const fn is_dec_one(b: &Body, v: Value, x: Value) bool {
+        if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
             return false;
         }
-        if v == bound {
+        let t = b.insts[v as usize];
+        if t.op != O_SUB && t.op != O_SUBO {
+            return false;
+        }
+        return t.a == x && is_const(b, t.b) && raw_const(b, t.b) == 1;
+    }
+
+    const fn dom_entry_ge_zero(b: &Body, p: u32, v: Value, bits: u32) bool {
+        if is_const(b, v) && sign_extend(raw_const(b, v), bits) >= 0 || assumed_ge_zero(b, p, v) {
             return true;
         }
-        if has_tc && is_const(b, v) && raw_const(b, v) >= tc {
+        let mut cur = p;
+        for _ in 0..8 {
+            let pr = LoopOpt::sole_pred(b, cur);
+            if pr == NONE || pr == cur {
+                return false;
+            }
+            let tp = term(b, pr);
+            if tp.op == O_BR && tp.a != VNONE && (tp.a & (VPARAM | VFLAG)) == 0 && b.insts[tp.a as usize].op == O_ICMP {
+                let t_tgt = b.edge_target(tp.b);
+                let f_tgt = b.edge_target(tp.c);
+                if t_tgt != f_tgt && (t_tgt == cur || f_tgt == cur) {
+                    let cm = b.insts[tp.a as usize];
+                    let cc = ast::pick(t_tgt == cur, cm.aux, opposite(cm.aux));
+                    if cm.a == v && is_const(b, cm.b) {
+                        let sv = sign_extend(raw_const(b, cm.b), bits);
+                        if cc == C_SGE && sv >= 0 || cc == C_SGT && sv >= -1 || cc == C_EQ && sv >= 0 {
+                            return true;
+                        }
+                    } else if cm.b == v && is_const(b, cm.a) {
+                        let sv = sign_extend(raw_const(b, cm.a), bits);
+                        if cc == C_SLE && sv >= 0 || cc == C_SLT && sv >= -1 || cc == C_EQ && sv >= 0 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            cur = pr;
+        }
+        return false;
+    }
+
+    const fn dom_entry_le(b: &Body, p: u32, lo: Value, hi: Value, signed: bool) bool {
+        let lt_op = ast::pick(signed, C_SLT, C_ULT);
+        let le_op = ast::pick(signed, C_SLE, C_ULE);
+        let gt_op = ast::pick(signed, C_SGT, C_UGT);
+        let ge_op = ast::pick(signed, C_SGE, C_UGE);
+        let mut cur = p;
+        for _ in 0..8 {
+            let pr = LoopOpt::sole_pred(b, cur);
+            if pr == NONE || pr == cur {
+                return false;
+            }
+            let tp = term(b, pr);
+            if tp.op == O_BR && tp.a != VNONE && (tp.a & (VPARAM | VFLAG)) == 0 && b.insts[tp.a as usize].op == O_ICMP {
+                let t_tgt = b.edge_target(tp.b);
+                let f_tgt = b.edge_target(tp.c);
+                if t_tgt != f_tgt && (t_tgt == cur || f_tgt == cur) {
+                    let cm = b.insts[tp.a as usize];
+                    let cc = ast::pick(t_tgt == cur, cm.aux, opposite(cm.aux));
+                    if (cc == lt_op || cc == le_op || cc == C_EQ) && cm.a == lo && cm.b == hi {
+                        return true;
+                    }
+                    if (cc == gt_op || cc == ge_op || cc == C_EQ) && cm.a == hi && cm.b == lo {
+                        return true;
+                    }
+                }
+            }
+            cur = pr;
+        }
+        return false;
+    }
+
+    const fn cmp_implies_zero_trips(b: &Body, p: u32, cmp_v: Value, on_true: bool, bd: NoFullBound) bool {
+        if cmp_v == VNONE || (cmp_v & (VPARAM | VFLAG)) != 0 {
+            return false;
+        }
+        let cm = b.insts[cmp_v as usize];
+        if cm.op != O_ICMP {
+            return false;
+        }
+        let cc = ast::pick(on_true, cm.aux, opposite(cm.aux));
+        let le_op = ast::pick(bd.signed, C_SLE, C_ULE);
+        let lt_op = ast::pick(bd.signed, C_SLT, C_ULT);
+        let ge_op = ast::pick(bd.signed, C_SGE, C_UGE);
+        let gt_op = ast::pick(bd.signed, C_SGT, C_UGT);
+        if cm.a == bd.bound && cm.b == bd.iv0 && (cc == le_op || cc == lt_op || cc == C_EQ) {
             return true;
         }
+        if cm.a == bd.iv0 && cm.b == bd.bound && (cc == ge_op || cc == gt_op || cc == C_EQ) {
+            return true;
+        }
+        let start_nn = !bd.signed || LoopOpt::dom_entry_ge_zero(b, p, bd.iv0, bd.bits);
+        if start_nn {
+            if cm.a == bd.bound && is_const(b, cm.b) && (raw_const(b, cm.b) & mask_of(bd.bits)) == 0 && (cc == le_op || cc == lt_op || cc == C_EQ) {
+                return true;
+            }
+            if cm.b == bd.bound && is_const(b, cm.a) && (raw_const(b, cm.a) & mask_of(bd.bits)) == 0 && (cc == ge_op || cc == gt_op || cc == C_EQ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const fn cmp_implies_iv_le_bound(b: &Body, p: u32, cmp_v: Value, on_true: bool, bd: NoFullBound) bool {
+        if cmp_v == VNONE || (cmp_v & (VPARAM | VFLAG)) != 0 {
+            return false;
+        }
+        let cm = b.insts[cmp_v as usize];
+        if cm.op != O_ICMP {
+            return false;
+        }
+        let cc = ast::pick(on_true, cm.aux, opposite(cm.aux));
+        let le_op = ast::pick(bd.signed, C_SLE, C_ULE);
+        let lt_op = ast::pick(bd.signed, C_SLT, C_ULT);
+        let ge_op = ast::pick(bd.signed, C_SGE, C_UGE);
+        let gt_op = ast::pick(bd.signed, C_SGT, C_UGT);
+        if cm.a == bd.bound && cm.b == bd.iv0 && (cc == ge_op || cc == gt_op || cc == C_EQ) {
+            return true;
+        }
+        if cm.a == bd.iv0 && cm.b == bd.bound && (cc == le_op || cc == lt_op || cc == C_EQ) {
+            return true;
+        }
+        let start_nn = !bd.signed || LoopOpt::dom_entry_ge_zero(b, p, bd.iv0, bd.bits);
+        if start_nn {
+            if cm.a == bd.bound && is_const(b, cm.b) && (raw_const(b, cm.b) & mask_of(bd.bits)) == 0 && (cc == ge_op || cc == gt_op || cc == C_EQ) {
+                return true;
+            }
+            if cm.b == bd.bound && is_const(b, cm.a) && (raw_const(b, cm.a) & mask_of(bd.bits)) == 0 && (cc == le_op || cc == lt_op || cc == C_EQ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const fn nofull_val_ge_trips_one(b: &Body, p: u32, v: Value, bd: NoFullBound, guarded_le: bool, depth: u32) bool {
+        if depth == 0 || v == VNONE {
+            return false;
+        }
+        if bd.has_tc && bd.tc == 0 {
+            return true;
+        }
+        if bd.has_tc && is_const(b, v) && raw_const(b, v) >= bd.tc {
+            return true;
+        }
+        let start_nn = !bd.signed || LoopOpt::dom_entry_ge_zero(b, p, bd.iv0, bd.bits);
+        if v == bd.bound && start_nn {
+            return true;
+        }
+        let le_ok = guarded_le || start_nn || LoopOpt::dom_entry_le(b, p, bd.iv0, bd.bound, bd.signed);
         if (v & (VPARAM | VFLAG)) == 0 {
             let t = b.insts[v as usize];
-            if t.op == O_SUB && t.a == bound && t.b == iv0 {
+            if t.op == O_ZEXT && type_bits(b.type_of(t.a), 8) >= bd.bits {
+                return LoopOpt::nofull_val_ge_trips_one(b, p, t.a, bd, guarded_le, depth - 1);
+            }
+            if t.op == O_SEXT && type_bits(b.type_of(t.a), 8) >= bd.bits && (!bd.signed || le_ok) {
+                return LoopOpt::nofull_val_ge_trips_one(b, p, t.a, bd, guarded_le, depth - 1);
+            }
+            if t.op == O_SUB && t.a == bd.bound && t.b == bd.iv0 && le_ok {
                 return true;
             }
             if (t.op == O_ADD || t.op == O_ADDO) && (t.aux & ARITH_NUW) != 0 {
-                if t.a == bound || t.b == bound {
+                if LoopOpt::nofull_val_ge_trips_one(b, p, t.a, bd, guarded_le, depth - 1) || LoopOpt::nofull_val_ge_trips_one(
+                    b,
+                    p,
+                    t.b,
+                    bd,
+                    guarded_le,
+                    depth - 1,
+                ) {
                     return true;
                 }
-                if has_tc && (is_const(b, t.a) && raw_const(b, t.a) >= tc || is_const(b, t.b) && raw_const(b, t.b) >= tc) {
+            }
+            if t.op == O_SELECT {
+                if LoopOpt::nofull_val_ge_trips_one(b, p, t.b, bd, guarded_le, depth - 1) && LoopOpt::nofull_val_ge_trips_one(
+                    b,
+                    p,
+                    t.c,
+                    bd,
+                    guarded_le,
+                    depth - 1,
+                ) {
                     return true;
                 }
+                if LoopOpt::cmp_implies_zero_trips(b, p, t.a, false, bd) && LoopOpt::nofull_val_ge_trips_one(
+                    b,
+                    p,
+                    t.b,
+                    bd,
+                    guarded_le || LoopOpt::cmp_implies_iv_le_bound(b, p, t.a, true, bd),
+                    depth - 1,
+                ) {
+                    return true;
+                }
+                if LoopOpt::cmp_implies_zero_trips(b, p, t.a, true, bd) && LoopOpt::nofull_val_ge_trips_one(
+                    b,
+                    p,
+                    t.c,
+                    bd,
+                    guarded_le || LoopOpt::cmp_implies_iv_le_bound(b, p, t.a, false, bd),
+                    depth - 1,
+                ) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    const fn nofull_val_ge_trips(b: &Body, p: u32, v: Value, bounds: []NoFullBound, depth: u32) bool {
+        if depth == 0 || v == VNONE {
+            return false;
+        }
+        for i in 0..bounds.len() {
+            if LoopOpt::nofull_val_ge_trips_one(b, p, v, bounds[i], false, 4) {
+                return true;
+            }
+        }
+        if (v & (VPARAM | VFLAG)) == 0 {
+            let t = b.insts[v as usize];
+            if t.op == O_SELECT {
+                return LoopOpt::nofull_val_ge_trips(b, p, t.b, bounds, depth - 1) && LoopOpt::nofull_val_ge_trips(
+                    b,
+                    p,
+                    t.c,
+                    bounds,
+                    depth - 1,
+                );
             }
         }
         return false;
@@ -1977,8 +2198,10 @@ extend LoopOpt {
         return found;
     }
 
-    const fn dom_entry_lt(b: &Body, p: u32, iv0: Value, bound: Value) bool {
+    const fn dom_entry_lt(b: &Body, p: u32, iv0: Value, bound: Value, signed: bool) bool {
         let zero_start = is_const(b, iv0) && raw_const(b, iv0) == 0;
+        let lt_op = ast::pick(signed, C_SLT, C_ULT);
+        let gt_op = ast::pick(signed, C_SGT, C_UGT);
         let mut cur = p;
         for _ in 0..8 {
             let pr = LoopOpt::sole_pred(b, cur);
@@ -1992,16 +2215,16 @@ extend LoopOpt {
                 if t_tgt != f_tgt && (t_tgt == cur || f_tgt == cur) {
                     let cm = b.insts[tp.a as usize];
                     let cc = ast::pick(t_tgt == cur, cm.aux, opposite(cm.aux));
-                    if cc == C_ULT && cm.a == iv0 && cm.b == bound || cc == C_UGT && cm.a == bound && cm.b == iv0 {
+                    if cc == lt_op && cm.a == iv0 && cm.b == bound || cc == gt_op && cm.a == bound && cm.b == iv0 {
                         return true;
                     }
-                    if zero_start && (cc == C_NE || cc == C_UGT) && (cm.a == bound && is_const(b, cm.b) && raw_const(
+                    if zero_start && (cc == gt_op || !signed && cc == C_NE) && (cm.a == bound && is_const(b, cm.b) && raw_const(
                         b,
                         cm.b,
-                    ) == 0 || cm.b == bound && is_const(b, cm.a) && raw_const(b, cm.a) == 0 && cc == C_NE) {
+                    ) == 0 || cm.b == bound && is_const(b, cm.a) && raw_const(b, cm.a) == 0 && !signed && cc == C_NE) {
                         return true;
                     }
-                    if zero_start && cc == C_ULT && is_const(b, cm.a) && raw_const(b, cm.a) == 0 && cm.b == bound {
+                    if zero_start && cc == lt_op && is_const(b, cm.a) && raw_const(b, cm.a) == 0 && cm.b == bound {
                         return true;
                     }
                 }
@@ -2190,10 +2413,7 @@ extend LoopOpt {
         base: Value,
         base_slot: u32,
         p: u32,
-        bound: Value,
-        iv0: Value,
-        has_tc: bool,
-        tc: u64,
+        bounds: []NoFullBound,
         dpre: []u32,
         dpost: []u32,
     ) bool {
@@ -2267,7 +2487,7 @@ extend LoopOpt {
                     if bc2 != base || oc2 != 2 * p_i64 || bl2 != base || ol2 != p_i64 {
                         continue;
                     }
-                    if !LoopOpt::nofull_val_ge_trips(b, add_v, bound, iv0, has_tc, tc) {
+                    if !LoopOpt::nofull_val_ge_trips(b, p, add_v, bounds, 4) {
                         continue;
                     }
                     let bg = b.blocks[r_grow as usize];
@@ -2326,7 +2546,7 @@ extend LoopOpt {
                 let vs = self.vec_sym[dt.a as usize];
                 if vs == VSYM_RESERVE && dt.aux >= 2 && b.pool[dt.c as usize] == base {
                     let add_v = b.pool[(dt.c + 1) as usize];
-                    if LoopOpt::nofull_val_ge_trips(b, add_v, bound, iv0, has_tc, tc) && LoopOpt::nofull_clean_path(
+                    if LoopOpt::nofull_val_ge_trips(b, p, add_v, bounds, 4) && LoopOpt::nofull_clean_path(
                         b,
                         d,
                         di + 1,
@@ -2338,7 +2558,7 @@ extend LoopOpt {
                 } else if vs == VSYM_WITH_CAP && dt.aux >= 2 {
                     let sret = b.pool[(dt.c + dt.aux as u32 - 1) as usize];
                     let cap_arg = b.pool[(dt.c + dt.aux as u32 - 2) as usize];
-                    if sret == base && LoopOpt::nofull_val_ge_trips(b, cap_arg, bound, iv0, has_tc, tc) && LoopOpt::nofull_clean_path(
+                    if sret == base && LoopOpt::nofull_val_ge_trips(b, p, cap_arg, bounds, 4) && LoopOpt::nofull_clean_path(
                         b,
                         d,
                         di + 1,
@@ -2352,24 +2572,282 @@ extend LoopOpt {
             if len_st != VNONE && cap_st != VNONE && LoopOpt::nofull_clean_path(b, d, last_st + 1, p, base_slot) {
                 if is_const(b, len_st) && raw_const(b, len_st) == 0 && LoopOpt::nofull_val_ge_trips(
                     b,
+                    p,
                     cap_st,
-                    bound,
-                    iv0,
-                    has_tc,
-                    tc,
+                    bounds,
+                    4,
                 ) {
                     return true;
                 }
-                if has_tc && is_const(b, len_st) && is_const(b, cap_st) {
+                if is_const(b, len_st) && is_const(b, cap_st) {
                     let l0c = raw_const(b, len_st);
                     let c0c = raw_const(b, cap_st);
-                    if c0c >= l0c && c0c - l0c >= tc {
-                        return true;
+                    for bi in 0..bounds.len() {
+                        if bounds[bi].has_tc && c0c >= l0c && c0c - l0c >= bounds[bi].tc {
+                            return true;
+                        }
                     }
                 }
             }
         }
         return false;
+    }
+
+    fn collect_nofull_bounds(
+        self: &Self,
+        b: &Body,
+        ptr: u32,
+        p: u32,
+        h: u32,
+        entry_ed: u32,
+        back_ed: u32,
+        is_top: bool,
+        v: Value,
+        want_stay: bool,
+        depth: u32,
+        bounds: &mut [NoFullBound; 4],
+        n_bounds: &mut usize,
+    ) {
+        if depth == 0 || *n_bounds >= 4 || v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
+            return;
+        }
+        let cmp = b.insts[v as usize];
+        if want_stay && cmp.op == O_AND || !want_stay && cmp.op == O_OR {
+            self.collect_nofull_bounds(
+                b,
+                ptr,
+                p,
+                h,
+                entry_ed,
+                back_ed,
+                is_top,
+                cmp.a,
+                want_stay,
+                depth - 1,
+                bounds,
+                n_bounds,
+            );
+            self.collect_nofull_bounds(
+                b,
+                ptr,
+                p,
+                h,
+                entry_ed,
+                back_ed,
+                is_top,
+                cmp.b,
+                want_stay,
+                depth - 1,
+                bounds,
+                n_bounds,
+            );
+            return;
+        }
+        if cmp.op == O_XOR {
+            if is_const(b, cmp.b) && (raw_const(b, cmp.b) & 0xFF) == 1 {
+                self.collect_nofull_bounds(
+                    b,
+                    ptr,
+                    p,
+                    h,
+                    entry_ed,
+                    back_ed,
+                    is_top,
+                    cmp.a,
+                    !want_stay,
+                    depth - 1,
+                    bounds,
+                    n_bounds,
+                );
+                return;
+            }
+            if is_const(b, cmp.a) && (raw_const(b, cmp.a) & 0xFF) == 1 {
+                self.collect_nofull_bounds(
+                    b,
+                    ptr,
+                    p,
+                    h,
+                    entry_ed,
+                    back_ed,
+                    is_top,
+                    cmp.b,
+                    !want_stay,
+                    depth - 1,
+                    bounds,
+                    n_bounds,
+                );
+                return;
+            }
+        }
+        if cmp.op != O_ICMP {
+            return;
+        }
+        let hb = b.blocks[h as usize];
+        let ps = hb.param_start;
+        let np = hb.param_len as u32;
+        let cc0 = ast::pick(want_stay, cmp.aux, opposite(cmp.aux));
+        for q in 0..np {
+            if *n_bounds >= 4 {
+                return;
+            }
+            let pv = VPARAM | ps + q;
+            let ty = b.params[(ps + q) as usize];
+            if ty != T_I32 && ty != T_I64 {
+                continue;
+            }
+            let bits = type_bits(ty, ptr);
+            let m = mask_of(bits);
+            let nx = b.edge_arg(back_ed, q);
+            let i0 = b.edge_arg(entry_ed, q);
+            if i0 == VNONE || self.defined_in(i0) {
+                continue;
+            }
+            let lhs = ast::pick(is_top, pv, nx);
+            if LoopOpt::is_inc_one(b, nx, pv) {
+                let (cc, rhs) = if cmp.a == lhs {
+                    (cc0, cmp.b)
+                } else if cmp.b == lhs {
+                    let mc = if cc0 == C_UGT {
+                        C_ULT
+                    } else if cc0 == C_SGT {
+                        C_SLT
+                    } else if cc0 == C_NE {
+                        C_NE
+                    } else {
+                        255u16
+                    };
+                    (mc, cmp.a)
+                } else {
+                    (255u16, VNONE)
+                };
+                if rhs == VNONE || self.defined_in(rhs) {
+                    continue;
+                }
+                let signed = cc == C_SLT;
+                let mut ok_cond = cc == C_ULT || cc == C_SLT;
+                if cc == C_NE {
+                    ok_cond = is_const(b, i0) && is_const(b, rhs) && (raw_const(b, i0) & m) <= (raw_const(b, rhs) & m) || is_const(
+                        b,
+                        i0,
+                    ) && (raw_const(b, i0) & m) == 0 && LoopOpt::dom_entry_lt(b, p, i0, rhs, false);
+                }
+                if !ok_cond {
+                    continue;
+                }
+                if !is_top {
+                    let lt_ok = if is_const(b, i0) && is_const(b, rhs) {
+                        if signed {
+                            sign_extend(raw_const(b, i0), bits) < sign_extend(raw_const(b, rhs), bits)
+                        } else {
+                            (raw_const(b, i0) & m) < (raw_const(b, rhs) & m)
+                        }
+                    } else {
+                        LoopOpt::dom_entry_lt(b, p, i0, rhs, signed)
+                    };
+                    if !lt_ok {
+                        continue;
+                    }
+                }
+                let mut has_tc = false;
+                let mut tc: u64 = 0;
+                if is_const(b, i0) && is_const(b, rhs) {
+                    if signed {
+                        let s0 = sign_extend(raw_const(b, i0), bits);
+                        let s1 = sign_extend(raw_const(b, rhs), bits);
+                        if s0 <= s1 {
+                            has_tc = true;
+                            tc = (s1 as u64).wrapping_sub(s0 as u64);
+                        } else if is_top {
+                            has_tc = true;
+                            tc = 0;
+                        }
+                    } else {
+                        let u0 = raw_const(b, i0) & m;
+                        let u1 = raw_const(b, rhs) & m;
+                        if u0 <= u1 {
+                            has_tc = true;
+                            tc = u1 - u0;
+                        } else if is_top && cc != C_NE {
+                            has_tc = true;
+                            tc = 0;
+                        }
+                    }
+                }
+                bounds[*n_bounds] = NoFullBound {
+                    iv0: i0,
+                    bound: rhs,
+                    has_tc: has_tc,
+                    tc: tc,
+                    signed: signed,
+                    bits: bits,
+                };
+                *n_bounds += 1;
+            } else if LoopOpt::is_dec_one(b, nx, pv) {
+                let (cc, rhs) = if cmp.a == lhs {
+                    (cc0, cmp.b)
+                } else if cmp.b == lhs {
+                    let mc = if cc0 == C_ULT {
+                        C_UGT
+                    } else if cc0 == C_SLT {
+                        C_SGT
+                    } else if cc0 == C_NE {
+                        C_NE
+                    } else {
+                        255u16
+                    };
+                    (mc, cmp.a)
+                } else {
+                    (255u16, VNONE)
+                };
+                if rhs == VNONE || !is_const(b, rhs) || (raw_const(b, rhs) & m) != 0 {
+                    continue;
+                }
+                if cc != C_NE && cc != C_UGT && cc != C_SGT {
+                    continue;
+                }
+                let signed = cc == C_SGT;
+                if !is_top {
+                    let gt0 = if is_const(b, i0) {
+                        if signed {
+                            sign_extend(raw_const(b, i0), bits) > 0
+                        } else {
+                            (raw_const(b, i0) & m) > 0
+                        }
+                    } else {
+                        LoopOpt::dom_entry_lt(b, p, rhs, i0, signed)
+                    };
+                    if !gt0 {
+                        continue;
+                    }
+                }
+                let mut has_tc = false;
+                let mut tc: u64 = 0;
+                if is_const(b, i0) {
+                    if signed {
+                        let s0 = sign_extend(raw_const(b, i0), bits);
+                        if s0 >= 0 {
+                            has_tc = true;
+                            tc = s0 as u64;
+                        } else if is_top {
+                            has_tc = true;
+                            tc = 0;
+                        }
+                    } else {
+                        has_tc = true;
+                        tc = raw_const(b, i0) & m;
+                    }
+                }
+                bounds[*n_bounds] = NoFullBound {
+                    iv0: rhs,
+                    bound: i0,
+                    has_tc: has_tc,
+                    tc: tc,
+                    signed: signed,
+                    bits: bits,
+                };
+                *n_bounds += 1;
+            }
+        }
     }
 
     // Eliminates redundant `len == cap` vector-grow checks inside counted loops when pre-loop
@@ -2419,12 +2897,8 @@ extend LoopOpt {
         if entry_ed == NONE || back_ed == NONE {
             return false;
         }
-        let mut iv_ty: u8 = T_NONE;
-        let mut iv0 = VNONE;
-        let mut bound = VNONE;
-        let mut has_tc = false;
-        let mut tc: u64 = 0;
-        let mut found_iv = false;
+        let mut bounds: [NoFullBound; 4] = [EMPTY_NFB; 4];
+        let mut n_bounds: usize = 0;
         for pass in 0..2u32 {
             let is_top = pass == 0;
             let cmp_blk = ast::pick(is_top, h, u);
@@ -2439,71 +2913,28 @@ extend LoopOpt {
             if in_t == in_f {
                 continue;
             }
-            let cmp = b.insts[tcmp.a as usize];
-            if cmp.op != O_ICMP {
-                continue;
-            }
-            let cc0 = ast::pick(in_t, cmp.aux, opposite(cmp.aux));
-            for q in 0..np {
-                let pv = VPARAM | ps + q;
-                let ty = b.params[(ps + q) as usize];
-                if ty != T_I32 && ty != T_I64 {
-                    continue;
-                }
-                let nx = b.edge_arg(back_ed, q);
-                let i0 = b.edge_arg(entry_ed, q);
-                if i0 == VNONE || self.defined_in(i0) || !LoopOpt::is_inc_one(b, nx, pv) {
-                    continue;
-                }
-                let lhs = ast::pick(is_top, pv, nx);
-                let (cc, rhs) = if cmp.a == lhs {
-                    (cc0, cmp.b)
-                } else if cmp.b == lhs {
-                    (ast::pick(cc0 == C_UGT, C_ULT, ast::pick(cc0 == C_NE, C_NE, 255u16)), cmp.a)
-                } else {
-                    (255u16, VNONE)
-                };
-                if rhs == VNONE || self.defined_in(rhs) {
-                    continue;
-                }
-                let mut ok_cond = cc == C_ULT;
-                if cc == C_NE {
-                    ok_cond = is_const(b, i0) && is_const(b, rhs) && raw_const(b, i0) <= raw_const(b, rhs) || is_const(
-                        b,
-                        i0,
-                    ) && raw_const(b, i0) == 0 && LoopOpt::dom_entry_lt(b, p, i0, rhs);
-                }
-                if !ok_cond {
-                    continue;
-                }
-                if !is_top {
-                    let lt_ok = is_const(b, i0) && is_const(b, rhs) && raw_const(b, i0) < raw_const(b, rhs) || LoopOpt::dom_entry_lt(
-                        b,
-                        p,
-                        i0,
-                        rhs,
-                    );
-                    if !lt_ok {
-                        continue;
-                    }
-                }
-                iv_ty = ty;
-                iv0 = i0;
-                bound = rhs;
-                if is_const(b, i0) && is_const(b, rhs) && raw_const(b, i0) <= raw_const(b, rhs) {
-                    has_tc = true;
-                    tc = raw_const(b, rhs) - raw_const(b, i0);
-                }
-                found_iv = true;
-                break;
-            }
-            if found_iv {
+            self.collect_nofull_bounds(
+                b,
+                ptr,
+                p,
+                h,
+                entry_ed,
+                back_ed,
+                is_top,
+                tcmp.a,
+                in_t,
+                4,
+                &mut bounds,
+                &mut n_bounds,
+            );
+            if n_bounds != 0 {
                 break;
             }
         }
-        if !found_iv {
+        if n_bounds == 0 {
             return false;
         }
+        let cap_ty = int_type(ptr);
         let p_i64 = ptr as i64;
         for li_b in 0..self.lblocks.len() {
             let k = self.lblocks[li_b];
@@ -2512,7 +2943,7 @@ extend LoopOpt {
                 continue;
             }
             let cm = b.insts[tk.a as usize];
-            if cm.op != O_ICMP || b.type_of(cm.a) != iv_ty {
+            if cm.op != O_ICMP || b.type_of(cm.a) != cap_ty {
                 continue;
             }
             let both_param = (cm.a & (VPARAM | VFLAG)) == VPARAM && (cm.b & (VPARAM | VFLAG)) == VPARAM;
@@ -2606,19 +3037,21 @@ extend LoopOpt {
                 let mut proved = false;
                 if is_const(b, len0) && raw_const(b, len0) == 0 && LoopOpt::nofull_val_ge_trips(
                     b,
+                    p,
                     cap0,
-                    bound,
-                    iv0,
-                    has_tc,
-                    tc,
+                    bounds[0..n_bounds],
+                    4,
                 ) {
                     proved = true;
                 }
-                if !proved && has_tc && is_const(b, len0) && is_const(b, cap0) {
+                if !proved && is_const(b, len0) && is_const(b, cap0) {
                     let l0c = raw_const(b, len0);
                     let c0c = raw_const(b, cap0);
-                    if c0c >= l0c && c0c - l0c >= tc {
-                        proved = true;
+                    for bi in 0..n_bounds {
+                        if bounds[bi].has_tc && c0c >= l0c && c0c - l0c >= bounds[bi].tc {
+                            proved = true;
+                            break;
+                        }
                     }
                 }
                 if !proved {
@@ -2628,19 +3061,7 @@ extend LoopOpt {
                         b_len,
                     ) {
                         let base_slot = slot_of_addr(b, b_len);
-                        proved = self.prove_nofull_base(
-                            b,
-                            ptr,
-                            b_len,
-                            base_slot,
-                            p,
-                            bound,
-                            iv0,
-                            has_tc,
-                            tc,
-                            dpre,
-                            dpost,
-                        );
+                        proved = self.prove_nofull_base(b, ptr, b_len, base_slot, p, bounds[0..n_bounds], dpre, dpost);
                     }
                 }
                 if !proved {
@@ -2793,7 +3214,7 @@ extend LoopOpt {
             if !loop_ok {
                 continue;
             }
-            if !self.prove_nofull_base(b, ptr, base, base_slot, p, bound, iv0, has_tc, tc, dpre, dpost) {
+            if !self.prove_nofull_base(b, ptr, base, base_slot, p, bounds[0..n_bounds], dpre, dpost) {
                 continue;
             }
             let kb = b.blocks[k as usize];

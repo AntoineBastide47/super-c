@@ -803,8 +803,331 @@ extend Opt {
     // Coalesces shift/or/add trees of adjacent same-block non-volatile loads (two half-width loads
     // or 2/4/8 byte loads in little- or big-endian order) into a single wide `O_LOAD` (plus
     // `O_BSWAP` when big-endian and `pk.bswap` is set). Rejects if any intervening instruction
-    // between the earliest component load and `i` writes memory.
+    // between the earliest component load and `i` writes memory. Also collapses shift/mask/or
+    // trees of adjacent byte-extracts from a single wider integer value `src`.
     pub(module) fn combine_loads(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
+        return self.combine_load_tree(pk, b, k, i) || self.combine_byte_extracts(pk, b, k, i);
+    }
+
+    const fn byte_extract_piece(self: &Self, b: &Body, pb: u32, tty: u8, n: u32, v0: Value) (Value, u32, u32, u32) {
+        let v = self.val(v0);
+        if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
+            return (VNONE, 0, 0, 0);
+        }
+        let mut dst_byte: u32 = 0;
+        let mut u = v;
+        let mut shifted = false;
+        let vx = b.insts[v as usize];
+        if vx.op == O_SHL && vx.ty == tty {
+            let sh = int_bits(b, vx.b);
+            if sh.is_none() || sh.unwrap() % 8 != 0 || sh.unwrap() >= 8 * n as u64 {
+                return (VNONE, 0, 0, 0);
+            }
+            dst_byte = (sh.unwrap() / 8) as u32;
+            u = self.val(vx.a);
+            shifted = true;
+            if (u & (VPARAM | VFLAG)) != 0 || u == VNONE {
+                return (VNONE, 0, 0, 0);
+            }
+        }
+        let ux = b.insts[u as usize];
+        let mut w: u32 = 0;
+        let mut bias: u32 = 0;
+        let mut cur = u;
+        if ux.op == O_ZEXT && ux.ty == tty {
+            cur = self.val(ux.a);
+            let it = b.type_of(cur);
+            let ib = type_bytes(it, pb);
+            if !is_int(it) || ib != 1 && ib != 2 && ib != 4 {
+                return (VNONE, 0, 0, 0);
+            }
+            w = ib.min(n - dst_byte);
+            if w > 1 && (cur & (VPARAM | VFLAG)) == 0 && cur != VNONE && b.insts[cur as usize].op == O_LSHR {
+                let lx = b.insts[cur as usize];
+                if let Some(ls) = int_bits(b, lx.b) {
+                    if ls % 8 == 0 && ls / 8 + 1 == type_bytes(lx.ty, pb) as u64 {
+                        w = 1;
+                    }
+                }
+            }
+        } else if ux.op == O_AND && ux.ty == tty {
+            let cb = int_bits(b, ux.b);
+            let (m_opt, other) = if cb.is_some() {
+                (cb, ux.a)
+            } else {
+                (int_bits(b, ux.a), ux.b)
+            };
+            if m_opt.is_none() {
+                return (VNONE, 0, 0, 0);
+            }
+            let m = m_opt.unwrap() & width_mask(tty, pb);
+            if m == 0xFF {
+                w = 1;
+                cur = self.val(other);
+            } else if shifted && (m == 0xFFFF || m == 0xFFFFFFFF) {
+                w = ast::pick(m == 0xFFFF, 2u32, 4u32).min(n - dst_byte);
+                cur = self.val(other);
+            } else if !shifted && m != 0 && m.trailing_zeros() % 8 == 0 {
+                let dk = m.trailing_zeros() as u32 / 8;
+                let sm = m >> (8 * dk) as u64;
+                let sw = if sm == 0xFF {
+                    1u32
+                } else if sm == 0xFFFF {
+                    2u32
+                } else if sm == 0xFFFFFFFF {
+                    4u32
+                } else {
+                    0u32
+                };
+                if sw == 0 || dk + sw > n {
+                    return (VNONE, 0, 0, 0);
+                }
+                dst_byte = dk;
+                bias = dk;
+                w = sw;
+                cur = self.val(other);
+            } else {
+                return (VNONE, 0, 0, 0);
+            }
+        } else if shifted && dst_byte == n - 1 {
+            w = 1;
+        } else if !shifted && (ux.op == O_LSHR || ux.op == O_TRUNC) {
+            let mut probe = u;
+            for _ in 0..4u32 {
+                if (probe & (VPARAM | VFLAG)) != 0 || probe == VNONE || b.insts[probe as usize].op != O_TRUNC {
+                    break;
+                }
+                probe = self.val(b.insts[probe as usize].a);
+            }
+            if (probe & (VPARAM | VFLAG)) != 0 || probe == VNONE || b.insts[probe as usize].op != O_LSHR {
+                return (VNONE, 0, 0, 0);
+            }
+            let lx = b.insts[probe as usize];
+            let ls = int_bits(b, lx.b);
+            if ls.is_none() || ls.unwrap() % 8 != 0 || ls.unwrap() / 8 + 1 != type_bytes(lx.ty, pb) as u64 {
+                return (VNONE, 0, 0, 0);
+            }
+            w = 1;
+        } else {
+            return (VNONE, 0, 0, 0);
+        }
+        let mut cur_byte = bias;
+        for _ in 0..6u32 {
+            if (cur & (VPARAM | VFLAG)) != 0 || cur == VNONE {
+                break;
+            }
+            let cx = b.insts[cur as usize];
+            if cx.op == O_TRUNC {
+                let tb = type_bytes(cx.ty, pb);
+                if cur_byte + w > tb {
+                    return (VNONE, 0, 0, 0);
+                }
+                cur = self.val(cx.a);
+                continue;
+            }
+            if cx.op == O_ZEXT {
+                let xa = self.val(cx.a);
+                let xb = type_bytes(b.type_of(xa), pb);
+                if !is_int(b.type_of(xa)) || cur_byte + w > xb {
+                    return (VNONE, 0, 0, 0);
+                }
+                cur = xa;
+                continue;
+            }
+            if cx.op == O_AND {
+                let cb = int_bits(b, cx.b);
+                let (m_opt, other) = if cb.is_some() {
+                    (cb, cx.a)
+                } else {
+                    (int_bits(b, cx.a), cx.b)
+                };
+                let need = (1u64 << 8 * w as u64) - 1 << 8 * cur_byte as u64;
+                if m_opt.is_some() && (m_opt.unwrap() & need) == need {
+                    cur = self.val(other);
+                    continue;
+                }
+                break;
+            }
+            if cx.op == O_LSHR {
+                let sh = int_bits(b, cx.b);
+                if sh.is_none() || sh.unwrap() % 8 != 0 {
+                    break;
+                }
+                let s = (sh.unwrap() / 8) as u32;
+                let ctb = type_bytes(cx.ty, pb);
+                if cur_byte + s + w > ctb {
+                    return (VNONE, 0, 0, 0);
+                }
+                cur_byte += s;
+                cur = self.val(cx.a);
+                continue;
+            }
+            break;
+        }
+        return (cur, cur_byte, dst_byte, w);
+    }
+
+    fn combine_byte_extracts(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
+        let t = b.insts[i as usize];
+        let pb = pk.ptr_bytes;
+        let n = type_bytes(t.ty, pb);
+        if t.op != O_OR && t.op != O_ADD || !is_int(t.ty) || n != 2 && n != 4 && n != 8 {
+            return false;
+        }
+        let mut stack = [VNONE; 16];
+        stack[0] = t.a;
+        stack[1] = t.b;
+        let mut sp: usize = 2;
+        let mut seen: u32 = 0;
+        let mut src = VNONE;
+        let mut src_of_dst = [0u32; 8];
+        let mut rev_ok = pk.bswap;
+        let mut pieces: u32 = 0;
+        for _ in 0..4 * n {
+            if sp == 0 {
+                break;
+            }
+            sp -= 1;
+            let v = self.val(stack[sp]);
+            if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
+                return false;
+            }
+            let x = b.insts[v as usize];
+            if (x.op == O_OR || x.op == O_ADD) && x.ty == t.ty {
+                if sp + 2 > 16 {
+                    return false;
+                }
+                stack[sp] = x.a;
+                stack[sp + 1] = x.b;
+                sp += 2;
+                continue;
+            }
+            let (psrc, psb, pdb, pw) = self.byte_extract_piece(b, pb, t.ty, n, v);
+            if psrc == VNONE || pw == 0 || pdb + pw > n {
+                return false;
+            }
+            let sty = b.type_of(psrc);
+            if !is_int(sty) || is_vec(sty) || sty == T_PTR || sty == T_I128 {
+                return false;
+            }
+            if src == VNONE {
+                src = psrc;
+            } else if psrc != src {
+                return false;
+            }
+            let lmask = (1u32 << pw) - 1 << pdb;
+            if (seen & lmask) != 0 {
+                return false;
+            }
+            seen |= lmask;
+            if pw > 1 {
+                rev_ok = false;
+            }
+            for q in 0..pw {
+                src_of_dst[(pdb + q) as usize] = psb + q;
+            }
+            pieces += 1;
+        }
+        if sp != 0 || pieces < 2 || src == VNONE {
+            return false;
+        }
+        let wn: u32 = if seen == (1u32 << n) - 1 {
+            n
+        } else if seen == 0xF && n == 8 {
+            4
+        } else if seen == 0x3 && n >= 4 {
+            2
+        } else {
+            0
+        };
+        if wn <= 1 {
+            return false;
+        }
+        if wn < n {
+            let bk = b.blocks[k as usize];
+            let end = bk.start + bk.len;
+            for q in i + 1..end {
+                let u = b.insts[q as usize];
+                if u.op != O_OR && u.op != O_ADD || u.ty != t.ty {
+                    continue;
+                }
+                let ua = self.val(u.a);
+                let ub = self.val(u.b);
+                if ua != i && ub != i {
+                    continue;
+                }
+                let other = ast::pick(ua == i, ub, ua);
+                if other == VNONE || (other & (VPARAM | VFLAG)) != 0 {
+                    continue;
+                }
+                let oop = b.insts[other as usize].op;
+                if oop == O_OR || oop == O_ADD || oop == O_SHL || oop == O_ZEXT || oop == O_AND || oop == O_LSHR || oop == O_TRUNC {
+                    return false;
+                }
+            }
+        }
+        let base_fwd = src_of_dst[0];
+        let base_rev = src_of_dst[(wn - 1) as usize];
+        let mut fwd = true;
+        let mut rev = rev_ok;
+        for j in 0..wn {
+            fwd = fwd && src_of_dst[j as usize] == base_fwd + j;
+            rev = rev && src_of_dst[j as usize] == base_rev + (wn - 1 - j);
+        }
+        if !fwd && !rev {
+            return false;
+        }
+        let base_byte = ast::pick(fwd, base_fwd, base_rev);
+        let src_ty = b.type_of(src);
+        if base_byte + wn > type_bytes(src_ty, pb) {
+            return false;
+        }
+        let wt = if wn == 2 {
+            T_I16
+        } else if wn == 4 {
+            T_I32
+        } else {
+            T_I64
+        };
+        let mut cur = src;
+        if base_byte == 0 && wt == src_ty && fwd && wn == n {
+            self.repl[i as usize] = src;
+            return true;
+        }
+        if base_byte > 0 {
+            let sh = self.constant(b, src_ty, 8 * base_byte as u64);
+            let sh_inst = Inst { op: O_LSHR, ty: src_ty, aux: 0, a: cur, b: sh, c: VNONE };
+            if wt == src_ty && fwd && wn == n {
+                b.insts[i as usize] = sh_inst;
+                self.refold = true;
+                return true;
+            }
+            cur = self.before(b, k, i, sh_inst);
+        }
+        if wt != src_ty {
+            let tr_inst = Inst { op: O_TRUNC, ty: wt, aux: 0, a: cur, b: VNONE, c: VNONE };
+            if fwd && wn == n {
+                b.insts[i as usize] = tr_inst;
+                self.refold = true;
+                return true;
+            }
+            cur = self.before(b, k, i, tr_inst);
+        }
+        if !fwd {
+            let bs_inst = Inst { op: O_BSWAP, ty: wt, aux: 0, a: cur, b: VNONE, c: VNONE };
+            if wn == n {
+                b.insts[i as usize] = bs_inst;
+                self.refold = true;
+                return true;
+            }
+            cur = self.before(b, k, i, bs_inst);
+        }
+        b.insts[i as usize] = Inst { op: O_ZEXT, ty: t.ty, aux: 0, a: cur, b: VNONE, c: VNONE };
+        self.refold = true;
+        return true;
+    }
+
+    fn combine_load_tree(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         let n = type_bytes(t.ty, pk.ptr_bytes);
         if t.op != O_OR && t.op != O_ADD || !is_int(t.ty) || n != 2 && n != 4 && n != 8 {

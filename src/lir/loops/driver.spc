@@ -92,6 +92,11 @@ extend LoopOpt {
                     nt += 1;
                     continue;
                 }
+                if self.collapse_empty_counted(b, ptr, h, p, size, dpre, dpost) {
+                    self.exposed = true;
+                    nt += 1;
+                    continue;
+                }
                 if self.final_values(b, ptr, h, p, size, bu.fin, dpre, dpost, cl) {
                     self.exposed = true;
                     nt += 1;
@@ -275,13 +280,13 @@ extend LoopOpt {
                     continue;
                 }
             }
-            if (bu.vector != 0 || bu.partial != 0 || bu.fin != 0) && !pgo_cold_loop && self.normalize_converging(
+            if (bu.vector != 0 || bu.partial != 0 || bu.fin != 0) && !pgo_cold_loop && (self.normalize_converging(
                 b,
                 ptr,
                 h,
                 p,
                 u,
-            ) {
+            ) || self.normalize_dual_bound(b, ptr, h, p, u)) {
                 self.exposed = true;
                 nt += 1;
                 nodup_nt += 1;
@@ -303,6 +308,13 @@ extend LoopOpt {
             if bu.vector != 0 && !pgo_cold_loop && self.reroll(b, ptr, h, p, u) {
                 nt += 1;
                 continue;
+            }
+            if (bu.partial != 0 || bu.vector != 0 || bu.fin != 0) && !pgo_cold_loop && lparent[h as usize] != NONE && (self.lblocks.len() == 2 || self.lblocks.len() == 3) {
+                if self.incrementalize_prefix_sum(b, ptr, inner, lparent, preh, h, u, lb_at, lbs, cl) {
+                    self.exposed = true;
+                    nt += 1;
+                    continue;
+                }
             }
             if bu.vector != 0 && !pgo_cold_loop && !pgo_low_trip && vec >= VBYTES && lparent[h as usize] != NONE && self.lblocks.len() == 2 {
                 if self.nest_memory_opt(b, ptr, inner, lparent, preh, h, u, lb_at, lbs, cl) {
@@ -496,6 +508,11 @@ extend LoopOpt {
                     }
                     continue;
                 }
+            }
+            if !pgo_cold_loop && self.peel_oneshot_phi(b, ptr, h, p, size, peel_bu, dpre, dpost) {
+                self.exposed = true;
+                nt += 1;
+                continue;
             }
             if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && size <= bu.version && self.narrow_head(b, h, u) {
                 if self.close(b, h, dpre, dpost) {

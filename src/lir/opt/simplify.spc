@@ -201,6 +201,69 @@ pub(module) fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
             return VNONE;
         }
     }
+    if t.op == O_VOP && t.b == 1 && is_int(t.ty) && t.ty != T_I128 {
+        let sc = core::op_simd_code(t.aux & VOP_CODE);
+        if sc == core::SIMD_REDUCE_AND as i32 || sc == core::SIMD_REDUCE_OR as i32 || sc == core::SIMD_REDUCE_XOR as i32 || sc == core::SIMD_REDUCE_ADD as i32 {
+            let av = b.pool[t.a as usize];
+            let vt = b.type_of(av);
+            let lt = lane_type(vt);
+            let nb = type_bytes(vt, 8);
+            let mut xw: [u64; 8] = [0; 8];
+            if is_vec(vt) && is_int(lt) && lt == t.ty && nb % 8 == 0 && nb <= 64 && vec_words(b, av, vt, &mut xw) {
+                let bits = 8 * type_bytes(lt, 8);
+                let nl = lanes(vt);
+                let lm = if bits == 64 {
+                    ~0u64
+                } else {
+                    (1u64 << bits as u64) - 1
+                };
+                let mut acc: u64 = if sc == core::SIMD_REDUCE_AND as i32 {
+                    lm
+                } else {
+                    0
+                };
+                for q in 0..nl {
+                    let bit = (q * bits) as u64;
+                    let lv = xw[(bit / 64) as usize] >> bit % 64 & lm;
+                    if sc == core::SIMD_REDUCE_AND as i32 {
+                        acc &= lv;
+                    } else if sc == core::SIMD_REDUCE_OR as i32 {
+                        acc |= lv;
+                    } else if sc == core::SIMD_REDUCE_XOR as i32 {
+                        acc ^= lv;
+                    } else {
+                        acc = acc.wrapping_add(lv) & lm;
+                    }
+                }
+                b.insts[i as usize] = iconst(t.ty, acc & lm);
+                return VNONE;
+            }
+        }
+    }
+    if t.op == O_AND && is_int(t.ty) && t.ty != T_I128 {
+        for side in 0..2 {
+            let (va_id, vk_id) = if side == 0 {
+                (t.a, t.b)
+            } else {
+                (t.b, t.a)
+            };
+            if (va_id & (VPARAM | VFLAG)) == 0 && b.insts[va_id as usize].op == O_VOP {
+                let va = b.insts[va_id as usize];
+                let sc = core::op_simd_code(va.aux & VOP_CODE);
+                if sc >= core::SIMD_CMP_EQ as i32 && sc <= core::SIMD_CMP_GE as i32 && va.b == 2 {
+                    let nl = lanes(b.type_of(b.pool[va.a as usize]));
+                    if nl > 0 && nl <= 64 {
+                        let full_m = ~0u64 >> (64 - nl) as u64;
+                        if let Some(kv) = int_bits(b, vk_id) {
+                            if (kv & full_m) == full_m {
+                                return va_id;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     if t.op == O_ICMP && t.ty == T_I8 && t.aux == C_NE && int_bits(b, t.b) == Some(0u64) && is_op(b, t.a, O_LSHR) {
         let sh = b.insts[t.a as usize];
         if is_int(sh.ty) && sh.ty != T_I128 && sh.ty != T_PTR {

@@ -1616,7 +1616,7 @@ extend Opt {
 
     pub(module) fn recall_back(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst, g: usize) Value {
         let bk = b.blocks[k as usize];
-        if i <= bk.start || self.pre.len() > 32 {
+        if self.pre.len() > 32 {
             return VNONE;
         }
         for pe in 0..self.pre.len() {
@@ -1632,13 +1632,21 @@ extend Opt {
         let mem = self.member(i);
         let mut j = i;
         let mut steps: u32 = 0;
-        while j > bk.start && steps < 16 {
+        let mut msteps: u32 = 0;
+        while j > bk.start && steps < 128 && msteps < 32 {
             j -= 1;
             if self.moved[j as usize] || self.repl[j as usize] == DROPPED {
                 continue;
             }
-            steps += 1;
             let u = b.insts[j as usize];
+            if u.op != O_LOAD && u.op != O_STORE && (op_flags(u.op) & OF_MEM_WRITE) == 0 {
+                if self.repl[j as usize] == VNONE {
+                    steps += 1;
+                }
+                continue;
+            }
+            steps += 1;
+            msteps += 1;
             if u.op == O_STORE && (u.aux & MEM_VOLATILE) == 0 && self.val(u.a) == t.a && u.c == t.c {
                 let uv = self.val(u.b);
                 if uv == VNONE || uv == DROPPED {
@@ -1668,7 +1676,430 @@ extend Opt {
                 }
             }
         }
+        if j == bk.start {
+            return self.recall_join_global(pk, b, k, i, t, g, mem);
+        }
         return VNONE;
+    }
+
+    const fn sym_place(b: &Body, ptr: Value, off: u32) (u32, i64) {
+        let (base, poff) = address_of(b, ptr);
+        if base != VNONE && (base & (VPARAM | VFLAG)) == 0 && base as usize < b.insts.len() {
+            let bi = b.insts[base as usize];
+            if bi.op == O_SYMADDR {
+                return (b.syms[bi.a as usize], poff + (off as i32) as i64);
+            }
+        }
+        return (NONE, 0);
+    }
+
+    const fn global_write_apart(
+        self: &Self,
+        pk: &Package,
+        b: &Body,
+        wi: u32,
+        sym: u32,
+        lo: i64,
+        hi: i64,
+        addr_k: Value,
+        off_k: u32,
+        ty: u8,
+        mem: u64,
+        g: usize,
+    ) bool {
+        if wi as usize < self.repl.len() && self.repl[wi as usize] == DROPPED {
+            return true;
+        }
+        let u = b.insts[wi as usize];
+        if !self.writes_inst(pk, b, u) || self.private(u) {
+            return true;
+        }
+        if u.op == O_STORE && (u.aux & MEM_VOLATILE) == 0 {
+            let (usym, uoff) = Opt::sym_place(b, self.val(u.a), u.c);
+            if usym != NONE {
+                if usym != sym {
+                    return true;
+                }
+                let uend = uoff + type_bytes(b.type_of(u.b), pk.ptr_bytes) as i64;
+                return uoff >= hi || lo >= uend;
+            }
+        } else if (u.op == O_MEMCPY || u.op == O_MEMSET) && (u.aux & MEM_VOLATILE) == 0 {
+            let (usym, uoff) = Opt::sym_place(b, self.val(u.a), 0);
+            if usym != NONE {
+                if usym != sym {
+                    return true;
+                }
+                if let Some(usz) = int_bits(b, u.c) {
+                    if usz <= 1u64 << 48 {
+                        return uoff >= hi || lo >= uoff + usz as i64;
+                    }
+                }
+            }
+        } else if u.op == O_CALL {
+            if named_alloc(pk, b, u) == ALLOC_FREE || call_alloc(pk, b, u) == ALLOC_FREE {
+                return true;
+            }
+            let cfx = self.call_fx(pk, b, u);
+            if (cfx & (FX_WRITE | FX_PREEMPT)) == 0 {
+                let mut safe = true;
+                for q in 0..u.aux as u32 {
+                    let av = self.val(b.pool[(u.c + q) as usize]);
+                    if av == VNONE || (av & VFLAG) != 0 {
+                        safe = false;
+                        break;
+                    }
+                    if (av & VPARAM) == 0 && av as usize < b.insts.len() {
+                        let aslot = self.der_slot(b, av);
+                        if aslot != NONE && !self.pesc[aslot as usize] {
+                            continue;
+                        }
+                        let (asym, _) = Opt::sym_place(b, av, 0);
+                        if asym != NONE && asym != sym {
+                            continue;
+                        }
+                    }
+                    if !self.call_apart(pk, b, wi, u, addr_k, off_k as i32, (off_k as i32) as i64 + (hi - lo)) {
+                        safe = false;
+                        break;
+                    }
+                }
+                if safe {
+                    return true;
+                }
+            }
+        }
+        return self.write_apart_place(pk, b, wi, addr_k, off_k, ty, mem, g);
+    }
+
+    const fn blk_has_extra_writes(self: &Self, pk: &Package, b: &Body, blk: u32) bool {
+        let bk = b.blocks[blk as usize];
+        for pe in 0..self.pre.len() {
+            let e = self.pre[pe];
+            let at = (e >> 32) as u32;
+            if at >= bk.start && at < bk.start + bk.len {
+                let ins = b.insts[(e & 0xFFFFFFFF) as usize];
+                if self.writes_inst(pk, b, ins) {
+                    return true;
+                }
+            }
+        }
+        for he in 0..self.hoisted.len() {
+            let e = self.hoisted[he];
+            if (e >> 32) as u32 == blk {
+                let ins = b.insts[(e & 0xFFFFFFFF) as usize];
+                if self.writes_inst(pk, b, ins) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    fn pred_global_store(
+        self: &mut Self,
+        pk: &Package,
+        b: &mut Body,
+        k: u32,
+        p0: u32,
+        sym: u32,
+        total_off: i64,
+        ty: u8,
+        g: usize,
+        addr_k: Value,
+        off_k: u32,
+        mem: u64,
+    ) Value {
+        let nbytes = type_bytes(ty, pk.ptr_bytes) as i64;
+        let lo = total_off;
+        let hi = total_off + nbytes;
+        let dom = self.idom[k as usize];
+        let mut cur = p0;
+        for hop in 0..4u32 {
+            if cur == NONE || self.rpo[cur as usize] == NONE || cur == k || self.dominates(k, cur) || self.blk_has_extra_writes(
+                pk,
+                b,
+                cur,
+            ) {
+                return VNONE;
+            }
+            let cb = b.blocks[cur as usize];
+            if cb.len == 0 {
+                return VNONE;
+            }
+            let mut j = cb.start + cb.len;
+            let mut steps: u32 = 0;
+            while j > cb.start && steps < 32 {
+                j -= 1;
+                if self.moved[j as usize] || self.repl[j as usize] == DROPPED {
+                    continue;
+                }
+                steps += 1;
+                let u = b.insts[j as usize];
+                if u.op == O_STORE && (u.aux & MEM_VOLATILE) == 0 {
+                    let (usym, uoff) = Opt::sym_place(b, self.val(u.a), u.c);
+                    if usym == sym && uoff == total_off {
+                        let uv = self.val(u.b);
+                        if uv == VNONE || uv == DROPPED || (uv & VFLAG) != 0 {
+                            return VNONE;
+                        }
+                        let uty = b.type_of(uv);
+                        if uty == ty {
+                            return uv;
+                        }
+                        if ty == T_PTR && uty == int_type(pk.ptr_bytes) && int_bits(b, uv) == Some(0u64) {
+                            return self.constant(b, T_PTR, 0);
+                        }
+                        if (ty == T_F32 || ty == T_F64) && uty == ast::pick(ty == T_F64, T_I64, T_I32) {
+                            if let Some(bits) = int_bits(b, uv) {
+                                return self.fconst_of(b, ty, bits);
+                            }
+                        }
+                        return VNONE;
+                    }
+                    if usym == sym {
+                        let uend = uoff + type_bytes(b.type_of(u.b), pk.ptr_bytes) as i64;
+                        if uoff < hi && lo < uend {
+                            return VNONE;
+                        }
+                        continue;
+                    }
+                    if !self.global_write_apart(pk, b, j, sym, lo, hi, addr_k, off_k, ty, mem, g) {
+                        return VNONE;
+                    }
+                    continue;
+                }
+                if u.op == O_LOAD && (u.aux & MEM_VOLATILE) != 0 {
+                    return VNONE;
+                }
+                if (op_flags(u.op) & OF_MEM_WRITE) != 0 && self.writes_inst(pk, b, u) {
+                    if !self.global_write_apart(pk, b, j, sym, lo, hi, addr_k, off_k, ty, mem, g) {
+                        return VNONE;
+                    }
+                }
+            }
+            if j != cb.start || cur == dom || cur == 0 || hop == 3 {
+                return VNONE;
+            }
+            let ps = self.pred_at[cur as usize];
+            let pe = self.pred_at[cur as usize + 1];
+            if pe == ps {
+                return VNONE;
+            }
+            let nxt = self.preds[ps as usize];
+            let mut same_p = true;
+            for px in ps + 1..pe {
+                if self.preds[px as usize] != nxt {
+                    same_p = false;
+                    break;
+                }
+            }
+            if !same_p || nxt != dom && !self.dominates(dom, nxt) {
+                return VNONE;
+            }
+            cur = nxt;
+        }
+        return VNONE;
+    }
+
+    @noinline
+    fn recall_join_global(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst, g: usize, mem: u64) Value {
+        if k == 0 || self.inner[k as usize] == k || (t.aux & MEM_BLOCK) != 0 {
+            return VNONE;
+        }
+        if !(is_int(t.ty) && t.ty != T_I128 || t.ty == T_PTR || t.ty == T_F32 || t.ty == T_F64) {
+            return VNONE;
+        }
+        let (sym, total_off) = Opt::sym_place(b, t.a, t.c);
+        if sym == NONE {
+            return VNONE;
+        }
+        let p0 = self.pred_at[k as usize];
+        let p1 = self.pred_at[k as usize + 1];
+        if p1 - p0 < 2 || p1 - p0 > JOIN_PREDS {
+            return VNONE;
+        }
+        let mut preds_u = StaticVector::<u32, 8>::new();
+        for px in p0..p1 {
+            let pr = self.preds[px as usize];
+            if pr == k || self.rpo[pr as usize] == NONE || self.dominates(k, pr) {
+                return VNONE;
+            }
+            if !preds_u.contains(&pr) {
+                if preds_u.len() >= 8 {
+                    return VNONE;
+                }
+                preds_u.push(pr);
+            }
+        }
+        if preds_u.len() < 2 {
+            return VNONE;
+        }
+        let mut vals = StaticVector::<Value, 8>::new();
+        for r in 0..preds_u.len() {
+            let v = self.pred_global_store(pk, b, k, preds_u[r], sym, total_off, t.ty, g, t.a, t.c, mem);
+            if v == VNONE {
+                return VNONE;
+            }
+            vals.push(v);
+        }
+        let v0 = vals[0];
+        let c0 = const_bits(b, v0);
+        let mut all_same = true;
+        for r in 1..vals.len() {
+            if vals[r] == v0 {
+                continue;
+            }
+            if c0.is_some() && const_bits(b, vals[r]) == c0 {
+                continue;
+            }
+            all_same = false;
+            break;
+        }
+        if all_same {
+            if c0.is_some() {
+                if is_float(t.ty) {
+                    return self.fconst_of(b, t.ty, c0.unwrap());
+                }
+                return self.constant(b, t.ty, c0.unwrap());
+            }
+            if self.val_dom(v0, k) {
+                return v0;
+            }
+        }
+        let cur_n = b.blocks[k as usize].param_len as u32;
+        if cur_n >= 6 || cur_n + 1 > lv::MAX_ARGS || self.pre_d_args.len() != 0 {
+            return VNONE;
+        }
+        let old_p0 = b.blocks[k as usize].param_start;
+        for q in 0..cur_n {
+            if self.prepl[(old_p0 + q) as usize] != VNONE {
+                return VNONE;
+            }
+        }
+        for r in 0..preds_u.len() {
+            let pr = preds_u[r];
+            let pbk = b.blocks[pr as usize];
+            if pbk.len == 0 {
+                return VNONE;
+            }
+            let pt = b.insts[(pbk.start + pbk.len - 1) as usize];
+            b.succ_edges(pt, &mut self.edges);
+            let mut has_edge = false;
+            for ei in 0..self.edges.len() {
+                let ed = self.edges[ei];
+                if b.edge_target(ed) == k {
+                    if b.edge_nargs(ed) != cur_n {
+                        return VNONE;
+                    }
+                    has_edge = true;
+                }
+            }
+            if !has_edge {
+                return VNONE;
+            }
+        }
+        if cur_n != 0 && old_p0 + cur_n != b.params.len() as u32 {
+            let mut sub = StaticVector::<u32, 64>::new();
+            sub.push(k);
+            let mut si: usize = 0;
+            while si < sub.len() {
+                let sb = sub[si];
+                si += 1;
+                let sblk = b.blocks[sb as usize];
+                for ix in sblk.start..sblk.start + sblk.len {
+                    let op = b.insts[ix as usize].op;
+                    if op == O_ASM || op == O_VOP {
+                        return VNONE;
+                    }
+                }
+                for ci in self.kid_at[sb as usize]..self.kid_at[sb as usize + 1] {
+                    if sub.len() == 64 {
+                        return VNONE;
+                    }
+                    sub.push(self.kids[ci as usize]);
+                }
+            }
+            let new_p0 = b.params.len() as u32;
+            for q in 0..cur_n {
+                let op = (old_p0 + q) as usize;
+                let ty_q = b.params[op];
+                b.params.push(ty_q);
+                self.pblock.push(k);
+                if self.pcls.len() == (new_p0 + q) as usize {
+                    let cl = self.pcls[op];
+                    self.pcls.push(cl);
+                }
+                self.prepl.push(VNONE);
+                if self.aggal.len() == (new_p0 + q) as usize {
+                    let al = self.aggal[op];
+                    self.aggal.push(al);
+                }
+                self.prepl[op] = VPARAM | new_p0 + q;
+            }
+            b.blocks.index_mut(k as usize).param_start = new_p0;
+            for sj in 0..sub.len() {
+                let sblk = b.blocks[sub[sj] as usize];
+                for ix in sblk.start..sblk.start + sblk.len {
+                    self.reloc_param_inst(b, ix, old_p0, cur_n, new_p0);
+                }
+            }
+            for q in 0..self.pre.len() {
+                self.reloc_param_inst(b, self.pre[q] as u32, old_p0, cur_n, new_p0);
+            }
+            for q in 0..self.hoisted.len() {
+                self.reloc_param_inst(b, self.hoisted[q] as u32, old_p0, cur_n, new_p0);
+            }
+        }
+        let pid = b.params.len() as u32;
+        if b.blocks[k as usize].param_len == 0 {
+            b.blocks.index_mut(k as usize).param_start = pid;
+        }
+        b.params.push(t.ty);
+        b.blocks.index_mut(k as usize).param_len += 1;
+        self.pblock.push(k);
+        if self.pcls.len() == pid as usize {
+            self.pcls.push(self.class(i));
+        }
+        self.prepl.push(VNONE);
+        if self.aggal.len() == pid as usize {
+            self.aggal.push(NONE);
+        }
+        for r in 0..preds_u.len() {
+            let pr = preds_u[r];
+            let pbk = b.blocks[pr as usize];
+            let pt_i = pbk.start + pbk.len - 1;
+            let mut pt = b.insts[pt_i as usize];
+            b.succ_edges(pt, &mut self.edges);
+            let mut changed = false;
+            for ei in 0..self.edges.len() {
+                let ed = self.edges[ei];
+                if b.edge_target(ed) != k {
+                    continue;
+                }
+                self.uses.truncate(0);
+                for q in 0..cur_n {
+                    self.uses.push(b.edge_arg(ed, q));
+                }
+                self.uses.push(vals[r]);
+                let ne = b.edge(k, &self.uses);
+                if pt.op == O_JMP {
+                    pt.a = ne;
+                } else if pt.op == O_BR {
+                    if ei == 0 {
+                        pt.b = ne;
+                    } else {
+                        pt.c = ne;
+                    }
+                } else {
+                    b.pool[(pt.c + ei as u32) as usize] = ne;
+                }
+                changed = true;
+            }
+            if changed {
+                b.insts[pt_i as usize] = pt;
+            }
+        }
+        return VPARAM | pid;
     }
 
     const fn write_apart_place(
@@ -1853,6 +2284,11 @@ extend Opt {
                 if self.recall(p.addr, p.off, p.ty, to, p.tag) == VNONE {
                     self.remember(p.addr, p.off, p.ty, p.val, to, p.mem, p.tag);
                 }
+            } else if Opt::sym_place(b, p.addr, p.off).0 != NONE && self.recall(p.addr, p.off, p.ty, to, p.tag) == VNONE {
+                let common = self.join_global_common(pk, b, k, p, g1);
+                if common != VNONE {
+                    self.remember(p.addr, p.off, p.ty, common, to, p.mem, p.tag);
+                }
             } else if !tagged && p.ty == T_I64 {
                 let pv = self.val(p.val);
                 if pv != VNONE && pv != DROPPED && b.type_of(pv) == T_I64 && self.val_dom(pv, k) {
@@ -1891,6 +2327,60 @@ extend Opt {
                 }
             }
         }
+    }
+
+    fn join_global_common(self: &mut Self, pk: &Package, b: &mut Body, k: u32, p: Place, g: usize) Value {
+        let (sym, total_off) = Opt::sym_place(b, p.addr, p.off);
+        if sym == NONE {
+            return VNONE;
+        }
+        let p0 = self.pred_at[k as usize];
+        let p1 = self.pred_at[k as usize + 1];
+        if p1 - p0 < 2 || p1 - p0 > JOIN_PREDS {
+            return VNONE;
+        }
+        let mut preds_u = StaticVector::<u32, 8>::new();
+        for px in p0..p1 {
+            let pr = self.preds[px as usize];
+            if pr == k || self.rpo[pr as usize] == NONE || self.dominates(k, pr) {
+                return VNONE;
+            }
+            if !preds_u.contains(&pr) {
+                if preds_u.len() >= 8 {
+                    return VNONE;
+                }
+                preds_u.push(pr);
+            }
+        }
+        if preds_u.len() < 2 {
+            return VNONE;
+        }
+        let mut v0 = VNONE;
+        let mut c0 = Option::<u64>::None;
+        for r in 0..preds_u.len() {
+            let v = self.pred_global_store(pk, b, k, preds_u[r], sym, total_off, p.ty, g, p.addr, p.off, p.mem);
+            if v == VNONE {
+                return VNONE;
+            }
+            if r == 0 {
+                v0 = v;
+                c0 = const_bits(b, v0);
+            } else if v != v0 && !(c0.is_some() && const_bits(b, v) == c0) {
+                return VNONE;
+            }
+        }
+        if c0.is_some() {
+            return if is_float(p.ty) {
+                self.fconst_of(b, p.ty, c0.unwrap())
+            } else {
+                self.constant(b, p.ty, c0.unwrap())
+            };
+        }
+        return if self.val_dom(v0, k) {
+            v0
+        } else {
+            VNONE
+        };
     }
 
     const fn val_dom(self: &Self, v: Value, dom: u32) bool {
@@ -2449,9 +2939,352 @@ extend Opt {
         return false;
     }
 
+    const fn slot_base_off(self: &Self, b: &Body, v: Value) (u32, i64) {
+        if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || v as usize >= b.insts.len() {
+            return (NONE, 0);
+        }
+        let sb = self.base(b, v);
+        if sb != NONE {
+            return (sb, self.base_off(v));
+        }
+        let (bp, off) = address_of(b, v);
+        let sb2 = self.base(b, bp);
+        if sb2 != NONE {
+            return (sb2, self.base_off(bp) + off);
+        }
+        return (NONE, 0);
+    }
+
+    const fn mid_write_overlaps(self: &Self, pk: &Package, b: &Body, j: u32, mid_s: u32, lo: i64, hi: i64) bool {
+        let u = b.insts[j as usize];
+        if !self.writes_inst(pk, b, u) {
+            return false;
+        }
+        if u.op == O_CALL {
+            let cw = self.call_wargs(pk, b, u) | self.call_esc(pk, b, u);
+            for q in 0..u.aux as u32 {
+                let av = self.val(b.pool[(u.c + q) as usize]);
+                if self.der_slot(b, av) == mid_s && (q >= 64 || (cw >> q as u64 & 1) != 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if u.op == O_STORE && (u.aux & MEM_VOLATILE) == 0 {
+            if self.der_slot(b, u.a) != mid_s {
+                return false;
+            }
+            let (sb, off) = self.slot_base_off(b, u.a);
+            if sb != mid_s {
+                return true;
+            }
+            let ulo = off + (u.c as i32) as i64;
+            let uhi = ulo + type_bytes(b.type_of(u.b), pk.ptr_bytes) as i64;
+            return ulo < hi && lo < uhi;
+        }
+        if (u.op == O_MEMCPY || u.op == O_MEMSET) && (u.aux & MEM_VOLATILE) == 0 {
+            if self.der_slot(b, u.a) != mid_s {
+                return false;
+            }
+            let (sb, off) = self.slot_base_off(b, u.a);
+            if sb != mid_s {
+                return true;
+            }
+            if let Some(sz) = int_bits(b, u.c) {
+                if sz <= 1u64 << 48 {
+                    return off < hi && lo < off + sz as i64;
+                }
+            }
+            return true;
+        }
+        if u.op == O_STORE || u.op == O_MEMCPY || u.op == O_MEMSET || u.op == O_ASTORE || u.op == O_ARMW || u.op == O_ACAS {
+            return self.der_slot(b, u.a) == mid_s;
+        }
+        return true;
+    }
+
+    const fn src_write_overlaps(
+        self: &Self,
+        pk: &Package,
+        b: &Body,
+        j: u32,
+        src_v: Value,
+        rel: i64,
+        sz2: i64,
+        mem_i1: u64,
+        ss: u32,
+        src_priv: bool,
+    ) bool {
+        let u = b.insts[j as usize];
+        if !self.writes_inst(pk, b, u) {
+            return false;
+        }
+        if src_priv {
+            if u.op == O_STORE || u.op == O_MEMCPY || u.op == O_MEMSET {
+                if !self.private(u) || self.der_slot(b, u.a) != ss {
+                    return false;
+                }
+                if u.op == O_STORE && (u.aux & MEM_VOLATILE) == 0 {
+                    let (ub, uoff) = address_of(b, u.a);
+                    let (sb, soff) = address_of(b, src_v);
+                    if ub == sb {
+                        let ulo = uoff + (u.c as i32) as i64;
+                        let uhi = ulo + type_bytes(b.type_of(u.b), pk.ptr_bytes) as i64;
+                        return ulo < soff + rel + sz2 && soff + rel < uhi;
+                    }
+                }
+                return true;
+            }
+            if u.op == O_CALL {
+                let cw = self.call_wargs(pk, b, u) | self.call_esc(pk, b, u);
+                for q in 0..u.aux as u32 {
+                    let av = self.val(b.pool[(u.c + q) as usize]);
+                    if self.der_slot(b, av) == ss && (q >= 64 || (cw >> q as u64 & 1) != 0) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            return true;
+        }
+        if self.private(u) {
+            return false;
+        }
+        return !self.write_apart_range(pk, b, j, src_v, rel, rel + sz2, mem_i1, 0, false);
+    }
+
+    const fn disjoint_mem_slice(self: &Self, pk: &Package, b: &Body, i2: u32, t: Inst, src_v: Value, rel: i64, sz2: i64) bool {
+        let dst = t.a;
+        let (sd, doff_s) = self.slot_base_off(b, dst);
+        let (ss, soff_s) = self.slot_base_off(b, src_v);
+        if sd != NONE && ss != NONE {
+            if sd != ss {
+                return true;
+            }
+            return doff_s >= soff_s + rel + sz2 || soff_s + rel >= doff_s + sz2;
+        }
+        let nsl = b.slots.len() as u32;
+        let dsd = self.der_slot(b, dst);
+        let dss = self.der_slot(b, src_v);
+        if dsd != NONE && dsd < nsl && !self.pesc[dsd as usize] && dss != dsd {
+            return true;
+        }
+        if dss != NONE && dss < nsl && !self.pesc[dss as usize] && dsd != dss {
+            return true;
+        }
+        let e0 = b.blocks[0];
+        let dst_entry = (dst & VPARAM) != 0 && (dst & ~VPARAM) >= e0.param_start && (dst & ~VPARAM) < e0.param_start + e0.param_len as u32;
+        let src_entry = (src_v & VPARAM) != 0 && (src_v & ~VPARAM) >= e0.param_start && (src_v & ~VPARAM) < e0.param_start + e0.param_len as u32;
+        let dst_sym = Opt::sym_place(b, dst, 0).0 != NONE;
+        let src_sym = Opt::sym_place(b, src_v, 0).0 != NONE;
+        if sd != NONE && sd < nsl && (src_entry || src_sym) || ss != NONE && ss < nsl && (dst_entry || dst_sym) {
+            return true;
+        }
+        let od = self.object(pk, b, dst);
+        let os = self.object(pk, b, src_v);
+        if od != NONE && os != NONE && od != os {
+            return true;
+        }
+        let (db, doff) = address_of(b, dst);
+        let (sb, soff) = address_of(b, src_v);
+        if db != VNONE && db == sb {
+            return doff >= soff + rel + sz2 || soff + rel >= doff + sz2;
+        }
+        if rel >= 0 && rel <= 0x7FFFFFFF && ro_span(pk, b, src_v, rel as u32, sz2).0 != NONE {
+            return true;
+        }
+        return ss != NONE && ss < 64 && self.slot_apart(pk, b, i2, t, src_v, rel, rel + sz2);
+    }
+
+    const fn has_pre_write_between(self: &Self, pk: &Package, b: &Body, i1: u32, i2: u32) bool {
+        for pe in 0..self.pre.len() {
+            let e = self.pre[pe];
+            let at = (e >> 32) as u32;
+            if at > i1 && at <= i2 {
+                let ins = b.insts[(e & 0xFFFFFFFF) as usize];
+                if self.writes_inst(pk, b, ins) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Forwards intra-block `O_MEMCPY(mid, src, sz1)` and `O_MEMSET(src_slot, val, sz1)`
+    // sub-slices into subsequent `O_MEMCPY(dst, ptradd(mid, off), sz2)` when `mid`/`src_slot`
+    // is a non-aliased private stack slot and neither `mid` nor `src` is overwritten in between.
+    @noinline
+    fn forward_block_copies(self: &mut Self, pk: &Package, b: &mut Body) bool {
+        let mut any = false;
+        let nb = b.blocks.len();
+        for k in 0..nb {
+            if self.rpo[k] == NONE {
+                continue;
+            }
+            let bk = b.blocks[k];
+            for i2 in bk.start..bk.start + bk.len - 1 {
+                if self.repl[i2 as usize] != VNONE || self.moved[i2 as usize] {
+                    continue;
+                }
+                let t = b.insts[i2 as usize];
+                if t.op != O_MEMCPY || (t.aux & MEM_VOLATILE) != 0 {
+                    continue;
+                }
+                let sz2_opt = int_bits(b, t.c);
+                if sz2_opt.is_none() || sz2_opt.unwrap() == 0 || sz2_opt.unwrap() > 0x7FFFFFFF {
+                    continue;
+                }
+                let sz2 = sz2_opt.unwrap() as i64;
+                let (mid_s, mid_off2) = self.slot_base_off(b, t.b);
+                if mid_s == NONE || mid_s as usize >= b.slots.len() || self.sesc[mid_s as usize] {
+                    continue;
+                }
+                let lo2 = mid_off2;
+                let hi2 = mid_off2 + sz2;
+                let mut i1 = i2;
+                let mut steps: u32 = 0;
+                while i1 > bk.start && steps < 64 {
+                    i1 -= 1;
+                    if self.repl[i1 as usize] == DROPPED || self.moved[i1 as usize] {
+                        continue;
+                    }
+                    steps += 1;
+                    let c = b.insts[i1 as usize];
+                    if c.op == O_MEMCPY && (c.aux & MEM_VOLATILE) == 0 {
+                        let (c_s, mid_off1) = self.slot_base_off(b, c.a);
+                        if c_s == mid_s {
+                            let sz1_opt = int_bits(b, c.c);
+                            if sz1_opt.is_some() && sz1_opt.unwrap() <= 0x7FFFFFFF {
+                                let rel = mid_off2 - mid_off1;
+                                if rel >= 0 && rel + sz2 <= sz1_opt.unwrap() as i64 {
+                                    let src_v = self.val(c.b);
+                                    if src_v != VNONE && self.slot_base_off(b, src_v).0 != mid_s && !self.has_pre_write_between(
+                                        pk,
+                                        b,
+                                        i1,
+                                        i2,
+                                    ) {
+                                        let ss = self.der_slot(b, src_v);
+                                        let src_priv = ss != NONE && !self.pesc[ss as usize];
+                                        let mem_i1 = self.member(i1);
+                                        let mut clean = true;
+                                        for j in i1 + 1..i2 {
+                                            if self.repl[j as usize] == DROPPED || self.moved[j as usize] {
+                                                continue;
+                                            }
+                                            if self.mid_write_overlaps(pk, b, j, mid_s, lo2, hi2) || self.src_write_overlaps(
+                                                pk,
+                                                b,
+                                                j,
+                                                src_v,
+                                                rel,
+                                                sz2,
+                                                mem_i1,
+                                                ss,
+                                                src_priv,
+                                            ) {
+                                                clean = false;
+                                                break;
+                                            }
+                                        }
+                                        if clean && self.disjoint_mem_slice(pk, b, i2, t, src_v, rel, sz2) {
+                                            let new_src = if rel == 0 {
+                                                src_v
+                                            } else {
+                                                self.before(
+                                                    b,
+                                                    k as u32,
+                                                    i2,
+                                                    Inst {
+                                                        op: O_PTRADD,
+                                                        ty: T_PTR,
+                                                        aux: PTR_INBOUNDS,
+                                                        a: src_v,
+                                                        b: VNONE,
+                                                        c: rel as u32,
+                                                    },
+                                                )
+                                            };
+                                            b.insts[i2 as usize] = Inst {
+                                                op: O_MEMCPY,
+                                                ty: T_NONE,
+                                                aux: 0,
+                                                a: t.a,
+                                                b: new_src,
+                                                c: t.c,
+                                            };
+                                            any = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if self.mid_write_overlaps(pk, b, i1, mid_s, lo2, hi2) {
+                                break;
+                            }
+                            continue;
+                        }
+                    } else if c.op == O_MEMSET && (c.aux & MEM_VOLATILE) == 0 {
+                        let (c_s, mid_off1) = self.slot_base_off(b, c.a);
+                        if c_s == mid_s {
+                            let sz1_opt = int_bits(b, c.c);
+                            if sz1_opt.is_some() && sz1_opt.unwrap() <= 0x7FFFFFFF {
+                                let rel = mid_off2 - mid_off1;
+                                if rel >= 0 && rel + sz2 <= sz1_opt.unwrap() as i64 {
+                                    let fill_v = self.val(c.b);
+                                    if fill_v != VNONE && fill_v != DROPPED && !self.has_pre_write_between(
+                                        pk,
+                                        b,
+                                        i1,
+                                        i2,
+                                    ) {
+                                        let mut clean = true;
+                                        for j in i1 + 1..i2 {
+                                            if self.repl[j as usize] == DROPPED || self.moved[j as usize] {
+                                                continue;
+                                            }
+                                            if self.mid_write_overlaps(pk, b, j, mid_s, lo2, hi2) {
+                                                clean = false;
+                                                break;
+                                            }
+                                        }
+                                        if clean {
+                                            b.insts[i2 as usize] = Inst {
+                                                op: O_MEMSET,
+                                                ty: T_NONE,
+                                                aux: 0,
+                                                a: t.a,
+                                                b: fill_v,
+                                                c: t.c,
+                                            };
+                                            any = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if self.mid_write_overlaps(pk, b, i1, mid_s, lo2, hi2) {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    if self.mid_write_overlaps(pk, b, i1, mid_s, lo2, hi2) {
+                        break;
+                    }
+                }
+            }
+        }
+        return any;
+    }
+
     pub(module) fn sink_copies(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.slots.len() == 0 {
             return false;
+        }
+        if self.forward_block_copies(pk, b) {
+            self.refold = true;
+            return true;
         }
         let ns = b.slots.len();
         let nb = b.blocks.len();
@@ -3151,6 +3984,168 @@ extend Opt {
             if stop {
                 break;
             }
+        }
+        if target == k {
+            return false;
+        }
+        self.moved[i as usize] = true;
+        self.blk_of[i as usize] = target;
+        self.hoisted.push(target as u64 << 32 | i as u64);
+        return true;
+    }
+
+    // Hoist a non-volatile loop-invariant `O_STORE` into a non-escaping private stack slot `s`
+    // out of loop `h` into its preheader when no other write in `h` aliases the written byte
+    // range `[lo, hi)`, every read of `[lo, hi)` inside `h` is dominated by `i`, and either
+    // `i` executes unconditionally at loop header entry before any exit/side-effect or `[lo, hi)`
+    // is never read outside loop `h`.
+    @noinline
+    pub(module) fn hoist_inv_store(self: &mut Self, pk: &Package, b: &Body, k: u32, i: u32) bool {
+        let t = b.insts[i as usize];
+        if t.op != O_STORE || (t.aux & MEM_VOLATILE) != 0 {
+            return false;
+        }
+        let (s, off_base) = self.slot_base_off(b, t.a);
+        if s == NONE || s as usize >= b.slots.len() || self.pesc[s as usize] {
+            return false;
+        }
+        let lo = off_base + (t.c as i32) as i64;
+        let sz = type_bytes(b.type_of(t.b), pk.ptr_bytes) as i64;
+        let hi = lo + sz;
+        if lo < 0 || hi > b.slots[s as usize].size as i64 {
+            return false;
+        }
+        let mut target = k;
+        loop {
+            let h = self.inner[target as usize];
+            if h == NONE || self.preh[h as usize] == NONE || !self.invariant(b, t, h) {
+                break;
+            }
+            let r = self.lb_at[h as usize];
+            let mut ok = true;
+            for q in (r >> 32) as u32..r as u32 {
+                let lb = self.lbs[q as usize];
+                let bk = b.blocks[lb as usize];
+                for j in bk.start..bk.start + bk.len - 1 {
+                    if j == i || self.repl[j as usize] != VNONE {
+                        continue;
+                    }
+                    let u = b.insts[j as usize];
+                    let op = u.op;
+                    if op == O_STORE {
+                        if self.der_slot(b, u.a) == s {
+                            let (su, uo) = self.slot_base_off(b, u.a);
+                            if su != s {
+                                ok = false;
+                                break;
+                            }
+                            let ulo = uo + (u.c as i32) as i64;
+                            let uhi = ulo + type_bytes(b.type_of(u.b), pk.ptr_bytes) as i64;
+                            if !(uhi <= lo || ulo >= hi) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    } else if op == O_MEMCPY || op == O_MEMSET || op == O_ASTORE || op == O_ARMW || op == O_ACAS {
+                        if self.der_slot(b, u.a) == s {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if self.moved[j as usize] {
+                        continue;
+                    }
+                    let mut reads_s = false;
+                    if op == O_LOAD && self.der_slot(b, u.a) == s {
+                        let (su, uo) = self.slot_base_off(b, u.a);
+                        if su != s {
+                            reads_s = true;
+                        } else {
+                            let rlo = uo + (u.c as i32) as i64;
+                            let rhi = rlo + type_bytes(u.ty, pk.ptr_bytes) as i64;
+                            reads_s = !(rhi <= lo || rlo >= hi);
+                        }
+                    } else if op == O_MEMCPY && self.der_slot(b, u.b) == s {
+                        reads_s = true;
+                    } else if (op == O_ALOAD || op == O_ARMW || op == O_ACAS) && self.der_slot(b, u.a) == s {
+                        reads_s = true;
+                    }
+                    if reads_s {
+                        if target == lb {
+                            if target != k || j < i {
+                                ok = false;
+                                break;
+                            }
+                        } else if !self.dominates(target, lb) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if ok {
+                for pe in 0..self.pre.len() {
+                    let pj = self.pre[pe] as u32;
+                    let pu = b.insts[pj as usize];
+                    if (pu.op == O_STORE || pu.op == O_MEMCPY || pu.op == O_MEMSET || pu.op == O_ASTORE || pu.op == O_ARMW || pu.op == O_ACAS) && self.der_slot(
+                        b,
+                        pu.a,
+                    ) == s {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+            let runs_entry = target == k && k == h && self.runs_first_pure(pk, b, k, i);
+            let mut dead_out = runs_entry;
+            if !dead_out {
+                dead_out = true;
+                for ob in 0..b.blocks.len() {
+                    if self.rpo[ob] == NONE || self.in_loop(h, ob as u32) {
+                        continue;
+                    }
+                    let bk = b.blocks[ob];
+                    for j in bk.start..bk.start + bk.len - 1 {
+                        if self.repl[j as usize] != VNONE {
+                            continue;
+                        }
+                        let u = b.insts[j as usize];
+                        let op = u.op;
+                        if op == O_LOAD && self.der_slot(b, u.a) == s {
+                            let (su, uo) = self.slot_base_off(b, u.a);
+                            if su != s {
+                                dead_out = false;
+                                break;
+                            }
+                            let rlo = uo + (u.c as i32) as i64;
+                            let rhi = rlo + type_bytes(u.ty, pk.ptr_bytes) as i64;
+                            if !(rhi <= lo || rlo >= hi) {
+                                dead_out = false;
+                                break;
+                            }
+                        } else if op == O_MEMCPY && self.der_slot(b, u.b) == s {
+                            dead_out = false;
+                            break;
+                        } else if (op == O_ALOAD || op == O_ARMW || op == O_ACAS) && self.der_slot(b, u.a) == s {
+                            dead_out = false;
+                            break;
+                        }
+                    }
+                    if !dead_out {
+                        break;
+                    }
+                }
+            }
+            if !dead_out {
+                break;
+            }
+            target = self.preh[h as usize];
         }
         if target == k {
             return false;

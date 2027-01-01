@@ -2665,6 +2665,14 @@ extend Opt {
         } else {
             false
         };
+        let ns = if self.narrow_trunc_shifts(pk, b) {
+            self.forget();
+            let _ = self.rewalk(pk, b);
+            let _ = self.settle(pk, b);
+            true
+        } else {
+            false
+        };
         let cs = if run_dse && self.cse_det_sys(pk, b) {
             self.forget();
             let _ = self.rewalk(pk, b);
@@ -2675,7 +2683,14 @@ extend Opt {
         };
         let mb = self.fold_mask_bitscans(pk, b);
         let fc = self.fold_switch_chains(pk, b);
-        return self.dedup_tails(pk, b) || fc || mb || cs || d || s || w || r;
+        let dt = self.dedup_tails(pk, b);
+        let mr = if self.merge_cold_rets(pk, b) {
+            let _ = self.thread_rounds(pk, b);
+            true
+        } else {
+            false
+        };
+        return mr || dt || fc || mb || cs || ns || d || s || w || r;
     }
 
     fn run_promote_step(self: &mut Self, pk: &Package, b: &mut Body, changed: &mut bool, run_fold: bool) bool {
@@ -2754,6 +2769,11 @@ extend Opt {
         let _ = self.rewalk(pk, b);
         let _ = self.settle(pk, b);
         let _ = self.dse_slots(pk, b);
+        if self.narrow_trunc_shifts(pk, b) {
+            self.forget();
+            let _ = self.rewalk(pk, b);
+            let _ = self.settle(pk, b);
+        }
         if run_fold {
             let _ = self.fold_mask_bitscans(pk, b);
             let _ = self.fold_switch_chains(pk, b);

@@ -1031,6 +1031,73 @@ extend Opt {
         return true;
     }
 
+    pub(module) fn scatter_lanes(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: &mut Inst) bool {
+        let code = (t.aux & VOP_CODE) as u32;
+        if code != core::OP_SIMD + core::SIMD_SCATTER as u32 || (t.aux & VOP_UNCHECKED) == 0 || t.b != 4 || t.c != VNONE || t.ty != T_NONE {
+            return false;
+        }
+        let s = b.pool[t.a as usize];
+        let ix = b.pool[(t.a + 1) as usize];
+        let mb = int_bits(b, b.pool[(t.a + 2) as usize]);
+        let val = b.pool[(t.a + 3) as usize];
+        let vt = b.type_of(val);
+        if mb.is_none() || !is_vec(vt) {
+            return false;
+        }
+        let n = lanes(vt);
+        let lt = lane_type(vt);
+        let lb = type_bytes(lt, pk.ptr_bytes);
+        let it = lane_type(b.type_of(ix));
+        if lanes(b.type_of(ix)) != n || !is_int(it) || lb > PTR_SCALE as u32 {
+            return false;
+        }
+        let m = mb.unwrap() & ~0u64 >> (64 - n) as u64;
+        if m == 0 {
+            *t = Inst { op: O_ICONST, ty: T_I8, aux: 0, a: 0, b: 0, c: VNONE };
+            return true;
+        }
+        let nb = n * lb;
+        let ib = type_bytes(it, pk.ptr_bytes);
+        if pk.cpu_of(b).vector == 64 && nb >= 32 && (lb == 4 || lb == 8) && (ib == 4 || ib == 8) {
+            return false;
+        }
+        let pi = int_type(pk.ptr_bytes);
+        let ptr = self.before(
+            b,
+            k,
+            i,
+            Inst { op: O_LOAD, ty: T_PTR, aux: pk.ptr_bytes.trailing_zeros() as u16, a: s, b: VNONE, c: 0 },
+        );
+        let mut last_lane: u32 = 0;
+        for j in 0..n {
+            if (m >> j as u64 & 1) != 0 {
+                last_lane = j;
+            }
+        }
+        for j in 0..n {
+            if (m >> j as u64 & 1) == 0 {
+                continue;
+            }
+            let e = self.before(b, k, i, Inst { op: O_VEXTRACT, ty: it, aux: j as u16, a: ix, b: VNONE, c: VNONE });
+            let z = if type_bytes(it, pk.ptr_bytes) < pk.ptr_bytes {
+                self.before(b, k, i, Inst { op: O_ZEXT, ty: pi, aux: 0, a: e, b: VNONE, c: VNONE })
+            } else if type_bytes(it, pk.ptr_bytes) > pk.ptr_bytes {
+                self.before(b, k, i, Inst { op: O_TRUNC, ty: pi, aux: 0, a: e, b: VNONE, c: VNONE })
+            } else {
+                e
+            };
+            let p = self.before(b, k, i, Inst { op: O_PTRADD, ty: T_PTR, aux: lb as u16, a: ptr, b: z, c: 0 });
+            let xv = self.before(b, k, i, Inst { op: O_VEXTRACT, ty: lt, aux: j as u16, a: val, b: VNONE, c: VNONE });
+            let st = Inst { op: O_STORE, ty: T_NONE, aux: lb.trailing_zeros() as u16, a: p, b: xv, c: 0 };
+            if j == last_lane {
+                *t = st;
+            } else {
+                let _ = self.before(b, k, i, st);
+            }
+        }
+        return true;
+    }
+
     pub(module) fn gather_lanes(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: &mut Inst) bool {
         let code = (t.aux & VOP_CODE) as u32;
         if code != core::OP_SIMD + core::SIMD_GATHER_UNCHECKED as u32 || t.b != 4 || t.c != VNONE || !is_vec(t.ty) {
@@ -1049,7 +1116,8 @@ extend Opt {
         }
         let m = mb.unwrap() & ~0u64 >> (64 - n) as u64;
         if m == 0 {
-            return false;
+            self.repl[i as usize] = fb;
+            return true;
         }
         let nb = n * lb;
         let ib = type_bytes(it, pk.ptr_bytes);

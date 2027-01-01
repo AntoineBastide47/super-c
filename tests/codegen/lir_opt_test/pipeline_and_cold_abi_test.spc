@@ -995,6 +995,7 @@ const COLD_RETURNS: str = M"(lir ptr 8
 sym @g fn global
 sym @h fn global
 sym @s fn global
+sym @s_touch fn global
 sym @mix fn global
 fn @g
   sig (i64, i64) -> i64
@@ -1061,6 +1062,30 @@ b1: unlikely
 b2:
   v15 = load.i64 v2+0 align 3
   ret v15
+fn @s_touch
+  sig (i64, i64) -> i64
+  slot s0 size 8 align 3
+b0(v0: i64, v1: i64):
+  v2 = slotaddr s0
+  store v1, v2+0 align 3
+  v3 = icmp.ult v0, v1
+  br v3, b2, b1
+b1: unlikely
+  v4 = load.i64 v2+0 align 3
+  v5 = mul.i64 v0, v4
+  v6 = call.i64 @mix(v5) : (i64) -> i64
+  v7 = add.i64 v6, v1
+  v8 = call.i64 @mix(v7) : (i64) -> i64
+  v9 = mul.i64 v8, v0
+  v10 = call.i64 @mix(v9) : (i64) -> i64
+  v11 = xor.i64 v10, v6
+  v12 = call.i64 @mix(v11) : (i64) -> i64
+  v13 = add.i64 v12, v8
+  v14 = call.i64 @mix(v13) : (i64) -> i64
+  ret v14
+b2:
+  v15 = load.i64 v2+0 align 3
+  ret v15
 )";
 
 @test
@@ -1071,7 +1096,7 @@ fn an_unlikely_path_moves_to_a_cold_function_that_returns() {
     let mut pk = parsed.unwrap();
     lopt::outline_cold(&mut pk);
     verified(&pk);
-    for name in ["g", "h"] {
+    for name in ["g", "h", "s"] {
         let c = pk.find_symbol(format("{}.cold0", name).as_str());
         assert(c != NONE && pk.syms[c as usize].cold, name);
         let mut f = String::new();
@@ -1084,7 +1109,7 @@ fn an_unlikely_path_moves_to_a_cold_function_that_returns() {
         lprint::print_body(&pk, "", &pk.bodies[pk.syms[c as usize].def as usize], &mut g);
         assert(g.as_str().contains("-> i64") && g.as_str().contains("ret v"), g.as_str());
     }
-    assert(pk.find_symbol("s.cold0") == NONE, "a body whose rest addresses a slot keeps its region");
+    assert(pk.find_symbol("s_touch.cold0") == NONE, "a cold region that addresses an outer slot keeps its region");
 }
 
 // A branch's odds (`BR_ODDS`) print and parse, stay with its edges when its comparison turns over, and
@@ -1256,7 +1281,9 @@ fn @vec_rare__fs01
   sig (i64) -> i64
 b0(v0: i64):
   v1 = call.i64 @ext_work(v0) : (i64) -> i64
-  ret v1
+  v2 = iconst.i64 1
+  v3 = add.i64 v1, v2
+  ret v3
 fn @vec_rare
   sig (i64) -> i64
 b0(v0: i64):

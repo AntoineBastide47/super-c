@@ -6,6 +6,7 @@ import lir::opt::thread as *;
 import lir::opt::combines as *;
 import lir::opt::mem_hoist as *;
 import lir::opt::simplify as *;
+import lir::opt::simd_fold as *;
 import lir::opt::const_fold as *;
 import lir::opt::pkg_fx as *;
 import lir::opt::pkg_xform as *;
@@ -16,6 +17,68 @@ import lir::inline as il;
 import lir::pairs as pa;
 import lir::wide as wd;
 import ast::ast as ast;
+
+fn can_narrow_shift_op(b: &Body, ptr: u32, v: Value, nt: u8, nbits: u64, icount: &Vector<u8>) (bool, Value) {
+    if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || v as usize >= icount.len() || icount[v as usize] != 1 {
+        return (false, VNONE);
+    }
+    let s = b.insts[v as usize];
+    if s.op != O_SHL && s.op != O_LSHR || !is_int(s.ty) || s.ty == T_I128 || s.ty == T_PTR {
+        return (false, VNONE);
+    }
+    let sx = if s.op == O_SHL {
+        ext_from(b, s.a, nt)
+    } else if (s.a & (VPARAM | VFLAG)) == 0 && s.a != VNONE && b.insts[s.a as usize].op == O_ZEXT && b.type_of(
+        b.insts[s.a as usize].a,
+    ) == nt {
+        b.insts[s.a as usize].a
+    } else {
+        VNONE
+    };
+    if sx == VNONE {
+        return (false, VNONE);
+    }
+    let wm = width_mask(s.ty, ptr);
+    if (~zero_bits(b, s.b, ptr, ZB_DEPTH) & wm) >= nbits {
+        return (false, VNONE);
+    }
+    if ext_from(b, s.b, nt) != VNONE {
+        return (true, sx);
+    }
+    if (s.b & (VPARAM | VFLAG)) == 0 && s.b != VNONE && s.b as usize < icount.len() && icount[s.b as usize] == 1 {
+        let sb = b.insts[s.b as usize];
+        if sb.op == O_ICONST {
+            return (true, sx);
+        }
+        if sb.op == O_ZEXT || sb.op == O_SEXT {
+            let ity = b.type_of(sb.a);
+            if is_int(ity) && ity != T_PTR && ity != T_I128 {
+                return (true, sx);
+            }
+        }
+    }
+    return (false, VNONE);
+}
+
+const fn apply_narrow_shift_amt(b: &mut Body, ptr: u32, amt: Value, nt: u8) Value {
+    let ex = ext_from(b, amt, nt);
+    if ex != VNONE {
+        return ex;
+    }
+    let sb = b.insts[amt as usize];
+    if sb.op == O_ICONST {
+        b.insts[amt as usize] = Inst { op: O_ICONST, ty: nt, aux: 0, a: sb.a, b: 0, c: VNONE };
+        return amt;
+    }
+    let ity = b.type_of(sb.a);
+    let nop = if type_bytes(ity, ptr) > type_bytes(nt, ptr) {
+        O_TRUNC
+    } else {
+        O_ZEXT
+    };
+    b.insts[amt as usize] = Inst { op: nop, ty: nt, aux: 0, a: sb.a, b: VNONE, c: VNONE };
+    return amt;
+}
 
 extend Opt {
     fn tail_collect(
@@ -722,15 +785,171 @@ extend Opt {
     }
 
     // Eliminates dead stores, `O_MEMSET`, and `O_MEMCPY` to non-escaping local stack slots via
-    // backward bitset liveness (up to 64 slots, bounded by `nb + 8` iterations) combined with
-    // intra-block byte-interval kill tracking for partial overwrites.
-    pub(module) fn dse_slots(self: &mut Self, pk: &Package, b: &mut Body) bool {
-        if b.naked || b.slots.len() == 0 {
+    // Intra-block dead store elimination for non-volatile stores overwritten through the same base pointer.
+    fn dse_ptr_stores(self: &mut Self, pk: &Package, b: &mut Body) bool {
+        if b.naked {
+            return false;
+        }
+        let mut killed = false;
+        let dead_inst = Inst { op: O_ICONST, ty: T_I8, aux: 0, a: 0, b: 0, c: VNONE };
+        let mut pw_base: [Value; 32] = [VNONE; 32];
+        let mut pw_lo: [i64; 32] = [0; 32];
+        let mut pw_hi: [i64; 32] = [0; 32];
+        for k in 0..b.blocks.len() {
+            let mut npw: usize = 0;
+            let bk = b.blocks[k];
+            let mut i = bk.start + bk.len;
+            while i > bk.start {
+                i -= 1;
+                let t = b.insts[i as usize];
+                if t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 {
+                    let (pbase, pboff) = address_of(b, t.a);
+                    let plo = pboff + (t.c as i32) as i64;
+                    let psz = type_bytes(b.type_of(t.b), pk.ptr_bytes) as i64;
+                    let phi = plo + psz;
+                    if psz > 0 && plo >= -0x40000000 && phi <= 0x40000000 {
+                        let mut covered = false;
+                        for w in 0..npw {
+                            if pw_base[w] == pbase && pw_lo[w] <= plo && pw_hi[w] >= phi {
+                                covered = true;
+                                break;
+                            }
+                        }
+                        if covered {
+                            b.insts[i as usize] = dead_inst;
+                            killed = true;
+                            continue;
+                        }
+                        if npw < 32 {
+                            pw_base[npw] = pbase;
+                            pw_lo[npw] = plo;
+                            pw_hi[npw] = phi;
+                            npw += 1;
+                        }
+                    }
+                    continue;
+                }
+                if t.op == O_LOAD && (t.aux & MEM_VOLATILE) == 0 {
+                    if npw != 0 {
+                        let (lbase, lboff) = address_of(b, t.a);
+                        let llo = lboff + (t.c as i32) as i64;
+                        let lhi = llo + type_bytes(t.ty, pk.ptr_bytes) as i64;
+                        let ok_off = llo >= -0x40000000 && lhi <= 0x40000000;
+                        let mut dst_w: usize = 0;
+                        for w in 0..npw {
+                            if ok_off && pw_base[w] == lbase && (pw_hi[w] <= llo || pw_lo[w] >= lhi) {
+                                pw_base[dst_w] = pw_base[w];
+                                pw_lo[dst_w] = pw_lo[w];
+                                pw_hi[dst_w] = pw_hi[w];
+                                dst_w += 1;
+                            }
+                        }
+                        npw = dst_w;
+                    }
+                    continue;
+                }
+                if t.op == O_SECRET || t.op == O_PUBLIC || t.op == O_PTRADD || (op_flags(t.op) & OF_PURE) != 0 && !(t.op >= O_SDIV && t.op <= O_UREM) {
+                    continue;
+                }
+                npw = 0;
+            }
+        }
+        if killed {
+            self.renumber(pk, b);
+        }
+        return killed;
+    }
+
+    // Narrow `O_TRUNC` of widened single-use shifts (`O_SHL`/`O_LSHR`) and bitwise/add combinations of them
+    // (e.g. rotated narrow integers widened to `i64`) when shift counts are proven `< bits(nt)`.
+    pub(module) fn narrow_trunc_shifts(self: &mut Self, pk: &Package, b: &mut Body) bool {
+        if b.naked || b.insts.len() == 0 {
             return false;
         }
         self.tables(pk, b, K_SLOTS);
-        if self.pder.len() == 0 {
+        self.readers(b);
+        let ni = b.insts.len();
+        let ptr = pk.ptr_bytes;
+        let dead_inst = Inst { op: O_ICONST, ty: T_I8, aux: 0, a: 0, b: 0, c: VNONE };
+        let mut changed = false;
+        for i in 0..ni {
+            let t = b.insts[i];
+            if t.op != O_TRUNC || !is_int(t.ty) || t.ty == T_PTR || t.ty == T_I128 || (t.a & (VPARAM | VFLAG)) != 0 || t.a == VNONE {
+                continue;
+            }
+            let nt = t.ty;
+            let nbits = type_bits(nt, ptr) as u64;
+            let wi = t.a as usize;
+            if wi >= self.icount.len() || self.icount[wi] != 1 {
+                continue;
+            }
+            let w = b.insts[wi];
+            if !is_int(w.ty) || w.ty == T_I128 || w.ty == T_PTR || w.ty == nt {
+                continue;
+            }
+            if w.op == O_SHL || w.op == O_LSHR {
+                let (ok, sx) = can_narrow_shift_op(b, ptr, t.a, nt, nbits, &self.icount);
+                if ok {
+                    let ns = apply_narrow_shift_amt(b, ptr, w.b, nt);
+                    b.insts[i] = Inst { op: w.op, ty: nt, aux: 0, a: sx, b: ns, c: VNONE };
+                    b.insts[wi] = dead_inst;
+                    changed = true;
+                }
+                continue;
+            }
+            if (w.op == O_OR || w.op == O_XOR || w.op == O_AND || w.op == O_ADD) && w.a != w.b {
+                let (sa_ok, sa_x) = can_narrow_shift_op(b, ptr, w.a, nt, nbits, &self.icount);
+                let (sb_ok, sb_x) = can_narrow_shift_op(b, ptr, w.b, nt, nbits, &self.icount);
+                if !sa_ok && !sb_ok {
+                    continue;
+                }
+                let ea = if sa_ok {
+                    w.a
+                } else {
+                    ext_from(b, w.a, nt)
+                };
+                let eb = if sb_ok {
+                    w.b
+                } else {
+                    ext_from(b, w.b, nt)
+                };
+                if ea == VNONE || eb == VNONE {
+                    continue;
+                }
+                if sa_ok {
+                    let sh = b.insts[w.a as usize];
+                    let ns = apply_narrow_shift_amt(b, ptr, sh.b, nt);
+                    b.insts[w.a as usize] = Inst { op: sh.op, ty: nt, aux: 0, a: sa_x, b: ns, c: VNONE };
+                }
+                if sb_ok {
+                    let sh = b.insts[w.b as usize];
+                    let ns = apply_narrow_shift_amt(b, ptr, sh.b, nt);
+                    b.insts[w.b as usize] = Inst { op: sh.op, ty: nt, aux: 0, a: sb_x, b: ns, c: VNONE };
+                }
+                b.insts[i] = Inst { op: w.op, ty: nt, aux: 0, a: ea, b: eb, c: VNONE };
+                b.insts[wi] = dead_inst;
+                changed = true;
+            }
+        }
+        if changed {
+            self.renumber(pk, b);
+        }
+        return changed;
+    }
+
+    // backward bitset liveness (up to 64 slots, bounded by `nb + 8` iterations) combined with
+    // intra-block byte-interval kill tracking for partial overwrites.
+    pub(module) fn dse_slots(self: &mut Self, pk: &Package, b: &mut Body) bool {
+        if b.naked {
             return false;
+        }
+        let pkilled = self.dse_ptr_stores(pk, b);
+        if b.slots.len() == 0 {
+            return pkilled;
+        }
+        self.tables(pk, b, K_SLOTS);
+        if self.pder.len() == 0 {
+            return pkilled;
         }
         let nsl_all = b.slots.len();
         fill(&mut self.dse_sbit, nsl_all, 255u8);
@@ -746,17 +965,21 @@ extend Opt {
         }
         // Also track leaked local stack slots for dead stores after the last observable read/call
         // before function return (no local stack slot can be observed after `O_RET`).
+        let mut always_esc_m: u64 = 0;
         for q in 0..nsl_all {
             if self.pleak[q] && nc < 64 {
                 self.dse_sbit[q] = nc as u8;
                 let bit_q = 1u64 << nc as u64;
                 cand |= bit_q;
                 leaked_m |= bit_q;
+                if q >= 64 {
+                    always_esc_m |= bit_q;
+                }
                 nc += 1;
             }
         }
         if cand == 0 {
-            return false;
+            return pkilled;
         }
         let nb = b.blocks.len();
         let ni32 = b.insts.len() as u32;
@@ -838,39 +1061,23 @@ extend Opt {
                                 }
                             }
                         }
-                        let mut priv_src = false;
+                        let mut known_src = false;
                         if (t.b & (VPARAM | VFLAG)) == 0 && t.b < ni32 {
                             let qb = self.pder[t.b as usize] as usize;
                             if qb < nsl_all {
-                                if !self.pleak[qb] {
-                                    priv_src = true;
-                                }
+                                known_src = true;
                                 if self.dse_sbit[qb] < 64 {
                                     cur |= 1u64 << self.dse_sbit[qb] as u64;
                                 }
                             }
                         }
-                        if !priv_src {
-                            cur |= leaked_m;
+                        if !known_src && leaked_m != 0 {
+                            cur |= self.dse_escaped_at(nsl_all, i, leaked_m, always_esc_m);
                         }
                         continue;
                     }
                     if leaked_m != 0 {
-                        let reads_leaked = if t.op == O_LOAD {
-                            if (t.aux & MEM_VOLATILE) != 0 {
-                                true
-                            } else if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 {
-                                let qa = self.pder[t.a as usize] as usize;
-                                !(qa < nsl_all && !self.pleak[qa])
-                            } else {
-                                true
-                            }
-                        } else {
-                            t.op == O_CALL || t.op == O_CALLIND || t.op == O_ASM || t.op >= O_ALOAD && t.op <= O_FENCE || t.op == O_PANIC || t.op == O_STORE || t.op == O_MEMSET || t.op == O_MEMCPY || t.op == O_VASTART || t.op == O_VAARG || t.op == O_VAEND
-                        };
-                        if reads_leaked {
-                            cur |= leaked_m;
-                        }
+                        cur |= self.dse_revive_leaked(pk, b, nsl_all, ni32, i, t, leaked_m, always_esc_m);
                     }
                     let u0 = self.ops_at[i as usize];
                     let u1 = self.ops_at[i as usize + 1];
@@ -901,6 +1108,89 @@ extend Opt {
         // Backward sweep per block: delete writes to dead slots and shadow overwritten byte intervals.
         let mut killed = false;
         let dead_inst = Inst { op: O_ICONST, ty: T_I8, aux: 0, a: 0, b: 0, c: VNONE };
+        // Per-byte read-mask sweep for non-escaping local slots up to 256 bytes (e.g., HVA/tuple
+        // return/local staging slots where only a subset of vector lanes/fields are ever read).
+        let mut rbytes = Vector::<[u64; 4]>::with_capacity(nsl_all);
+        for _ in 0..nsl_all {
+            rbytes.push([0u64, 0u64, 0u64, 0u64]);
+        }
+        let mark_all = |rb: &mut Vector<[u64; 4]>, q: usize| {
+            rb[q] = [~0u64, ~0u64, ~0u64, ~0u64];
+        };
+        let mark_span = |rb: &mut Vector<[u64; 4]>, q: usize, lo: i64, hi: i64| {
+            if lo < 0 || hi > 256 || lo >= hi {
+                mark_all(rb, q);
+                return;
+            }
+            for byte in lo..hi {
+                let b_u = byte as usize;
+                rb[q][b_u >> 6] |= 1u64 << (b_u & 63) as u64;
+            }
+        };
+        for oi in 0..n_ord {
+            let k = self.order[oi] as usize;
+            let bk = b.blocks[k];
+            for i in bk.start..bk.start + bk.len {
+                let t = b.insts[i as usize];
+                if t.op == O_PTRADD {
+                    continue;
+                }
+                if t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 {
+                    if (t.b & (VPARAM | VFLAG)) == 0 && t.b < ni32 {
+                        let qb = self.pder[t.b as usize] as usize;
+                        if qb < nsl_all && !self.pleak[qb] {
+                            mark_all(&mut rbytes, qb);
+                        }
+                    }
+                    continue;
+                }
+                if t.op == O_MEMSET && (t.aux & MEM_VOLATILE) == 0 {
+                    continue;
+                }
+                if t.op == O_LOAD && (t.aux & MEM_VOLATILE) == 0 {
+                    if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 {
+                        let qa = self.pder[t.a as usize] as usize;
+                        if qa < nsl_all && !self.pleak[qa] && b.slots[qa].size <= 256 {
+                            let (base, boff) = address_of(b, t.a);
+                            if (base & (VPARAM | VFLAG)) == 0 && base < ni32 && b.insts[base as usize].op == O_SLOTADDR && b.insts[base as usize].a as usize == qa {
+                                let lo = boff + (t.c as i32) as i64;
+                                let hi = lo + type_bytes(t.ty, pk.ptr_bytes) as i64;
+                                mark_span(&mut rbytes, qa, lo, hi);
+                            } else {
+                                mark_all(&mut rbytes, qa);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if t.op == O_MEMCPY && (t.aux & MEM_VOLATILE) == 0 {
+                    if (t.b & (VPARAM | VFLAG)) == 0 && t.b < ni32 {
+                        let qb = self.pder[t.b as usize] as usize;
+                        if qb < nsl_all && !self.pleak[qb] && b.slots[qb].size <= 256 {
+                            let (base, boff) = address_of(b, t.b);
+                            let sz = int_bits(b, t.c);
+                            if (base & (VPARAM | VFLAG)) == 0 && base < ni32 && b.insts[base as usize].op == O_SLOTADDR && b.insts[base as usize].a as usize == qb && sz.is_some() && sz.unwrap() <= 256 {
+                                mark_span(&mut rbytes, qb, boff, boff + sz.unwrap() as i64);
+                            } else {
+                                mark_all(&mut rbytes, qb);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let u0 = self.ops_at[i as usize];
+                let u1 = self.ops_at[i as usize + 1];
+                for u in u0..u1 {
+                    let v = self.ops[u as usize];
+                    if (v & (VPARAM | VFLAG)) == 0 && v < ni32 {
+                        let q = self.pder[v as usize] as usize;
+                        if q < nsl_all && !self.pleak[q] {
+                            mark_all(&mut rbytes, q);
+                        }
+                    }
+                }
+            }
+        }
         let mut w_slot: [u32; 16] = [0; 16];
         let mut w_lo: [i64; 16] = [0; 16];
         let mut w_hi: [i64; 16] = [0; 16];
@@ -917,6 +1207,28 @@ extend Opt {
                 if t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 {
                     if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 {
                         let qa = self.pder[t.a as usize];
+                        if qa as usize < nsl_all && !self.pleak[qa as usize] && b.slots[qa as usize].size <= 256 {
+                            let (base, boff) = address_of(b, t.a);
+                            if (base & (VPARAM | VFLAG)) == 0 && base < ni32 && b.insts[base as usize].op == O_SLOTADDR && b.insts[base as usize].a == qa {
+                                let lo = boff + (t.c as i32) as i64;
+                                let hi = lo + type_bytes(b.type_of(t.b), pk.ptr_bytes) as i64;
+                                if lo >= 0 && hi <= 256 && lo < hi {
+                                    let mut any_read = false;
+                                    for byte in lo..hi {
+                                        let b_u = byte as usize;
+                                        if (rbytes[qa as usize][b_u >> 6] >> (b_u & 63) as u64 & 1) != 0 {
+                                            any_read = true;
+                                            break;
+                                        }
+                                    }
+                                    if !any_read {
+                                        b.insts[i as usize] = dead_inst;
+                                        killed = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         if qa as usize < nsl_all && self.dse_sbit[qa as usize] < 64 {
                             let sb = self.dse_sbit[qa as usize] as u64;
                             if (cur >> sb & 1) == 0 {
@@ -1014,7 +1326,7 @@ extend Opt {
                 if t.op == O_MEMCPY && (t.aux & MEM_VOLATILE) == 0 {
                     if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 {
                         let qa = self.pder[t.a as usize];
-                        if qa as usize < nsl_all && !self.pleak[qa as usize] && self.dse_sbit[qa as usize] < 64 {
+                        if qa as usize < nsl_all && self.dse_sbit[qa as usize] < 64 {
                             let sb = self.dse_sbit[qa as usize] as u64;
                             if (cur >> sb & 1) == 0 {
                                 let src_local = (t.b & (VPARAM | VFLAG)) == 0 && t.b < ni32 && self.pder[t.b as usize] != NONE;
@@ -1025,7 +1337,7 @@ extend Opt {
                                     continue;
                                 }
                             }
-                            if b.insts[t.a as usize].op == O_SLOTADDR {
+                            if !self.pleak[qa as usize] && b.insts[t.a as usize].op == O_SLOTADDR {
                                 if let Some(sz) = int_bits(b, t.c) {
                                     if sz >= b.slots[qa as usize].size as u64 {
                                         cur &= ~(1u64 << sb);
@@ -1034,13 +1346,11 @@ extend Opt {
                             }
                         }
                     }
-                    let mut priv_src = false;
+                    let mut known_src = false;
                     if (t.b & (VPARAM | VFLAG)) == 0 && t.b < ni32 {
                         let qb = self.pder[t.b as usize];
                         if qb as usize < nsl_all {
-                            if !self.pleak[qb as usize] {
-                                priv_src = true;
-                            }
+                            known_src = true;
                             if self.dse_sbit[qb as usize] < 64 {
                                 cur |= 1u64 << self.dse_sbit[qb as usize] as u64;
                                 let lim = nw.min(16);
@@ -1058,27 +1368,13 @@ extend Opt {
                             }
                         }
                     }
-                    if !priv_src {
-                        cur |= leaked_m;
+                    if !known_src && leaked_m != 0 {
+                        cur |= self.dse_escaped_at(nsl_all, i, leaked_m, always_esc_m);
                     }
                     continue;
                 }
                 if leaked_m != 0 {
-                    let reads_leaked = if t.op == O_LOAD {
-                        if (t.aux & MEM_VOLATILE) != 0 {
-                            true
-                        } else if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 {
-                            let qa = self.pder[t.a as usize] as usize;
-                            !(qa < nsl_all && !self.pleak[qa])
-                        } else {
-                            true
-                        }
-                    } else {
-                        t.op == O_CALL || t.op == O_CALLIND || t.op == O_ASM || t.op >= O_ALOAD && t.op <= O_FENCE || t.op == O_PANIC || t.op == O_STORE || t.op == O_MEMSET || t.op == O_MEMCPY || t.op == O_VASTART || t.op == O_VAARG || t.op == O_VAEND
-                    };
-                    if reads_leaked {
-                        cur |= leaked_m;
-                    }
+                    cur |= self.dse_revive_leaked(pk, b, nsl_all, ni32, i, t, leaked_m, always_esc_m);
                 }
                 let u0 = self.ops_at[i as usize];
                 let u1 = self.ops_at[i as usize + 1];
@@ -1111,10 +1407,85 @@ extend Opt {
             }
         }
         if !killed {
-            return false;
+            return pkilled;
         }
         self.renumber(pk, b);
         return true;
+    }
+
+    const fn dse_escaped_at(self: &Self, nsl_all: usize, i: u32, leaked_m: u64, always_esc_m: u64) u64 {
+        if self.sl_ev_i.len() != 0 && i as usize >= self.sl_at.len() {
+            return leaked_m;
+        }
+        let mut esc = always_esc_m;
+        if i as usize < self.sl_at.len() {
+            let mut sm = self.sl_at[i as usize];
+            while sm != 0 {
+                let q = sm.trailing_zeros();
+                sm &= sm - 1;
+                if q < nsl_all && self.pleak[q] && self.dse_sbit[q] < 64 {
+                    esc |= 1u64 << self.dse_sbit[q] as u64;
+                }
+            }
+        }
+        return esc;
+    }
+
+    const fn dse_revive_leaked(
+        self: &Self,
+        pk: &Package,
+        b: &Body,
+        nsl_all: usize,
+        ni32: u32,
+        i: u32,
+        t: Inst,
+        leaked_m: u64,
+        always_esc_m: u64,
+    ) u64 {
+        if t.op == O_LOAD {
+            if (t.aux & MEM_VOLATILE) != 0 {
+                return leaked_m;
+            }
+            if (t.a & (VPARAM | VFLAG)) == 0 && t.a < ni32 {
+                let qa = self.pder[t.a as usize] as usize;
+                if qa < nsl_all {
+                    return 0;
+                }
+            }
+            return self.dse_escaped_at(nsl_all, i, leaked_m, always_esc_m);
+        }
+        if t.op == O_CALL {
+            let na = named_alloc(pk, b, t);
+            let ca = call_alloc(pk, b, t);
+            if na == ALLOC_FREE || ca == ALLOC_FREE || ca == ALLOC_FRESH && !grows_block(pk, b, t) {
+                return 0;
+            }
+            if (self.call_fx(pk, b, t) & FX_READ) == 0 {
+                return 0;
+            }
+            if na == ALLOC_MEMCMP {
+                if t.aux >= 3 && int_bits(b, b.pool[(t.c + 2) as usize]) == Some(0) {
+                    return 0;
+                }
+                if t.aux >= 2 {
+                    let p0 = b.pool[t.c as usize];
+                    let p1 = b.pool[(t.c + 1) as usize];
+                    let s0 = (p0 & (VPARAM | VFLAG)) == 0 && p0 < ni32 && self.pder[p0 as usize] as usize < nsl_all;
+                    let s1 = (p1 & (VPARAM | VFLAG)) == 0 && p1 < ni32 && self.pder[p1 as usize] as usize < nsl_all;
+                    if s0 && s1 {
+                        return 0;
+                    }
+                }
+            }
+            return self.dse_escaped_at(nsl_all, i, leaked_m, always_esc_m);
+        }
+        if t.op == O_CALLIND || t.op >= O_ALOAD && t.op <= O_FENCE {
+            return self.dse_escaped_at(nsl_all, i, leaked_m, always_esc_m);
+        }
+        if t.op == O_ASM || t.op == O_PANIC || t.op == O_STORE || t.op == O_MEMSET || t.op == O_MEMCPY || t.op == O_VASTART || t.op == O_VAARG || t.op == O_VAEND {
+            return leaked_m;
+        }
+        return 0;
     }
 
     // Deduplicates dominating deterministic `SYS_CPUID` writes into write-once non-leaking stack
@@ -2642,6 +3013,16 @@ extend Opt {
                         n += 1;
                     }
                 }
+                if has_pre {
+                    let ti = (ck.start + ck.len - 1) as usize;
+                    for q in self.pre_at[ti]..self.pre_at[ti + 1] {
+                        let x = self.pre_list[q as usize] as usize;
+                        let keep = lp[x];
+                        let old = ni_p[x];
+                        ni_p[x] = ast::pick(keep, n, old);
+                        n += keep as u32;
+                    }
+                }
                 if self.nxt[cur as usize] == NONE {
                     ni_p[(ck.start + ck.len - 1) as usize] = n;
                     n += 1;
@@ -2710,6 +3091,15 @@ extend Opt {
                 if has_hoisted {
                     for q in self.work[cur as usize]..self.work[cur as usize + 1] {
                         self.emit(b, self.into[q as usize]);
+                    }
+                }
+                if has_pre {
+                    let ti = (ck.start + ck.len - 1) as usize;
+                    for q in self.pre_at[ti]..self.pre_at[ti + 1] {
+                        let x = self.pre_list[q as usize];
+                        if self.live[x as usize] {
+                            self.emit(b, x);
+                        }
                     }
                 }
                 if self.nxt[cur as usize] == NONE {
@@ -2852,7 +3242,7 @@ extend Opt {
                 let j = (self.pre[q] >> 32) as u32;
                 let k = self.blk_of[j as usize];
                 let bk = b.blocks[k as usize];
-                let at = if j >= bk.start && j + 1 < bk.start + bk.len {
+                let at = if j >= bk.start && j < bk.start + bk.len {
                     2 * (j - bk.start)
                 } else {
                     NONE

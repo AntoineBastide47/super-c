@@ -12,6 +12,389 @@ import ir::core as core;
 import ast::ast as ast;
 
 extend LoopOpt {
+    // Collapse pure side-effect-free counted loops with 1 or 2 linear-IV exits (such as default
+    // `Iterator::advance_by` / `DoubleEndedIterator::advance_back_by` over pure counted iterators)
+    // into closed-form `trips = min(rem1, rem2)` and final IV values before vectorization runs.
+    pub(module) fn collapse_empty_counted(
+        self: &mut Self,
+        b: &mut Body,
+        ptr: u32,
+        h: u32,
+        p: u32,
+        size: u32,
+        dpre: []u32,
+        dpost: []u32,
+    ) bool {
+        if size > CF_SIZE || self.lblocks.len() == 0 || self.lblocks.len() > 3 {
+            return false;
+        }
+        let tp = term(b, p);
+        if tp.op != O_JMP || b.edge_target(tp.a) != h {
+            return false;
+        }
+        // Trace the linear spine `h -> ... -> latch -> h` collecting at most 2 exit branches.
+        let mut spine: [u32; 3] = [NONE, NONE, NONE];
+        let mut nsp: usize = 0;
+        let mut eb: [u32; 2] = [NONE, NONE];
+        let mut ex_ed: [u32; 2] = [NONE, NONE];
+        let mut stay_p: [u16; 2] = [0, 0];
+        let mut neb: usize = 0;
+        let mut be = NONE;
+        let mut cur = h;
+        for _ in 0..4 {
+            if nsp >= 3 || cur != h && b.blocks[cur as usize].param_len != 0 {
+                return false;
+            }
+            spine[nsp] = cur;
+            nsp += 1;
+            let bk = b.blocks[cur as usize];
+            for i in bk.start..bk.start + bk.len - 1 {
+                if !cf_pure(b, b.insts[i as usize]) {
+                    return false;
+                }
+            }
+            let t = term(b, cur);
+            if t.op == O_JMP {
+                let nx = b.edge_target(t.a);
+                if nx == h {
+                    be = t.a;
+                    break;
+                }
+                if !self.inl[nx as usize] || b.edge_nargs(t.a) != 0 {
+                    return false;
+                }
+                cur = nx;
+            } else if t.op == O_BR {
+                if neb >= 2 || (t.a & (VPARAM | VFLAG)) != 0 || !self.defined_in(t.a) || b.insts[t.a as usize].op != O_ICMP {
+                    return false;
+                }
+                let tb = b.edge_target(t.b);
+                let fb = b.edge_target(t.c);
+                let tin = self.inl[tb as usize];
+                let fin = self.inl[fb as usize];
+                if tin == fin {
+                    return false;
+                }
+                let in_ed = ast::pick(tin, t.b, t.c);
+                let out_ed = ast::pick(tin, t.c, t.b);
+                let in_blk = b.edge_target(in_ed);
+                let ci = b.insts[t.a as usize];
+                eb[neb] = cur;
+                ex_ed[neb] = out_ed;
+                stay_p[neb] = ast::pick(tin, ci.aux, opposite(ci.aux));
+                neb += 1;
+                if in_blk == h {
+                    be = in_ed;
+                    break;
+                }
+                if b.edge_nargs(in_ed) != 0 {
+                    return false;
+                }
+                cur = in_blk;
+            } else {
+                return false;
+            }
+        }
+        if be == NONE || nsp != self.lblocks.len() || neb != 2 {
+            return false;
+        }
+        let hb = b.blocks[h as usize];
+        let np = hb.param_len as usize;
+        if np == 0 || np > 8 {
+            return false;
+        }
+        let pe = tp.a;
+        let mut init_v: [Value; 8] = [VNONE; 8];
+        let mut next_v: [Value; 8] = [VNONE; 8];
+        let mut iv_ty: [u8; 8] = [T_NONE; 8];
+        let mut iv_step: [i64; 8] = [0; 8];
+        for q in 0..np {
+            let pj = VPARAM | hb.param_start + q as u32;
+            let ty = b.params[(hb.param_start + q as u32) as usize];
+            let iv = b.edge_arg(pe, q as u32);
+            let nv = b.edge_arg(be, q as u32);
+            init_v[q] = iv;
+            next_v[q] = nv;
+            iv_ty[q] = ty;
+            if nv == pj {
+                iv_step[q] = 0;
+                continue;
+            }
+            if (nv & (VPARAM | VFLAG)) != 0 || nv == VNONE || !self.defined_in(nv) {
+                return false;
+            }
+            let si = b.insts[nv as usize];
+            if is_int(ty) && ty != T_I128 {
+                let w = type_bits(ty, ptr);
+                let mut raw_s: u64 = 0;
+                if si.op == O_ADD && si.a == pj && is_const(b, si.b) {
+                    raw_s = raw_const(b, si.b);
+                } else if si.op == O_ADD && si.b == pj && is_const(b, si.a) {
+                    raw_s = raw_const(b, si.a);
+                } else if si.op == O_SUB && si.a == pj && is_const(b, si.b) {
+                    raw_s = 0u64.wrapping_sub(raw_const(b, si.b));
+                } else {
+                    return false;
+                }
+                let s = sign_extend(raw_s, w);
+                if s == 0 || s == smin(w) {
+                    return false;
+                }
+                iv_step[q] = s;
+            } else if ty == T_PTR {
+                if si.op == O_PTRADD && si.a == pj && si.b == VNONE {
+                    let s = (si.c as i32) as i64;
+                    if s == 0 {
+                        return false;
+                    }
+                    iv_step[q] = s;
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        // Match both exit conditions: each must compare a unit-step integer IV against an invariant bound.
+        let mut ex_q: [usize; 2] = [0, 0];
+        let mut ex_bnd: [Value; 2] = [VNONE, VNONE];
+        let mut ex_stay: [u16; 2] = [0, 0];
+        for r in 0..2 {
+            let t = term(b, eb[r]);
+            let ci = b.insts[t.a as usize];
+            let (xv, bv, pr) = if self.defined_in(ci.a) && !self.defined_in(ci.b) {
+                (ci.a, ci.b, stay_p[r])
+            } else if self.defined_in(ci.b) && !self.defined_in(ci.a) {
+                (ci.b, ci.a, mirror(stay_p[r]))
+            } else {
+                return false;
+            };
+            if !self.header_param(xv) {
+                return false;
+            }
+            let qi = ((xv & ~VPARAM) - hb.param_start) as usize;
+            if !is_int(iv_ty[qi]) || iv_ty[qi] == T_I128 {
+                return false;
+            }
+            let s = iv_step[qi];
+            let ok_up = s == 1 && (pr == C_ULT || pr == C_SLT);
+            let ok_dn = s == -1 && (pr == C_UGT || pr == C_SGT || pr == C_NE && is_const(b, bv) && raw_const(b, bv) == 0);
+            if !ok_up && !ok_dn {
+                return false;
+            }
+            ex_q[r] = qi;
+            ex_bnd[r] = bv;
+            ex_stay[r] = if ok_dn && pr == C_NE {
+                C_UGT
+            } else {
+                pr
+            };
+        }
+        // Check that no instruction inside the loop (other than header params and pure constants on exit edges)
+        // is used outside the loop.
+        let mut ext_uses = Vector::<(u32, u32)>::new();
+        for k in 0..b.blocks.len() {
+            if self.inl[k] {
+                continue;
+            }
+            let bk = b.blocks[k];
+            for i in bk.start..bk.start + bk.len {
+                lv::uses_edges(b, b.insts[i as usize], &mut self.uses);
+                for u in 0..self.uses.len() {
+                    let v = self.uses[u];
+                    if v == VNONE || !self.defined_in(v) {
+                        continue;
+                    }
+                    if !self.header_param(v) {
+                        return false;
+                    }
+                    if dpre[h as usize] > dpre[k] || dpost[k] > dpost[h as usize] {
+                        return false;
+                    }
+                    ext_uses.push((i, v));
+                }
+            }
+        }
+        for r in 0..2 {
+            let n = b.edge_nargs(ex_ed[r]);
+            for j in 0..n {
+                let a = b.edge_arg(ex_ed[r], j);
+                if a != VNONE && self.defined_in(a) && !self.header_param(a) {
+                    if (a & (VPARAM | VFLAG)) != 0 {
+                        return false;
+                    }
+                    let op = b.insts[a as usize].op;
+                    if op != O_ICONST && op != O_FCONST && op != O_SYMADDR && op != O_SLOTADDR {
+                        return false;
+                    }
+                }
+            }
+        }
+        // Emit closed-form trip counts and final IVs in a new block `xb` and retarget preheader `p -> xb`.
+        let at = b.blocks[p as usize].start + b.blocks[p as usize].len - 1;
+        let xb = b.blocks.len() as u32;
+        let start = b.insts.len() as u32;
+        let mut rem: [Value; 2] = [VNONE, VNONE];
+        let z64 = b.push_at(iconst_of(T_I64, 0), at);
+        for r in 0..2 {
+            let qi = ex_q[r];
+            let ty = iv_ty[qi];
+            let iv = init_v[qi];
+            let bv = ex_bnd[r];
+            let cond = b.push_at(Inst { op: O_ICMP, ty: T_I8, aux: ex_stay[r], a: iv, b: bv, c: VNONE }, at);
+            let diff = if iv_step[qi] > 0 {
+                b.push_at(bin(O_SUB, ty, bv, iv), at)
+            } else {
+                b.push_at(bin(O_SUB, ty, iv, bv), at)
+            };
+            let diff64 = if ty == T_I64 {
+                diff
+            } else {
+                b.push_at(Inst { op: O_ZEXT, ty: T_I64, aux: 0, a: diff, b: VNONE, c: VNONE }, at)
+            };
+            rem[r] = b.push_at(Inst { op: O_SELECT, ty: T_I64, aux: 0, a: cond, b: diff64, c: z64 }, at);
+        }
+        let take0 = b.push_at(Inst { op: O_ICMP, ty: T_I8, aux: C_ULE, a: rem[0], b: rem[1], c: VNONE }, at);
+        let trips = b.push_at(Inst { op: O_SELECT, ty: T_I64, aux: 0, a: take0, b: rem[0], c: rem[1] }, at);
+        let mut fin_v: [Value; 8] = [VNONE; 8];
+        for q in 0..np {
+            let s = iv_step[q];
+            if s == 0 {
+                fin_v[q] = init_v[q];
+                continue;
+            }
+            let ty = iv_ty[q];
+            if is_int(ty) {
+                let tr = if ty == T_I64 {
+                    trips
+                } else {
+                    b.push_at(Inst { op: O_TRUNC, ty: ty, aux: 0, a: trips, b: VNONE, c: VNONE }, at)
+                };
+                if s == 1 {
+                    fin_v[q] = b.push_at(bin(O_ADD, ty, init_v[q], tr), at);
+                } else if s == -1 {
+                    fin_v[q] = b.push_at(bin(O_SUB, ty, init_v[q], tr), at);
+                } else {
+                    let sv = b.push_at(iconst_of(ty, s as u64), at);
+                    let delta = b.push_at(bin(O_MUL, ty, tr, sv), at);
+                    fin_v[q] = b.push_at(bin(O_ADD, ty, init_v[q], delta), at);
+                }
+            } else {
+                let pi = int_type(ptr);
+                let tr = if pi == T_I64 {
+                    trips
+                } else {
+                    b.push_at(Inst { op: O_TRUNC, ty: pi, aux: 0, a: trips, b: VNONE, c: VNONE }, at)
+                };
+                let sv = b.push_at(iconst_of(pi, s as u64), at);
+                let delta = b.push_at(bin(O_MUL, pi, tr, sv), at);
+                fin_v[q] = b.push_at(Inst { op: O_PTRADD, ty: T_PTR, aux: 1, a: init_v[q], b: delta, c: 0 }, at);
+            }
+        }
+        let map_exit_val = |b2: &mut Body, v: Value| {
+            if v == VNONE || !self.defined_in(v) {
+                return v;
+            }
+            if self.header_param(v) {
+                return fin_v[((v & ~VPARAM) - hb.param_start) as usize];
+            }
+            return b2.push_at(b2.insts[v as usize], at);
+        };
+        let t0 = b.edge_target(ex_ed[0]);
+        let t1 = b.edge_target(ex_ed[1]);
+        let n0 = b.edge_nargs(ex_ed[0]);
+        let n1 = b.edge_nargs(ex_ed[1]);
+        let mut a0 = Vector::<Value>::with_capacity(n0 as usize);
+        let mut a1 = Vector::<Value>::with_capacity(n1 as usize);
+        for j in 0..n0 {
+            a0.push(map_exit_val(b, b.edge_arg(ex_ed[0], j)));
+        }
+        for j in 0..n1 {
+            a1.push(map_exit_val(b, b.edge_arg(ex_ed[1], j)));
+        }
+        if t0 == t1 {
+            let mut merged = Vector::<Value>::with_capacity(n0 as usize);
+            for j in 0..n0 {
+                if a0[j as usize] == a1[j as usize] {
+                    merged.push(a0[j as usize]);
+                } else {
+                    let ty = b.type_of(a0[j as usize]);
+                    merged.push(
+                        b.push_at(
+                            Inst { op: O_SELECT, ty: ty, aux: 0, a: take0, b: a0[j as usize], c: a1[j as usize] },
+                            at,
+                        ),
+                    );
+                }
+            }
+            let e = b.edge(t0, merged[0..merged.len()]);
+            let _ = b.push_at(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e, b: 0, c: 0 }, at);
+        } else {
+            let e0 = b.edge(t0, a0[0..a0.len()]);
+            let e1 = b.edge(t1, a1[0..a1.len()]);
+            let _ = b.push_at(Inst { op: O_BR, ty: T_NONE, aux: 0, a: take0, b: e0, c: e1 }, at);
+        }
+        let pb = b.blocks[p as usize];
+        b.blocks.push(
+            Block {
+                start: start,
+                len: b.insts.len() as u32 - start,
+                param_start: b.params.len() as u32,
+                param_len: 0,
+                flags: pb.flags,
+            },
+        );
+        if b.counts.len() + 1 == b.blocks.len() {
+            b.counts.push(b.counts[p as usize]);
+        }
+        self.inl.push(false);
+        while self.owner.len() < b.insts.len() {
+            self.owner.push(xb);
+        }
+        // Replace any direct non-phi outside uses of header params with their closed-form final values.
+        for u in 0..ext_uses.len() {
+            let (inst_i, old_v) = ext_uses[u];
+            let nv = fin_v[((old_v & ~VPARAM) - hb.param_start) as usize];
+            let mut ti = b.insts[inst_i as usize];
+            let f = op_form(ti.op);
+            if lv::operand_a(f) && ti.a == old_v {
+                ti.a = nv;
+            }
+            if lv::operand_b(f) && ti.b == old_v {
+                ti.b = nv;
+            }
+            if lv::operand_c(f) && ti.c == old_v {
+                ti.c = nv;
+            }
+            b.insts[inst_i as usize] = ti;
+            if f == F_CALL || f == F_CALLIND {
+                for q in ti.c..ti.c + ti.aux as u32 {
+                    if b.pool[q as usize] == old_v {
+                        b.pool[q as usize] = nv;
+                    }
+                }
+            } else if f == F_VOP {
+                for q in ti.a..ti.a + ti.b {
+                    if b.pool[q as usize] == old_v {
+                        b.pool[q as usize] = nv;
+                    }
+                }
+            }
+            b.succ_edges(ti, &mut self.edges);
+            for ei in 0..self.edges.len() {
+                let ed = self.edges[ei];
+                for q in 0..b.edge_nargs(ed) {
+                    if b.edge_arg(ed, q) == old_v {
+                        b.pool[(ed + 2 + q) as usize] = nv;
+                    }
+                }
+            }
+        }
+        let pe_new = b.edge(xb, []);
+        b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: pe_new, b: 0, c: 0 };
+        return true;
+    }
+
     // Replaces loop-exit values with closed-form polynomials in the trip count (via Newton forward
     // differences over `Poly` recurrences) and lowers contiguous store/copy loops into `O_MEMSET`/`O_MEMCPY`.
     // Soundness: checks overflow/modular precision bounds, single non-panic exit, and alias safety for `MemRun`.

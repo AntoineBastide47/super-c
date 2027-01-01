@@ -822,15 +822,116 @@ const fn block_cost(b: &Body, k: u32) u32 {
     return cost;
 }
 
+const fn is_panic_only_rare(b: &Body, bk: Block) bool {
+    if bk.len == 0 || bk.len > 6 {
+        return false;
+    }
+    let end = b.insts[(bk.start + bk.len - 1) as usize].op;
+    if end != O_PANIC && end != O_UNREACHABLE {
+        return false;
+    }
+    for i in bk.start..bk.start + bk.len - 1 {
+        let op = b.insts[i as usize].op;
+        if op != O_ICONST && op != O_FCONST && op != O_WCONST && op != O_SYMADDR && op != O_SLOTADDR {
+            return false;
+        }
+    }
+    return true;
+}
+
+const fn rare_cost_approx(b: &Body, k: u32) u32 {
+    let bk = b.blocks[k as usize];
+    if is_panic_only_rare(b, bk) {
+        return 0;
+    }
+    let mut ops: u32 = 0;
+    for i in bk.start..bk.start + bk.len {
+        let t = b.insts[i as usize];
+        let op = t.op;
+        if op == O_CALL || op == O_CALLIND {
+            ops += 2;
+        } else if op != O_ICONST && op != O_FCONST && op != O_WCONST && op != O_SYMADDR && op != O_SLOTADDR && op != O_RET {
+            ops += 1 + inst_extra(b, t);
+        }
+    }
+    return (ops + 3) / 4;
+}
+
+const fn is_trap_only_rare(pk: &Package, b: &Body, bk: Block) bool {
+    if bk.len == 0 || bk.len > 8 {
+        return false;
+    }
+    let end = b.insts[(bk.start + bk.len - 1) as usize].op;
+    if end != O_PANIC && end != O_UNREACHABLE {
+        return false;
+    }
+    for i in bk.start..bk.start + bk.len - 1 {
+        let t = b.insts[i as usize];
+        let op = t.op;
+        if op == O_CALL {
+            if !le::is_trap(pk.spell(pk.syms[b.syms[t.a as usize] as usize].name)) {
+                return false;
+            }
+        } else if op != O_ICONST && op != O_FCONST && op != O_WCONST && op != O_SYMADDR && op != O_SLOTADDR {
+            return false;
+        }
+    }
+    return true;
+}
+
+const fn rare_block_weight(pk: &Package, b: &Body, k: u32) u32 {
+    let bk = b.blocks[k as usize];
+    if is_trap_only_rare(pk, b, bk) {
+        return 0;
+    }
+    let mut ops: u32 = 0;
+    let mut calls: u32 = 0;
+    for i in bk.start..bk.start + bk.len {
+        let t = b.insts[i as usize];
+        let op = t.op;
+        if op == O_CALLIND {
+            calls += 1;
+        } else if op == O_CALL {
+            if !le::is_trap(pk.spell(pk.syms[b.syms[t.a as usize] as usize].name)) {
+                calls += 1;
+            }
+        }
+        ops += (op != O_ICONST && op != O_FCONST && op != O_WCONST && op != O_SYMADDR && op != O_SLOTADDR && op != O_RET) as u32 + inst_extra(
+            b,
+            t,
+        );
+    }
+    return (ops + 1) / 2 + calls * 6;
+}
+
+const fn multi_rare_cost(pk: &Package, b: &Body) u32 {
+    let mut cost: u32 = 0;
+    for k in 0..b.blocks.len() {
+        if (b.blocks[k].flags & BLOCK_RARE) != 0 {
+            cost += rare_block_weight(pk, b, k as u32);
+        }
+    }
+    return cost;
+}
+
 pub(package) const fn small(b: &Body, bu: Budget) bool {
     let ni = b.insts.len() as u32;
     if ni > bu.all {
         return false;
     }
-    if ni <= bu.warm + bu.warm / 2 {
-        return warm_count(b, bu.warm) <= bu.warm;
+    let mut rare: u32 = 0;
+    for k in 0..b.blocks.len() {
+        if (b.blocks[k].flags & BLOCK_RARE) != 0 {
+            rare += rare_cost_approx(b, k as u32);
+        }
     }
-    let mut warm: u32 = 0;
+    if rare > bu.warm {
+        return false;
+    }
+    if ni <= bu.warm + bu.warm / 2 {
+        return warm_count(b, bu.warm - rare) + rare <= bu.warm;
+    }
+    let mut warm: u32 = rare;
     for k in 0..b.blocks.len() {
         if (b.blocks[k].flags & BLOCK_RARE) == 0 {
             warm += block_cost(b, k as u32);
@@ -891,9 +992,6 @@ const fn warm_leaf(pk: &Package, b: &Body) bool {
     }
     for k in 0..nb {
         let bk = b.blocks[k];
-        if (bk.flags & BLOCK_RARE) != 0 {
-            continue;
-        }
         for i in bk.start..bk.start + bk.len {
             let t = b.insts[i as usize];
             if t.op == O_CALLIND {
@@ -905,6 +1003,33 @@ const fn warm_leaf(pk: &Package, b: &Body) bool {
         }
     }
     return true;
+}
+
+const fn sym_pub(y: Sym) bool {
+    return !y.internal && y.linkage != SL_LOCAL || y.used || y.ext || y.sect != NONE;
+}
+
+const fn calls_cold_or_sync(pk: &Package, e: &Body) bool {
+    for k in 0..e.blocks.len() {
+        let bk = e.blocks[k];
+        for i in bk.start..bk.start + bk.len {
+            let t = e.insts[i as usize];
+            if t.op == O_CALLIND {
+                return true;
+            }
+            if t.op == O_CALL {
+                let sy = pk.syms[e.syms[t.a as usize] as usize];
+                let nm = pk.spell(sy.name);
+                if le::is_trap(nm) {
+                    continue;
+                }
+                if sy.cold || sy.rare_callee || (sy.fx & FX_PREEMPT) != 0 || le::is_alloc(nm) || le::is_preempt(nm) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 const fn calls_alloc_or_cold(pk: &Package, e: &Body) bool {
@@ -1212,6 +1337,10 @@ pub(package) struct Inliner {
     pub(package) events: Vector<InlEvent>,
     pub(package) spare: Body, // recycled destination body swapped with caller
     args: Vector<Value>,
+    owner: Vector<u32>,
+    owner_s0: u32,
+    owner_syms: usize,
+    owner_bodies: usize,
     ni: u32,
     nb: u32,
     np: u32,
@@ -1230,6 +1359,38 @@ extend Bases as Copy {}
 extend Inliner {
     pub(package) const fn new() Inliner {
         return Inliner { spare: Body::empty() };
+    }
+
+    fn caller_sym(self: &mut Self, pk: &Package, ci: u32) u32 {
+        let s0 = if pk.syms.len() != 0 {
+            pk.syms[0].name
+        } else {
+            NONE
+        };
+        let mut stale = self.owner.len() != pk.bodies.len() || self.owner_syms != pk.syms.len() || self.owner_s0 != s0;
+        if !stale && ci as usize < self.owner.len() {
+            let s = self.owner[ci as usize];
+            if s != NONE && (s as usize >= pk.syms.len() || pk.syms[s as usize].kind != SK_FUNC || pk.syms[s as usize].def != ci) {
+                stale = true;
+            }
+        }
+        if stale {
+            fill(&mut self.owner, pk.bodies.len(), NONE);
+            for s in 0..pk.syms.len() {
+                let y = pk.syms[s];
+                if y.kind == SK_FUNC && y.def != NONE && y.def as usize < self.owner.len() {
+                    self.owner[y.def as usize] = s as u32;
+                }
+            }
+            self.owner_s0 = s0;
+            self.owner_syms = pk.syms.len();
+            self.owner_bodies = pk.bodies.len();
+        }
+        return if ci as usize < self.owner.len() {
+            self.owner[ci as usize]
+        } else {
+            NONE
+        };
     }
 
     /// Inline eligible lower-level callees into caller `c` (body index `ci`) under budget `bu`,
@@ -1593,6 +1754,8 @@ extend Inliner {
         let c_multi_always = c_always && !ci_sole;
         let c_small = small(c, bu) || c_multi_always;
         let c_fwd = !c_multi_always && c_small && forwarder(c);
+        let mut c_sym_done = false;
+        let mut c_pub = false;
         let mut loops_done = false;
         let mut nb: u32 = 0;
         let mut ni: u32 = 0;
@@ -1690,28 +1853,44 @@ extend Inliner {
                 let e_sb = slot_bytes(e);
                 let low_frame = e_sb <= 2048 && slot_bytes(c) + e_sb <= 8192;
                 let e_has_loop = has_backedge(e);
-                let tiny = e.blocks.len() == 1 && (e.insts.len() <= 3 || e.insts.len() <= 16 && warm_leaf(pk, e)) || (f & IL_CHEAP) != 0 || always && e.insts.len() <= 512 || bu.warm >= X64_FAST.warm && (bk.flags & BLOCK_RARE) == 0 && (sole_n <= 64 && warm_count(
+                let e_leaf = warm_leaf(pk, e);
+                let rare_cost = if (f & IL_SOLE) == 0 {
+                    multi_rare_cost(pk, e)
+                } else {
+                    0u32
+                };
+                let tiny = e.blocks.len() == 1 && (e.insts.len() <= 3 || e.insts.len() <= 16 && e_leaf) || (f & IL_CHEAP) != 0 && rare_cost <= SHRINK.warm || always && e.insts.len() <= 512 || bu.warm >= X64_FAST.warm && (bk.flags & BLOCK_RARE) == 0 && (sole_n <= 64 && warm_count(
                     e,
                     32,
-                ) <= 32 && !e_has_loop && warm_leaf(pk, e) || size < 14000 && (sole_n <= 120 && warm_count(e, 60) <= 60 && !e_has_loop && warm_leaf(
-                    pk,
-                    e,
-                ) || (f & IL_SOLE) != 0 && sole_n <= 180 && low_frame && !c_multi_always && site_of(c, i, false) == 0));
-                let loop_bloat = e_has_loop && (self.in_loop[k] && (sole_n > 4000 || sole_n > 1500 && size + sole_n > 6500 || size + sole_n > 15000) || !self.in_loop[k] && (sole_n > 2800 && size + sole_n > 9500 || sole_n > 1000 && size + sole_n > 15000) || sole_n > 1000 && !warm_leaf(
-                    pk,
-                    e,
+                ) + rare_cost <= 32 && !e_has_loop && e_leaf || size < 14000 && (sole_n <= 120 && warm_count(e, 60) + rare_cost <= 60 && !e_has_loop && e_leaf || (f & IL_SOLE) != 0 && sole_n <= 180 && low_frame && !c_multi_always && site_of(
+                    c,
+                    i,
+                    false,
+                ) == 0));
+                let sole_loop_cap = e_has_loop && sole_n > bu.all && (calls_cold_or_sync(pk, e) || !e_leaf && sole_n > (bu.all * 2).min(
+                    480u32,
                 ));
-                let sole_loop = !loop_bloat && self.in_loop[k] && bu.all >= X64_SPEED.all && (!c_small || ci_sole) && (sole_n <= ast::pick(
+                let mut sole_vis_cap = false;
+                if (f & IL_SOLE) != 0 && sole_n > bu.all {
+                    if !c_sym_done {
+                        let cs = self.caller_sym(pk, ci);
+                        c_pub = cs != NONE && sym_pub(pk.syms[cs as usize]);
+                        c_sym_done = true;
+                    }
+                    sole_vis_cap = c_pub && (sym_pub(csym) || sole_n > (bu.all * 2).min(480u32));
+                }
+                let loop_bloat = e_has_loop && (self.in_loop[k] && (sole_n > 4000 || sole_n > 1500 && size + sole_n > 6500 || size + sole_n > 15000) || !self.in_loop[k] && (sole_n > 2800 && size + sole_n > 9500 || sole_n > 1000 && size + sole_n > 15000) || sole_n > 480 && !e_leaf);
+                let sole_loop = !loop_bloat && !sole_loop_cap && !sole_vis_cap && self.in_loop[k] && bu.all >= X64_SPEED.all && (!c_small || ci_sole) && (sole_n <= ast::pick(
                     sole_fast,
                     800u32,
                     600u32,
                 ) && size + sole_n <= 3000 || sole_n <= ast::pick(sole_fast, 400u32, 300u32) && size + sole_n <= 6000 || sole_fast && low_frame && (sole_n <= 4000 && size + sole_n <= 6500 || sole_n <= 1800 && size + sole_n <= 9500 || sole_n <= 1000 && size + sole_n <= 15000));
-                let sole_gen = !loop_bloat && (!c_small || c_fwd || ci_sole) && (sole_n <= bu.all && size + sole_n <= 2800 || sole_fast && low_frame && (sole_n <= ast::pick(
+                let sole_gen = !loop_bloat && !sole_loop_cap && !sole_vis_cap && (!c_small || c_fwd || ci_sole) && (sole_n <= bu.all && size + sole_n <= 2800 || sole_fast && low_frame && (sole_n <= ast::pick(
                     bu.all >= FAST.all,
                     3000u32,
                     1500u32,
                 ) && size + sole_n <= ast::pick(bu.all >= FAST.all, 9500u32, 4800u32) || bu.all >= FAST.all && sole_n <= 1200 && size + sole_n <= 15000));
-                let sole_slot = sole_n <= bu.all * 2 && size + sole_n <= 3000 && slot_params(
+                let sole_slot = !sole_loop_cap && !sole_vis_cap && sole_n <= bu.all * 2 && size + sole_n <= 3000 && slot_params(
                     e,
                     c,
                     t,
@@ -1745,11 +1924,11 @@ extend Inliner {
                 let pgo_hot = pgo_have && !cold && (bk.flags & BLOCK_RARE) == 0 && pgo_cnt >= hot_thresh && bu.all >= X64_SPEED.all && e.insts.len() as u32 <= hot_all && warm_count(
                     e,
                     hot_warm,
-                ) <= hot_warm;
+                ) + rare_cost <= hot_warm;
                 let slow_site = c_small && !c_fwd && k != 0 && !self.in_loop[k] && (bk.flags & BLOCK_RARE) == 0 && !always && !pgo_hot && (f & IL_SHRINK) == 0 && (calls_alloc_or_cold(
                     pk,
                     e,
-                ) || !warm_leaf(pk, e) && e.insts.len() as u32 > SPEED.warm && size + e.insts.len() as u32 > bu.warm) && bypassable(
+                ) || !e_leaf && e.insts.len() as u32 > SPEED.warm && size + e.insts.len() as u32 > bu.warm) && bypassable(
                     c,
                     k as u32,
                     &mut self.seen,
@@ -1773,22 +1952,19 @@ extend Inliner {
                 let loop_all = bu.all + bu.all / 4;
                 let nl_all = ast::pick(bu.all >= FAST.all, 140u32, 100u32);
                 let nl_warm = ast::pick(bu.all >= FAST.all, 80u32, 56u32);
-                let leaf_ok = !pgo_cold && !slow_site && (bk.flags & BLOCK_RARE) == 0 && bu.all >= X64_SPEED.all && (warm_leaf(
+                let leaf_ok = !pgo_cold && !slow_site && (bk.flags & BLOCK_RARE) == 0 && bu.all >= X64_SPEED.all && (e_leaf && (self.in_loop[k] && size <= 5000 && e.insts.len() as u32 <= loop_all && warm_count(
+                    e,
+                    lwarm,
+                ) + rare_cost <= lwarm || e.insts.len() as u32 <= lall && (bu.warm >= FAST.warm && (e.insts.len() as u32 <= 64 && warm_ops(
+                    e,
+                ) + rare_cost <= SPEED.warm || (k == 0 || size <= 700) && e.insts.len() as u32 <= 80 && warm_ops(e) + rare_cost <= bu.warm) || bu.warm >= X64_FAST.warm && (e.insts.len() as u32 <= 48 && warm_ops(
+                    e,
+                ) + rare_cost <= SPEED.warm || (k == 0 || size <= 300) && e.insts.len() as u32 <= 56 && warm_ops(e) + rare_cost <= 28))) || self.in_loop[k] && bu.all >= SPEED.all && size <= 5000 && !calls_alloc_or_cold(
                     pk,
                     e,
-                ) && (self.in_loop[k] && size <= 5000 && e.insts.len() as u32 <= loop_all && warm_count(e, lwarm) <= lwarm || e.insts.len() as u32 <= lall && (bu.warm >= FAST.warm && (e.insts.len() as u32 <= 64 && warm_ops(
-                    e,
-                ) <= SPEED.warm || (k == 0 || size <= 700) && e.insts.len() as u32 <= 80 && warm_ops(e) <= bu.warm) || bu.warm >= X64_FAST.warm && (e.insts.len() as u32 <= 48 && warm_ops(
-                    e,
-                ) <= SPEED.warm || (k == 0 || size <= 300) && e.insts.len() as u32 <= 56 && warm_ops(e) <= 28))) || self.in_loop[k] && bu.all >= SPEED.all && size <= 5000 && !calls_alloc_or_cold(
-                    pk,
-                    e,
-                ) && e.insts.len() as u32 <= nl_all && warm_count(e, nl_warm) <= nl_warm);
-                let multi_loop_bloat = !pgo_hot && !always && (f & IL_SOLE) == 0 && e_has_loop && e.insts.len() as u32 > 160 && size > 3000 && !self.in_loop[k] && !warm_leaf(
-                    pk,
-                    e,
-                );
-                let hint_in_loop = self.in_loop[k] && warm_leaf(pk, e);
+                ) && e.insts.len() as u32 <= nl_all && warm_count(e, nl_warm) + rare_cost <= nl_warm);
+                let multi_loop_bloat = !pgo_hot && !always && (f & IL_SOLE) == 0 && e_has_loop && e.insts.len() as u32 > 160 && size > 3000 && !self.in_loop[k] && !e_leaf;
+                let hint_in_loop = self.in_loop[k] && e_leaf;
                 let hint_all = if hint_in_loop {
                     (cb.all * 5 / 2).min(420u32)
                 } else {
@@ -1800,12 +1976,14 @@ extend Inliner {
                     (cb.warm * 7 / 4).min(96u32)
                 };
                 let hint_allow = hint && !cold && !pgo_cold && !slow_site && !multi_loop_bloat && (bk.flags & BLOCK_RARE) == 0 && bu.all >= X64_SPEED.all;
-                let hint_ok = hint_allow && e.insts.len() as u32 <= hint_all && warm_count(e, hint_warm) <= hint_warm;
+                let hint_ok = hint_allow && e.insts.len() as u32 <= hint_all && warm_count(e, hint_warm) + rare_cost <= hint_warm;
                 let fold_bu = if hint_allow {
                     Budget { all: hint_all, warm: hint_warm }
                 } else {
                     cb
                 };
+                let multi_warm_ok = rare_cost == 0 || warm_count(e, cb.warm) + rare_cost <= cb.warm;
+                let multi_shrink_ok = rare_cost == 0 || warm_count(e, SHRINK.warm) + rare_cost <= SHRINK.warm;
                 let fits_base = if pgo_cold {
                     (f & IL_SHRINK) != 0 && e.insts.len() as u32 <= 6
                 } else if pgo_hot {
@@ -1813,9 +1991,9 @@ extend Inliner {
                 } else if multi_loop_bloat {
                     false
                 } else if cap_large {
-                    (f & IL_SHRINK) != 0 || small(e, cb)
+                    (f & IL_SHRINK) != 0 && multi_shrink_ok || small(e, cb) && multi_warm_ok
                 } else {
-                    (f & cf) != 0 || cf == IL_SHRINK && (f & IL_CHEAP) != 0 && warm_leaf(pk, e)
+                    (f & cf) != 0 && ast::pick(cf == IL_SHRINK, multi_shrink_ok, multi_warm_ok) || cf == IL_SHRINK && (f & IL_CHEAP) != 0 && e_leaf && rare_cost <= SHRINK.warm
                 };
                 // Enforce soundness gates (fmath, ct, target CPU, arity) and final budget/folding acceptance.
                 if (c.fmath & ~e.fmath) != 0 && (f & IL_FLOAT) != 0 || e.ct && !c.ct || !pk.cpu_of(e).within(

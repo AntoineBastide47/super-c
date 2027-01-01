@@ -3025,6 +3025,372 @@ extend LoopOpt {
         return self.fixed[x as usize] || b.insts[x as usize].op == O_ICONST;
     }
 
+    const fn is_phi_branch_cond(self: &Self, b: &Body, cond: Value, pv: Value, depth: u32) bool {
+        if cond == pv {
+            return true;
+        }
+        if depth == 0 || cond == VNONE || (cond & (VPARAM | VFLAG)) != 0 {
+            return false;
+        }
+        let ct = b.insts[cond as usize];
+        if ct.op == O_ICMP && (ct.a == pv && is_const(b, ct.b) || ct.b == pv && is_const(b, ct.a)) {
+            return true;
+        }
+        if ct.op == O_XOR && (ct.a == pv && is_const(b, ct.b) && (raw_const(b, ct.b) & 0xFF) == 1 || ct.b == pv && is_const(
+            b,
+            ct.a,
+        ) && (raw_const(b, ct.a) & 0xFF) == 1) {
+            return true;
+        }
+        if ct.op == O_AND || ct.op == O_OR || ct.op == O_XOR {
+            return self.is_phi_branch_cond(b, ct.a, pv, depth - 1) || self.is_phi_branch_cond(b, ct.b, pv, depth - 1);
+        }
+        return false;
+    }
+
+    const fn phi_feeds_loop_br(self: &Self, b: &Body, pv: Value) bool {
+        for j in 0..self.lblocks.len() {
+            let tk = term(b, self.lblocks[j]);
+            if tk.op != O_BR || tk.a == VNONE || (tk.a & VFLAG) != 0 {
+                continue;
+            }
+            if self.is_phi_branch_cond(b, tk.a, pv, 2) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Peels 1 iteration when a header phi takes an arbitrary preheader entry value and the same
+    // constant on every backedge (`phi(entry_val, C)`), directly feeding a branch inside the loop.
+    pub(module) fn peel_oneshot_phi(
+        self: &mut Self,
+        b: &mut Body,
+        ptr: u32,
+        h: u32,
+        p: u32,
+        size: u32,
+        peel_bu: u32,
+        dpre: []u32,
+        dpost: []u32,
+    ) bool {
+        if p == NONE || peel_bu == 0 || size == 0 || size > peel_bu.min(64) || self.asink {
+            return false;
+        }
+        let hb = b.blocks[h as usize];
+        if (hb.flags & BLOCK_EPI) != 0 || hb.param_len == 0 {
+            return false;
+        }
+        let tp = term(b, p);
+        if tp.op != O_JMP || b.edge_target(tp.a) != h {
+            return false;
+        }
+        let mut n_back: u32 = 0;
+        for k in 0..b.blocks.len() as u32 {
+            let tk = term(b, k);
+            let nec = edge_count(tk);
+            for ei in 0..nec {
+                let ed = edge_of(b, tk, ei);
+                if b.edge_target(ed) == h {
+                    if self.inl[k as usize] {
+                        n_back += 1;
+                    } else if k != p {
+                        return false;
+                    }
+                }
+            }
+        }
+        if n_back == 0 {
+            return false;
+        }
+        for q in 0..hb.param_len as u32 {
+            let ty = b.params[(hb.param_start + q) as usize];
+            if !is_int(ty) || ty == T_I128 {
+                continue;
+            }
+            let bits = type_bits(ty, ptr);
+            let m = mask_of(bits);
+            let mut has_c = false;
+            let mut c_val: u64 = 0;
+            let mut ok_back = true;
+            for j in 0..self.lblocks.len() {
+                let tk = term(b, self.lblocks[j]);
+                let nec = edge_count(tk);
+                for ei in 0..nec {
+                    let ed = edge_of(b, tk, ei);
+                    if b.edge_target(ed) != h {
+                        continue;
+                    }
+                    let arg = b.edge_arg(ed, q);
+                    if !is_const(b, arg) {
+                        ok_back = false;
+                        break;
+                    }
+                    let v = raw_const(b, arg) & m;
+                    if !has_c {
+                        has_c = true;
+                        c_val = v;
+                    } else if v != c_val {
+                        ok_back = false;
+                        break;
+                    }
+                }
+                if !ok_back {
+                    break;
+                }
+            }
+            if !ok_back || !has_c {
+                continue;
+            }
+            let entry_v = b.edge_arg(tp.a, q);
+            if is_const(b, entry_v) && (raw_const(b, entry_v) & m) == c_val {
+                continue;
+            }
+            let pv = VPARAM | hb.param_start + q;
+            if !self.phi_feeds_loop_br(b, pv) {
+                continue;
+            }
+            if !self.close(b, h, dpre, dpost) {
+                return false;
+            }
+            self.peel(b, h, p, 1);
+            return true;
+        }
+        return self.split_monotone_phase(b, ptr, h, p, size, peel_bu, dpre, dpost);
+    }
+
+    fn subst_block_val(self: &Self, b: &mut Body, blk: u32, from_v: Value, to_v: Value) {
+        if from_v == to_v {
+            return;
+        }
+        let bk = b.blocks[blk as usize];
+        for i in bk.start..bk.start + bk.len {
+            let mut t = b.insts[i as usize];
+            let f = op_form(t.op);
+            if lv::operand_a(f) && t.a == from_v {
+                t.a = to_v;
+            }
+            if lv::operand_b(f) && t.b == from_v {
+                t.b = to_v;
+            }
+            if lv::operand_c(f) && t.c == from_v {
+                t.c = to_v;
+            }
+            if f == F_CALL || f == F_CALLIND {
+                let s = t.c;
+                let n = t.aux as u32;
+                let mut any = false;
+                for q in 0..n {
+                    if b.pool[(s + q) as usize] == from_v {
+                        any = true;
+                        break;
+                    }
+                }
+                if any {
+                    let out = b.pool.len() as u32;
+                    for q in 0..n {
+                        let v = b.pool[(s + q) as usize];
+                        b.pool.push(ast::pick(v == from_v, to_v, v));
+                    }
+                    t.c = out;
+                }
+            } else if f == F_VOP || f == F_ASM {
+                let s = t.a;
+                let n = t.b;
+                let mut any = false;
+                for q in 0..n {
+                    if b.pool[(s + q) as usize] == from_v {
+                        any = true;
+                        break;
+                    }
+                }
+                if any {
+                    let out = b.pool.len() as u32;
+                    for q in 0..n {
+                        let v = b.pool[(s + q) as usize];
+                        b.pool.push(ast::pick(v == from_v, to_v, v));
+                    }
+                    t.a = out;
+                }
+            }
+            b.insts[i as usize] = t;
+            if i + 1 == bk.start + bk.len {
+                let nec = edge_count(t);
+                for ei in 0..nec {
+                    let ed = edge_of(b, t, ei);
+                    for ai in 0..b.edge_nargs(ed) {
+                        if b.edge_arg(ed, ai) == from_v {
+                            b.pool[(ed + 2 + ai) as usize] = to_v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Splits a loop carrying a monotone header phase phi (`c0 -> c1`, never `c1 -> c0`) that
+    // directly controls a loop branch into a `phase == c0` loop and a cloned `phase == c1` tail loop.
+    pub(module) fn split_monotone_phase(
+        self: &mut Self,
+        b: &mut Body,
+        ptr: u32,
+        h: u32,
+        p: u32,
+        size: u32,
+        bu: u32,
+        dpre: []u32,
+        dpost: []u32,
+    ) bool {
+        if p == NONE || bu == 0 || size == 0 || size > bu.min(64) || self.asink || self.lblocks.len() > 32 {
+            return false;
+        }
+        let hb = b.blocks[h as usize];
+        if (hb.flags & BLOCK_EPI) != 0 || hb.param_len == 0 || hb.param_len > 32 {
+            return false;
+        }
+        let tp = term(b, p);
+        if tp.op != O_JMP || b.edge_target(tp.a) != h {
+            return false;
+        }
+        let mut n_back: u32 = 0;
+        for k in 0..b.blocks.len() as u32 {
+            let tk = term(b, k);
+            let nec = edge_count(tk);
+            for ei in 0..nec {
+                let ed = edge_of(b, tk, ei);
+                if b.edge_target(ed) == h {
+                    if self.inl[k as usize] {
+                        n_back += 1;
+                    } else if k != p {
+                        return false;
+                    }
+                }
+            }
+        }
+        if n_back < 2 {
+            return false;
+        }
+        for q in 0..hb.param_len as u32 {
+            let ty = b.params[(hb.param_start + q) as usize];
+            if !is_int(ty) || ty == T_I128 {
+                continue;
+            }
+            let entry_v = b.edge_arg(tp.a, q);
+            if !is_const(b, entry_v) {
+                continue;
+            }
+            let m = mask_of(type_bits(ty, ptr));
+            let c0 = raw_const(b, entry_v) & m;
+            let pv = VPARAM | hb.param_start + q;
+            let mut has_c1 = false;
+            let mut c1: u64 = 0;
+            let mut ext_c1 = VNONE;
+            let mut n_stay: u32 = 0;
+            let mut n_trans: u32 = 0;
+            let mut ok = true;
+            for j in 0..self.lblocks.len() {
+                let tk = term(b, self.lblocks[j]);
+                let nec = edge_count(tk);
+                for ei in 0..nec {
+                    let ed = edge_of(b, tk, ei);
+                    if b.edge_target(ed) != h {
+                        continue;
+                    }
+                    let arg = b.edge_arg(ed, q);
+                    if arg == pv {
+                        n_stay += 1;
+                    } else if is_const(b, arg) {
+                        let v = raw_const(b, arg) & m;
+                        if v == c0 {
+                            ok = false;
+                            break;
+                        }
+                        if !has_c1 {
+                            has_c1 = true;
+                            c1 = v;
+                        } else if v != c1 {
+                            ok = false;
+                            break;
+                        }
+                        if !self.defined_in(arg) {
+                            ext_c1 = arg;
+                        }
+                        n_trans += 1;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok || !has_c1 || n_stay == 0 || n_trans == 0 || !self.phi_feeds_loop_br(b, pv) {
+                continue;
+            }
+            if !self.close(b, h, dpre, dpost) {
+                return false;
+            }
+            if ext_c1 == VNONE {
+                let l0 = b.locs[hb.start as usize];
+                let nb = b.blocks.len() as u32;
+                let c1_i = b.insts.len() as u32;
+                b.insts.push(iconst_of(ty, c1));
+                b.locs.push(l0);
+                self.args.truncate(0);
+                let pe0 = term(b, p).a;
+                for ai in 0..b.edge_nargs(pe0) {
+                    self.args.push(b.edge_arg(pe0, ai));
+                }
+                let eh = b.edge(h, &self.args);
+                b.insts.push(Inst { op: O_JMP, ty: T_NONE, aux: 0, a: eh, b: 0, c: 0 });
+                b.locs.push(l0);
+                if b.inl.len() != 0 {
+                    b.inl.push(0);
+                    b.inl.push(0);
+                }
+                b.blocks.push(Block { start: c1_i, len: 2, param_start: b.params.len() as u32, param_len: 0, flags: 0 });
+                push_count(b, p);
+                self.owner.push(nb);
+                self.owner.push(nb);
+                self.inl.push(false);
+                self.proxy.push(self.proxy[p as usize]);
+                let none: []Value = [];
+                let pb = b.blocks[p as usize];
+                b.insts[(pb.start + pb.len - 1) as usize].a = b.edge(nb, none);
+                ext_c1 = c1_i;
+            }
+            let first = b.blocks.len() as u32;
+            let nl = self.lblocks.len() as u32;
+            fill(&mut self.bmap, b.blocks.len(), NONE);
+            for x in 0..nl {
+                self.bmap[self.lblocks[x as usize] as usize] = first + x;
+            }
+            let hc = first + self.lpos(h);
+            self.copy(b, h, hc);
+            let pv_clone = VPARAM | self.pmap[(pv & ~VPARAM) as usize];
+            for j in 0..nl as usize {
+                let k = self.lblocks[j];
+                let tk = term(b, k);
+                let nec = edge_count(tk);
+                for ei in 0..nec {
+                    let ed = edge_of(b, tk, ei);
+                    if b.edge_target(ed) == h && b.edge_arg(ed, q) != pv {
+                        b.pool[ed as usize] = hc;
+                    }
+                }
+            }
+            for j in 0..nl as usize {
+                self.subst_block_val(b, self.lblocks[j], pv, entry_v);
+            }
+            for k in first..first + nl {
+                self.subst_block_val(b, k, pv_clone, ext_c1);
+            }
+            return true;
+        }
+        return false;
+    }
+
     pub(module) fn peel(self: &mut Self, b: &mut Body, h: u32, p: u32, n: u32) {
         let first = b.blocks.len() as u32;
         let nl = self.lblocks.len() as u32;

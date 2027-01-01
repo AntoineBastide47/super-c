@@ -121,6 +121,7 @@ pub(package) fn pointer_ivs(
             h,
             ll.psum[h as usize].wrapping_sub(u),
             u,
+            ll.into[u as usize],
             map,
             ni,
             npar,
@@ -705,6 +706,7 @@ fn piv_loop(
     h: u32,
     e: u32,
     u: u32,
+    into_u: u32,
     map: &mut Vector<Value>,
     ni: usize,
     npar: usize,
@@ -733,12 +735,15 @@ fn piv_loop(
         return false;
     }
     let hb = b.blocks[h as usize];
+    let ub = b.blocks[u as usize];
     let mut es = Vector::<u32>::new();
     let mut ps = StaticVector::<Piv, PIV_MAX>::new();
+    let mut scan_blk = h;
+    let mut sb = hb;
     let mut of = Vector::<u32>::new();
-    of.resize_default(hb.len as usize);
-    for i in hb.start..hb.start + hb.len {
-        of[(i - hb.start) as usize] = NONE;
+    of.resize_default(sb.len as usize);
+    for i in sb.start..sb.start + sb.len {
+        of[(i - sb.start) as usize] = NONE;
         let t = b.insts[i as usize];
         if t.op != O_PTRADD || !piv_param(hb, t.b) || t.a == VNONE || piv_param(hb, t.a) || piv_inst(hb, t.a) {
             continue;
@@ -758,18 +763,55 @@ fn piv_loop(
             g = ps.len() as u32;
             ps.push(Piv { base: t.a, q: q, scale: t.aux & PTR_SCALE, k: k, bias: 0, size: 0, n: 0 });
         }
-        of[(i - hb.start) as usize] = g;
+        of[(i - sb.start) as usize] = g;
     }
+    let mut in_u = false;
+    if ps.len() == 0 && !single && into_u == 1 && ub.param_len == 0 && th.op == O_BR && (b.edge_target(th.b) == u && b.edge_target(
+        th.c,
+    ) != h && b.edge_target(th.c) != u || b.edge_target(th.c) == u && b.edge_target(th.b) != h && b.edge_target(th.b) != u) {
+        in_u = true;
+        scan_blk = u;
+        sb = ub;
+        of.truncate(0);
+        of.resize_default(sb.len as usize);
+        for i in sb.start..sb.start + sb.len {
+            of[(i - sb.start) as usize] = NONE;
+            let t = b.insts[i as usize];
+            if t.op != O_PTRADD || !piv_param(hb, t.b) || t.a == VNONE || piv_param(hb, t.a) || piv_inst(hb, t.a) || piv_inst(
+                ub,
+                t.a,
+            ) {
+                continue;
+            }
+            let q = (t.b & ~VPARAM) - hb.param_start;
+            let k = counter_step(b, h, back, q, false);
+            if k == 0 {
+                continue;
+            }
+            let mut g = NONE;
+            for x in 0..ps.len() {
+                if ps[x].base == t.a && ps[x].q == q && ps[x].scale == (t.aux & PTR_SCALE) {
+                    g = x as u32;
+                }
+            }
+            if g == NONE && ps.len() < PIV_MAX {
+                g = ps.len() as u32;
+                ps.push(Piv { base: t.a, q: q, scale: t.aux & PTR_SCALE, k: k, bias: 0, size: 0, n: 0 });
+            }
+            of[(i - sb.start) as usize] = g;
+        }
+    }
+    let _ = scan_blk;
     let mut pend = StaticVector::<u32, PIV_MAX>::new();
     for _ in 0..ps.len() {
         pend.push(NONE);
     }
-    for i in hb.start..hb.start + hb.len {
+    for i in sb.start..sb.start + sb.len {
         let t = b.insts[i as usize];
-        if t.op != O_LOAD && t.op != O_STORE || !piv_inst(hb, t.a) || of[(t.a - hb.start) as usize] == NONE {
+        if t.op != O_LOAD && t.op != O_STORE || !piv_inst(sb, t.a) || of[(t.a - sb.start) as usize] == NONE {
             continue;
         }
-        let g = of[(t.a - hb.start) as usize] as usize;
+        let g = of[(t.a - sb.start) as usize] as usize;
         let size = type_bytes(
             if t.op == O_LOAD {
                 t.ty
@@ -798,31 +840,37 @@ fn piv_loop(
     let mut test = VNONE;
     let mut bound = VNONE;
     let mut tq = NONE;
-    if first != NONE && single {
+    if first != NONE && (single || in_u) {
         let f = ps[first as usize];
         let c = VPARAM | hb.param_start + f.q;
         let n = b.edge_arg(back, f.q);
         if f.k > 0 && f.scale > 0 && piv_inst(hb, th.a) && b.insts[th.a as usize].op == O_ICMP {
             let ct = b.insts[th.a as usize];
-            let other = if ct.a == n {
+            let cmp_v = ast::pick(single, n, c);
+            let other = if ct.a == cmp_v {
                 ct.b
-            } else if ct.b == n {
+            } else if ct.b == cmp_v {
                 ct.a
             } else {
                 VNONE
             };
             let pred = ct.aux == C_EQ || ct.aux == C_NE || ct.aux >= C_ULT && ct.aux <= C_UGE;
-            if pred && other != VNONE && other != n && (other & VFLAG) == 0 && !piv_inst(hb, other) && !piv_param(
+            if pred && other != VNONE && other != cmp_v && (other & VFLAG) == 0 && !piv_inst(hb, other) && !piv_param(
                 hb,
                 other,
-            ) {
-                let mut mc: u32 = 1;
-                for i in hb.start..hb.start + hb.len {
-                    let g = of[(i - hb.start) as usize];
+            ) && (!in_u || !piv_inst(ub, other)) {
+                let mut mc: u32 = if single {
+                    1
+                } else {
+                    2
+                };
+                for i in sb.start..sb.start + sb.len {
+                    let g = of[(i - sb.start) as usize];
                     mc += (g != NONE && ps[g as usize].q == f.q) as u32;
                 }
                 let (uc, un, ut) = piv_uses(cnt, ni, npar, c, n, th.a);
-                if uc == mc && un == 2 && ut == 1 {
+                let un_want: u32 = ast::pick(single, 2, 1);
+                if uc == mc && un == un_want && ut == 1 {
                     test = th.a;
                     bound = other;
                     tq = f.q;
@@ -847,8 +895,15 @@ fn piv_loop(
     let mut used = StaticVector::<u32, PIV_MAX>::new();
     let mut np: u32 = 0;
     for x in 0..ps.len() {
+        let step_b = ps[x].k * ps[x].scale as i64;
+        let scaled_ok = ps[x].scale == ps[x].size && (ps[x].scale == 1 || ps[x].scale == 2 || ps[x].scale == 4 || ps[x].scale == 8);
+        let post_idx_ok = ps[x].n == 1 && ps[x].bias == 0 && !scaled_ok && step_b != 0 && step_b >= -256 && step_b <= 255 && np < 4;
         let vec_no_scale = ps[x].n == 1 && ps[x].size == 16 && ps[x].scale != 16;
-        if (ps[x].n >= 2 || ps[x].q == tq || vec_no_scale) && piv_in_slot(b, ps[x], b.edge_arg(ee, ps[x].q)) {
+        if (ps[x].n >= 2 || ps[x].q == tq || vec_no_scale || post_idx_ok) && piv_in_slot(
+            b,
+            ps[x],
+            b.edge_arg(ee, ps[x].q),
+        ) {
             used.push(np);
             np += 1;
         } else {
@@ -901,6 +956,92 @@ fn piv_loop(
     let p0 = start + hb.param_len as u32;
     b.blocks.index_mut(h as usize).param_start = start;
     b.blocks.index_mut(h as usize).param_len = hb.param_len + np as u16;
+    if in_u {
+        b.begin(h);
+        for i in hb.start..last {
+            if i == test {
+                continue;
+            }
+            let t = piv_mapped(b, b.insts[i as usize], map, ni, npar, &mut es);
+            map[i as usize] = piv_put(b, t, i);
+        }
+        let mut tt = piv_mapped(b, th, map, ni, npar, &mut es);
+        if test != VNONE {
+            let ct = b.insts[test as usize];
+            let pf = VPARAM | p0 + used[first as usize];
+            let c_old = VPARAM | hb.param_start + tq;
+            let (x, y) = if ct.a == c_old {
+                (pf, end)
+            } else {
+                (end, pf)
+            };
+            tt.a = piv_put(b, Inst { op: O_ICMP, ty: ct.ty, aux: ct.aux, a: x, b: y, c: VNONE }, test);
+        }
+        let _ = piv_put(b, tt, last);
+        let ulast = ub.start + ub.len - 1;
+        b.begin(u);
+        for i in ub.start..ulast {
+            let s = b.insts[i as usize];
+            let g = of[(i - ub.start) as usize];
+            let mut t = if g != NONE && used[g as usize] != NONE {
+                let off = (s.c as i32) as i64 - ps[g as usize].bias;
+                Inst {
+                    op: O_PTRADD,
+                    ty: T_PTR,
+                    aux: 0,
+                    a: VPARAM | p0 + used[g as usize],
+                    b: VNONE,
+                    c: (off as i32) as u32,
+                }
+            } else {
+                piv_mapped(b, s, map, ni, npar, &mut es)
+            };
+            if (s.op == O_LOAD || s.op == O_STORE) && piv_inst(ub, s.a) {
+                let ga = of[(s.a - ub.start) as usize];
+                if ga != NONE && used[ga as usize] != NONE {
+                    let off = (b.insts[s.a as usize].c as i32) as i64 - ps[ga as usize].bias + (s.c as i32) as i64;
+                    if off >= -0x80000000 && off <= 0x7FFFFFFF {
+                        t.a = VPARAM | p0 + used[ga as usize];
+                        t.c = (off as i32) as u32;
+                    }
+                }
+            }
+            map[i as usize] = piv_put(b, t, i);
+        }
+        let mut steps = Vector::<Value>::new();
+        for x in 0..ps.len() {
+            if used[x] != NONE {
+                let step = (ps[x].k * ps[x].scale as i64) as i32;
+                steps.push(
+                    piv_put(
+                        b,
+                        Inst { op: O_PTRADD, ty: T_PTR, aux: 0, a: VPARAM | p0 + used[x], b: VNONE, c: step as u32 },
+                        ulast,
+                    ),
+                );
+            }
+        }
+        args.truncate(0);
+        for q in 0..b.edge_nargs(back) {
+            args.push(piv_map(b.edge_arg(back, q), map, ni, npar));
+        }
+        args.extend_from_slice(&steps);
+        let nback = b.edge(h, &args);
+        let mut ut = piv_mapped(b, tu, map, ni, npar, &mut es);
+        if ut.op == O_JMP {
+            ut.a = nback;
+        } else if back == tu.b {
+            ut.b = nback;
+        } else {
+            ut.c = nback;
+        }
+        let _ = piv_put(b, ut, ulast);
+        piv_count(b, h, cnt, ni, npar, true, &mut es);
+        piv_count(b, e, cnt, ni, npar, true, &mut es);
+        piv_count(b, u, cnt, ni, npar, true, &mut es);
+        piv_count(b, pre, cnt, ni, npar, true, &mut es);
+        return true;
+    }
     b.begin(h);
     for i in hb.start..last {
         if i == test {
@@ -1541,4 +1682,409 @@ pub(package) fn piv_mapped(b: &mut Body, t0: Inst, map: &Vector<Value>, ni: usiz
         }
     }
     return t;
+}
+
+const fn db_const_like(op: u8) bool {
+    return op == O_ICONST || op == O_FCONST || op == O_SYMADDR || op == O_SLOTADDR;
+}
+
+extend LoopOpt {
+    // Normalize a 3-block dual-bound loop (`h: if i < end1 -> b1; b1: if j < end2 -> u; u: ... -> h(i+1, j+1)`)
+    // such as `iter::eq(a.iter(), b.iter())` into a single-bound 2-block loop `while k < min(rem1, rem2)`
+    // so early-exit SIMD vectorization (`vplan` + `vexit_test`) vectorizes both unit-strided streams together.
+    pub(module) fn normalize_dual_bound(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, u: u32) bool {
+        let _ = ptr;
+        if self.lblocks.len() != 3 || u == h {
+            return false;
+        }
+        let tp = term(b, p);
+        if tp.op != O_JMP || b.edge_target(tp.a) != h {
+            return false;
+        }
+        let th = term(b, h);
+        if th.op != O_BR || (th.a & (VPARAM | VFLAG)) != 0 || !self.defined_in(th.a) || b.insts[th.a as usize].op != O_ICMP {
+            return false;
+        }
+        let th_tin = self.inl[b.edge_target(th.b) as usize];
+        let th_fin = self.inl[b.edge_target(th.c) as usize];
+        if th_tin == th_fin {
+            return false;
+        }
+        let in1 = ast::pick(th_tin, th.b, th.c);
+        let ex1 = ast::pick(th_tin, th.c, th.b);
+        let b1 = b.edge_target(in1);
+        if b1 == h || b1 == u || b.blocks[b1 as usize].param_len != 0 || b.edge_nargs(in1) != 0 {
+            return false;
+        }
+        let tb1 = term(b, b1);
+        if tb1.op != O_BR || (tb1.a & (VPARAM | VFLAG)) != 0 || !self.defined_in(tb1.a) || b.insts[tb1.a as usize].op != O_ICMP {
+            return false;
+        }
+        let t1_tin = self.inl[b.edge_target(tb1.b) as usize];
+        let t1_fin = self.inl[b.edge_target(tb1.c) as usize];
+        if t1_tin == t1_fin {
+            return false;
+        }
+        let in2 = ast::pick(t1_tin, tb1.b, tb1.c);
+        let ex2 = ast::pick(t1_tin, tb1.c, tb1.b);
+        if b.edge_target(in2) != u || b.blocks[u as usize].param_len != 0 || b.edge_nargs(in2) != 0 {
+            return false;
+        }
+        let hb = b.blocks[h as usize];
+        let b1b = b.blocks[b1 as usize];
+        let ub = b.blocks[u as usize];
+        for i in hb.start..hb.start + hb.len - 1 {
+            if !cf_pure(b, b.insts[i as usize]) {
+                return false;
+            }
+        }
+        for i in b1b.start..b1b.start + b1b.len - 1 {
+            if !cf_pure(b, b.insts[i as usize]) {
+                return false;
+            }
+        }
+        let tu = term(b, u);
+        let mut be = NONE;
+        let mut ex3 = NONE;
+        let mut u_true_back = false;
+        if tu.op == O_JMP && b.edge_target(tu.a) == h {
+            be = tu.a;
+        } else if tu.op == O_BR && (tu.a & VFLAG) == 0 {
+            let ub_t = b.edge_target(tu.b);
+            let ub_f = b.edge_target(tu.c);
+            if ub_t == h && !self.inl[ub_f as usize] {
+                be = tu.b;
+                ex3 = tu.c;
+                u_true_back = true;
+            } else if ub_f == h && !self.inl[ub_t as usize] {
+                be = tu.c;
+                ex3 = tu.b;
+                u_true_back = false;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        let np = hb.param_len as usize;
+        if np < 2 || np > 8 {
+            return false;
+        }
+        let c1 = b.insts[th.a as usize];
+        let p1 = ast::pick(th_tin, c1.aux, opposite(c1.aux));
+        let (v1, end1, st1) = if self.defined_in(c1.a) && !self.defined_in(c1.b) {
+            (c1.a, c1.b, p1)
+        } else if self.defined_in(c1.b) && !self.defined_in(c1.a) {
+            (c1.b, c1.a, mirror(p1))
+        } else {
+            return false;
+        };
+        let c2 = b.insts[tb1.a as usize];
+        let p2 = ast::pick(t1_tin, c2.aux, opposite(c2.aux));
+        let (v2, end2, st2) = if self.defined_in(c2.a) && !self.defined_in(c2.b) {
+            (c2.a, c2.b, p2)
+        } else if self.defined_in(c2.b) && !self.defined_in(c2.a) {
+            (c2.b, c2.a, mirror(p2))
+        } else {
+            return false;
+        };
+        if st1 != C_ULT || st2 != C_ULT || !self.header_param(v1) || !self.header_param(v2) {
+            return false;
+        }
+        let q1 = ((v1 & ~VPARAM) - hb.param_start) as usize;
+        let q2 = ((v2 & ~VPARAM) - hb.param_start) as usize;
+        if q1 == q2 {
+            return false;
+        }
+        let ty = b.params[(hb.param_start + q1 as u32) as usize];
+        if ty != b.params[(hb.param_start + q2 as u32) as usize] || ty != T_I64 && ty != T_I32 {
+            return false;
+        }
+        let n1 = b.edge_arg(be, q1 as u32);
+        let n2 = b.edge_arg(be, q2 as u32);
+        let is_inc1 = |v: Value, pv: Value| {
+            if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || !self.defined_in(v) {
+                return false;
+            }
+            let t = b.insts[v as usize];
+            return t.op == O_ADD && (t.a == pv && is_const(b, t.b) && raw_const(b, t.b) == 1 || t.b == pv && is_const(
+                b,
+                t.a,
+            ) && raw_const(b, t.a) == 1);
+        };
+        if !is_inc1(n1, v1) || !is_inc1(n2, v2) {
+            return false;
+        }
+        for k in 0..b.blocks.len() {
+            if self.inl[k] {
+                continue;
+            }
+            let bk = b.blocks[k];
+            for i in bk.start..bk.start + bk.len {
+                lv::uses_edges(b, b.insts[i as usize], &mut self.uses);
+                for qi in 0..self.uses.len() {
+                    if self.uses[qi] != VNONE && self.defined_in(self.uses[qi]) {
+                        return false;
+                    }
+                }
+            }
+        }
+        for i in ub.start..ub.start + ub.len {
+            lv::uses_edges(b, b.insts[i as usize], &mut self.uses);
+            for qi in 0..self.uses.len() {
+                let v = self.uses[qi];
+                if v == VNONE || !self.defined_in(v) || self.header_param(v) {
+                    continue;
+                }
+                if (v & (VPARAM | VFLAG)) != 0 {
+                    return false;
+                }
+                if !(v >= ub.start && v < ub.start + ub.len) && !db_const_like(b.insts[v as usize].op) {
+                    return false;
+                }
+            }
+        }
+        let exs: [u32; 2] = [ex1, ex2];
+        for r in 0..2 {
+            for j in 0..b.edge_nargs(exs[r]) {
+                let a = b.edge_arg(exs[r], j);
+                if a != VNONE && self.defined_in(a) && !self.header_param(a) {
+                    if (a & (VPARAM | VFLAG)) != 0 || !db_const_like(b.insts[a as usize].op) {
+                        return false;
+                    }
+                }
+            }
+        }
+        let pe = tp.a;
+        let i0 = b.edge_arg(pe, q1 as u32);
+        let j0 = b.edge_arg(pe, q2 as u32);
+        let z0 = is_const(b, i0) && raw_const(b, i0) == 0;
+        let z1 = is_const(b, j0) && raw_const(b, j0) == 0;
+        let loc = b.blocks[p as usize].start + b.blocks[p as usize].len - 1;
+        let mut h_ptys = StaticVector::<u8, 8>::new();
+        h_ptys.push(ty);
+        for q in 0..np {
+            if q != q1 && q != q2 {
+                h_ptys.push(b.params[(hb.param_start + q as u32) as usize]);
+            }
+        }
+        let none_tys: []u8 = [];
+        let pre_new = b.add_block(none_tys);
+        push_count(b, p);
+        let h_new = b.add_block(&h_ptys);
+        push_count(b, h);
+        let u_new = b.add_block(none_tys);
+        push_count(b, u);
+        let done = b.add_block(&h_ptys);
+        push_count(b, p);
+        b.begin(pre_new);
+        let zero = piv_put(b, iconst_of(ty, 0), loc);
+        let (rem1, rem2) = if z0 && z1 {
+            (end1, end2)
+        } else {
+            let r1 = if z0 {
+                end1
+            } else {
+                let c = piv_put(b, Inst { op: O_ICMP, ty: T_I8, aux: C_ULT, a: i0, b: end1, c: VNONE }, loc);
+                let d = piv_put(b, bin(O_SUB, ty, end1, i0), loc);
+                piv_put(b, Inst { op: O_SELECT, ty: ty, aux: 0, a: c, b: d, c: zero }, loc)
+            };
+            let r2 = if z1 {
+                end2
+            } else {
+                let c = piv_put(b, Inst { op: O_ICMP, ty: T_I8, aux: C_ULT, a: j0, b: end2, c: VNONE }, loc);
+                let d = piv_put(b, bin(O_SUB, ty, end2, j0), loc);
+                piv_put(b, Inst { op: O_SELECT, ty: ty, aux: 0, a: c, b: d, c: zero }, loc)
+            };
+            (r1, r2)
+        };
+        let le1 = piv_put(b, Inst { op: O_ICMP, ty: T_I8, aux: C_ULE, a: rem1, b: rem2, c: VNONE }, loc);
+        let n_v = piv_put(b, Inst { op: O_SELECT, ty: ty, aux: 0, a: le1, b: rem1, c: rem2 }, loc);
+        let mut h_args = StaticVector::<Value, 8>::new();
+        h_args.push(zero);
+        for q in 0..np {
+            if q != q1 && q != q2 {
+                h_args.push(b.edge_arg(pe, q as u32));
+            }
+        }
+        let e_to_h = b.edge(h_new, &h_args);
+        let _ = piv_put(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_to_h, b: 0, c: 0 }, loc);
+        let h_p0 = b.blocks[h_new as usize].param_start;
+        let kv = VPARAM | h_p0;
+        b.begin(h_new);
+        let hk_cmp = piv_put(b, Inst { op: O_ICMP, ty: T_I8, aux: C_ULT, a: kv, b: n_v, c: VNONE }, hb.start);
+        let e_to_u = b.edge(u_new, []);
+        let mut d_args = StaticVector::<Value, 8>::new();
+        for q in 0..h_ptys.len() {
+            d_args.push(VPARAM | h_p0 + q as u32);
+        }
+        let e_to_done = b.edge(done, &d_args);
+        let _ = piv_put(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: hk_cmp, b: e_to_u, c: e_to_done }, hb.start);
+        b.begin(u_new);
+        let q1_v = if z0 {
+            kv
+        } else {
+            piv_put(b, bin(O_ADD, ty, i0, kv), ub.start)
+        };
+        let q2_v = if z1 {
+            kv
+        } else {
+            piv_put(b, bin(O_ADD, ty, j0, kv), ub.start)
+        };
+        let mut h_pmap: [Value; 8] = [VNONE; 8];
+        let mut op_idx: u32 = 1;
+        for q in 0..np {
+            if q == q1 {
+                h_pmap[q] = q1_v;
+            } else if q == q2 {
+                h_pmap[q] = q2_v;
+            } else {
+                h_pmap[q] = VPARAM | h_p0 + op_idx;
+                op_idx += 1;
+            }
+        }
+        let mut umap = Vector::<Value>::new();
+        fill(&mut umap, ub.len as usize, VNONE);
+        let mut ck_src = Vector::<Value>::new();
+        let mut ck_dst = Vector::<Value>::new();
+        let map_u = |b2: &mut Body, v: Value, um: &Vector<Value>, cs: &mut Vector<Value>, cd: &mut Vector<Value>| {
+            if v == VNONE || !self.defined_in(v) {
+                return v;
+            }
+            if self.header_param(v) {
+                return h_pmap[((v & ~VPARAM) - hb.param_start) as usize];
+            }
+            if v >= ub.start && v < ub.start + ub.len {
+                return um[(v - ub.start) as usize];
+            }
+            for x in 0..cs.len() {
+                if (*cs)[x] == v {
+                    return (*cd)[x];
+                }
+            }
+            let nv = piv_put(b2, b2.insts[v as usize], ub.start);
+            cs.push(v);
+            cd.push(nv);
+            return nv;
+        };
+        for i in ub.start..ub.start + ub.len - 1 {
+            let mut t = b.insts[i as usize];
+            let f = op_form(t.op);
+            if f == F_CALL || f == F_CALLIND {
+                let ap = b.pool.len() as u32;
+                for q in 0..t.aux as u32 {
+                    let mv = map_u(b, b.pool[(t.c + q) as usize], &umap, &mut ck_src, &mut ck_dst);
+                    b.pool.push(mv);
+                }
+                t.c = ap;
+                if f == F_CALLIND {
+                    t.a = map_u(b, t.a, &umap, &mut ck_src, &mut ck_dst);
+                }
+            } else if f == F_VOP {
+                let ap = b.pool.len() as u32;
+                for q in 0..t.b {
+                    let mv = map_u(b, b.pool[(t.a + q) as usize], &umap, &mut ck_src, &mut ck_dst);
+                    b.pool.push(mv);
+                }
+                t.a = ap;
+            } else {
+                if lv::operand_a(f) {
+                    t.a = map_u(b, t.a, &umap, &mut ck_src, &mut ck_dst);
+                }
+                if lv::operand_b(f) {
+                    t.b = map_u(b, t.b, &umap, &mut ck_src, &mut ck_dst);
+                }
+                if lv::operand_c(f) {
+                    t.c = map_u(b, t.c, &umap, &mut ck_src, &mut ck_dst);
+                }
+            }
+            umap[(i - ub.start) as usize] = piv_put(b, t, i);
+        }
+        let one = piv_put(b, iconst_of(ty, 1), ub.start + ub.len - 1);
+        let k1 = piv_put(b, bin(O_ADD, ty, kv, one), ub.start + ub.len - 1);
+        let mut b_args = StaticVector::<Value, 8>::new();
+        b_args.push(k1);
+        for q in 0..np {
+            if q != q1 && q != q2 {
+                b_args.push(map_u(b, b.edge_arg(be, q as u32), &umap, &mut ck_src, &mut ck_dst));
+            }
+        }
+        let be_new = b.edge(h_new, &b_args);
+        if ex3 == NONE {
+            let _ = piv_put(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: be_new, b: 0, c: 0 }, ub.start + ub.len - 1);
+        } else {
+            let n3 = b.edge_nargs(ex3);
+            let mut a3 = Vector::<Value>::with_capacity(n3 as usize);
+            for j in 0..n3 {
+                a3.push(map_u(b, b.edge_arg(ex3, j), &umap, &mut ck_src, &mut ck_dst));
+            }
+            let ex3_new = b.edge(b.edge_target(ex3), &a3);
+            let uc = map_u(b, tu.a, &umap, &mut ck_src, &mut ck_dst);
+            let (eb, ec) = if u_true_back {
+                (be_new, ex3_new)
+            } else {
+                (ex3_new, be_new)
+            };
+            let _ = piv_put(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: uc, b: eb, c: ec }, ub.start + ub.len - 1);
+        }
+        let d_p0 = b.blocks[done as usize].param_start;
+        let dk = VPARAM | d_p0;
+        b.begin(done);
+        let q1_fin = if z0 {
+            dk
+        } else {
+            piv_put(b, bin(O_ADD, ty, i0, dk), loc)
+        };
+        let q2_fin = if z1 {
+            dk
+        } else {
+            piv_put(b, bin(O_ADD, ty, j0, dk), loc)
+        };
+        let mut d_pmap: [Value; 8] = [VNONE; 8];
+        let mut dp_i: u32 = 1;
+        for q in 0..np {
+            if q == q1 {
+                d_pmap[q] = q1_fin;
+            } else if q == q2 {
+                d_pmap[q] = q2_fin;
+            } else {
+                d_pmap[q] = VPARAM | d_p0 + dp_i;
+                dp_i += 1;
+            }
+        }
+        let map_d = |b2: &mut Body, v: Value| {
+            if v == VNONE || !self.defined_in(v) {
+                return v;
+            }
+            if self.header_param(v) {
+                return d_pmap[((v & ~VPARAM) - hb.param_start) as usize];
+            }
+            return piv_put(b2, b2.insts[v as usize], loc);
+        };
+        let n_e1 = b.edge_nargs(ex1);
+        let n_e2 = b.edge_nargs(ex2);
+        let mut ae1 = Vector::<Value>::with_capacity(n_e1 as usize);
+        let mut ae2 = Vector::<Value>::with_capacity(n_e2 as usize);
+        for j in 0..n_e1 {
+            ae1.push(map_d(b, b.edge_arg(ex1, j)));
+        }
+        for j in 0..n_e2 {
+            ae2.push(map_d(b, b.edge_arg(ex2, j)));
+        }
+        let ex1_new = b.edge(b.edge_target(ex1), &ae1);
+        let ex2_new = b.edge(b.edge_target(ex2), &ae2);
+        let _ = piv_put(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: le1, b: ex1_new, c: ex2_new }, loc);
+        let pe_new = b.edge(pre_new, []);
+        b.insts[loc as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: pe_new, b: 0, c: 0 };
+        while self.inl.len() < b.blocks.len() {
+            self.inl.push(false);
+        }
+        while self.owner.len() < b.insts.len() {
+            self.owner.push(NONE);
+        }
+        while self.powner.len() < b.params.len() {
+            self.powner.push(NONE);
+        }
+        return true;
+    }
 }

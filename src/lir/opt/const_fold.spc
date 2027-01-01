@@ -2815,6 +2815,7 @@ pub(module) struct StringSyms {
     pub(module) fmt_bool_in: u32,
     pub(module) fmt_char_in: u32,
     pub(module) from_global: u32,
+    pub(module) from_str: u32,
     pub(module) free_sized: u32,
 }
 
@@ -2843,6 +2844,7 @@ extend StringSyms {
             fmt_bool_in: NONE,
             fmt_char_in: NONE,
             from_global: NONE,
+            from_str: NONE,
             free_sized: NONE,
         };
     }
@@ -2899,6 +2901,8 @@ extend StringSyms {
                 ss.fmt_char_in = s;
             } else if nm == "String__from__Global" || nm == "String__from" {
                 ss.from_global = s;
+            } else if nm == "String__from_str" {
+                ss.from_str = s;
             } else if nm == "sc_lk_free_sized" {
                 ss.free_sized = s;
             }
@@ -2907,11 +2911,11 @@ extend StringSyms {
     }
 
     const fn any_push(self: &Self) bool {
-        return self.push_bytes != NONE || self.push_str != NONE || self.push_byte != NONE || self.push_i64 != NONE || self.push_u64 != NONE || self.push_f64 != NONE || self.push_f64_prec != NONE || self.push_hex != NONE || self.push_hex_i64 != NONE || self.push_bin != NONE || self.fmt_byte_in != NONE || self.fmt_lit_in != NONE || self.fmt_str_in != NONE || self.fmt_i64_in != NONE || self.fmt_u64_in != NONE || self.fmt_isize_in != NONE || self.fmt_usize_in != NONE || self.fmt_f64_in != NONE || self.fmt_f64_prec_in != NONE || self.fmt_bool_in != NONE || self.fmt_char_in != NONE || self.from_global != NONE || self.free_sized != NONE;
+        return self.push_bytes != NONE || self.push_str != NONE || self.push_byte != NONE || self.push_i64 != NONE || self.push_u64 != NONE || self.push_f64 != NONE || self.push_f64_prec != NONE || self.push_hex != NONE || self.push_hex_i64 != NONE || self.push_bin != NONE || self.fmt_byte_in != NONE || self.fmt_lit_in != NONE || self.fmt_str_in != NONE || self.fmt_i64_in != NONE || self.fmt_u64_in != NONE || self.fmt_isize_in != NONE || self.fmt_usize_in != NONE || self.fmt_f64_in != NONE || self.fmt_f64_prec_in != NONE || self.fmt_bool_in != NONE || self.fmt_char_in != NONE || self.from_global != NONE || self.from_str != NONE || self.free_sized != NONE;
     }
 
     const fn is_from(self: &Self, sym: u32) bool {
-        return sym != NONE && sym == self.from_global;
+        return sym != NONE && (sym == self.from_global || sym == self.from_str);
     }
 
     const fn is_push(self: &Self, sym: u32) bool {
@@ -3401,6 +3405,82 @@ pub(package) fn fold_string_builders(pk: &mut Package, pre: &mut Vector<Option<B
         if owner[j] == NONE || pk.bodies[j].naked || pk.bodies[j].ct || pk.bodies[j].insts.len() == 0 {
             continue;
         }
+        let ow = pk.syms[owner[j] as usize];
+        let mut has_from = false;
+        if ss.from_global != NONE || ss.from_str != NONE {
+            let b0 = &pk.bodies[j];
+            for i in 0..b0.insts.len() {
+                let t = b0.insts[i];
+                if t.op == O_CALL && t.aux == 2 && t.ty == T_NONE && ss.is_from(b0.syms[t.a as usize]) {
+                    has_from = true;
+                    break;
+                }
+            }
+        }
+        let mut snap: Option<Box<Body>> = None;
+        let mut body_changed = false;
+        if has_from {
+            let mut b = replace(pk.bodies.index_mut(j), Body::empty());
+            o.forget();
+            o.unit = ow.unit;
+            o.tables(pk, &b, K_GRAPH);
+            o.fresh(&b);
+            let mut folded_from = false;
+            for k in 0..b.blocks.len() as u32 {
+                let bk = b.blocks[k as usize];
+                for i in bk.start..bk.start + bk.len {
+                    let t = b.insts[i as usize];
+                    if t.op != O_CALL || t.aux != 2 || t.ty != T_NONE || !ss.is_from(b.syms[t.a as usize]) {
+                        continue;
+                    }
+                    let ret = b.pool[t.b as usize + 2];
+                    if (ret & AGG) == 0 || b.pool[(ret & ~AGG) as usize] != slot_sz {
+                        continue;
+                    }
+                    let lit = b.pool[t.c as usize];
+                    let dst = b.pool[(t.c + 1) as usize];
+                    if b.type_of(lit) != T_PTR || b.type_of(dst) != T_PTR {
+                        continue;
+                    }
+                    tmp_buf.clear();
+                    if !sb_ro_slice(pk, &b, bk.start, i, lit, &mut tmp_buf) || tmp_buf.len() > (slot_sz - 1) as usize {
+                        continue;
+                    }
+                    if !folded_from && pre.at(j).is_none() && snap.is_none() {
+                        snap = Some(Box::new(b.compact()));
+                    }
+                    let mut raw: [u8; 24] = [0; 24];
+                    let bs = tmp_buf.as_str();
+                    for q in 0..bs.len() {
+                        raw[q] = bs.byte_at(q);
+                    }
+                    raw[tag_off as usize] = bs.len() as u8;
+                    for wi in 0..3usize {
+                        let mut w: u64 = 0;
+                        for q in 0..ptr as usize {
+                            w |= raw[wi * ptr as usize + q] as u64 << (q * 8) as u64;
+                        }
+                        let vc = o.before(&mut b, k, i, iconst(ptr_ty, w));
+                        let _ = o.before(
+                            &mut b,
+                            k,
+                            i,
+                            Inst { op: O_STORE, ty: T_NONE, aux: ptr_al, a: dst, b: vc, c: wi as u32 * ptr },
+                        );
+                    }
+                    o.repl[i as usize] = DROPPED;
+                    folded_from = true;
+                }
+            }
+            if folded_from {
+                o.rebuild(pk, &mut b);
+                let _ = o.run(pk, &mut b, true);
+                o.estimate(pk, &mut b);
+                body_changed = true;
+            }
+            o.forget();
+            pk.bodies[j] = b;
+        }
         // Quick filter: body must have a `3*ptr`-byte slot and a `StringSyms` push call.
         let mut cand = false;
         {
@@ -3426,16 +3506,14 @@ pub(package) fn fold_string_builders(pk: &mut Package, pre: &mut Vector<Option<B
             }
         }
         if !cand {
+            if body_changed && snap.is_some() {
+                pre.set(j, snap);
+            }
             continue;
         }
-
-        let ow = pk.syms[owner[j] as usize];
-        let snap: Option<Box<Body>> = if pre.at(j).is_none() {
-            Some(Box::new(pk.bodies[j].compact()))
-        } else {
-            None
-        };
-        let mut body_changed = false;
+        if pre.at(j).is_none() && snap.is_none() {
+            snap = Some(Box::new(pk.bodies[j].compact()));
+        }
 
         for _round in 0..4usize {
             let mut rw_mode: u8 = 0; // 1 = Mode A (rodata), 2 = Mode B (SSO)

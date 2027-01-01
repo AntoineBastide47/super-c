@@ -283,6 +283,45 @@ const fn cold_value(rg: &ColdRegion, np0: u32, at: u32, v: Value) Value {
     return v;
 }
 
+const fn maybe_slot_ptr(b: &Body, root: Value) bool {
+    let mut stk: [Value; 16] = [VNONE; 16];
+    stk[0] = root;
+    let mut sp: usize = 1;
+    for _ in 0..32 {
+        if sp == 0 {
+            return false;
+        }
+        sp -= 1;
+        let v = stk[sp];
+        if v == VNONE || (v & VFLAG) != 0 {
+            continue;
+        }
+        if (v & VPARAM) != 0 {
+            let p = v & ~VPARAM;
+            let e0 = b.blocks[0];
+            if p < e0.param_start || p >= e0.param_start + e0.param_len as u32 {
+                return true;
+            }
+            continue;
+        }
+        let t = b.insts[v as usize];
+        if op_form(t.op) == F_SLOT {
+            return true;
+        }
+        if t.op == O_PTRADD && sp < 16 {
+            stk[sp] = t.a;
+            sp += 1;
+        } else if t.op == O_SELECT && sp + 2 <= 16 {
+            stk[sp] = t.b;
+            stk[sp + 1] = t.c;
+            sp += 2;
+        } else if t.op == O_PTRADD || t.op == O_SELECT {
+            return true;
+        }
+    }
+    return true;
+}
+
 const fn scalar_type(t: u32) bool {
     return t == T_I8 as u32 || t == T_I16 as u32 || t == T_I32 as u32 || t == T_I64 as u32 || t == T_F32 as u32 || t == T_F64 as u32 || t == T_PTR as u32;
 }
@@ -404,24 +443,6 @@ extend Opt {
             Opt::clear_region_marks(rg);
         }
         // A rare non-returning-free block entered from a warm one.
-        // If any warm block uses an `F_SLOT` address, `rg.sout` is guaranteed non-empty for every `!ends` region.
-        if b.slots.len() != 0 {
-            for k in 0..nb {
-                if (b.blocks[k].flags & BLOCK_RARE) != 0 || rg.noret[k] {
-                    continue;
-                }
-                let bk = b.blocks[k];
-                for i in bk.start..bk.start + bk.len {
-                    lv::uses_edges(b, b.insts[i as usize], &mut rg.vals);
-                    for u in 0..rg.vals.len() {
-                        let v = rg.vals[u];
-                        if (v & (VPARAM | VFLAG)) == 0 && op_form(b.insts[v as usize].op) == F_SLOT {
-                            return false;
-                        }
-                    }
-                }
-            }
-        }
         tg.truncate(0);
         for k in 0..nb {
             if (b.blocks[k].flags & BLOCK_RARE) != 0 {
@@ -565,10 +586,13 @@ extend Opt {
                     T_NONE
                 };
             } else if rg.rets {
-                if (rw & AGG) != 0 || rw != T_NONE && !scalar_type(rw & ~(SIG_BOOL | SIG_NONNULL)) {
+                if (rw & AGG) != 0 {
+                    rg.rty = T_NONE;
+                } else if rw != T_NONE && !scalar_type(rw & ~(SIG_BOOL | SIG_NONNULL)) {
                     return false;
+                } else {
+                    rg.rty = rw;
                 }
-                rg.rty = rw;
             } else {
                 return false;
             }
@@ -631,11 +655,6 @@ extend Opt {
             }
         }
         if !ends {
-            for k in 0..b.slots.len() {
-                if rg.sout[k] {
-                    return false;
-                }
-            }
             for k in 0..nb {
                 let excl = rg.in_r[k] && (k as u32 == e || rg.inner[k] == rg.npred[k]);
                 let bk = b.blocks[k];
@@ -692,6 +711,8 @@ extend Opt {
             rg.ins.push(VPARAM | p);
             rg.tys.push(b.params[p as usize]);
         }
+        let agg_ret = rg.rets && (b.pool[b.sig as usize + 2] & AGG) != 0;
+        let allow_shared_slot = ends || rg.exit != NONE || agg_ret;
         for r in 0..rg.blocks.len() {
             let bk = b.blocks[rg.blocks[r] as usize];
             for i in bk.start..bk.start + bk.len {
@@ -730,6 +751,9 @@ extend Opt {
                         }
                         continue;
                     }
+                    if !allow_shared_slot && vf == F_SLOT && rg.sout[b.insts[v as usize].a as usize] {
+                        return false;
+                    }
                     let ty = if param {
                         b.params[(v & ~VPARAM) as usize] as u32
                     } else {
@@ -749,6 +773,13 @@ extend Opt {
                         rg.ins.push(v);
                         rg.tys.push(ty);
                     }
+                }
+            }
+        }
+        if rg.rets && !agg_ret && b.slots.len() != 0 {
+            for w in 0..rg.ins.len() {
+                if rg.tys[w] == T_PTR as u32 && maybe_slot_ptr(b, rg.ins[w]) {
+                    return false;
                 }
             }
         }
@@ -2223,7 +2254,6 @@ pub(package) fn duplicates(
     shape: &Vector<bool>,
     always: &Vector<bool>,
     sole: &Vector<bool>,
-    pre_rare: &Vector<bool>,
     bunit: &Vector<u32>,
     unit: &Vector<u32>,
     level: &Vector<u32>,
@@ -2259,7 +2289,7 @@ pub(package) fn duplicates(
         for f in firsts.iter() {
             let c = (*f) as usize;
             let o = p.syms[owner[c] as usize];
-            if level[c] == level[k] && shape[c] == shape[k] && always[c] == always[k] && sole[c] == sole[k] && pre_rare[c] == pre_rare[k] && bunit[c] == bunit[k] && unit[c] == unit[k] && o.linkage == a.linkage && o.sect == a.sect && o.used == a.used && o.no_retain == a.no_retain && o.noinline == a.noinline && o.inline_hint == a.inline_hint && o.cold == a.cold && o.no_pm == a.no_pm && o.sec == a.sec && o.internal == a.internal && o.pkg_internal == a.pkg_internal && o.ext == a.ext && bodies[c].same(
+            if level[c] == level[k] && shape[c] == shape[k] && always[c] == always[k] && sole[c] == sole[k] && bunit[c] == bunit[k] && unit[c] == unit[k] && o.linkage == a.linkage && o.sect == a.sect && o.used == a.used && o.no_retain == a.no_retain && o.noinline == a.noinline && o.inline_hint == a.inline_hint && o.cold == a.cold && o.no_pm == a.no_pm && o.sec == a.sec && o.internal == a.internal && o.pkg_internal == a.pkg_internal && o.ext == a.ext && bodies[c].same(
                 &bodies[k],
             ) {
                 d = c as u32;
@@ -2273,6 +2303,456 @@ pub(package) fn duplicates(
         }
     }
     return dup;
+}
+
+struct DispTier {
+    check_blk: u32,
+    next_blk: u32,
+    cmp: u16,
+    clone_sym: u32,
+    drop: bool,
+}
+
+const fn cpu_diff_sensitive(b: &Body, hi: Cpu, lo: Cpu) bool {
+    let vec_diff = hi.vector != lo.vector || hi.vec_bits != lo.vec_bits || hi.vec_perm3 != lo.vec_perm3 || hi.vec_mulw != lo.vec_mulw || hi.vec_dot != lo.vec_dot || hi.vround != lo.vround || hi.sse41 != lo.sse41 || hi.vtbl != lo.vtbl || hi.addsub != lo.addsub || hi.half != lo.half || hi.relaxed != lo.relaxed || hi.vpred != lo.vpred || hi.vnni != lo.vnni || hi.dot_sum != lo.dot_sum;
+    let pop_diff = hi.popcnt != lo.popcnt || hi.cssc != lo.cssc;
+    let bit_diff = hi.lzcnt != lo.lzcnt || hi.bmi1 != lo.bmi1 || hi.cssc != lo.cssc;
+    let bmi2_diff = hi.bmi2 != lo.bmi2;
+    let fma_diff = hi.fma != lo.fma;
+    let lse_diff = hi.lse != lo.lse;
+    let rcpc_diff = hi.rcpc != lo.rcpc;
+    let movbe_diff = hi.movbe != lo.movbe;
+    for i in 0..b.insts.len() {
+        let t = b.insts[i];
+        let op = t.op;
+        if op == O_ASM {
+            return true;
+        }
+        if vec_diff && (is_vec(t.ty) || op == O_VOP || op == O_VSEL || op == O_WCONST || op == O_SYS && t.aux == SYS_PREFETCH_W0) {
+            return true;
+        }
+        if fma_diff && op == O_FMA {
+            return true;
+        }
+        if pop_diff && op == O_POPCNT {
+            return true;
+        }
+        if bit_diff && (op == O_CLZ || op == O_CTZ) {
+            return true;
+        }
+        if bmi2_diff && (op == O_SHL || op == O_LSHR || op == O_ASHR || op == O_MUL) {
+            return true;
+        }
+        if lse_diff && (op == O_ARMW || op == O_ACAS) {
+            return true;
+        }
+        if rcpc_diff && op == O_ALOAD {
+            return true;
+        }
+        if movbe_diff && op == O_BSWAP {
+            return true;
+        }
+    }
+    return false;
+}
+
+const fn same_pool_sig(a: &Body, sa: u32, b: &Body, sb: u32) bool {
+    if sa == NONE || sb == NONE {
+        return sa == sb;
+    }
+    let na = a.pool[sa as usize];
+    if na != b.pool[sb as usize] {
+        return false;
+    }
+    for q in 0..na + 3 {
+        let wa = a.pool[(sa + q) as usize];
+        let wb = b.pool[(sb + q) as usize];
+        if (wa & AGG) != 0 && (wb & AGG) != 0 {
+            let la = (wa & ~AGG) as usize;
+            let lb = (wb & ~AGG) as usize;
+            let nla = a.pool[la + 2];
+            if a.pool[la] != b.pool[lb] || a.pool[la + 1] != b.pool[lb + 1] || nla != b.pool[lb + 2] {
+                return false;
+            }
+            for r in 0..2 * nla as usize {
+                if a.pool[la + 3 + r] != b.pool[lb + 3 + r] {
+                    return false;
+                }
+            }
+        } else if wa != wb {
+            return false;
+        }
+    }
+    return true;
+}
+
+const fn same_edge(a: &Body, ea: u32, b: &Body, eb: u32) bool {
+    if a.edge_target(ea) != b.edge_target(eb) {
+        return false;
+    }
+    let n = a.edge_nargs(ea);
+    if n != b.edge_nargs(eb) {
+        return false;
+    }
+    for q in 0..n {
+        if a.edge_arg(ea, q) != b.edge_arg(eb, q) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const fn same_body_dispatch(a: &Body, b: &Body, sym_a: u32, sym_b: u32) bool {
+    if a.insts.len() != b.insts.len() || a.blocks.len() != b.blocks.len() || a.params.len() != b.params.len() || a.slots.len() != b.slots.len() || a.fmath != b.fmath || a.ct != b.ct || a.naked != b.naked || a.tail_call != b.tail_call || a.sec_params != b.sec_params {
+        return false;
+    }
+    if !same_pool_sig(a, a.sig, b, b.sig) {
+        return false;
+    }
+    for k in 0..a.blocks.len() {
+        let ba = a.blocks[k];
+        let bb = b.blocks[k];
+        if ba.start != bb.start || ba.len != bb.len || ba.param_start != bb.param_start || ba.param_len != bb.param_len || ba.flags != bb.flags {
+            return false;
+        }
+    }
+    for k in 0..a.params.len() {
+        if a.params[k] != b.params[k] {
+            return false;
+        }
+    }
+    for k in 0..a.slots.len() {
+        if a.slots[k] != b.slots[k] {
+            return false;
+        }
+    }
+    for i in 0..a.insts.len() {
+        let ta = a.insts[i];
+        let tb = b.insts[i];
+        if ta.op != tb.op || ta.ty != tb.ty || ta.aux != tb.aux {
+            return false;
+        }
+        let op = ta.op;
+        if op == O_CALL || op == O_SYMADDR {
+            let sa = a.syms[ta.a as usize];
+            let sb = b.syms[tb.a as usize];
+            if sa != sb && !(sa == sym_a && sb == sym_b) {
+                return false;
+            }
+            if op == O_SYMADDR {
+                if ta.b != tb.b {
+                    return false;
+                }
+            } else {
+                if !same_pool_sig(a, ta.b, b, tb.b) {
+                    return false;
+                }
+                for q in 0..ta.aux as u32 {
+                    if a.pool[(ta.c + q) as usize] != b.pool[(tb.c + q) as usize] {
+                        return false;
+                    }
+                }
+            }
+        } else if op == O_CALLIND {
+            if ta.a != tb.a || !same_pool_sig(a, ta.b, b, tb.b) {
+                return false;
+            }
+            for q in 0..ta.aux as u32 {
+                if a.pool[(ta.c + q) as usize] != b.pool[(tb.c + q) as usize] {
+                    return false;
+                }
+            }
+        } else if op == O_JMP {
+            if !same_edge(a, ta.a, b, tb.a) {
+                return false;
+            }
+        } else if op == O_BR {
+            if ta.a != tb.a || !same_edge(a, ta.b, b, tb.b) || !same_edge(a, ta.c, b, tb.c) {
+                return false;
+            }
+        } else if op == O_SWITCH {
+            if ta.a != tb.a {
+                return false;
+            }
+            for q in 0..ta.aux as u32 {
+                if a.words[(ta.b + q) as usize] != b.words[(tb.b + q) as usize] {
+                    return false;
+                }
+                if !same_edge(a, a.switch_edge(ta, q), b, b.switch_edge(tb, q)) {
+                    return false;
+                }
+            }
+            if !same_edge(a, a.switch_edge(ta, ta.aux), b, b.switch_edge(tb, tb.aux)) {
+                return false;
+            }
+        } else if op == O_VOP {
+            if ta.b != tb.b || ta.c == VNONE != (tb.c == VNONE) {
+                return false;
+            }
+            for q in 0..ta.b {
+                if a.pool[(ta.a + q) as usize] != b.pool[(tb.a + q) as usize] {
+                    return false;
+                }
+            }
+            if ta.c != VNONE {
+                let na = a.pool[ta.c as usize];
+                let nb = b.pool[tb.c as usize];
+                if na != nb {
+                    return false;
+                }
+                for q in 0..na {
+                    if a.pool[(ta.c + 1 + q) as usize] != b.pool[(tb.c + 1 + q) as usize] {
+                        return false;
+                    }
+                }
+            }
+        } else if op == O_ASM {
+            return false;
+        } else if op == O_WCONST {
+            if ta.b != tb.b {
+                return false;
+            }
+            for q in 0..ta.b as usize {
+                if a.words[ta.a as usize + q] != b.words[tb.a as usize + q] {
+                    return false;
+                }
+            }
+        } else if op == O_PANIC {
+            if a.msgs[ta.a as usize] != b.msgs[tb.a as usize] || ta.b != tb.b || ta.c != tb.c {
+                return false;
+            }
+        } else if ta.a != tb.a || ta.b != tb.b || ta.c != tb.c {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn parse_dispatch_chain(pk: &Package, b: &Body, out: &mut Vector<DispTier>, lvl_out: &mut Value) u32 {
+    out.truncate(0);
+    *lvl_out = VNONE;
+    if b.blocks.len() < 3 || b.sig == NONE {
+        return NONE;
+    }
+    let b0 = b.blocks[0];
+    let mut lvl = VNONE;
+    for i in b0.start..b0.start + b0.len {
+        let t = b.insts[i as usize];
+        if t.op == O_ALOAD && t.ty == T_I8 && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_SYMADDR && b.insts[t.a as usize].b == 0 {
+            let a = b.insts[t.a as usize].a;
+            if pk.spell(pk.syms[b.syms[a as usize] as usize].name) == "__sc_simd_lv" {
+                lvl = i;
+                break;
+            }
+        }
+    }
+    if lvl == VNONE {
+        return NONE;
+    }
+    let np = b0.param_len as u32;
+    let mut k: u32 = 0;
+    for _ in 0..b.blocks.len() {
+        let bk = b.blocks[k as usize];
+        if bk.len == 0 {
+            break;
+        }
+        if k != 0 {
+            let mut pure_chk = true;
+            for i in bk.start..bk.start + bk.len - 1 {
+                let op = b.insts[i as usize].op;
+                if op != O_ICONST && op != O_ICMP {
+                    pure_chk = false;
+                    break;
+                }
+            }
+            if !pure_chk {
+                break;
+            }
+        }
+        let tm = b.insts[(bk.start + bk.len - 1) as usize];
+        if tm.op != O_BR || (tm.a & (VPARAM | VFLAG)) != 0 || b.edge_nargs(tm.b) != 0 || b.edge_nargs(tm.c) != 0 {
+            break;
+        }
+        let c = b.insts[tm.a as usize];
+        if c.op != O_ICMP || c.aux != C_UGE && c.aux != C_EQ || c.a != lvl {
+            break;
+        }
+        let lev = int_bits(b, c.b).unwrap_or(0);
+        if lev == 0 || lev > 255 {
+            break;
+        }
+        let tb = b.blocks[b.edge_target(tm.b) as usize];
+        if tb.len != 2 {
+            break;
+        }
+        let ci = tb.start;
+        let call = b.insts[ci as usize];
+        let r = b.insts[(ci + 1) as usize];
+        if call.op != O_CALL || r.op != O_RET && r.op != O_UNREACHABLE {
+            break;
+        }
+        if r.op == O_RET && !(r.a == ci && call.ty != T_NONE || r.a == VNONE && call.ty == T_NONE) {
+            break;
+        }
+        let mut same = same_pool_sig(b, call.b, b, b.sig);
+        let nops = b.pool[call.b as usize] + ((b.pool[call.b as usize + 2] & AGG) != 0) as u32;
+        same = same && nops == np;
+        if same {
+            for q in 0..np {
+                same = same && b.pool[(call.c + q) as usize] == (VPARAM | b0.param_start + q);
+            }
+        }
+        if !same {
+            break;
+        }
+        let next = b.edge_target(tm.c);
+        out.push(DispTier { check_blk: k, next_blk: next, cmp: c.aux, clone_sym: b.syms[call.a as usize], drop: false });
+        k = next;
+    }
+    if out.len() != 0 {
+        *lvl_out = lvl;
+        return k;
+    }
+    return NONE;
+}
+
+/// Deduplicate identical `--simd-dispatch` tier clones after per-function LIR optimization:
+/// bypass redundant tier checks to their matching fallback tier (or collapse the dispatch stub
+/// entirely into the baseline body when all tiers match), and redirect intra-package calls.
+pub(package) fn dedup_dispatch(pk: &mut Package, finals: &mut Vector<Option<Box<Body>>>, held: u32, o: &mut Opt) {
+    let ns = pk.syms.len();
+    let mut tiers = Vector::<DispTier>::new();
+    let mut alias = Vector::<u32>::new();
+    fill(&mut alias, ns, NONE);
+    for _pass in 0..4 {
+        let mut changed = false;
+        for s in 0..ns {
+            let y = pk.syms[s];
+            if y.kind != SK_FUNC || y.def == NONE || y.def >= held {
+                continue;
+            }
+            let mut lvl_v = VNONE;
+            let base_blk = parse_dispatch_chain(pk, &pk.bodies[y.def as usize], &mut tiers, &mut lvl_v);
+            if base_blk == NONE {
+                continue;
+            }
+            let mut base_b = Body::empty();
+            pk.bodies[y.def as usize].copy_into(&mut base_b);
+            let b0 = base_b.blocks[0];
+            let je = base_b.edge(base_blk, []);
+            base_b.insts.set(lvl_v as usize, Inst { op: O_ICONST, ty: T_I8, aux: 0, a: 0, b: 0, c: 0 });
+            base_b.insts.set(
+                (b0.start + b0.len - 1) as usize,
+                Inst { op: O_JMP, ty: T_NONE, aux: 0, a: je, b: 0, c: 0 },
+            );
+            o.renumber(pk, &mut base_b);
+            let base_cpu = pk.cpu_of(&pk.bodies[y.def as usize]);
+            let mut fall_sym = s as u32;
+            let mut fall_def = NONE;
+            let mut fall_cpu = base_cpu;
+            let mut any_drop = false;
+            let mut any_kept = false;
+            let mut i = tiers.len();
+            while i > 0 {
+                i -= 1;
+                let cs = tiers[i].clone_sym;
+                let cd = pk.syms[cs as usize].def;
+                let can_match = cd != NONE && cd < held && (tiers[i].cmp == C_UGE || !any_kept);
+                let mut matched = false;
+                if can_match {
+                    let cb = &pk.bodies[cd as usize];
+                    let c_cpu = pk.cpu_of(cb);
+                    let fb = if fall_def == NONE {
+                        &base_b
+                    } else {
+                        &pk.bodies[fall_def as usize]
+                    };
+                    if !cpu_diff_sensitive(cb, c_cpu, fall_cpu) && same_body_dispatch(cb, fb, cs, fall_sym) {
+                        matched = true;
+                    }
+                }
+                if matched {
+                    tiers.index_mut(i).drop = true;
+                    any_drop = true;
+                    if alias[cs as usize] == NONE {
+                        alias[cs as usize] = fall_sym;
+                    }
+                } else {
+                    any_kept = true;
+                    fall_sym = cs;
+                    fall_def = cd;
+                    fall_cpu = if cd != NONE {
+                        pk.cpu_of(&pk.bodies[cd as usize])
+                    } else {
+                        base_cpu
+                    };
+                }
+            }
+            if !any_drop {
+                continue;
+            }
+            changed = true;
+            if !any_kept {
+                *pk.bodies.index_mut(y.def as usize) = base_b;
+            } else {
+                let mut nb = replace(pk.bodies.index_mut(y.def as usize), Body::empty());
+                for ti in 0..tiers.len() {
+                    if !tiers[ti].drop {
+                        continue;
+                    }
+                    let cbk = nb.blocks[tiers[ti].check_blk as usize];
+                    let je2 = nb.edge(tiers[ti].next_blk, []);
+                    nb.insts.set(
+                        (cbk.start + cbk.len - 1) as usize,
+                        Inst { op: O_JMP, ty: T_NONE, aux: 0, a: je2, b: 0, c: 0 },
+                    );
+                }
+                o.renumber(pk, &mut nb);
+                *pk.bodies.index_mut(y.def as usize) = nb;
+            }
+            if y.def as usize < finals.len() && finals[y.def as usize].is_some() {
+                let mut fb = Body::empty();
+                pk.bodies[y.def as usize].copy_into(&mut fb);
+                finals.set(y.def as usize, Some(Box::new(fb)));
+            }
+        }
+        if !changed {
+            break;
+        }
+        // Rewrite calls/references to deduplicated clones across all bodies so higher callers can also collapse.
+        for s in 0..ns {
+            let mut cur = alias[s];
+            for _ in 0..8 {
+                if cur == NONE || alias[cur as usize] == NONE {
+                    break;
+                }
+                cur = alias[cur as usize];
+            }
+            alias[s] = cur;
+        }
+        for k in 0..held as usize {
+            let b = pk.bodies.index_mut(k);
+            let mut mod_b = false;
+            for q in 0..b.syms.len() {
+                let to = alias[b.syms[q] as usize];
+                if to != NONE {
+                    b.syms.set(q, to);
+                    mod_b = true;
+                }
+            }
+            if mod_b && k < finals.len() {
+                if let Some(fb) = finals.index_mut(k) {
+                    let f = fb.deref_mut();
+                    for q in 0..f.syms.len() {
+                        let to = alias[f.syms[q] as usize];
+                        if to != NONE {
+                            f.syms.set(q, to);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(package) fn waits(

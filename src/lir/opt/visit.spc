@@ -1097,12 +1097,18 @@ extend Opt {
             k,
             i,
             &mut t,
-        ) || self.gather_lanes(pk, b, k, i, &mut t) || self.lane0_access(pk, b, k, i, &mut t)) || t.op == O_POPCNT && self.mask_count(
+        ) || self.gather_lanes(pk, b, k, i, &mut t) || self.scatter_lanes(pk, b, k, i, &mut t) || self.lane0_access(
+            pk,
             b,
             k,
             i,
             &mut t,
-        ) || (t.op == O_VOP || t.op == O_FADD || t.op == O_FCMP) && self.float_known(pk, b, i, &mut t) {
+        )) || t.op == O_POPCNT && self.mask_count(b, k, i, &mut t) || (t.op == O_VOP || t.op == O_FADD || t.op == O_FCMP) && self.float_known(
+            pk,
+            b,
+            i,
+            &mut t,
+        ) {
             b.insts[i as usize] = t;
             self.refold = true;
             return true;
@@ -1567,6 +1573,9 @@ extend Opt {
         if t2.a == t.a && t2.b == t.b && t2.c == t.c {
             self.hoist_common(pk, b, k, t);
         }
+        if t2.op == O_BR {
+            self.hoist_common_tls(pk, b, k, t2);
+        }
         return t2;
     }
 
@@ -1741,6 +1750,7 @@ extend Opt {
                 }
                 if !folded_sel {
                     self.hoist_common(pk, b, k, t);
+                    self.hoist_common_tls(pk, b, k, t);
                 }
             }
         }
@@ -3718,6 +3728,9 @@ extend Opt {
             let rtag = ast::pick(priv_st, 0u8, tbaa(t) as u8);
             let rst = ast::pick(priv_st, self.pstate, ast::pick(rtag != 0, self.state, self.tstate[0]));
             self.remember(t.a, t.c, b.type_of(t.b), t.b, rst, self.member(i), rtag);
+            if priv_st && self.inner[k as usize] != NONE && self.hoist_inv_store(pk, b, k, i) {
+                return true;
+            }
         } else if t.op == O_CALL {
             // Call and TLS address CSE: memcmp/vector idioms and pure/read-only call numbering.
             if named_alloc(pk, b, t) == ALLOC_MEMCMP && self.memcmp_eq(pk, b, k, i) {
@@ -3768,4 +3781,216 @@ extend Opt {
         }
         return !same(t, t0);
     }
+
+    const fn tls_only_preds(self: &Self, k: u32, s: u32) bool {
+        if s == k || s as usize + 1 >= self.pred_at.len() {
+            return false;
+        }
+        let p0 = self.pred_at[s as usize];
+        let p1 = self.pred_at[s as usize + 1];
+        if p0 == p1 {
+            return false;
+        }
+        for p in p0..p1 {
+            if self.preds[p as usize] != k {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    const fn tls_in_block(self: &Self, pk: &Package, b: &Body, blk: u32, sym_id: u32, off: u32, hit_barrier: &mut bool) u32 {
+        let yb = b.blocks[blk as usize];
+        if yb.len == 0 {
+            return NONE;
+        }
+        for j in yb.start..yb.start + (yb.len - 1).min(COMMON_MAX) {
+            if self.moved[j as usize] || self.repl[j as usize] != VNONE {
+                continue;
+            }
+            let w = b.insts[j as usize];
+            if w.op == O_SYMADDR && tls_addr(pk, b, w) && w.a == sym_id && w.b == off && w.ty == T_PTR {
+                return j;
+            }
+            if tls_barrier(w) {
+                *hit_barrier = true;
+                return NONE;
+            }
+        }
+        return NONE;
+    }
+
+    const fn tls_in_arm(
+        self: &Self,
+        pk: &Package,
+        b: &Body,
+        k: u32,
+        k_loop: u32,
+        s: u32,
+        sym_id: u32,
+        off: u32,
+        is_direct: &mut bool,
+    ) u32 {
+        *is_direct = false;
+        if s == k || s as usize < self.inner.len() && self.inner[s as usize] != k_loop || b.blocks[s as usize].len == 0 {
+            return NONE;
+        }
+        if self.tls_only_preds(k, s) {
+            let mut bar = false;
+            let found = self.tls_in_block(pk, b, s, sym_id, off, &mut bar);
+            if found != NONE {
+                *is_direct = true;
+                return found;
+            }
+            if bar {
+                return NONE;
+            }
+            let sb = b.blocks[s as usize];
+            let tm = b.insts[(sb.start + sb.len - 1) as usize];
+            if tm.op == O_JMP {
+                let jb = b.edge_target(tm.a);
+                if jb != k && jb != s && self.dominates(k, jb) && (jb as usize >= self.inner.len() || self.inner[jb as usize] == k_loop) && b.blocks[jb as usize].len != 0 {
+                    let mut jbar = false;
+                    return self.tls_in_block(pk, b, jb, sym_id, off, &mut jbar);
+                }
+            }
+            return NONE;
+        }
+        if self.dominates(k, s) {
+            let mut bar = false;
+            return self.tls_in_block(pk, b, s, sym_id, off, &mut bar);
+        }
+        return NONE;
+    }
+
+    // Hoists TLS `O_SYMADDR` instructions unconditionally evaluated on every arm of `O_BR` or
+    // `O_SWITCH` into `k` when no coroutine-preempting/barrier operation intervenes, and enters
+    // them into `self.pure` keyed by `tstate[TBAA_COUNT_DELTA]` so join blocks can CSE too.
+    @noinline
+    fn hoist_common_tls(self: &mut Self, pk: &Package, b: &mut Body, k: u32, t: Inst) {
+        if pk.no_coro_migrate {
+            return;
+        }
+        let mut arms: [u32; COMMON_ARMS_MAX] = [NONE; COMMON_ARMS_MAX];
+        let mut narms: usize = 0;
+        if t.op == O_BR {
+            let s0 = b.edge_target(t.b);
+            let s1 = b.edge_target(t.c);
+            if s0 == s1 || s0 == k || s1 == k {
+                return;
+            }
+            arms[0] = s0;
+            arms[1] = s1;
+            narms = 2;
+        } else if t.op == O_SWITCH {
+            let ne = t.aux as u32 + 1;
+            for q in 0..ne {
+                let s = b.edge_target(b.switch_edge(t, q));
+                if s == k {
+                    return;
+                }
+                let mut seen = false;
+                for a in 0..narms {
+                    if arms[a] == s {
+                        seen = true;
+                        break;
+                    }
+                }
+                if !seen {
+                    if narms == COMMON_ARMS_MAX {
+                        return;
+                    }
+                    arms[narms] = s;
+                    narms += 1;
+                }
+            }
+            if narms < 2 {
+                return;
+            }
+        } else {
+            return;
+        }
+        let k_loop = if k as usize < self.inner.len() {
+            self.inner[k as usize]
+        } else {
+            NONE
+        };
+        let mut seed_arm = usize::MAX;
+        for a in 0..narms {
+            let s = arms[a];
+            if s == k || b.blocks[s as usize].len == 0 || s as usize < self.inner.len() && self.inner[s as usize] != k_loop {
+                return;
+            }
+            if self.tls_only_preds(k, s) {
+                if seed_arm == usize::MAX {
+                    seed_arm = a;
+                }
+            } else if !self.dominates(k, s) {
+                return;
+            }
+        }
+        if seed_arm == usize::MAX {
+            return;
+        }
+        let sb = b.blocks[arms[seed_arm] as usize];
+        let mut matches: [u32; COMMON_ARMS_MAX] = [NONE; COMMON_ARMS_MAX];
+        let mut is_dir: [bool; COMMON_ARMS_MAX] = [false; COMMON_ARMS_MAX];
+        for i in sb.start..sb.start + (sb.len - 1).min(COMMON_MAX) {
+            if self.moved[i as usize] || self.repl[i as usize] != VNONE {
+                continue;
+            }
+            let u = b.insts[i as usize];
+            if tls_barrier(u) {
+                break;
+            }
+            if u.op != O_SYMADDR || !tls_addr(pk, b, u) {
+                continue;
+            }
+            let h = mix(value_hash(b, u), self.tstate[TBAA_COUNT_DELTA as usize] as u64 + 1);
+            if let Some(prev) = self.pure.get(&h) {
+                if same_value(b, as_plain(b.insts[(*prev) as usize]), u) {
+                    continue;
+                }
+            }
+            matches[seed_arm] = i;
+            is_dir[seed_arm] = true;
+            let mut all_ok = true;
+            let mut distinct_other = false;
+            for a in 0..narms {
+                if a == seed_arm {
+                    continue;
+                }
+                let mut dir = false;
+                let f = self.tls_in_arm(pk, b, k, k_loop, arms[a], u.a, u.b, &mut dir);
+                if f == NONE {
+                    all_ok = false;
+                    break;
+                }
+                matches[a] = f;
+                is_dir[a] = dir;
+                if f != i {
+                    distinct_other = true;
+                }
+            }
+            if !all_ok || !distinct_other {
+                continue;
+            }
+            self.moved[i as usize] = true;
+            self.blk_of[i as usize] = k;
+            self.hoisted.push(k as u64 << 32 | i as u64);
+            for a in 0..narms {
+                if a != seed_arm && is_dir[a] {
+                    self.repl[matches[a] as usize] = i;
+                }
+            }
+            self.rewrote = true;
+            self.enter(LOG_PURE, h, i);
+        }
+    }
+}
+
+const fn tls_barrier(u: Inst) bool {
+    return u.op == O_CALL || u.op == O_CALLIND || u.op == O_ASM || u.op == O_FENCE || u.op == O_PANIC || u.op == O_UNREACHABLE || u.op == O_SYS && !sys_is_prefetch(
+        u.aux,
+    );
 }

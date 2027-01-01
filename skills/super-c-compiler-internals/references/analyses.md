@@ -63,7 +63,7 @@ Per-package facts (`Run::new`, chunk-parallel collection with serial effect fixp
 |---|---|---|---|
 | Call sites, identical instance body classes (`duplicates`), Tarjan SCC call-graph levels/job edges | `calls_of`, `duplicates`, `levels` | `Calls`, `Run.dup`, `Run.level`/`edges`/`order` | end of run / build |
 | Interprocedural memory effects, escaping parameters, and post-opt return summaries (`BodySum`) | `effects`, `own_effects`, `own_escapes`, `Opt::compute_summary` | `Sym.fx`, `Sym.esc`, `Run.wargs`, `Package.sums` / `Reads::summary` | end of build (`dead_args` updates `wargs`) |
-| Whole-package internal/rare-callee flags and top-down scalar/length arg facts | `internalize_and_prune`, `pre_rare_callees`, `prop_top_down`, `mark_rare_callees` | `Sym.pkg_internal`, `Sym.rare_callee`, `Run.pre_rare`, `Held.pm_calls`, entry `O_ASSUME` | end of build |
+| Whole-package internal/rare-callee flags and top-down scalar/length arg facts | `internalize_and_prune`, `prop_top_down`, `mark_rare_callees` | `Sym.pkg_internal`, `Sym.rare_callee`, `Held.pm_calls`, entry `O_ASSUME` | end of build |
 | Inliner shape and finished body facts | `Run::new`, `il::facts` | `Run.shape`, `Run.ok` | end of build |
 | Optimizer cache symbol/body/output hashes | `lir::ocache::Cache` | `Run.oc`, `.opt_cache/pack` and `index` | next optimizing build |
 
