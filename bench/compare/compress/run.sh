@@ -38,15 +38,19 @@ PY
 
 "$SUPERC" build bench/compare/compress/super_c.spc --profile=release --target-cpu=native -o "$out/sc_bench"
 
-CFLAGS="-O3 -mcpu=native"
+CFLAGS="-O3 -mcpu=native -flto=full"
 LIBS="-lz"
 if [ -f /opt/homebrew/include/lz4.h ]; then
   CFLAGS="$CFLAGS -DHAS_LZ4 -I/opt/homebrew/include -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib"
   LIBS="$LIBS -llz4"
 fi
+if [ -f /opt/homebrew/include/zstd.h ]; then
+  CFLAGS="$CFLAGS -DHAS_ZSTD -I/opt/homebrew/include -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib"
+  LIBS="$LIBS -lzstd"
+fi
 "$CC" $CFLAGS bench/compare/compress/c_compress.c $LIBS -o "$out/c_bench"
 
 printf '\n=== Super-C (--profile=release --target-cpu=native) ===\n'
 "$out/sc_bench" "$corpus" "$ITERS"
-printf '\n=== C (-O3 -mcpu=native: liblz4 + system zlib) ===\n'
+printf '\n=== C (-O3 -mcpu=native -flto=full: liblz4 + libzstd + system zlib) ===\n'
 "$out/c_bench" "$corpus" "$ITERS"

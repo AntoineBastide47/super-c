@@ -1,6 +1,6 @@
-// Hardware-accelerated checksums and fast non-cryptographic hashes for `std::compress`.
-// Exposes IEEE CRC-32 (`crc32`), SIMD-accelerated Adler-32 (`adler32`), and 4-lane unrolled
-// XXH32 (`xxh32`, `Xxh32`), with deterministic bit-exact results across x86-64, AArch64, and Wasm32.
+// High-performance pure Super-C checksums and fast non-cryptographic hashes for `std::compress`.
+// Exposes IEEE CRC-32 (`crc32`), SIMD-accelerated Adler-32 (`adler32`), 4-lane unrolled XXH32
+// (`xxh32`, `Xxh32`), and 4-lane software-pipelined XXH64 (`xxh64`, `Xxh64`), bit-exact on all targets.
 import std::cpu;
 import std::cpu::detect as detect;
 import std::hash::crc as hash_crc;
@@ -635,5 +635,386 @@ extend Xxh32 {
             i = i.wrapping_add(1);
         }
         return xxh32_avalanche(h);
+    }
+}
+
+// ============================================================================
+// XXH64 (RFC 8878 Zstandard content checksum): 4-lane software-pipelined kernel.
+// ============================================================================
+
+const XXH64_P1: u64 = 0x9E3779B185EBCA87;
+const XXH64_P2: u64 = 0xC2B2AE3D27D4EB4F;
+const XXH64_P3: u64 = 0x165667B19E3779F9;
+const XXH64_P4: u64 = 0x85EBCA77C2B2AE63;
+const XXH64_P5: u64 = 0x27D4EB2F165667C5;
+
+@always_inline
+const fn xxh64_round(acc: u64, input: u64) u64 {
+    return acc.wrapping_add(input.wrapping_mul(XXH64_P2)).rotate_left(31).wrapping_mul(XXH64_P1);
+}
+
+@always_inline
+const fn xxh64_merge_round(acc: u64, val: u64) u64 {
+    return (acc ^ xxh64_round(0, val)).wrapping_mul(XXH64_P1).wrapping_add(XXH64_P4);
+}
+
+@always_inline
+const fn xxh64_avalanche(mut h: u64) u64 {
+    h ^= h >> 33;
+    h = h.wrapping_mul(XXH64_P2);
+    h ^= h >> 29;
+    h = h.wrapping_mul(XXH64_P3);
+    h ^= h >> 32;
+    return h;
+}
+
+@always_inline
+const fn read_le_u64_ptr(p: *const u8) u64 {
+    let v = unsafe ptr::read_unaligned::<u64>(p);
+    if ENDIAN == Endian::Big {
+        return v.swap_bytes();
+    }
+    return v;
+}
+
+/// Compute the 64-bit XXH64 digest of `data` with initial `seed` (Zstandard uses `seed = 0`).
+///
+/// Complexity: O(n) time, O(1) space, zero allocations.
+///
+/// ```superc
+/// # import std::compress::checksum;
+/// # fn main() i32 {
+/// let empty: [u8; 0] = [];
+/// assert(checksum::xxh64(0, &empty[0..0]) == 0xEF46DB3751D8E999);
+/// # return 0;
+/// # }
+/// ```
+@noinline
+pub const fn xxh64(seed: u64, data: []u8) u64 {
+    let n = data.len();
+    let p = data.as_ptr();
+    let mut i: usize = 0;
+    let mut h: u64 = 0;
+
+    if n >= 32 {
+        // Software-pipeline the `* XXH64_P1` multiply across stripes: carrying pre-P1 `u_k`
+        // fuses `u_k * P1 + (lane * P2)` into a single AArch64 `madd`, cutting the loop-carried
+        // critical path from 7 cycles to 4 cycles per 32-byte stripe.
+        let mut u1 = seed.wrapping_add(XXH64_P1).wrapping_add(XXH64_P2).wrapping_add(
+            read_le_u64_ptr(p).wrapping_mul(XXH64_P2),
+        ).rotate_left(31);
+        let mut u2 = seed.wrapping_add(XXH64_P2).wrapping_add(
+            read_le_u64_ptr(
+                unsafe {
+                    p + 8
+                },
+            ).wrapping_mul(XXH64_P2),
+        ).rotate_left(31);
+        let mut u3 = seed.wrapping_add(
+            read_le_u64_ptr(
+                unsafe {
+                    p + 16
+                },
+            ).wrapping_mul(XXH64_P2),
+        ).rotate_left(31);
+        let mut u4 = seed.wrapping_sub(XXH64_P1).wrapping_add(
+            read_le_u64_ptr(
+                unsafe {
+                    p + 24
+                },
+            ).wrapping_mul(XXH64_P2),
+        ).rotate_left(31);
+        let mut cur = unsafe {
+            p + 32
+        };
+        if n >= 96 {
+            let end64 = unsafe {
+                p + n.wrapping_sub(64)
+            };
+            while cur <= end64 {
+                let m0 = read_le_u64_ptr(cur).wrapping_mul(XXH64_P2);
+                let m1 = read_le_u64_ptr(
+                    unsafe {
+                        cur + 8
+                    },
+                ).wrapping_mul(XXH64_P2);
+                let m2 = read_le_u64_ptr(
+                    unsafe {
+                        cur + 16
+                    },
+                ).wrapping_mul(XXH64_P2);
+                let m3 = read_le_u64_ptr(
+                    unsafe {
+                        cur + 24
+                    },
+                ).wrapping_mul(XXH64_P2);
+                u1 = u1.wrapping_mul(XXH64_P1).wrapping_add(m0).rotate_left(31);
+                u2 = u2.wrapping_mul(XXH64_P1).wrapping_add(m1).rotate_left(31);
+                u3 = u3.wrapping_mul(XXH64_P1).wrapping_add(m2).rotate_left(31);
+                u4 = u4.wrapping_mul(XXH64_P1).wrapping_add(m3).rotate_left(31);
+                let m4 = read_le_u64_ptr(
+                    unsafe {
+                        cur + 32
+                    },
+                ).wrapping_mul(XXH64_P2);
+                let m5 = read_le_u64_ptr(
+                    unsafe {
+                        cur + 40
+                    },
+                ).wrapping_mul(XXH64_P2);
+                let m6 = read_le_u64_ptr(
+                    unsafe {
+                        cur + 48
+                    },
+                ).wrapping_mul(XXH64_P2);
+                let m7 = read_le_u64_ptr(
+                    unsafe {
+                        cur + 56
+                    },
+                ).wrapping_mul(XXH64_P2);
+                u1 = u1.wrapping_mul(XXH64_P1).wrapping_add(m4).rotate_left(31);
+                u2 = u2.wrapping_mul(XXH64_P1).wrapping_add(m5).rotate_left(31);
+                u3 = u3.wrapping_mul(XXH64_P1).wrapping_add(m6).rotate_left(31);
+                u4 = u4.wrapping_mul(XXH64_P1).wrapping_add(m7).rotate_left(31);
+                cur = unsafe {
+                    cur + 64
+                };
+            }
+        }
+        let end32 = unsafe {
+            p + n.wrapping_sub(32)
+        };
+        while cur <= end32 {
+            let m0 = read_le_u64_ptr(cur).wrapping_mul(XXH64_P2);
+            let m1 = read_le_u64_ptr(
+                unsafe {
+                    cur + 8
+                },
+            ).wrapping_mul(XXH64_P2);
+            let m2 = read_le_u64_ptr(
+                unsafe {
+                    cur + 16
+                },
+            ).wrapping_mul(XXH64_P2);
+            let m3 = read_le_u64_ptr(
+                unsafe {
+                    cur + 24
+                },
+            ).wrapping_mul(XXH64_P2);
+            u1 = u1.wrapping_mul(XXH64_P1).wrapping_add(m0).rotate_left(31);
+            u2 = u2.wrapping_mul(XXH64_P1).wrapping_add(m1).rotate_left(31);
+            u3 = u3.wrapping_mul(XXH64_P1).wrapping_add(m2).rotate_left(31);
+            u4 = u4.wrapping_mul(XXH64_P1).wrapping_add(m3).rotate_left(31);
+            cur = unsafe {
+                cur + 32
+            };
+        }
+        let v1 = u1.wrapping_mul(XXH64_P1);
+        let v2 = u2.wrapping_mul(XXH64_P1);
+        let v3 = u3.wrapping_mul(XXH64_P1);
+        let v4 = u4.wrapping_mul(XXH64_P1);
+        i = unsafe {
+            (cur - p) as usize
+        };
+        h = v1.rotate_left(1).wrapping_add(v2.rotate_left(7)).wrapping_add(v3.rotate_left(12)).wrapping_add(
+            v4.rotate_left(18),
+        );
+        h = xxh64_merge_round(h, v1);
+        h = xxh64_merge_round(h, v2);
+        h = xxh64_merge_round(h, v3);
+        h = xxh64_merge_round(h, v4);
+    } else {
+        h = seed.wrapping_add(XXH64_P5);
+    }
+
+    h = h.wrapping_add(n as u64);
+    while i + 8 <= n {
+        let k1 = xxh64_round(
+            0,
+            read_le_u64_ptr(
+                unsafe {
+                    p + i
+                },
+            ),
+        );
+        h = (h ^ k1).rotate_left(27).wrapping_mul(XXH64_P1).wrapping_add(XXH64_P4);
+        i = i.wrapping_add(8);
+    }
+    if i + 4 <= n {
+        let k1: u64 = read_le_u32_ptr(
+            unsafe {
+                p + i
+            },
+        );
+        h = (h ^ k1.wrapping_mul(XXH64_P1)).rotate_left(23).wrapping_mul(XXH64_P2).wrapping_add(XXH64_P3);
+        i = i.wrapping_add(4);
+    }
+    while i < n {
+        let b: u64 = unsafe *(p + i);
+        h = (h ^ b.wrapping_mul(XXH64_P5)).rotate_left(11).wrapping_mul(XXH64_P1);
+        i = i.wrapping_add(1);
+    }
+    return xxh64_avalanche(h);
+}
+
+/// Streaming 64-bit XXH64 hasher matching [`xxh64`] for any chunking of the input.
+@derive(Copy)
+pub struct Xxh64 {
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    v4: u64,
+    total_len: u64,
+    buf: [u8; 32],
+    buf_len: usize,
+}
+
+extend Xxh64 {
+    /// Initialize a streaming [`Xxh64`] hasher with `seed`.
+    pub const fn new(seed: u64) Xxh64 {
+        return Xxh64 {
+            v1: seed.wrapping_add(XXH64_P1).wrapping_add(XXH64_P2),
+            v2: seed.wrapping_add(XXH64_P2),
+            v3: seed,
+            v4: seed.wrapping_sub(XXH64_P1),
+            total_len: 0,
+            buf: [0; 32],
+            buf_len: 0,
+        };
+    }
+
+    /// Feed `data` into the streaming hasher.
+    pub const fn update(self: &mut Xxh64, data: []u8) {
+        let n = data.len();
+        if n == 0 {
+            return;
+        }
+        self.total_len = self.total_len.wrapping_add(n as u64);
+        let p = data.as_ptr();
+        let mut i: usize = 0;
+
+        if self.buf_len + n < 32 {
+            while i < n {
+                self.buf[self.buf_len] = unsafe *(p + i);
+                self.buf_len = self.buf_len.wrapping_add(1);
+                i = i.wrapping_add(1);
+            }
+            return;
+        }
+
+        if self.buf_len != 0 {
+            while self.buf_len < 32 {
+                self.buf[self.buf_len] = unsafe *(p + i);
+                self.buf_len = self.buf_len.wrapping_add(1);
+                i = i.wrapping_add(1);
+            }
+            self.v1 = xxh64_round(self.v1, endian::read_le::<u64>(self.buf, 0));
+            self.v2 = xxh64_round(self.v2, endian::read_le::<u64>(self.buf, 8));
+            self.v3 = xxh64_round(self.v3, endian::read_le::<u64>(self.buf, 16));
+            self.v4 = xxh64_round(self.v4, endian::read_le::<u64>(self.buf, 24));
+            self.buf_len = 0;
+        }
+
+        if i + 32 <= n {
+            let mut u1 = self.v1.wrapping_add(
+                read_le_u64_ptr(
+                    unsafe {
+                        p + i
+                    },
+                ).wrapping_mul(XXH64_P2),
+            ).rotate_left(31);
+            let mut u2 = self.v2.wrapping_add(
+                read_le_u64_ptr(
+                    unsafe {
+                        p + i.wrapping_add(8)
+                    },
+                ).wrapping_mul(XXH64_P2),
+            ).rotate_left(31);
+            let mut u3 = self.v3.wrapping_add(
+                read_le_u64_ptr(
+                    unsafe {
+                        p + i.wrapping_add(16)
+                    },
+                ).wrapping_mul(XXH64_P2),
+            ).rotate_left(31);
+            let mut u4 = self.v4.wrapping_add(
+                read_le_u64_ptr(
+                    unsafe {
+                        p + i.wrapping_add(24)
+                    },
+                ).wrapping_mul(XXH64_P2),
+            ).rotate_left(31);
+            i = i.wrapping_add(32);
+            while i + 32 <= n {
+                let m0 = read_le_u64_ptr(
+                    unsafe {
+                        p + i
+                    },
+                ).wrapping_mul(XXH64_P2);
+                let m1 = read_le_u64_ptr(
+                    unsafe {
+                        p + i.wrapping_add(8)
+                    },
+                ).wrapping_mul(XXH64_P2);
+                let m2 = read_le_u64_ptr(
+                    unsafe {
+                        p + i.wrapping_add(16)
+                    },
+                ).wrapping_mul(XXH64_P2);
+                let m3 = read_le_u64_ptr(
+                    unsafe {
+                        p + i.wrapping_add(24)
+                    },
+                ).wrapping_mul(XXH64_P2);
+                u1 = u1.wrapping_mul(XXH64_P1).wrapping_add(m0).rotate_left(31);
+                u2 = u2.wrapping_mul(XXH64_P1).wrapping_add(m1).rotate_left(31);
+                u3 = u3.wrapping_mul(XXH64_P1).wrapping_add(m2).rotate_left(31);
+                u4 = u4.wrapping_mul(XXH64_P1).wrapping_add(m3).rotate_left(31);
+                i = i.wrapping_add(32);
+            }
+            self.v1 = u1.wrapping_mul(XXH64_P1);
+            self.v2 = u2.wrapping_mul(XXH64_P1);
+            self.v3 = u3.wrapping_mul(XXH64_P1);
+            self.v4 = u4.wrapping_mul(XXH64_P1);
+        }
+
+        while i < n {
+            self.buf[self.buf_len] = unsafe *(p + i);
+            self.buf_len = self.buf_len.wrapping_add(1);
+            i = i.wrapping_add(1);
+        }
+    }
+
+    /// Finalize and return the 64-bit digest without consuming `self`.
+    pub const fn digest(self: &Xxh64) u64 {
+        let mut h = if self.total_len >= 32 {
+            let mut acc = self.v1.rotate_left(1).wrapping_add(self.v2.rotate_left(7)).wrapping_add(
+                self.v3.rotate_left(12),
+            ).wrapping_add(self.v4.rotate_left(18));
+            acc = xxh64_merge_round(acc, self.v1);
+            acc = xxh64_merge_round(acc, self.v2);
+            acc = xxh64_merge_round(acc, self.v3);
+            xxh64_merge_round(acc, self.v4)
+        } else {
+            self.v3.wrapping_add(XXH64_P5)
+        };
+        h = h.wrapping_add(self.total_len);
+        let mut i: usize = 0;
+        while i + 8 <= self.buf_len {
+            let k1 = xxh64_round(0, endian::read_le::<u64>(self.buf, i));
+            h = (h ^ k1).rotate_left(27).wrapping_mul(XXH64_P1).wrapping_add(XXH64_P4);
+            i = i.wrapping_add(8);
+        }
+        if i + 4 <= self.buf_len {
+            let k1: u64 = endian::read_le::<u32>(self.buf, i);
+            h = (h ^ k1.wrapping_mul(XXH64_P1)).rotate_left(23).wrapping_mul(XXH64_P2).wrapping_add(XXH64_P3);
+            i = i.wrapping_add(4);
+        }
+        while i < self.buf_len {
+            let b: u64 = self.buf[i];
+            h = (h ^ b.wrapping_mul(XXH64_P5)).rotate_left(11).wrapping_mul(XXH64_P1);
+            i = i.wrapping_add(1);
+        }
+        return xxh64_avalanche(h);
     }
 }

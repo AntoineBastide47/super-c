@@ -5,6 +5,7 @@ import std::compress::error as cerr;
 import std::compress::gzip as gzip;
 import std::compress::lz4 as lz4;
 import std::compress::zlib as zlib;
+import std::compress::zstd as zstd;
 import std::platform::clock as clock;
 import stdio;
 import stdlib;
@@ -127,6 +128,19 @@ fn main(args: Vector<str>) i32 {
         }
     }
     report("xxh32", n, n, &mut times, sink);
+
+    let mut sink64: u64 = 0;
+    times.clear();
+    for i in 0..iters + 2 {
+        let t0 = clock::monotonic_ns();
+        let x = ck::xxh64(0, &raw);
+        let t1 = clock::monotonic_ns();
+        sink64 ^= x;
+        if i >= 2 {
+            times.push((t1 - t0) as f64);
+        }
+    }
+    report("xxh64", n, n, &mut times, sink64);
 
     // LZ4 block fast (reusable compressor)
     let mut lz4_comp = lz4::Lz4Compressor::new();
@@ -367,6 +381,90 @@ fn main(args: Vector<str>) i32 {
         }
     }
     report("zlib-L6 decomp", n, comp.len(), &mut times, fnv64(&dec));
+
+    // Zstd L1, L3, L6, L9, L19 (comp + decomp) + parallel L1 & L3
+    let mut zcomp = zstd::ZstdCompressor::new();
+    let mut zdec = zstd::ZstdDecompressor::new();
+    let zlevels: [u32; 5] = [1, 3, 6, 9, 19];
+    let zcnames: [str; 5] = ["zstd-L1 comp", "zstd-L3 comp", "zstd-L6 comp", "zstd-L9 comp", "zstd-L19 comp"];
+    let zdnames: [str; 5] = ["zstd-L1 decomp", "zstd-L3 decomp", "zstd-L6 decomp", "zstd-L9 decomp", "zstd-L19 decomp"];
+    for li in 0..5usize {
+        let lv = zlevels[li];
+        let cnt: usize = if lv >= 19 {
+            1usize
+        } else if lv >= 6 {
+            slow_iters
+        } else {
+            iters
+        };
+        let warm: usize = if lv >= 19 {
+            0usize
+        } else if lv >= 6 {
+            1usize
+        } else {
+            2usize
+        };
+        let zopts = zstd::ZstdOptions::with_level(lv);
+        times.clear();
+        for i in 0..cnt + warm {
+            comp.clear();
+            let t0 = clock::monotonic_ns();
+            let _ = zcomp.compress_into(&raw, zopts, None, &mut comp);
+            let t1 = clock::monotonic_ns();
+            if i >= warm {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        dec.clear();
+        let _ = zdec.decompress_into(&comp, None, cerr::DecodeLimits::unlimited(), &mut dec).unwrap();
+        let zck = fnv64(&dec);
+        if zck != want_ck {
+            eprintln("FAILED: zstd checksum mismatch");
+            return 1;
+        }
+        report(zcnames[li], n, comp.len(), &mut times, zck);
+
+        times.clear();
+        for i in 0..iters + 2 {
+            dec.clear();
+            let t0 = clock::monotonic_ns();
+            let _ = zdec.decompress_into(&comp, None, cerr::DecodeLimits::unlimited(), &mut dec).unwrap();
+            let t1 = clock::monotonic_ns();
+            if i >= 2 {
+                times.push((t1 - t0) as f64);
+            }
+        }
+        report(zdnames[li], n, comp.len(), &mut times, fnv64(&dec));
+    }
+
+    let mut pz = Vector::<u8>::new();
+    let pz_l1 = zstd::ZstdOptions::with_level(1);
+    times.clear();
+    for i in 0..iters + 2 {
+        let t0 = clock::monotonic_ns();
+        pz = zstd::compress_parallel(&raw, pz_l1, 0);
+        let t1 = clock::monotonic_ns();
+        if i >= 2 {
+            times.push((t1 - t0) as f64);
+        }
+    }
+    dec.clear();
+    let _ = zdec.decompress_into(&pz, None, cerr::DecodeLimits::unlimited(), &mut dec).unwrap();
+    report("zstd-parallel-L1 comp", n, pz.len(), &mut times, fnv64(&dec));
+
+    let pz_l3 = zstd::ZstdOptions::with_level(3);
+    times.clear();
+    for i in 0..iters + 2 {
+        let t0 = clock::monotonic_ns();
+        pz = zstd::compress_parallel(&raw, pz_l3, 0);
+        let t1 = clock::monotonic_ns();
+        if i >= 2 {
+            times.push((t1 - t0) as f64);
+        }
+    }
+    dec.clear();
+    let _ = zdec.decompress_into(&pz, None, cerr::DecodeLimits::unlimited(), &mut dec).unwrap();
+    report("zstd-parallel-L3 comp", n, pz.len(), &mut times, fnv64(&dec));
 
     return 0;
 }

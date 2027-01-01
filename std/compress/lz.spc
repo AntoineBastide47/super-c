@@ -83,6 +83,21 @@ pub unsafe const fn match_len(a: *const u8, b: *const u8, max_len: usize) usize 
     return n;
 }
 
+/// Unconditionally wild-copy `len` non-overlapping bytes from `src` to `dst` in 32-byte SIMD chunks.
+///
+/// Safety: `src` and `dst` must not overlap within `32` bytes, and both must have at least
+/// `len + 32` accessible bytes.
+@always_inline
+pub unsafe const fn wild_copy_32(dst: *mut u8, src: *const u8, len: usize) {
+    let v0 = simd::load_unaligned::<u8, 16>(src);
+    simd::store_unaligned::<u8, 16>(dst, v0);
+    let v1 = simd::load_unaligned::<u8, 16>(src + 16);
+    simd::store_unaligned::<u8, 16>(dst + 16, v1);
+    if unlikely(len > 32) {
+        copy_match_wild_long(dst + 32, src + 32, dst + len);
+    }
+}
+
 /// Unconditionally wild-copy `len` non-overlapping bytes from `src` to `dst` in 16-byte SIMD chunks.
 ///
 /// Safety: `src` and `dst` must not overlap within `16` bytes, and both must have at least
@@ -104,6 +119,20 @@ pub unsafe const fn wild_copy_16(dst: *mut u8, src: *const u8, len: usize) {
 
 @noinline
 unsafe const fn copy_match_wild_long(mut dst: *mut u8, mut src: *const u8, end: *mut u8) {
+    // 64 B/iter NEON unroll; store each 16 B vector before the next load so `16 <= offset < 64`
+    // stays exact while non-overlapping copies still pipeline via hardware memory disambiguation.
+    while dst + 64 <= end {
+        let v0 = simd::load_unaligned::<u8, 16>(src);
+        simd::store_unaligned::<u8, 16>(dst, v0);
+        let v1 = simd::load_unaligned::<u8, 16>(src + 16);
+        simd::store_unaligned::<u8, 16>(dst + 16, v1);
+        let v2 = simd::load_unaligned::<u8, 16>(src + 32);
+        simd::store_unaligned::<u8, 16>(dst + 32, v2);
+        let v3 = simd::load_unaligned::<u8, 16>(src + 48);
+        simd::store_unaligned::<u8, 16>(dst + 48, v3);
+        dst = dst + 64;
+        src = src + 64;
+    }
     while dst < end {
         let v = simd::load_unaligned::<u8, 16>(src);
         simd::store_unaligned::<u8, 16>(dst, v);
