@@ -167,14 +167,17 @@ fn prelude_image_records_the_std_text_it_checked() {
     let img = String::from_str("image");
     pimg::write(&cache, 1, 2, &q, &sd, pimg::dir_id(&sd), taken, &img);
     let mut at: usize = 0;
-    assert(pimg::read(&cache, 1, 2, &mut at).is_some(), "an unchanged std tree reads the image");
+    assert(pimg::read(&cache, 1, 2, &q.std_root, &mut at).is_some(), "an unchanged std tree reads the image");
     let mut f = String::new();
     f.format_into("{}/option.spc", sd.as_str());
     let mut text = cli::read_text(&f);
     text.push_str("\n");
     p.mkfile("sc/std/option.spc", &text);
     pimg::write(&cache, 1, 2, &q, &sd, pimg::dir_id(&sd), taken, &img);
-    assert(pimg::read(&cache, 1, 2, &mut at).is_none(), "a std file edited after the load rejects the image");
+    assert(
+        pimg::read(&cache, 1, 2, &q.std_root, &mut at).is_none(),
+        "a std file edited after the load rejects the image",
+    );
 }
 
 // A std file whose modification time is the one the image records, and lay two seconds or more before
@@ -198,9 +201,9 @@ fn prelude_image_trusts_an_old_unchanged_modification_time() {
     text.push_str("\n");
     p.mkfile("sc/std/option.spc", &text);
     let mut at: usize = 0;
-    assert(pimg::read(&cache, 1, 2, &mut at).is_none(), "the edited file's new time rejects the image");
+    assert(pimg::read(&cache, 1, 2, &q.std_root, &mut at).is_none(), "the edited file's new time rejects the image");
     assert(fs::set_times(&f, fs::FileTime::Keep, fs::FileTime::At(old)).is_ok(), "the time sets back");
-    assert(pimg::read(&cache, 1, 2, &mut at).is_some(), "the old time vouches for the file unread");
+    assert(pimg::read(&cache, 1, 2, &q.std_root, &mut at).is_some(), "the old time vouches for the file unread");
 }
 
 // An executable's identity is the content hash its linker records, read from its head: a Mach-O
@@ -268,7 +271,7 @@ fn sweep_deletes_stale_prelude_images() {
     assert(file_count(&dir) == 1, "clean deletes the stale images");
     assert(du::file_mtime(format("{}/.sweep", dir.as_str()).as_str()) != 0, "sweep keeps its stamp");
     let mut at: usize = 0;
-    assert(pimg::read(&dir, 1, me, &mut at).is_some(), "the live image stays");
+    assert(pimg::read(&dir, 1, me, &q2.std_root, &mut at).is_some(), "the live image stays");
     for k in 10..16u64 {
         pimg::write(&dir, k, me, &q2, &sd, pimg::dir_id(&sd), clock::wall_ns(), &img);
     }
@@ -505,4 +508,88 @@ fn source_hashes_are_stamped() {
         assert(cid != pid, "codegen and prover hashes distinct");
         assert(lid != pid, "prelude and prover hashes distinct");
     }
+}
+
+// Relocatable bundled `prelude/` and `prove/` auto-discovery (`<std_root>/prelude`, `<std_root>/prove`):
+// caches generated under one `std_root` hit cleanly when moved beside a copied `std`/`ffi` tree at a
+// different path (with empty `SC_CACHE_DIR`), respect `SC_NO_CACHE=1`, and invalidate when `std/` changes.
+@test
+fn bundled_prelude_and_prove_relocate_across_std_roots() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    let root = p.dir();
+    let ta = format("{}/a", root);
+    let tb = format("{}/b", root);
+    du::mkdir_p(&ta);
+    du::mkdir_p(&tb);
+    cli::copy_std(&ta);
+    cli::copy_std(&tb);
+    p.mkfile(
+        "seed.spc",
+        "import string as ffi_string;\nfn main() i32 {\n    let _ = unsafe ffi_string::strnlen(\"a\\0\".ptr() as *const char, 2);\n    return 0;\n}\n",
+    );
+    p.mkfile(
+        "app.spc",
+        "import string as ffi_string;\nfn main() i32 {\n    let o: Option<i32> = Some(7);\n    let n = unsafe ffi_string::strnlen(\"abc\\0\".ptr() as *const char, 10) as i32;\n    return o.unwrap_or(0) - 7 + n - 3;\n}\n",
+    );
+
+    // 1. Seed `.prelude` and `.prove` under tree A (`a/sc/std`).
+    let seed_env = format(
+        "{}/seed_cache SC_PROVE_FULL_STD=std::option,std::result,std::range,std::box,std::error,string SC_STD_DIR={}/sc/std",
+        root,
+        ta.as_str(),
+    );
+    let r_seed = cli::superc_env_in(root, "SC_CACHE_DIR", &seed_env, "build seed.spc -o seed_bin");
+    assert(r_seed.ok(), "seed build under tree A succeeds");
+    assert(
+        bsys::copy_tree(
+            format("{}/seed_cache/.prelude", root).as_str(),
+            format("{}/sc/prelude", tb.as_str()).as_str(),
+            0,
+        ),
+        "copy bundled prelude beside tree B",
+    );
+    assert(
+        bsys::copy_tree(format("{}/seed_cache/.prove", root).as_str(), format("{}/sc/prove", tb.as_str()).as_str(), 0),
+        "copy bundled prove beside tree B",
+    );
+
+    // 2. Cold build under tree B (`b/sc/std`) with empty `SC_CACHE_DIR` hits both bundled caches
+    // via `<std_root>/prelude` and `<std_root>/prove` auto-discovery without duplicating `.prelude`.
+    let cold_env = format("{}/empty_cache SC_STD_DIR={}/sc/std SC_CEMIT_STATS=1", root, tb.as_str());
+    let r_cold = cli::superc_env_in(root, "SC_CACHE_DIR", &cold_env, "build app.spc -o app_bin");
+    assert(r_cold.ok(), "cold build against relocated bundled caches succeeds");
+    assert(r_cold.out_has("prelude: hit (bundled)"), "relocated bundled prelude hits");
+    let out_s = unsafe str::from_cstr(r_cold.out);
+    let pk = out_s.find("prove: ");
+    assert(pk >= 0, "prove stats printed");
+    let rest = out_s.slice(pk as usize + 7, out_s.len());
+    let sp1 = rest.find(" to prove, ");
+    assert(sp1 > 0, "to-prove count present");
+    let rest2 = rest.slice(sp1 as usize + 11, rest.len());
+    let sp2 = rest2.find(" from the proof record,");
+    assert(sp2 > 0, "from-record count present");
+    let from_rec = rest2.slice(0, sp2 as usize).parse_i64().unwrap_or(0);
+    assert(from_rec >= 5, "relocated bundled prove/<std_root> hits");
+    let empty_pre = format("{}/empty_cache/.prelude", root);
+    assert(!du::is_dir(&empty_pre) || file_count(&empty_pre) == 0, "bundled hit does not duplicate .prelude");
+    let exe = format("{}/app_bin{}", root, unsafe str::from_cstr(cli::binext()));
+    assert_eq(cli::exe_env_in(&exe, root, "SC_NONE", "1", "").exit, 0);
+
+    // 3. `SC_NO_CACHE=1` disables bundled prelude too.
+    let nocache_env = format("1 SC_CACHE_DIR={}/empty_cache SC_STD_DIR={}/sc/std SC_CEMIT_STATS=1", root, tb.as_str());
+    let r_nc = cli::superc_env_in(root, "SC_NO_CACHE", &nocache_env, "build -fno-prove app.spc -o nc_bin");
+    assert(r_nc.ok(), "SC_NO_CACHE build succeeds");
+    assert(!r_nc.out_has("prelude: hit (bundled)"), "SC_NO_CACHE bypasses bundled prelude");
+
+    // 4. Editing tree B's `std/` invalidates the bundled prelude image and picks up the change.
+    p.mkfile("b/sc/std/zz_reloc_edit.spc", "pub fn zz_reloc_edit() i32 {\n    return 19;\n}\n");
+    p.mkfile("app2.spc", "fn main() i32 {\n    return zz_reloc_edit();\n}\n");
+    let r_ed = cli::superc_env_in(root, "SC_CACHE_DIR", &cold_env, "build -fno-prove app2.spc -o app2_bin");
+    assert(r_ed.ok(), "build after std edit succeeds");
+    assert(!r_ed.out_has("prelude: hit (bundled)"), "edited std rejects stale bundled prelude");
+    let exe2 = format("{}/app2_bin{}", root, unsafe str::from_cstr(cli::binext()));
+    assert_eq(cli::exe_env_in(&exe2, root, "SC_NONE", "1", "").exit, 19);
 }

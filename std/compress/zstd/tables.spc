@@ -503,24 +503,18 @@ pub(module) const PREDEF_LL_DEC: [u64; 64] = build_predef_seq_table(&PREDEF_LL_D
 pub(module) const PREDEF_ML_DEC: [u64; 64] = build_predef_seq_table(&PREDEF_ML_DIST[0..53], PREDEF_ML_LOG, 1);
 pub(module) const PREDEF_OF_DEC: [u64; 64] = build_predef_seq_table(&PREDEF_OF_DIST[0..29], PREDEF_OF_LOG, 2);
 
-// Packed single-load encoder extra-bit LUTs:
-// - `LL_EXTRA_INFO[c] = LL_BASE[c] | (LL_BITS[c] << 32)`
-// - `ML_EXTRA_INFO[c] = (ML_BASE[c] - 3) | (ML_BITS[c] << 32)`
-const fn make_ll_extra_info() [u64; 36] {
-    let mut t: [u64; 36] = [0; 36];
+// Combined single-base encoder extra-bit LUT (`0..36` = LL, `36..89` = ML) -> 1 base reg, 0 spills!
+// - `SEQ_EXTRA_INFO[c] = LL_BASE[c] | (LL_BITS[c] << 32)` for `c < 36`
+// - `SEQ_EXTRA_INFO[36 + c] = (ML_BASE[c] - 3) | (ML_BITS[c] << 32)` for `c < 53`
+const fn make_seq_extra_info() [u64; 89] {
+    let mut t: [u64; 89] = [0; 89];
     for i in 0..36usize {
         t[i] = LL_BASE[i] as u64 | LL_BITS[i] as u64 << 32;
     }
-    return t;
-}
-
-const fn make_ml_extra_info() [u64; 53] {
-    let mut t: [u64; 53] = [0; 53];
     for i in 0..53usize {
-        t[i] = ML_BASE[i].wrapping_sub(3) as u64 | ML_BITS[i] as u64 << 32;
+        t[36 + i] = ML_BASE[i].wrapping_sub(3) as u64 | ML_BITS[i] as u64 << 32;
     }
     return t;
 }
 
-pub(module) const LL_EXTRA_INFO: [u64; 36] = make_ll_extra_info();
-pub(module) const ML_EXTRA_INFO: [u64; 53] = make_ml_extra_info();
+pub(module) const SEQ_EXTRA_INFO: [u64; 89] = make_seq_extra_info();

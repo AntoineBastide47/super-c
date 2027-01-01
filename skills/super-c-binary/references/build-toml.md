@@ -126,10 +126,11 @@ keys (last wins). Both key the emit stamp and native object keys. `-march=C` and
   `super-c clean`); `super-c clean --full` deletes out-dir and emitted trees below root without
   removing the shared cache.
 - **Prelude image (`<base>/.prelude/<key><prelude_id>.img`):** caches checked std prelude keyed by
-  std dir, target/arch/features/profile/flags/budgets, stamped `prelude_source_hash()` (`prelude_id()`),
-  and std file hashes + dir listings. Omits disk-backed `std` sources and rebuildable hash tables,
-  LZ4-compresses on-disk payloads, and sweeps stale entries plus idle/LRU entries past a 128 MiB cap
-  (retaining at least 5 newest live images). Disable with `SC_NO_CACHE=1`.
+  target/arch/features/profile/flags/budgets, stamped `prelude_source_hash()` (`prelude_id()`), and
+  `std_root`-relative std file hashes + dir listings (relocatable across installs; read-only bundled
+  fallback at `SC_STD_PRELUDE_DIR` or `<std_root>/prelude`). Omits disk-backed `std` sources and
+  rebuildable hash tables, LZ4-compresses on-disk payloads, and sweeps stale entries plus idle/LRU
+  entries past a 128 MiB cap (retaining at least 5 newest live images). Disable with `SC_NO_CACHE=1`.
 - **Proof cache (`__sc_prove` + `__sc_prove_items_<id>` + `<base>/.prove/<key>`):** skips
   re-proving unchanged modules whose `prover_id` (prover and direct IR-analysis source hash via
   `is_prover_module`, shared across compiler profiles), canonical Core IR body/contract/shell
@@ -137,8 +138,8 @@ keys (last wins). Both key the emit stamp and native object keys. `-march=C` and
   module changes, per-module `__sc_prove_items_<id>` records skip unchanged items (`DefId`) whose
   canonical body hash, module non-fn hash, CTFE reads, and transitive callee contract/transparent
   spec hashes still match. `SC_PROVE_FULL_STD=1` (or a comma-separated `std::...` module list)
-  writes subset-independent `std` records; read-only bundled `std` proofs resolve from
-  `SC_STD_PROVE_DIR` or `<std_root>/../prove`. `SC_CEMIT_STATS=1` reports hit/miss counts.
+  writes subset-independent `std`/`ffi` records; read-only bundled proofs resolve from
+  `SC_STD_PROVE_DIR` or `<std_root>/prove`. `SC_CEMIT_STATS=1` reports hit/miss counts.
 - **Shared native object cache (`<base>/.obj/<codegen_id>_<key>.o`):** reuses compiled native objects
   (`SCO2` envelope with IPRA clobber masks, byte hash, and optional LZ4 compression) across cold
   builds and worktrees for both `std` and user packages when target, profile, stamped

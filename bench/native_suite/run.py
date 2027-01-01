@@ -29,8 +29,8 @@ import bench_ab  # noqa: E402
 # Ground-truth verification table: name -> (n, iters, expected_work_units, expected_digest_u64)
 # Computed directly from `native-benchmarks/programs/<name>/naive.c`.
 REFERENCE_DIGESTS: dict[str, tuple[int, int, int, int]] = {
-    "divisor_sum": (10000, 3, 30000, 13903076958916995270),
-    "walsh_hadamard": (256, 3, 768, 12940342158473096142),
+    "divisor_sum": (100000000, 3, 300000000, 4219246584210564914),
+    "walsh_hadamard": (4096, 3, 12288, 2208304450917443630),
     "max_subarray": (2000, 3, 6000, 8688405768589199265),
     "pipeline": (16384, 3, 49152, 2380461634455290145),
     "chacha20": (4096, 3, 12288, 17551793249590626076),

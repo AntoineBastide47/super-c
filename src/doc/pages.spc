@@ -380,7 +380,7 @@ pub(package) const fn benchmarks_main_html() str<'static> {
   <div class="pillar">
     <div class="pillar-metric"><strong>0.82&times;</strong><em>geomean</em></div>
     <div class="pillar-title">Native vs Clang 23 -O3 -flto=full</div>
-    <p>Across 13 verified compute kernels, Super-C&rsquo;s zero-LLVM <code>a64gen</code> backend wins 11 / 13 (1 tie) and runs ~21% faster overall.</p>
+    <p>Across 13 verified compute kernels, Super-C&rsquo;s zero-LLVM <code>a64gen</code> backend wins 12 / 13 and runs ~22% faster overall.</p>
   </div>
   <div class="pillar">
     <div class="pillar-metric"><strong>0.43</strong><em>sec</em></div>
@@ -414,25 +414,25 @@ pub(package) const fn benchmarks_main_html() str<'static> {
         </tr>
       </thead>
       <tbody>
-        <tr><th scope="row"><code>matmul</code></th><td>64&times;64</td><td>44,375 ns</td><td>96,208 ns</td><td><span class="bench-ratio win">0.46&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:46%"></span></span></td></tr>
-        <tr><th scope="row"><code>life</code></th><td>32&times;32</td><td>40,042 ns</td><td>54,916 ns</td><td><span class="bench-ratio win">0.73&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:73%"></span></span></td></tr>
-        <tr><th scope="row"><code>expr_trees</code></th><td>depth = 10</td><td>57,167 ns</td><td>75,084 ns</td><td><span class="bench-ratio win">0.76&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:76%"></span></span></td></tr>
-        <tr><th scope="row"><code>nqueens</code></th><td>n = 8</td><td>10,125 ns</td><td>13,041 ns</td><td><span class="bench-ratio win">0.78&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:78%"></span></span></td></tr>
-        <tr><th scope="row"><code>compaction</code></th><td>n = 16,384</td><td>23,959 ns</td><td>29,916 ns</td><td><span class="bench-ratio win">0.80&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:80%"></span></span></td></tr>
-        <tr><th scope="row"><code>pipeline</code></th><td>n = 16,384</td><td>4,874 ns</td><td>5,876 ns</td><td><span class="bench-ratio win">0.83&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:83%"></span></span></td></tr>
-        <tr><th scope="row"><code>chacha20</code></th><td>4 KiB</td><td>13,876 ns</td><td>16,416 ns</td><td><span class="bench-ratio win">0.85&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:85%"></span></span></td></tr>
-        <tr><th scope="row"><code>histogram</code></th><td>n = 16,384</td><td>8,500 ns</td><td>9,958 ns</td><td><span class="bench-ratio win">0.85&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:85%"></span></span></td></tr>
-        <tr><th scope="row"><code>lower_bound</code></th><td>n = 4,096</td><td>27,292 ns</td><td>30,541 ns</td><td><span class="bench-ratio win">0.89&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:89%"></span></span></td></tr>
-        <tr><th scope="row"><code>walsh_hadamard</code></th><td>n = 256</td><td>1,875 ns</td><td>2,084 ns</td><td><span class="bench-ratio win">0.90&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:90%"></span></span></td></tr>
-        <tr><th scope="row"><code>crc32c</code></th><td>16 KiB</td><td>24,709 ns</td><td>25,500 ns</td><td><span class="bench-ratio win">0.97&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:97%"></span></span></td></tr>
-        <tr><th scope="row"><code>divisor_sum</code></th><td>n = 10,000</td><td>209 ns</td><td>208 ns</td><td><span class="bench-ratio tie">1.00&times;</span><span class="bench-bar"><span class="bench-bar-fill tie" style="width:100%"></span></span></td></tr>
-        <tr><th scope="row"><code>max_subarray</code></th><td>n = 2,000</td><td>4,083 ns</td><td>3,750 ns</td><td><span class="bench-ratio tie">1.09&times;</span><span class="bench-bar"><span class="bench-bar-fill tie" style="width:100%"></span></span></td></tr>
+        <tr><th scope="row"><code>matmul</code></th><td>64&times;64</td><td>36,166 ns</td><td>78,292 ns</td><td><span class="bench-ratio win">0.46&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:46%"></span></span></td></tr>
+        <tr><th scope="row"><code>expr_trees</code></th><td>depth = 10</td><td>48,000 ns</td><td>64,959 ns</td><td><span class="bench-ratio win">0.74&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:74%"></span></span></td></tr>
+        <tr><th scope="row"><code>walsh_hadamard</code></th><td>n = 4,096</td><td>23,374 ns</td><td>29,875 ns</td><td><span class="bench-ratio win">0.78&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:78%"></span></span></td></tr>
+        <tr><th scope="row"><code>life</code></th><td>32&times;32</td><td>41,541 ns</td><td>52,458 ns</td><td><span class="bench-ratio win">0.79&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:79%"></span></span></td></tr>
+        <tr><th scope="row"><code>pipeline</code></th><td>n = 16,384</td><td>3,832 ns</td><td>4,666 ns</td><td><span class="bench-ratio win">0.82&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:82%"></span></span></td></tr>
+        <tr><th scope="row"><code>histogram</code></th><td>n = 16,384</td><td>8,584 ns</td><td>10,333 ns</td><td><span class="bench-ratio win">0.83&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:83%"></span></span></td></tr>
+        <tr><th scope="row"><code>chacha20</code></th><td>4 KiB</td><td>14,458 ns</td><td>17,125 ns</td><td><span class="bench-ratio win">0.84&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:84%"></span></span></td></tr>
+        <tr><th scope="row"><code>nqueens</code></th><td>n = 8</td><td>11,166 ns</td><td>12,666 ns</td><td><span class="bench-ratio win">0.88&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:88%"></span></span></td></tr>
+        <tr><th scope="row"><code>lower_bound</code></th><td>n = 4,096</td><td>23,250 ns</td><td>26,125 ns</td><td><span class="bench-ratio win">0.89&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:89%"></span></span></td></tr>
+        <tr><th scope="row"><code>divisor_sum</code></th><td>n = 100,000,000</td><td>18,292 ns</td><td>20,500 ns</td><td><span class="bench-ratio win">0.89&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:89%"></span></span></td></tr>
+        <tr><th scope="row"><code>compaction</code></th><td>n = 16,384</td><td>21,083 ns</td><td>23,501 ns</td><td><span class="bench-ratio win">0.90&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:90%"></span></span></td></tr>
+        <tr><th scope="row"><code>crc32c</code></th><td>16 KiB</td><td>20,583 ns</td><td>20,708 ns</td><td><span class="bench-ratio win">0.99&times;</span><span class="bench-bar"><span class="bench-bar-fill win" style="width:99%"></span></span></td></tr>
+        <tr><th scope="row"><code>max_subarray</code></th><td>n = 2,000</td><td>3,126 ns</td><td>3,083 ns</td><td><span class="bench-ratio tie">1.01&times;</span><span class="bench-bar"><span class="bench-bar-fill tie" style="width:100%"></span></span></td></tr>
       </tbody>
       <tfoot>
         <tr>
           <th scope="row">Geometric Mean (13 kernels)</th>
           <td>All digests verified</td>
-          <td colspan="2">Super-C native wins 11 / 13 kernels (1 tie)</td>
+          <td colspan="2">Super-C native wins 12 / 13 kernels</td>
           <td><span class="bench-ratio win"><strong>0.82&times;</strong></span></td>
         </tr>
       </tfoot>
@@ -443,7 +443,7 @@ pub(package) const fn benchmarks_main_html() str<'static> {
 <section class="site-section" aria-labelledby="bench-compile-h">
   <h2 id="bench-compile-h">Compiler Speed &amp; Binary Footprint</h2>
   <div class="cmp-table-wrap">
-    <table class="cmp-table">
+    <table class="cmp-table bench-table">
       <thead>
         <tr>
           <th scope="col">Workload</th>
@@ -542,6 +542,49 @@ pub(package) const fn benchmarks_main_html() str<'static> {
   </div>
 </section>
 
+<section class="site-section" aria-labelledby="bench-compress-h">
+  <h2 id="bench-compress-h">Library Benchmark: <code>std::compress</code> vs C Libraries (LZ4, DEFLATE, gzip, zlib &amp; Zstd)</h2>
+  <p class="site-note">Apple M3 Max (14 cores, 15 timed rounds, 85/85 lanes pass exact FNV-64 round-trip verification on an 8.08 MiB mixed <code>.spc</code>, JSON, and binary corpus). Compares pure Super-C <code>std::compress</code> against C baselines compiled with Clang 23.1.7 <code>-O3 -flto=full -mcpu=native</code>: <code>liblz4 1.11.1</code> (content checksum enabled), <code>libzstd 1.6.0</code> (14 workers, 512 KiB jobs for MT), <code>libdeflate 1.27</code>, <code>zlib-ng 2.3.3</code>, and system <code>zlib</code> with reused contexts. Peak RSS is kernel-measured (<code>wait4</code>) in isolated single-lane runs.</p>
+  <div class="cmp-table-wrap">
+    <table class="cmp-table bench-table">
+      <thead>
+        <tr>
+          <th scope="col">Format / Level</th>
+          <th scope="col">Super-C Comp / Decomp</th>
+          <th scope="col">Ratio</th>
+          <th scope="col">Fastest C (MB/s)</th>
+          <th scope="col">Peak RSS (MB)</th>
+          <th scope="col">vs Fastest C</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><th scope="row">LZ4 Block (fast, 1T)</th><td><strong>1,242 / 7,009</strong></td><td>2.61&times;</td><td><code>liblz4</code> 976 / 5,182</td><td>13.3 vs 13.1</td><td><span class="bench-ratio-inline win">1.27&times;</span> / <span class="bench-ratio-inline win">1.35&times;</span></td></tr>
+        <tr><th scope="row">LZ4 Frame (1T)</th><td><strong>1,078 / 4,137</strong></td><td>2.60&times;</td><td><code>liblz4</code> 806 / 2,490</td><td>13.3 vs 13.2</td><td><span class="bench-ratio-inline win">1.34&times;</span> / <span class="bench-ratio-inline win">1.66&times;</span></td></tr>
+        <tr><th scope="row">DEFLATE L6 (1T)</th><td><strong>185 / 1,711</strong></td><td>3.83&times;</td><td><code>libdeflate</code> 164 / 1,524</td><td>12.8 vs 12.8</td><td><span class="bench-ratio-inline win">1.13&times;</span> / <span class="bench-ratio-inline win">1.12&times;</span></td></tr>
+        <tr><th scope="row">gzip L6 (1T)</th><td><strong>181 / 1,601</strong></td><td>3.83&times;</td><td><code>libdeflate</code> 164 / 1,491</td><td>12.8 vs 12.8</td><td><span class="bench-ratio-inline win">1.10&times;</span> / <span class="bench-ratio-inline win">1.07&times;</span></td></tr>
+        <tr><th scope="row">zlib L6 (1T)</th><td><strong>185 / 1,629</strong></td><td>3.83&times;</td><td><code>libdeflate</code> 164 / 1,536</td><td>12.8 vs 12.8</td><td><span class="bench-ratio-inline win">1.13&times;</span> / <span class="bench-ratio-inline win">1.06&times;</span></td></tr>
+        <tr><th scope="row">Zstd L1 (1T)</th><td><strong>886 / 2,003</strong></td><td>3.46&times;</td><td><code>libzstd</code> 806 / 1,898</td><td>14.0 vs 12.8</td><td><span class="bench-ratio-inline win">1.10&times;</span> / <span class="bench-ratio-inline win">1.05&times;</span></td></tr>
+        <tr><th scope="row">Zstd L3 (default, 1T)</th><td><strong>571 / 1,988</strong></td><td>3.80&times;</td><td><code>libzstd</code> 513 / 1,702</td><td>13.6 vs 13.3</td><td><span class="bench-ratio-inline win">1.11&times;</span> / <span class="bench-ratio-inline win">1.17&times;</span></td></tr>
+        <tr><th scope="row">Zstd L6 (1T)</th><td><strong>230 / 2,044</strong></td><td>4.22&times;</td><td><code>libzstd</code> 178 / 1,986</td><td>16.0 vs 14.9</td><td><span class="bench-ratio-inline win">1.29&times;</span> / <span class="bench-ratio-inline win">1.03&times;</span></td></tr>
+        <tr><th scope="row">Zstd Parallel L1 (MT)</th><td><strong>5,636</strong> / -</td><td>3.31&times;</td><td><code>libzstd</code> 3,052 / -</td><td><strong>17.1</strong> vs 24.4</td><td><span class="bench-ratio-inline win">1.85&times;</span> comp</td></tr>
+        <tr><th scope="row">Zstd Parallel L3 (MT)</th><td><strong>3,757</strong> / -</td><td>3.45&times;</td><td><code>libzstd</code> 2,415 / -</td><td><strong>23.7</strong> vs 28.2</td><td><span class="bench-ratio-inline win">1.56&times;</span> comp</td></tr>
+      </tbody>
+      <tfoot>
+        <tr>
+          <th scope="row">Extra levels (1T)</th>
+          <td colspan="4">LZ4 HC-9 <strong>93.1 / 7,261</strong> (1.42&times; / 1.36&times;) &middot; DEFLATE L1 <strong>617</strong> (1.58&times; <code>zlib-ng</code>) &middot; L9 <strong>93.5</strong> (1.22&times;) &middot; L12 <strong>14.9</strong> (1.26&times; <code>libdeflate</code>) &middot; Zstd L9 <strong>150 / 2,135</strong> (1.16&times; / 1.03&times;) &middot; L19 <strong>3.9 / 1,753</strong> (1.06&times; / 1.18&times;)</td>
+          <td><span class="bench-ratio win"><strong>85/85 OK</strong></span></td>
+        </tr>
+        <tr>
+          <th scope="row">Parallel &amp; checksums</th>
+          <td colspan="4">LZ4 par-256K <strong>6,830</strong> MB/s &middot; gzip par L1 <strong>4,616</strong> / L6 <strong>1,559</strong> MB/s &middot; CRC32 <strong>62.6</strong> GB/s &middot; Adler32 <strong>63.6</strong> GB/s (1.03&times;) &middot; XXH64 <strong>19.8</strong> GB/s (1.42&times;)</td>
+          <td><span class="bench-ratio win"><strong>5 formats</strong></span></td>
+        </tr>
+      </tfoot>
+    </table>
+  </div>
+</section>
+
 <section class="site-section" aria-labelledby="bench-repro-h">
   <h2 id="bench-repro-h">Reproduce on Your Machine</h2>
   <div class="inst-sub-cmds">
@@ -565,6 +608,13 @@ pub(package) const fn benchmarks_main_html() str<'static> {
         <button type="button" class="code-tool-btn inst-copy-btn" data-copy-text="sh bench/compare/json/run.sh">Copy</button>
       </div>
       <pre class="inst-cmd-pre"><code>sh bench/compare/json/run.sh</code></pre>
+    </div>
+    <div class="inst-cmd-card">
+      <div class="inst-cmd-head">
+        <span class="inst-cmd-label">std::compress vs liblz4, libzstd, libdeflate, zlib-ng &amp; zlib</span>
+        <button type="button" class="code-tool-btn inst-copy-btn" data-copy-text="sh bench/compare/compress/run.sh">Copy</button>
+      </div>
+      <pre class="inst-cmd-pre"><code>sh bench/compare/compress/run.sh</code></pre>
     </div>
     <div class="inst-cmd-card">
       <div class="inst-cmd-head">

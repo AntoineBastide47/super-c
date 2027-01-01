@@ -29,9 +29,9 @@ const fn divisor_sum(n: u64) u64 {
 
 fn main(args: Vector<str>) i32 {
     let n = if args.len() >= 2 {
-        parse_u64(args[1], 10000)
+        parse_u64(args[1], 100000000)
     } else {
-        10000u64
+        100000000u64
     };
     let iters = if args.len() >= 3 {
         parse_u64(args[2], 3)

@@ -2128,10 +2128,10 @@ fn img_load(k: usize, p: &mut loader::Package, cirv: &mut iri::Interp) usize {
         tpl.features = tgt::baseline(target, arch);
         let cdir = ocache::prelude_dir();
         let cid = pimg::cache_id(&cdir);
-        let key = dutil::skey_mix(pimg::key(&tpl, &sd, target), 0x4841524E45535300u64 | k as u64);
+        let key = dutil::skey_mix(pimg::key(&tpl, target), 0x4841524E45535300u64 | k as u64);
         if cid != 0 {
             let mut at: usize = 0;
-            switch pimg::read(&cdir, key, cid, &mut at) {
+            switch pimg::read(&cdir, key, cid, &tpl.std_root, &mut at) {
                 Some(b) => {
                     slot.tpl = tpl;
                     slot.buf = b;
@@ -2159,7 +2159,7 @@ fn img_load(k: usize, p: &mut loader::Package, cirv: &mut iri::Interp) usize {
     cirv.inst_asserts.clear();
     let cdir = ocache::prelude_dir();
     let cid = pimg::cache_id(&cdir);
-    let key = dutil::skey_mix(pimg::key(&slot.tpl, &sd, target), 0x4841524E45535300u64 | k as u64);
+    let key = dutil::skey_mix(pimg::key(&slot.tpl, target), 0x4841524E45535300u64 | k as u64);
     img_build(slot, k, &sd, target, arch, &cdir, key, cid);
     let mut t2 = slot.tpl.settings_copy();
     let ok = pimg::load(&mut t2, cirv, slot.buf.as_str().slice(slot.off, slot.buf.len()));

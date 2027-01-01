@@ -49,9 +49,9 @@ fn fwht(input: []u32) Vector<u32> {
 
 fn main(args: Vector<str>) i32 {
     let n = if args.len() >= 2 {
-        parse_u64(args[1], 256)
+        parse_u64(args[1], 4096)
     } else {
-        256u64
+        4096u64
     };
     let iters = if args.len() >= 3 {
         parse_u64(args[2], 3)

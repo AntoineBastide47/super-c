@@ -1159,7 +1159,9 @@ fn superc_site_pages_seo_sitemap_and_footer() {
     assert(bench.as_str().contains("0.82&times;"), "benchmarks.html includes measured geomean");
     assert(bench.as_str().contains("Clang 23.1.7"), "benchmarks.html cites Clang 23.1.7 baseline");
     assert(bench.as_str().contains("-flto=full"), "benchmarks.html cites full LTO baseline");
-    assert(bench.as_str().contains("11 / 13 kernels"), "benchmarks.html includes updated win tally");
+    assert(bench.as_str().contains("12 / 13 kernels"), "benchmarks.html includes updated win tally");
+    assert(bench.as_str().contains("n = 100,000,000"), "benchmarks.html uses scaled divisor_sum input");
+    assert(bench.as_str().contains("n = 4,096"), "benchmarks.html uses scaled walsh_hadamard input");
     assert(bench.as_str().contains("5,545"), "benchmarks.html includes std::json On-Demand throughput");
     assert(bench.as_str().contains("2,606"), "benchmarks.html includes std::json Arena DOM throughput");
     assert(bench.as_str().contains("84/84 OK"), "benchmarks.html reports 84/84 verified JSON lanes");
@@ -1179,13 +1181,26 @@ fn superc_site_pages_seo_sitemap_and_footer() {
     assert(!bench.as_str().contains("bench-notes"), "benchmarks.html omits prose bullet block under JSON table");
     assert(bench.as_str().contains("0.43 s"), "benchmarks.html includes sub-second incremental edit time");
     assert(bench.as_str().contains("bench/compare/json/run.sh"), "benchmarks.html includes JSON reproduction command");
+    assert(
+        bench.as_str().contains("bench/compare/compress/run.sh"),
+        "benchmarks.html includes std::compress reproduction command",
+    );
     assert(bench.as_str().contains("bench/native_suite/run.py"), "benchmarks.html includes reproduction command");
+    assert(bench.as_str().contains("liblz4 1.11.1"), "benchmarks.html compares std::compress against liblz4");
+    assert(bench.as_str().contains("libzstd 1.6.0"), "benchmarks.html compares std::compress against libzstd");
+    assert(bench.as_str().contains("libdeflate 1.27"), "benchmarks.html compares std::compress against libdeflate");
+    assert(bench.as_str().contains("zlib-ng 2.3.3"), "benchmarks.html compares std::compress against zlib-ng");
+    assert(bench.as_str().contains("85/85 OK"), "benchmarks.html reports 85/85 verified compression lanes");
+    assert(bench.as_str().contains("LZ4 Block (fast, 1T)"), "benchmarks.html lists LZ4 Block row");
+    assert(bench.as_str().contains("DEFLATE L6 (1T)"), "benchmarks.html lists DEFLATE L6 row");
+    assert(bench.as_str().contains("Zstd Parallel L1 (MT)"), "benchmarks.html lists Zstd Parallel L1 row");
     let native_pos = bench.as_str().find("id=\"bench-native-h\"");
     let compile_pos = bench.as_str().find("id=\"bench-compile-h\"");
     let json_pos = bench.as_str().find("id=\"bench-json-h\"");
+    let compress_pos = bench.as_str().find("id=\"bench-compress-h\"");
     assert(
-        native_pos >= 0 && compile_pos > native_pos && json_pos > compile_pos,
-        "benchmarks.html orders Native, Compiler, then JSON",
+        native_pos >= 0 && compile_pos > native_pos && json_pos > compile_pos && compress_pos > json_pos,
+        "benchmarks.html orders Native, Compiler, JSON, then Compress",
     );
 
     let stat = read_rel(&out, "status.html");

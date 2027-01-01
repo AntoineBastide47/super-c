@@ -467,18 +467,21 @@ fn crc32_pclmul_x64(c0: u32, data: []u8) u32 {
     }
 
     // Fold 128 -> 64 -> 32 bits via Barrett reduction.
-    let hi64 = immintrin::_mm_srli_si128(x, 8);
+    let hi64 = immintrin::_mm_unpackhi_epi64(x, immintrin::_mm_setzero_si128());
     let t1 = immintrin::_mm_xor_si128(unsafe immintrin::_mm_clmulepi64_si128(x, k64, 0x00), hi64);
     let mask32 = immintrin::_mm_set_epi32(0, 0, 0, -1);
     let t1_lo32 = immintrin::_mm_and_si128(t1, mask32);
-    let t1_hi = immintrin::_mm_srli_si128(t1, 4);
+    let t1_hi = immintrin::_mm_and_si128(
+        immintrin::_mm_shuffle_epi32(t1, 0x39),
+        immintrin::_mm_set_epi32(0, -1, -1, -1),
+    );
     let t2 = immintrin::_mm_xor_si128(unsafe immintrin::_mm_clmulepi64_si128(t1_lo32, k64, 0x10), t1_hi);
     let q = immintrin::_mm_and_si128(
         unsafe immintrin::_mm_clmulepi64_si128(immintrin::_mm_and_si128(t2, mask32), kbar, 0x00),
         mask32,
     );
     let r = immintrin::_mm_xor_si128(t2, unsafe immintrin::_mm_clmulepi64_si128(q, kbar, 0x10));
-    let mut c = immintrin::_mm_extract_epi32(r, 1) as u32;
+    let mut c = (immintrin::_mm_cvtsi128_si64(r) as u64 >> 32) as u32;
     while i < n {
         c = IEEE_TABLE8[0][((c ^ (unsafe *(p + i)) as u32) & 0xFF) as usize] ^ c >> 8;
         i += 1;
@@ -556,13 +559,213 @@ unsafe fn fold_eor3(x: arm_neon::uint64x2_t, k: arm_neon::uint64x2_t, d: arm_neo
     );
 }
 
-// 8-way 128-bit AArch64 NEON PMULL+EOR3 IEEE CRC-32 (128 B/iter, 3 NEON ops/lane, zero moves).
+@arch(aarch64)
+const fn gf2_matrix_times_ieee(mat: [u32; 32], mut vec: u32) u32 {
+    let mut sum: u32 = 0;
+    let mut idx: usize = 0;
+    while vec != 0 {
+        if (vec & 1) != 0 {
+            sum ^= mat[idx];
+        }
+        vec >>= 1;
+        idx += 1;
+    }
+    return sum;
+}
+
+@arch(aarch64)
+const fn gf2_matrix_square_ieee(mat: [u32; 32]) [u32; 32] {
+    let mut sq: [u32; 32] = [0; 32];
+    for n in 0..32usize {
+        sq[n] = gf2_matrix_times_ieee(mat, mat[n]);
+    }
+    return sq;
+}
+
+// Carry-less fold constant advancing a 32-bit IEEE CRC-32 state by `bytes` zero bytes (`bytes >= 5`).
+@arch(aarch64)
+const fn shift_const_ieee(bytes: usize) u32 {
+    let mut mat: [u32; 32] = [0; 32];
+    mat[0] = 0xEDB88320u32;
+    let mut row: u32 = 1;
+    for n in 1..32usize {
+        mat[n] = row;
+        row <<= 1;
+    }
+    let mut steps: u64 = bytes as u64 * 8 - 33;
+    let mut c: u32 = 1u32 << 31;
+    while steps != 0 {
+        if (steps & 1) != 0 {
+            c = gf2_matrix_times_ieee(mat, c);
+        }
+        steps >>= 1;
+        if steps != 0 {
+            mat = gf2_matrix_square_ieee(mat);
+        }
+    }
+    return c;
+}
+
+// 64-bit IEEE CRC-32 lane fold constant for `bits` zero-bit shift (`k = x^bits mod P(x) << 1`).
+@arch(aarch64)
+const fn shift_const_ieee_bits_shl1(bits: usize) u64 {
+    let mut r: u64 = 1u64 << 31;
+    for _ in 0..bits {
+        r = if (r & 1) != 0 {
+            r >> 1 ^ 0xEDB88320u64
+        } else {
+            r >> 1
+        };
+    }
+    return r << 1;
+}
+
+@always_inline
+@arch(aarch64)
+@target_feature([cpu::Feature::Crc, cpu::Feature::Pmull])
+unsafe fn combine2_ieee_v(a: u32, ka: u64, b: u32, kb: u64) u64 {
+    let va_arr: [u64; 2] = [a as u64, b as u64];
+    let vk_arr: [u64; 2] = [ka, kb];
+    let va = arm_neon::vld1q_u64(&va_arr[0]);
+    let vk = arm_neon::vld1q_u64(&vk_arr[0]);
+    let p = arm_neon::veorq_u64(vmull_p64_v(va, vk), vmull_high_p64_v(va, vk));
+    let mut out_arr: [u64; 2] = [0u64, 0u64];
+    arm_neon::vst1q_u64(&mut out_arr[0], p);
+    return out_arr[0] ^ out_arr[1];
+}
+
+// Hybrid 10-way NEON PMULL+EOR3 + 4-way integer crc32x chunk kernel (`pmull_bytes = 160 * M`, `s_bytes = 8 * M`).
+// Kept @noinline at chunk call sites so LLVM does not hoist combine constants into the hot loop and spill.
+@always_inline
+@arch(aarch64)
+@target_feature([cpu::Feature::Crc, cpu::Feature::Pmull, cpu::Feature::Sha3])
+unsafe fn crc32_chunk_10_4x8(
+    c: u32,
+    base: *const u8,
+    pmull_bytes: usize,
+    s_bytes: usize,
+    kp: u64,
+    ks0: u64,
+    ks1: u64,
+    ks2: u64,
+) u32 {
+    const K1280_HI: u64 = shift_const_ieee_bits_shl1(1280 + 32);
+    const K1280_LO: u64 = shift_const_ieee_bits_shl1(1280 - 32);
+    let k1280_arr: [u64; 2] = [K1280_HI, K1280_LO];
+    let k1280 = arm_neon::vld1q_u64(&k1280_arr[0]);
+    let c_arr: [u64; 2] = [c as u64, 0u64];
+    let cvec = arm_neon::vld1q_u64(&c_arr[0]);
+
+    let mut x0 = arm_neon::veorq_u64(arm_neon::vld1q_u64(base as *const u64), cvec);
+    let mut x1 = arm_neon::vld1q_u64((base + 16) as *const u64);
+    let mut x2 = arm_neon::vld1q_u64((base + 32) as *const u64);
+    let mut x3 = arm_neon::vld1q_u64((base + 48) as *const u64);
+    let mut x4 = arm_neon::vld1q_u64((base + 64) as *const u64);
+    let mut x5 = arm_neon::vld1q_u64((base + 80) as *const u64);
+    let mut x6 = arm_neon::vld1q_u64((base + 96) as *const u64);
+    let mut x7 = arm_neon::vld1q_u64((base + 112) as *const u64);
+    let mut x8 = arm_neon::vld1q_u64((base + 128) as *const u64);
+    let mut x9 = arm_neon::vld1q_u64((base + 144) as *const u64);
+
+    let mut pp = base + 160;
+    let pp_end = base + pmull_bytes;
+    let mut q0 = base + pmull_bytes;
+    let mut q1 = q0 + s_bytes;
+    let mut q2 = q1 + s_bytes;
+    let mut q3 = q2 + s_bytes;
+    let mut s0 = arm_neon::__crc32d(0, ptr::read_unaligned::<u64>(q0));
+    let mut s1 = arm_neon::__crc32d(0, ptr::read_unaligned::<u64>(q1));
+    let mut s2 = arm_neon::__crc32d(0, ptr::read_unaligned::<u64>(q2));
+    let mut s3 = arm_neon::__crc32d(0, ptr::read_unaligned::<u64>(q3));
+    q0 = q0 + 8;
+    q1 = q1 + 8;
+    q2 = q2 + 8;
+    q3 = q3 + 8;
+
+    while pp < pp_end {
+        let d0 = arm_neon::vld1q_u64(pp as *const u64);
+        let d1 = arm_neon::vld1q_u64((pp + 16) as *const u64);
+        x0 = fold_eor3(x0, k1280, d0);
+        x1 = fold_eor3(x1, k1280, d1);
+        s0 = arm_neon::__crc32d(s0, ptr::read_unaligned::<u64>(q0));
+        let d2 = arm_neon::vld1q_u64((pp + 32) as *const u64);
+        let d3 = arm_neon::vld1q_u64((pp + 48) as *const u64);
+        x2 = fold_eor3(x2, k1280, d2);
+        x3 = fold_eor3(x3, k1280, d3);
+        s1 = arm_neon::__crc32d(s1, ptr::read_unaligned::<u64>(q1));
+        let d4 = arm_neon::vld1q_u64((pp + 64) as *const u64);
+        let d5 = arm_neon::vld1q_u64((pp + 80) as *const u64);
+        x4 = fold_eor3(x4, k1280, d4);
+        x5 = fold_eor3(x5, k1280, d5);
+        s2 = arm_neon::__crc32d(s2, ptr::read_unaligned::<u64>(q2));
+        let d6 = arm_neon::vld1q_u64((pp + 96) as *const u64);
+        let d7 = arm_neon::vld1q_u64((pp + 112) as *const u64);
+        x6 = fold_eor3(x6, k1280, d6);
+        x7 = fold_eor3(x7, k1280, d7);
+        s3 = arm_neon::__crc32d(s3, ptr::read_unaligned::<u64>(q3));
+        let d8 = arm_neon::vld1q_u64((pp + 128) as *const u64);
+        let d9 = arm_neon::vld1q_u64((pp + 144) as *const u64);
+        x8 = fold_eor3(x8, k1280, d8);
+        x9 = fold_eor3(x9, k1280, d9);
+        pp = pp + 160;
+        q0 = q0 + 8;
+        q1 = q1 + 8;
+        q2 = q2 + 8;
+        q3 = q3 + 8;
+    }
+
+    let k1024_arr: [u64; 2] = [0x1E88EF372u64, 0x14A7FE880u64];
+    let k512_arr: [u64; 2] = [0x154442BD4u64, 0x1C6E41596u64];
+    let k128_arr: [u64; 2] = [0x1751997D0u64, 0x0CCAA009Eu64];
+    let k1024 = arm_neon::vld1q_u64(&k1024_arr[0]);
+    let k512 = arm_neon::vld1q_u64(&k512_arr[0]);
+    let k128 = arm_neon::vld1q_u64(&k128_arr[0]);
+
+    x8 = fold_eor3(x0, k1024, x8);
+    x9 = fold_eor3(x1, k1024, x9);
+    let y0 = fold_eor3(x2, k512, x6);
+    let y1 = fold_eor3(x3, k512, x7);
+    let y2 = fold_eor3(x4, k512, x8);
+    let y3 = fold_eor3(x5, k512, x9);
+    let mut x = fold_eor3(y0, k128, y1);
+    x = fold_eor3(x, k128, y2);
+    x = fold_eor3(x, k128, y3);
+
+    let mut out_arr: [u64; 2] = [0u64, 0u64];
+    arm_neon::vst1q_u64(&mut out_arr[0], x);
+    let mut cp = arm_neon::__crc32d(0, out_arr[0]);
+    cp = arm_neon::__crc32d(cp, out_arr[1]);
+    let comb = combine2_ieee_v(cp, kp, s0, ks0) ^ combine2_ieee_v(s1, ks1, s2, ks2);
+    return arm_neon::__crc32d(0, comb) ^ s3;
+}
+
 @noinline
 @arch(aarch64)
 @target_feature([cpu::Feature::Crc, cpu::Feature::Pmull, cpu::Feature::Sha3])
-fn crc32_pmull_eor3_a64(c0: u32, data: []u8) u32 {
-    let n = data.len();
-    let p = data.as_ptr();
+unsafe fn crc32_chunk_120k(c: u32, base: *const u8) u32 {
+    const KP: u64 = shift_const_ieee(20480);
+    const KS0: u64 = shift_const_ieee(15360);
+    const KS1: u64 = shift_const_ieee(10240);
+    const KS2: u64 = shift_const_ieee(5120);
+    return crc32_chunk_10_4x8(c, base, 102400, 5120, KP, KS0, KS1, KS2);
+}
+
+@noinline
+@arch(aarch64)
+@target_feature([cpu::Feature::Crc, cpu::Feature::Pmull, cpu::Feature::Sha3])
+unsafe fn crc32_chunk_24k(c: u32, base: *const u8) u32 {
+    const KP: u64 = shift_const_ieee(4096);
+    const KS0: u64 = shift_const_ieee(3072);
+    const KS1: u64 = shift_const_ieee(2048);
+    const KS2: u64 = shift_const_ieee(1024);
+    return crc32_chunk_10_4x8(c, base, 20480, 1024, KP, KS0, KS1, KS2);
+}
+
+// 8-way 128-bit AArch64 NEON PMULL+EOR3 IEEE CRC-32 for small inputs (< 24 KiB) and hybrid tails.
+@noinline
+@arch(aarch64)
+@target_feature([cpu::Feature::Crc, cpu::Feature::Pmull, cpu::Feature::Sha3])
+unsafe fn crc32_pmull8_eor3_a64(c0: u32, p: *const u8, n: usize) u32 {
     let mut c = c0;
     let mut i: usize = 0;
 
@@ -571,71 +774,96 @@ fn crc32_pmull_eor3_a64(c0: u32, data: []u8) u32 {
         let k512_arr: [u64; 2] = [0x154442BD4u64, 0x1C6E41596u64];
         let k128_arr: [u64; 2] = [0x1751997D0u64, 0x0CCAA009Eu64];
         let c_arr: [u64; 2] = [c as u64, 0u64];
-        let k1024 = unsafe arm_neon::vld1q_u64(&k1024_arr[0]);
-        let k512 = unsafe arm_neon::vld1q_u64(&k512_arr[0]);
-        let k128 = unsafe arm_neon::vld1q_u64(&k128_arr[0]);
-        let cvec = unsafe arm_neon::vld1q_u64(&c_arr[0]);
+        let k1024 = arm_neon::vld1q_u64(&k1024_arr[0]);
+        let k512 = arm_neon::vld1q_u64(&k512_arr[0]);
+        let k128 = arm_neon::vld1q_u64(&k128_arr[0]);
+        let cvec = arm_neon::vld1q_u64(&c_arr[0]);
 
-        let mut x0 = arm_neon::veorq_u64(unsafe arm_neon::vld1q_u64(p as *const u64), cvec);
-        let mut x1 = unsafe arm_neon::vld1q_u64((p + 16) as *const u64);
-        let mut x2 = unsafe arm_neon::vld1q_u64((p + 32) as *const u64);
-        let mut x3 = unsafe arm_neon::vld1q_u64((p + 48) as *const u64);
-        let mut x4 = unsafe arm_neon::vld1q_u64((p + 64) as *const u64);
-        let mut x5 = unsafe arm_neon::vld1q_u64((p + 80) as *const u64);
-        let mut x6 = unsafe arm_neon::vld1q_u64((p + 96) as *const u64);
-        let mut x7 = unsafe arm_neon::vld1q_u64((p + 112) as *const u64);
+        let mut x0 = arm_neon::veorq_u64(arm_neon::vld1q_u64(p as *const u64), cvec);
+        let mut x1 = arm_neon::vld1q_u64((p + 16) as *const u64);
+        let mut x2 = arm_neon::vld1q_u64((p + 32) as *const u64);
+        let mut x3 = arm_neon::vld1q_u64((p + 48) as *const u64);
+        let mut x4 = arm_neon::vld1q_u64((p + 64) as *const u64);
+        let mut x5 = arm_neon::vld1q_u64((p + 80) as *const u64);
+        let mut x6 = arm_neon::vld1q_u64((p + 96) as *const u64);
+        let mut x7 = arm_neon::vld1q_u64((p + 112) as *const u64);
         i = 128;
 
         while i.wrapping_add(128) <= n {
-            let d0 = unsafe arm_neon::vld1q_u64((p + i) as *const u64);
-            let d1 = unsafe arm_neon::vld1q_u64((p + i.wrapping_add(16)) as *const u64);
-            let d2 = unsafe arm_neon::vld1q_u64((p + i.wrapping_add(32)) as *const u64);
-            let d3 = unsafe arm_neon::vld1q_u64((p + i.wrapping_add(48)) as *const u64);
-            let d4 = unsafe arm_neon::vld1q_u64((p + i.wrapping_add(64)) as *const u64);
-            let d5 = unsafe arm_neon::vld1q_u64((p + i.wrapping_add(80)) as *const u64);
-            let d6 = unsafe arm_neon::vld1q_u64((p + i.wrapping_add(96)) as *const u64);
-            let d7 = unsafe arm_neon::vld1q_u64((p + i.wrapping_add(112)) as *const u64);
-            x0 = unsafe fold_eor3(x0, k1024, d0);
-            x1 = unsafe fold_eor3(x1, k1024, d1);
-            x2 = unsafe fold_eor3(x2, k1024, d2);
-            x3 = unsafe fold_eor3(x3, k1024, d3);
-            x4 = unsafe fold_eor3(x4, k1024, d4);
-            x5 = unsafe fold_eor3(x5, k1024, d5);
-            x6 = unsafe fold_eor3(x6, k1024, d6);
-            x7 = unsafe fold_eor3(x7, k1024, d7);
+            let d0 = arm_neon::vld1q_u64((p + i) as *const u64);
+            let d1 = arm_neon::vld1q_u64((p + i.wrapping_add(16)) as *const u64);
+            let d2 = arm_neon::vld1q_u64((p + i.wrapping_add(32)) as *const u64);
+            let d3 = arm_neon::vld1q_u64((p + i.wrapping_add(48)) as *const u64);
+            let d4 = arm_neon::vld1q_u64((p + i.wrapping_add(64)) as *const u64);
+            let d5 = arm_neon::vld1q_u64((p + i.wrapping_add(80)) as *const u64);
+            let d6 = arm_neon::vld1q_u64((p + i.wrapping_add(96)) as *const u64);
+            let d7 = arm_neon::vld1q_u64((p + i.wrapping_add(112)) as *const u64);
+            x0 = fold_eor3(x0, k1024, d0);
+            x1 = fold_eor3(x1, k1024, d1);
+            x2 = fold_eor3(x2, k1024, d2);
+            x3 = fold_eor3(x3, k1024, d3);
+            x4 = fold_eor3(x4, k1024, d4);
+            x5 = fold_eor3(x5, k1024, d5);
+            x6 = fold_eor3(x6, k1024, d6);
+            x7 = fold_eor3(x7, k1024, d7);
             i = i.wrapping_add(128);
         }
 
-        x0 = unsafe fold_eor3(x0, k512, x4);
-        x1 = unsafe fold_eor3(x1, k512, x5);
-        x2 = unsafe fold_eor3(x2, k512, x6);
-        x3 = unsafe fold_eor3(x3, k512, x7);
+        x0 = fold_eor3(x0, k512, x4);
+        x1 = fold_eor3(x1, k512, x5);
+        x2 = fold_eor3(x2, k512, x6);
+        x3 = fold_eor3(x3, k512, x7);
 
-        let mut x = unsafe fold_eor3(x0, k128, x1);
-        x = unsafe fold_eor3(x, k128, x2);
-        x = unsafe fold_eor3(x, k128, x3);
+        let mut x = fold_eor3(x0, k128, x1);
+        x = fold_eor3(x, k128, x2);
+        x = fold_eor3(x, k128, x3);
 
         while i.wrapping_add(16) <= n {
-            let d = unsafe arm_neon::vld1q_u64((p + i) as *const u64);
-            x = unsafe fold_eor3(x, k128, d);
+            let d = arm_neon::vld1q_u64((p + i) as *const u64);
+            x = fold_eor3(x, k128, d);
             i = i.wrapping_add(16);
         }
 
         let mut out_arr: [u64; 2] = [0u64, 0u64];
-        unsafe arm_neon::vst1q_u64(&mut out_arr[0], x);
+        arm_neon::vst1q_u64(&mut out_arr[0], x);
         c = arm_neon::__crc32d(0, out_arr[0]);
         c = arm_neon::__crc32d(c, out_arr[1]);
     }
 
     while i.wrapping_add(8) <= n {
-        c = arm_neon::__crc32d(c, unsafe ptr::read_unaligned::<u64>(p + i));
+        c = arm_neon::__crc32d(c, ptr::read_unaligned::<u64>(p + i));
         i = i.wrapping_add(8);
     }
     while i < n {
-        c = arm_neon::__crc32b(c, unsafe *(p + i));
+        c = arm_neon::__crc32b(c, *(p + i));
         i = i.wrapping_add(1);
     }
     return c;
+}
+
+// Hybrid 10-way PMULL+EOR3 + 4-way integer crc32x for >= 24 KiB, 8-way PMULL+EOR3 for small buffers and tails.
+@noinline
+@arch(aarch64)
+@target_feature([cpu::Feature::Crc, cpu::Feature::Pmull, cpu::Feature::Sha3])
+fn crc32_pmull_eor3_a64(c0: u32, data: []u8) u32 {
+    let n = data.len();
+    let p = data.as_ptr();
+    if n < 24576 {
+        return unsafe crc32_pmull8_eor3_a64(c0, p, n);
+    }
+    let mut c = c0;
+    let mut off: usize = 0;
+
+    while off.wrapping_add(122880) <= n {
+        c = unsafe crc32_chunk_120k(c, p + off);
+        off = off.wrapping_add(122880);
+    }
+    while off.wrapping_add(24576) <= n {
+        c = unsafe crc32_chunk_24k(c, p + off);
+        off = off.wrapping_add(24576);
+    }
+
+    return unsafe crc32_pmull8_eor3_a64(c, p + off, n.wrapping_sub(off));
 }
 
 // 8-way 128-bit AArch64 NEON PMULL IEEE CRC-32 (128 B/iter, zero-move virtual-reg folding).

@@ -607,38 +607,10 @@ jobs:
           ./super-c build ci/parallel_smoke.spc -o smoke
           SC_LEAK_CHECK=fatal ./smoke
 
-      - name: Pre-generate bundled std proof cache
+      - name: Pre-generate bundled std caches
         run: |
           set -eu
-          rm -rf dist_prove_tmp
-          mkdir -p dist_prove_tmp/cache
-          cat > dist_prove_tmp/all_std.spc << 'EOF'
-          import std::slice;
-          import std::map;
-          import std::set;
-          import std::array;
-          import std::box;
-          import std::iter;
-          import std::float;
-          import std::int;
-          import std::static_vector;
-          import std::collections::bits;
-          import std::collections::btree;
-          import std::collections::deque;
-          import std::collections::heap;
-          import std::fs as sfs;
-          import std::net as snet;
-          import std::time as stime;
-          import std::parallel::runtime as prt;
-          import std::simd;
-          import std::math::all;
-          fn main() i32 {
-              return 0;
-          }
-          EOF
-          SC_PROVE_FULL_STD=1 SC_CACHE_DIR="$PWD/dist_prove_tmp/cache" ./super-c build dist_prove_tmp/all_std.spc -o dist_prove_tmp/a_dbg
-          SC_PROVE_FULL_STD=1 SC_CACHE_DIR="$PWD/dist_prove_tmp/cache" ./super-c release dist_prove_tmp/all_std.spc -o dist_prove_tmp/a_rel
-          test -d dist_prove_tmp/cache/.prove
+          sh ci/gen-dist-caches.sh dist_cache_tmp ./super-c
 
       - name: Package
         run: |
@@ -648,10 +620,11 @@ jobs:
           mkdir -p "dist/${name}"
           cp super-c "dist/${name}/super-c"
           cp -R std ffi "dist/${name}/"
-          cp -R dist_prove_tmp/cache/.prove "dist/${name}/prove"
+          cp -R dist_cache_tmp/cache/.prove "dist/${name}/prove"
+          cp -R dist_cache_tmp/cache/.prelude "dist/${name}/prelude"
           tar -C dist -czf "${name}.tar.gz" "${name}"
           echo "ASSET=${name}.tar.gz" >> "$GITHUB_ENV"
-          rm -rf dist_prove_tmp
+          rm -rf dist_cache_tmp
 
       - uses: actions/upload-artifact@v7
         with:
@@ -833,6 +806,13 @@ jobs:
           for n in $CONTRACT_NONDET_FILES; do ex="$ex --exclude=$n"; done
           diff -r $ex /tmp/wasm-gen1 build/release/raw
 
+      - name: Pre-generate bundled std caches
+        run: |
+          set -eu
+          wasmtime compile super-c.wasm -o super-c.cwasm
+          sh ci/gen-dist-caches.sh --wasm dist_cache_tmp super-c.wasm super-c.cwasm
+          rm -f super-c.cwasm
+
       - name: Package
         run: |
           set -eu
@@ -840,7 +820,10 @@ jobs:
           mkdir -p "dist/${name}"
           cp super-c.wasm "dist/${name}/"
           cp -R std ffi "dist/${name}/"
+          cp -R dist_cache_tmp/cache/.prove "dist/${name}/prove"
+          cp -R dist_cache_tmp/cache/.prelude "dist/${name}/prelude"
           tar -C dist -czf "${name}.tar.gz" "${name}"
+          rm -rf dist_cache_tmp
 
       - uses: actions/upload-artifact@v7
         with:

@@ -2326,7 +2326,7 @@ fn render_install_page_html(site: &model::DocSite) String {
 fn render_benchmarks_page_html(site: &model::DocSite) String {
     let mut out = String::with_capacity(16384);
     let title = "Benchmarks: Compiler Speed & Native ARM64 Codegen - Super-C";
-    let desc = "Measured 13-kernel native ARM64 a64gen benchmarks vs Clang 23.1.7 -O3 -flto=full (0.82x geomean, 11/13 wins), self-hosted release compiler speed (0.43 s 1-file edit), and std::json throughput and peak RSS vs simdjson, Glaze, yyjson, sonic-rs, Go sonic, and orjson (5.54 GB/s On-Demand, 2.61 GB/s Arena DOM, 6.65 GB/s serialize, 15.38 GB/s NDJSON).";
+    let desc = "Measured 13-kernel native ARM64 a64gen benchmarks vs Clang 23.1.7 -O3 -flto=full (0.82x geomean, 12/13 wins), self-hosted release compiler speed (0.43 s 1-file edit), std::json vs simdjson/Glaze/yyjson/sonic-rs/Go sonic/orjson, and std::compress (LZ4, DEFLATE, gzip, zlib, Zstd) vs liblz4, libzstd, libdeflate, zlib-ng, and zlib.";
     let jsonld = build_article_jsonld(
         &site.name,
         true,
@@ -4198,12 +4198,17 @@ details[open] > summary .tree-chev::before { transform: rotate(45deg) translate(
 .bench-env-strip { display: flex; flex-wrap: wrap; gap: 0.45rem 1.4rem; margin-top: 1.25rem; padding: 0.72rem 1rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-card); font-family: var(--font-mono); font-size: 0.76rem; color: var(--fg-muted); }
 .bench-env-strip strong { color: var(--fg); }
 .bench-pillars { max-width: none; padding: 1.5rem 0 2.5rem; margin-bottom: 2.5rem; }
+.bench-table { font-size: 0.82rem; line-height: 1.38; }
+.bench-table th, .bench-table td { padding: 0.44rem 0.74rem; }
+.bench-table thead th { padding: 0.5rem 0.74rem; }
+.bench-table tfoot th, .bench-table tfoot td { padding: 0.5rem 0.74rem; }
 .bench-table td { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .bench-table tfoot td[colspan] { white-space: normal; }
 .bench-ratio { display: inline-block; min-width: 3.4rem; font-family: var(--font-mono); font-size: 0.8rem; font-weight: 600; }
-.bench-ratio.win { color: var(--req); }
-.bench-ratio.tie { color: var(--accent); }
-.bench-ratio.slow { color: var(--danger); }
+.bench-ratio-inline { font-family: var(--font-mono); font-size: 0.79rem; font-weight: 600; }
+.bench-ratio.win, .bench-ratio-inline.win { color: var(--req); }
+.bench-ratio.tie, .bench-ratio-inline.tie { color: var(--accent); }
+.bench-ratio.slow, .bench-ratio-inline.slow { color: var(--danger); }
 .bench-bar { display: inline-block; vertical-align: middle; width: 120px; height: 7px; border-radius: 99px; background: var(--bg-alt); border: 1px solid var(--border); overflow: hidden; margin-left: 0.45rem; }
 .bench-bar-fill { display: block; height: 100%; border-radius: 99px; }
 .bench-bar-fill.win { background: var(--req); }

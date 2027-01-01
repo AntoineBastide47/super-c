@@ -450,13 +450,15 @@ fn update_replaces_binary_and_respects_checkout_layout() {
     let _ = fs::set_permissions(&pkg_bin, 0o755);
     p.mkfile(format("pkg/{}/std/fresh.txt", stem).as_str(), "fresh-std\n");
     p.mkfile(format("pkg/{}/ffi/fresh.txt", stem).as_str(), "fresh-ffi\n");
+    p.mkfile(format("pkg/{}/prove/fresh.txt", stem).as_str(), "fresh-prove\n");
+    p.mkfile(format("pkg/{}/prelude/fresh.txt", stem).as_str(), "fresh-prelude\n");
     let mirror = loader::join2(root, "mirror");
     du::mkdir_p(&mirror);
     let archive = loader::join2(&mirror, asset);
     assert(update_test_pack(&pkg_dir, stem, &archive), "pack release archive");
     let mirror_url = file_url_of(&mirror);
 
-    // 1. Installed layout (`install.sh`: <prefix>/bin/super-c + <prefix>/std + <prefix>/ffi).
+    // 1. Installed layout (`install.sh`: <prefix>/bin/super-c + <prefix>/{std,ffi,prove,prelude}).
     let inst_bin_dir = loader::join2(root, "inst/bin");
     du::mkdir_p(&inst_bin_dir);
     let inst_exe = loader::join2(&inst_bin_dir, &bin_name);
@@ -464,14 +466,20 @@ fn update_replaces_binary_and_respects_checkout_layout() {
     let _ = fs::set_permissions(&inst_exe, 0o755);
     p.mkfile("inst/std/stale.txt", "stale\n");
     p.mkfile("inst/ffi/stale.txt", "stale\n");
+    p.mkfile("inst/prove/stale.txt", "stale\n");
+    p.mkfile("inst/prelude/stale.txt", "stale\n");
 
     assert_eq(bupd::update_from(&mirror_url, &inst_exe), 0);
     let run1 = run_exe_plain(&inst_exe, root, "");
     assert(run1.ok() && run1.out_has("updated-ok"), "replaced binary executes");
     assert_eq(cli::read_text(format("{}/inst/std/fresh.txt", root).as_str()).as_str(), "fresh-std\n");
     assert_eq(cli::read_text(format("{}/inst/ffi/fresh.txt", root).as_str()).as_str(), "fresh-ffi\n");
+    assert_eq(cli::read_text(format("{}/inst/prove/fresh.txt", root).as_str()).as_str(), "fresh-prove\n");
+    assert_eq(cli::read_text(format("{}/inst/prelude/fresh.txt", root).as_str()).as_str(), "fresh-prelude\n");
     assert(fs::stat(format("{}/inst/std/stale.txt", root).as_str()).is_err(), "stale std removed");
     assert(fs::stat(format("{}/inst/ffi/stale.txt", root).as_str()).is_err(), "stale ffi removed");
+    assert(fs::stat(format("{}/inst/prove/stale.txt", root).as_str()).is_err(), "stale prove removed");
+    assert(fs::stat(format("{}/inst/prelude/stale.txt", root).as_str()).is_err(), "stale prelude removed");
 
     // 2. Source checkout layout (.git present): binary replaced, tracked std/ untouched.
     let repo_dir = loader::join2(root, "repo");

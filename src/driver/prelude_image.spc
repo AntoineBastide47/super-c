@@ -3,6 +3,7 @@
 // continue stage 2 identically. Images key on `(settings hash, prelude_id)`, omit disk-backed
 // `std` sources and rebuildable hash tables, LZ4-compress the on-disk payload, and validate
 // against recorded std file hashes/mtimes and directory listings; `sweep` prunes stale entries.
+import stdlib;
 import module::loader as loader;
 import std::platform::fs;
 import ir::interp as iri;
@@ -14,17 +15,15 @@ import driver::util as *;
 import utils::persist as *;
 
 // Format version; bump whenever any persisted struct layout or wire format changes.
-const IMAGE_VER: u64 = 16;
+const IMAGE_VER: u64 = 17;
 const IMAGE_LZ4: u64 = 1;
 
 // Minimum mtime age (2 s, covering FAT timestamp granularity) before load to trust mtime without rehashing.
 const SAME_SECOND: i64 = 2000000000;
 
-/// Compute the cache key for `p`'s prelude-affecting settings and type-table hash mode.
-pub(package) fn key(p: &loader::Package, std_dir: str, target: i32) u64 {
+/// Compute the relocatable cache key for `p`'s prelude-affecting settings and type-table hash mode.
+pub(package) fn key(p: &loader::Package, target: i32) u64 {
     let mut h = skey_mix(FNV_BASIS, IMAGE_VER);
-    h = mix_str(h, std_dir);
-    h = mix_str(h, &p.std_root);
     h = skey_mix(h, target as u64);
     h = skey_mix(h, p.arch as u64);
     h = skey_mix(h, p.features.w[0]);
@@ -37,6 +36,26 @@ pub(package) fn key(p: &loader::Package, std_dir: str, target: i32) u64 {
     h = mix_str(h, p.profile_name());
     // Type-table hash buckets depend on `TS_COLLIDE`.
     return skey_mix(h, (unsafe TS_COLLIDE) as u64);
+}
+
+/// Resolve the read-only bundled prelude cache directory (`SC_STD_PRELUDE_DIR` or `<std_root>/prelude`).
+pub(package) fn bundled_dir(p: &loader::Package) String {
+    let off = stdlib::getenv("SC_NO_CACHE");
+    if off != null && unsafe *off != 0 as char {
+        return String::new();
+    }
+    let ov = stdlib::get_env("SC_STD_PRELUDE_DIR").unwrap_or(String::new());
+    if ov.len() != 0 {
+        return ov;
+    }
+    if p.std_root.len() == 0 {
+        return String::new();
+    }
+    let d = loader::join2(&p.std_root, "prelude");
+    if is_dir(&d) {
+        return d;
+    }
+    return String::new();
 }
 
 const fn mix_str(h: u64, s: str) u64 {
@@ -100,34 +119,124 @@ const fn listing_id(st: u8, names: &Vector<String>) u64 {
     return h;
 }
 
+const fn trim_trailing_sep(s: str) str {
+    let mut n = s.len();
+    while n > 1 && (s.byte_at(n - 1) == b'/' || s.byte_at(n - 1) == b'\\') {
+        n -= 1;
+    }
+    return s.slice(0, n);
+}
+
+const fn rel_to_root<'a>(path: str<'a>, std_root: str) (bool, str<'a>) {
+    if path.len() == 0 || std_root.len() == 0 {
+        return (false, path);
+    }
+    let root = trim_trailing_sep(std_root);
+    if root == "." {
+        if path == "." {
+            return (true, ".");
+        }
+        if path.starts_with("./") || path.starts_with(".\\") {
+            return (true, path.slice(2, path.len()));
+        }
+        if !ocache::is_abs_path(path) && !path.starts_with("../") && !path.starts_with("..\\") && path != ".." {
+            return (true, path);
+        }
+        return (false, path);
+    }
+    if path == root {
+        return (true, ".");
+    }
+    if root == "/" || root == "\\" {
+        if path.byte_at(0) == b'/' || path.byte_at(0) == b'\\' {
+            return (true, path.slice(1, path.len()));
+        }
+        return (false, path);
+    }
+    if path.len() > root.len() && path.starts_with(root) {
+        let sep = path.byte_at(root.len());
+        if sep == b'/' || sep == b'\\' {
+            return (true, path.slice(root.len() + 1, path.len()));
+        }
+    }
+    return (false, path);
+}
+
+fn resolve_rel(std_root: str, rel: str, is_rel: bool) String {
+    if !is_rel || rel.len() == 0 || std_root.len() == 0 {
+        return String::from_str(rel);
+    }
+    let root = trim_trailing_sep(std_root);
+    if rel == "." {
+        return String::from_str(root);
+    }
+    if root == "." {
+        return String::from_str(rel);
+    }
+    if root == "/" || root == "\\" {
+        let mut out = String::with_capacity(1 + rel.len());
+        out.push_str(root);
+        out.push_str(rel);
+        return out;
+    }
+    return loader::join2(root, rel);
+}
+
+fn canonical_root(std_root: str) String {
+    if std_root.len() == 0 {
+        return String::new();
+    }
+    let trimmed = trim_trailing_sep(std_root);
+    if ocache::is_abs_path(trimmed) {
+        return String::from_str(trimmed);
+    }
+    let rp = loader::real_path_of(trimmed);
+    if rp.len() != 0 {
+        return rp;
+    }
+    return String::from_str(trimmed);
+}
+
 // Persisted dependency manifest stored inside a prelude image for fast staleness validation.
+// File and directory paths under `std_root` are stored relative so images relocate across installs;
+// `std_root` records the creating tree for `sweep` and same-tree mtime fast-path checks.
 @derive(Persist)
 struct Deps {
+    pub(package) std_root: String,
     pub(package) files: Vector<String>,
+    pub(package) file_rel: Vector<u8>,
     pub(package) file_ids: Vector<u64>, // content/stat fingerprints aligned with `files`
     pub(package) file_mts: Vector<i64>, // mtimes aligned with `files`
     pub(package) taken: i64, // wall-clock timestamp when the snapshot was captured
     pub(package) dirs: Vector<String>,
+    pub(package) dir_rel: Vector<u8>,
     pub(package) dir_ids: Vector<u64>, // directory listing fingerprints aligned with `dirs`
 }
 
 fn deps_of(q: &loader::Package, std_dir: str, std_id: u64, taken: i64) Deps {
-    let mut d = Deps { taken: taken };
+    let sr = q.std_root.as_str();
+    let mut d = Deps { std_root: canonical_root(sr), taken: taken };
     for m in 0..q.modules.len() {
         // Synthesized build-constants module has no backing file; its content is hashed in `key`.
         if q.build_module == m as i32 {
             continue;
         }
         let f = &q.modules.at(m).file;
-        d.files.push(f.clone());
+        let (is_rel, rpath) = rel_to_root(f.as_str(), sr);
+        d.files.push(String::from_str(rpath));
+        d.file_rel.push(is_rel as u8);
         d.file_ids.push(q.modules.at(m).src_id);
         d.file_mts.push(modified_ns(f.as_str()));
     }
-    d.dirs.push(String::from_str(std_dir));
+    let (sd_rel, sd_path) = rel_to_root(std_dir, sr);
+    d.dirs.push(String::from_str(sd_path));
+    d.dir_rel.push(sd_rel as u8);
     d.dir_ids.push(std_id);
     let dc = &q.dir_cache;
     for i in 0..dc.dirs.len() {
-        d.dirs.push(dc.dirs.at(i).clone());
+        let (is_rel, rpath) = rel_to_root(dc.dirs.at(i).as_str(), sr);
+        d.dirs.push(String::from_str(rpath));
+        d.dir_rel.push(is_rel as u8);
         d.dir_ids.push(listing_id(dc.state[i], dc.entries.at(i)));
     }
     return d;
@@ -166,18 +275,27 @@ extend Ids {
     }
 }
 
-fn deps_current(d: &Deps, ids: &mut Ids) bool {
+fn deps_current(d: &Deps, std_root: str, ids: &mut Ids) bool {
+    if d.files.len() != d.file_rel.len() || d.files.len() != d.file_ids.len() || d.files.len() != d.file_mts.len() || d.dirs.len() != d.dir_rel.len() || d.dirs.len() != d.dir_ids.len() {
+        return false;
+    }
+    let trimmed = trim_trailing_sep(std_root);
+    let same_root = d.std_root.len() != 0 && (d.std_root.as_str() == trimmed || !ocache::is_abs_path(trimmed) && d.std_root.as_str() == loader::real_path_of(
+        trimmed,
+    ).as_str());
     for i in 0..d.files.len() {
+        let f = resolve_rel(std_root, d.files.at(i).as_str(), d.file_rel[i] != 0);
         let mt = d.file_mts[i];
-        if mt != 0 && mt <= d.taken - SAME_SECOND && modified_ns(d.files.at(i).as_str()) == mt {
+        if same_root && mt != 0 && mt <= d.taken - SAME_SECOND && modified_ns(&f) == mt {
             continue;
         }
-        if ids.file(d.files.at(i)) != d.file_ids[i] {
+        if ids.file(&f) != d.file_ids[i] {
             return false;
         }
     }
     for i in 0..d.dirs.len() {
-        if ids.dir(d.dirs.at(i)) != d.dir_ids[i] {
+        let dir = resolve_rel(std_root, d.dirs.at(i).as_str(), d.dir_rel[i] != 0);
+        if ids.dir(&dir) != d.dir_ids[i] {
             return false;
         }
     }
@@ -199,9 +317,12 @@ const fn is_disk_source(m: &loader::Module) bool {
     return m.file.len() != 0 && m.mtime != 0 && !m.implicit_index && !m.file.as_str().ends_with("/") && mp != "__std::tuple" && mp != "__std::target";
 }
 
-fn save_module(m: &loader::Module, w: &mut Writer) {
+fn save_module(m: &loader::Module, std_root: str, w: &mut Writer) {
     m.path.save(w);
-    m.file.save(w);
+    let (is_rel, rfile) = rel_to_root(&m.file, std_root);
+    w.u64(is_rel as u64);
+    let f = String::from_str(rfile);
+    f.save(w);
     m.orig_src_len.save(w);
     if is_disk_source(m) {
         let base_len = if m.orig_src_len != 0xFFFFFFFF && m.orig_src_len as usize <= m.source.len() {
@@ -231,18 +352,25 @@ fn save_module(m: &loader::Module, w: &mut Writer) {
     m.implicit_index.save(w);
 }
 
-fn load_module(r: &mut Reader) loader::Module {
+fn load_module(std_root: str, r: &mut Reader) loader::Module {
     let mut m = unsafe zeroed::<loader::Module>();
     m.path.load(r);
-    m.file.load(r);
+    let rel_flag = r.u64();
+    let mut raw_file = String::new();
+    raw_file.load(r);
+    if rel_flag > 1 {
+        r.ok = false;
+    }
+    m.file = resolve_rel(std_root, &raw_file, rel_flag == 1);
     m.orig_src_len.load(r);
     let disk = r.u64();
+    let mut disk_mt: i64 = 0;
     if disk == 1 {
         let base_len = r.u64() as usize;
         let mut tail = String::new();
         tail.load(r);
         if r.ok {
-            switch loader::read_file(&m.file) {
+            switch loader::read_file_mt(&m.file, &mut disk_mt) {
                 Some(mut base) => {
                     if base.len() != base_len {
                         r.ok = false;
@@ -269,6 +397,14 @@ fn load_module(r: &mut Reader) loader::Module {
     m.tok_id.load(r);
     m.loc_tok_id.load(r);
     m.mtime.load(r);
+    if disk_mt != 0 {
+        m.mtime = disk_mt;
+    } else if rel_flag == 1 && m.mtime != 0 && m.file.len() != 0 && !m.file.as_str().ends_with("/") {
+        let mt = modified_ns(&m.file);
+        if mt != 0 {
+            m.mtime = mtime_s(mt);
+        }
+    }
     m.ast.load(r);
     m.has_ast.load(r);
     m.prelude.load(r);
@@ -280,9 +416,10 @@ fn load_module(r: &mut Reader) loader::Module {
 }
 
 fn save_into(q: &loader::Package, e: &iri::Interp, w: &mut Writer) {
+    let sr = q.std_root.as_str();
     w.u64(q.modules.len() as u64);
     for i in 0..q.modules.len() {
-        save_module(q.modules.at(i), w);
+        save_module(q.modules.at(i), sr, w);
     }
     q.simd_levels.save(w);
     q.simd_hwcap.save(w);
@@ -321,8 +458,9 @@ pub(package) fn load(p: &mut loader::Package, e: &mut iri::Interp, img: str) boo
     p.modules = Vector::<loader::Module>::with_capacity(nm);
     p.mod_index = Map::<u64, u32>::new();
     p.mod_chain = Vector::<u32>::with_capacity(nm);
+    let sr = p.std_root.as_str();
     for id in 0..nm {
-        let m = load_module(&mut r);
+        let m = load_module(sr, &mut r);
         let h = fnv(&m.path);
         let prev = switch p.mod_index.get(&h) {
             Some(v) => *v,
@@ -414,7 +552,16 @@ pub(package) fn write(
 
 /// Load a validated cached image from `dir`, writing its payload offset to `*at`.
 /// Touches the file mtime on hit for `sweep` LRU retention; returns `None` on miss or stale deps.
-pub(package) fn read(dir: str, key: u64, cid: u64, at: &mut usize) Option<String> {
+pub(package) fn read(dir: str, key: u64, cid: u64, std_root: str, at: &mut usize) Option<String> {
+    return read_inner(dir, key, cid, std_root, true, at);
+}
+
+/// Load a validated cached image from read-only bundled `dir` without updating file mtimes.
+pub(package) fn read_bundled(dir: str, key: u64, cid: u64, std_root: str, at: &mut usize) Option<String> {
+    return read_inner(dir, key, cid, std_root, false, at);
+}
+
+fn read_inner(dir: str, key: u64, cid: u64, std_root: str, touch: bool, at: &mut usize) Option<String> {
     let path = image_path(dir, key, cid);
     let body = loader::read_file(&path);
     if body.is_none() {
@@ -426,10 +573,16 @@ pub(package) fn read(dir: str, key: u64, cid: u64, at: &mut usize) Option<String
     let mut raw_len: usize = 0;
     let mut flags: u64 = 0;
     let mut pay_at: usize = 0;
-    if !parse(&b, b.len(), key, cid, &mut d, &mut raw_len, &mut flags, &mut pay_at) || !deps_current(&d, &mut ids) {
+    if !parse(&b, b.len(), key, cid, &mut d, &mut raw_len, &mut flags, &mut pay_at) || !deps_current(
+        &d,
+        std_root,
+        &mut ids,
+    ) {
         return None;
     }
-    let _ = fs::set_times(&path, fs::FileTime::Now, fs::FileTime::Now);
+    if touch {
+        let _ = fs::set_times(&path, fs::FileTime::Now, fs::FileTime::Now);
+    }
     if (flags & IMAGE_LZ4) != 0 {
         let mut dec = Vector::<u8>::new();
         dec.truncate(0);
@@ -574,5 +727,5 @@ fn live(path: str, name: str, cur_pid: u64, ids: &mut Ids, mt: &mut i64, sz: &mu
             return false;
         }
     }
-    return deps_current(&d, ids);
+    return deps_current(&d, &d.std_root, ids);
 }

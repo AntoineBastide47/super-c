@@ -1105,9 +1105,14 @@ fn publish_batch(
     }
 }
 
-fn try_load_prelude(p: &mut loader::Package, e: &mut iri::Interp, cache: str, key: u64, cid: u64) bool {
+fn try_load_prelude(p: &mut loader::Package, e: &mut iri::Interp, dir: str, key: u64, cid: u64, touch: bool) bool {
     let mut at: usize = 0;
-    switch pimg::read(cache, key, cid, &mut at) {
+    let got = if touch {
+        pimg::read(dir, key, cid, &p.std_root, &mut at)
+    } else {
+        pimg::read_bundled(dir, key, cid, &p.std_root, &mut at)
+    };
+    switch got {
         Some(b) => {
             let mut t = p.settings_copy();
             if pimg::load(&mut t, e, b.as_str().slice(at, b.len())) {
@@ -1128,7 +1133,7 @@ fn try_load_prelude(p: &mut loader::Package, e: &mut iri::Interp, cache: str, ke
 }
 
 /// Load and check the std prelude up to the prelude gate (or restore it from the prelude cache
-/// in `cache`), while speculatively parsing `root_file`'s closure in the background.
+/// in `cache` or bundled `prelude/`), while speculatively parsing `root_file`'s closure in the background.
 /// Runs prelude checks under default evaluator budgets; returns `false` on error.
 pub(package) fn prelude_stage(
     p: &mut loader::Package,
@@ -1139,13 +1144,31 @@ pub(package) fn prelude_stage(
     jobs: u32,
     cache: str,
 ) bool {
-    let key = pimg::key(p, std_dir, target);
-    let cid = pimg::cache_id(cache);
-    if cid != 0 && try_load_prelude(p, e, cache, key, cid) {
+    let key = pimg::key(p, target);
+    let bundled = pimg::bundled_dir(p);
+    let cid = if cache.len() != 0 || bundled.len() != 0 {
+        prelude_id()
+    } else {
+        0
+    };
+    let stats = stdlib::getenv("SC_CEMIT_STATS") != null;
+    if cache.len() != 0 && cid != 0 && try_load_prelude(p, e, cache, key, cid, true) {
+        if stats {
+            eprintln("prelude: hit (cache)");
+        }
+        return true;
+    }
+    if bundled.len() != 0 && cid != 0 && try_load_prelude(p, e, &bundled, key, cid, false) {
+        if stats {
+            eprintln("prelude: hit (bundled)");
+        }
         return true;
     }
     let _lk = pimg::lock_key(cache, key, cid);
-    if cid != 0 && try_load_prelude(p, e, cache, key, cid) {
+    if cache.len() != 0 && cid != 0 && try_load_prelude(p, e, cache, key, cid, true) {
+        if stats {
+            eprintln("prelude: hit (cache)");
+        }
         return true;
     }
     let mut img = String::new();
@@ -1154,7 +1177,7 @@ pub(package) fn prelude_stage(
         let mut q = p.settings_copy();
         q.root_dir = q.std_root.clone();
         q.alt_root = String::new();
-        let std_id = if cid != 0 {
+        let std_id = if cache.len() != 0 && cid != 0 {
             pimg::dir_id(std_dir)
         } else {
             0 as u64
@@ -1175,7 +1198,7 @@ pub(package) fn prelude_stage(
             return false;
         }
         img = pimg::save(&q, &qe);
-        if cid != 0 && q.lint_warnings == 0 {
+        if cache.len() != 0 && cid != 0 && q.lint_warnings == 0 {
             pimg::write(cache, key, cid, &q, std_dir, std_id, taken, &img);
         }
     }

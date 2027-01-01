@@ -1203,7 +1203,12 @@ extend ZstdCompressor {
                 } else {
                     hash_fast_mul::<5>(v)
                 };
-                let h = (m >> 64u32.wrapping_sub(HASH_FAST_LOG)) as usize;
+                let h_log: u32 = if level == 1 {
+                    14u32
+                } else {
+                    HASH_FAST_LOG
+                };
+                let h = (m >> 64u32.wrapping_sub(h_log)) as usize;
                 let tag = ep.wrapping_add(p as u32);
                 unsafe {
                     *(ht + h) = if use_fp8 {
@@ -1372,15 +1377,15 @@ extend ZstdCompressor {
         // ---- Phase 1: LZ77 Match Finding (specialized by compression level) ----
         if level == 1 {
             if likely(use_fp8) {
-                self.match_fast_core::<7, 1, 6, 1>(base, block_start, bsize, ep, max_window, rep1, rep2, rep3);
+                self.match_fast_core::<7, 1, 6, 1, 14>(base, block_start, bsize, ep, max_window, rep1, rep2, rep3);
             } else {
-                self.match_fast_core::<7, 1, 6, 0>(base, block_start, bsize, ep, max_window, rep1, rep2, rep3);
+                self.match_fast_core::<7, 1, 6, 0, 14>(base, block_start, bsize, ep, max_window, rep1, rep2, rep3);
             }
         } else if level == 2 {
             if likely(use_fp8) {
-                self.match_fast_core::<5, 1, 7, 1>(base, block_start, bsize, ep, max_window, rep1, rep2, rep3);
+                self.match_fast_core::<5, 1, 7, 1, 15>(base, block_start, bsize, ep, max_window, rep1, rep2, rep3);
             } else {
-                self.match_fast_core::<5, 1, 7, 0>(base, block_start, bsize, ep, max_window, rep1, rep2, rep3);
+                self.match_fast_core::<5, 1, 7, 0, 15>(base, block_start, bsize, ep, max_window, rep1, rep2, rep3);
             }
         } else if level <= 4 {
             self.match_dfast(base, block_start, bsize, ep, max_window, rep1, rep2, rep3);
@@ -1850,10 +1855,15 @@ extend ZstdCompressor {
         return true;
     }
 
-    // ---- Strategy 1: Fast (L1-L2) — pure-leaf 0-spill 2x-parallel `hash5` (`FP5=1` rejects bogus 4B matches!) ----
-    // ---- Strategy 1: Pure-Leaf 0-Spill 2x Software-Pipelined Fast Matcher (L1-L2) ----
+    // ---- Strategy 1: Pure-Leaf 2x Software-Pipelined Fast Matcher (L1-L2) ----
     @noinline
-    const fn match_fast_core<const HASH_B: usize, const BASE_STEP: usize, const ACCEL_SHIFT: usize, const FP5: usize>(
+    const fn match_fast_core<
+        const HASH_B: usize,
+        const BASE_STEP: usize,
+        const ACCEL_SHIFT: usize,
+        const FP5: usize,
+        const HASH_LOG: u32
+    >(
         self: &mut ZstdCompressor,
         base: *const u8,
         block_start: usize,
@@ -1865,18 +1875,17 @@ extend ZstdCompressor {
         rep3_io: &mut usize,
     ) {
         let ht: *mut u32 = &mut self.ht_fast[0];
-        let seq_base = self.seqs.as_mut_ptr();
-        let mut seq_cur = seq_base;
+        let mut seq_cur = self.seqs.as_mut_ptr();
         let mut rep1 = *rep1_io;
         let mut rep2 = *rep2_io;
         let mut rep3 = *rep3_io;
-        let block_end = block_start.wrapping_add(bsize);
-        let mflimit = block_end.wrapping_sub(16);
+        let block_end_init = block_start.wrapping_add(bsize);
+        let mflimit = block_end_init.wrapping_sub(16);
         let match_limit = unsafe {
-            base + block_end
+            base + block_end_init
         };
-        let min_pos = if block_end > max_window {
-            block_end.wrapping_sub(max_window)
+        let min_pos = if block_end_init > max_window {
+            block_end_init.wrapping_sub(max_window)
         } else {
             0usize
         };
@@ -1887,8 +1896,7 @@ extend ZstdCompressor {
         } else {
             block_start
         };
-        let lit_base = self.lits.as_mut_ptr();
-        let mut lit_p = lit_base;
+        let mut lit_p = self.lits.as_mut_ptr();
 
         while ip < mflimit {
             // 1-branch SWAR 4-offset `rep1` fast-path: windows `[0..3]..[3..6]` ALL contain byte 3,
@@ -1937,7 +1945,7 @@ extend ZstdCompressor {
                             let p2 = ip.wrapping_sub(2);
                             let v2 = unsafe fse::read_le_u64(base + p2);
                             let m2 = hash_fast_mul::<HASH_B>(v2);
-                            let h2 = (m2 >> 64u32.wrapping_sub(HASH_FAST_LOG)) as usize;
+                            let h2 = (m2 >> 64u32.wrapping_sub(HASH_LOG)) as usize;
                             unsafe {
                                 *(ht + h2) = if FP5 != 0 {
                                     ep.wrapping_add(p2 as u32) | m2 as u32 & 0xFF000000u32
@@ -1952,9 +1960,8 @@ extend ZstdCompressor {
             }
 
             // Two-phase branch-clean probe:
-            // - Loop A (near anchor, `ip < anchor + (1 << ACCEL_SHIFT)`): constant `step = 1`, single `u64` load
-            //   for `(v0, v1)` AND single `u64` `rep1` XOR (zero `step` math, zero `q` branches!).
-            // - Loop B (far from anchor, incompressible spans): zero `rep1` loads, smooth `step = 1 + ((ip - anchor) >> ACCEL_SHIFT)`!
+            // - Loop A (near anchor): `step = 1`, 1 `u64` load for `(v0, v1)` + 1-branch `tst` `rep1`.
+            // - Loop B (far from anchor): zero `rep1` loads, `step = BASE_STEP + ((ip - anchor) >> ACCEL_SHIFT)`.
             let mut mpos: usize = 0;
             let mut dist: usize = 0;
             let near_end_raw = anchor.wrapping_add(32usize);
@@ -1967,15 +1974,15 @@ extend ZstdCompressor {
             } else {
                 0usize
             };
-            while BASE_STEP == 1 && ip.wrapping_add(1) < near_lim {
+            while ip.wrapping_add(1) < near_lim {
                 let v0 = unsafe fse::read_le_u64(base + ip);
                 let v1 = v0 >> 8;
                 let v0_32 = v0 as u32;
                 let v1_32 = v1 as u32;
                 let m0 = hash_fast_mul::<HASH_B>(v0);
                 let m1 = hash_fast_mul::<HASH_B>(v1);
-                let h0 = (m0 >> 64u32.wrapping_sub(HASH_FAST_LOG)) as usize;
-                let h1 = (m1 >> 64u32.wrapping_sub(HASH_FAST_LOG)) as usize;
+                let h0 = (m0 >> 64u32.wrapping_sub(HASH_LOG)) as usize;
+                let h1 = (m1 >> 64u32.wrapping_sub(HASH_LOG)) as usize;
                 let m0_32 = m0 as u32;
                 let m1_32 = m1 as u32;
                 let e0 = unsafe *(ht + h0);
@@ -2007,17 +2014,21 @@ extend ZstdCompressor {
                         break;
                     }
                 }
-                let rd = v0 ^ unsafe fse::read_le_u64(base + ip.wrapping_sub(rep1));
-                if rd as u32 == 0 && ip > anchor {
-                    mpos = ip.wrapping_sub(rep1);
-                    dist = rep1;
-                    break;
-                }
-                if (rd >> 8) as u32 == 0 {
-                    ip = ip.wrapping_add(1);
-                    mpos = ip.wrapping_sub(rep1);
-                    dist = rep1;
-                    break;
+                if HASH_B < 7 {
+                    let rd = v0 ^ unsafe fse::read_le_u64(base + ip.wrapping_sub(rep1));
+                    if unlikely((rd & 0x00FFFFFF00u64) == 0) {
+                        if rd as u32 == 0 && ip > anchor {
+                            mpos = ip.wrapping_sub(rep1);
+                            dist = rep1;
+                            break;
+                        }
+                        if (rd >> 8) as u32 == 0 {
+                            ip = ip.wrapping_add(1);
+                            mpos = ip.wrapping_sub(rep1);
+                            dist = rep1;
+                            break;
+                        }
+                    }
                 }
                 unsafe {
                     *(ht + h1) = if FP5 != 0 {
@@ -2059,7 +2070,7 @@ extend ZstdCompressor {
                         let v0 = unsafe fse::read_le_u64(base + ip);
                         let v0_32 = v0 as u32;
                         let m0 = hash_fast_mul::<HASH_B>(v0);
-                        let h0 = (m0 >> 64u32.wrapping_sub(HASH_FAST_LOG)) as usize;
+                        let h0 = (m0 >> 64u32.wrapping_sub(HASH_LOG)) as usize;
                         let m0_32 = m0 as u32;
                         let e0 = unsafe *(ht + h0);
                         unsafe {
@@ -2098,8 +2109,8 @@ extend ZstdCompressor {
                 let v1_32 = v1 as u32;
                 let m0 = hash_fast_mul::<HASH_B>(v0);
                 let m1 = hash_fast_mul::<HASH_B>(v1);
-                let h0 = (m0 >> 64u32.wrapping_sub(HASH_FAST_LOG)) as usize;
-                let h1 = (m1 >> 64u32.wrapping_sub(HASH_FAST_LOG)) as usize;
+                let h0 = (m0 >> 64u32.wrapping_sub(HASH_LOG)) as usize;
+                let h1 = (m1 >> 64u32.wrapping_sub(HASH_LOG)) as usize;
                 let m0_32 = m0 as u32;
                 let m1_32 = m1 as u32;
                 let e0 = unsafe *(ht + h0);
@@ -2188,11 +2199,11 @@ extend ZstdCompressor {
             let mstart = ip;
             ip = ip.wrapping_add(mlen);
             anchor = ip;
-            if ip < mflimit && mlen >= 8 {
+            if HASH_B < 7 && BASE_STEP == 1 && ip < mflimit && mlen >= 8 {
                 let pm = mstart.wrapping_add(2);
                 let vm = unsafe fse::read_le_u64(base + pm);
                 let mm = hash_fast_mul::<HASH_B>(vm);
-                let hm = (mm >> 64u32.wrapping_sub(HASH_FAST_LOG)) as usize;
+                let hm = (mm >> 64u32.wrapping_sub(HASH_LOG)) as usize;
                 unsafe {
                     *(ht + hm) = if FP5 != 0 {
                         ep.wrapping_add(pm as u32) | mm as u32 & 0xFF000000u32
@@ -2206,7 +2217,7 @@ extend ZstdCompressor {
                 let p2 = ip.wrapping_sub(2);
                 let v2 = unsafe fse::read_le_u64(base + p2);
                 let m2 = hash_fast_mul::<HASH_B>(v2);
-                let h2 = (m2 >> 64u32.wrapping_sub(HASH_FAST_LOG)) as usize;
+                let h2 = (m2 >> 64u32.wrapping_sub(HASH_LOG)) as usize;
                 unsafe {
                     *(ht + h2) = if FP5 != 0 {
                         ep.wrapping_add(p2 as u32) | m2 as u32 & 0xFF000000u32
@@ -2238,15 +2249,15 @@ extend ZstdCompressor {
             }
         }
 
-        let tail = block_end.wrapping_sub(anchor);
+        let tail = mflimit.wrapping_add(16).wrapping_sub(anchor);
         if tail > 0 {
             unsafe ptr::copy_nonoverlapping(base + anchor, lit_p, tail);
             lit_p = unsafe {
                 lit_p + tail
             };
         }
-        unsafe self.seqs.set_len((seq_cur as usize).wrapping_sub(seq_base as usize) >> 3);
-        unsafe self.lits.set_len((lit_p - lit_base) as usize);
+        unsafe self.seqs.set_len((seq_cur as usize).wrapping_sub(self.seqs.as_mut_ptr() as usize) >> 3);
+        unsafe self.lits.set_len((lit_p - self.lits.as_mut_ptr()) as usize);
         *rep1_io = rep1;
         *rep2_io = rep2;
         *rep3_io = rep3;
@@ -2579,15 +2590,18 @@ extend ZstdCompressor {
             }
         }
 
-        let tail = block_end.wrapping_sub(anchor);
+        let block_end_fin = unsafe {
+            (match_limit - base) as usize
+        };
+        let tail = block_end_fin.wrapping_sub(anchor);
         if tail > 0 {
             unsafe ptr::copy_nonoverlapping(base + anchor, lit_p, tail);
             lit_p = unsafe {
                 lit_p + tail
             };
         }
-        unsafe self.seqs.set_len((seq_cur as usize).wrapping_sub(seq_base as usize) >> 3);
-        unsafe self.lits.set_len((lit_p - lit_base) as usize);
+        unsafe self.seqs.set_len((seq_cur as usize).wrapping_sub(self.seqs.as_mut_ptr() as usize) >> 3);
+        unsafe self.lits.set_len((lit_p - self.lits.as_mut_ptr()) as usize);
         *rep1_io = rep1;
         *rep2_io = rep2;
         *rep3_io = rep3;
@@ -3190,15 +3204,18 @@ extend ZstdCompressor {
             anchor = ip;
         }
 
-        let tail = block_end.wrapping_sub(anchor);
+        let block_end_fin = unsafe {
+            (match_limit - base) as usize
+        };
+        let tail = block_end_fin.wrapping_sub(anchor);
         if tail > 0 {
             unsafe ptr::copy_nonoverlapping(base + anchor, lit_p, tail);
             lit_p = unsafe {
                 lit_p + tail
             };
         }
-        unsafe self.seqs.set_len((seq_cur as usize).wrapping_sub(seq_base as usize) >> 3);
-        unsafe self.lits.set_len((lit_p - lit_base) as usize);
+        unsafe self.seqs.set_len((seq_cur as usize).wrapping_sub(self.seqs.as_mut_ptr() as usize) >> 3);
+        unsafe self.lits.set_len((lit_p - self.lits.as_mut_ptr()) as usize);
         *rep1_io = rep1;
         *rep2_io = rep2;
         *rep3_io = rep3;
@@ -4295,8 +4312,7 @@ extend ZstdCompressor {
         of_tbl: &fse::FseEncTable,
         dst: *mut u8,
     ) usize {
-        let ll_info_p: *const u64 = &tbl::LL_EXTRA_INFO[0];
-        let ml_info_p: *const u64 = &tbl::ML_EXTRA_INFO[0];
+        let info_p: *const u64 = &tbl::SEQ_EXTRA_INFO[0];
 
         let mut op = dst;
         let mut bit_buf: u64 = 0;
@@ -4344,8 +4360,8 @@ extend ZstdCompressor {
         };
 
         // Emit extra bits for the LAST sequence: LL_extra, ML_extra, OF_extra.
-        let ll_i0 = *(ll_info_p + lc_last);
-        let ml_i0 = *(ml_info_p + mc_last);
+        let ll_i0 = *(info_p + lc_last);
+        let ml_i0 = *(info_p + 36 + mc_last);
         let ll_nb0 = (ll_i0 >> 32) as u32;
         let ml_nb0 = (ml_i0 >> 32) as u32;
         let of_nb0 = oc_last as u32;
@@ -4369,55 +4385,48 @@ extend ZstdCompressor {
         bit_buf = bit_buf.wrapping_shr(adv0 as u32 << 3);
         nbits &= 7;
 
-        // Loop backwards `last - 1` down to `0`: compute FSE bits `(OF, ML, LL)` and extra bits `(LL, ML)`
-        // in TWO independent shift chains (halves critical-path latency vs 6-deep serial `bit_buf |=`).
-        let mut i = last;
-        while i > 0 {
-            i = i.wrapping_sub(1);
-            let s = *(seqs + i);
-            let pk = *(seq_codes + i);
+        let mut sp = seqs + last;
+        let mut cp = seq_codes + last;
+        while sp > seqs {
+            sp = sp - 1;
+            cp = cp - 1;
+            let s = *sp;
+            let pk = *cp;
             let lc = (pk & 0x3F) as usize;
             let mc = (pk >> 8 & 0x3F) as usize;
             let oc = (pk >> 16 & 0x1F) as usize;
 
             if ALL_FSE != 0 {
-                // Parallel chain A: FSE transitions (`OF`, `ML`, `LL`, max 8+9+9 = 26 bits).
+                // Sequential FSE transitions keep peak GPR live-set <= 18 (0 stack spills in hot loop!).
                 let of_tt = of_tbl.sym_tt[oc];
-                let ml_tt = ml_tbl.sym_tt[mc];
-                let ll_tt = ll_tbl.sym_tt[lc];
                 let of_fnb = st_of.wrapping_add(of_tt as u32) >> 16;
-                let ml_fnb = st_ml.wrapping_add(ml_tt as u32) >> 16;
-                let ll_fnb = st_ll.wrapping_add(ll_tt as u32) >> 16;
-                let of_fv = st_of as u64 & ~0xFFFFFFFFFFFFFFFFu64.wrapping_shl(of_fnb);
-                let ml_fv = st_ml as u64 & ~0xFFFFFFFFFFFFFFFFu64.wrapping_shl(ml_fnb);
-                let ll_fv = st_ll as u64 & ~0xFFFFFFFFFFFFFFFFu64.wrapping_shl(ll_fnb);
-                let of_idx = (st_of.wrapping_shr(of_fnb) as i32).wrapping_add((of_tt >> 32) as i32) as usize;
-                let ml_idx = (st_ml.wrapping_shr(ml_fnb) as i32).wrapping_add((ml_tt >> 32) as i32) as usize;
-                let ll_idx = (st_ll.wrapping_shr(ll_fnb) as i32).wrapping_add((ll_tt >> 32) as i32) as usize;
-                st_of = of_tbl.state_table[of_idx & 511];
-                st_ml = ml_tbl.state_table[ml_idx & 511];
-                st_ll = ll_tbl.state_table[ll_idx & 511];
+                bit_buf |= (st_of as u64 & ~0xFFFFFFFFFFFFFFFFu64.wrapping_shl(of_fnb)).wrapping_shl(nbits);
+                nbits = nbits.wrapping_add(of_fnb);
+                st_of = of_tbl.state_table[(st_of.wrapping_shr(of_fnb) as i32).wrapping_add((of_tt >> 32) as i32) as usize & 511];
 
-                // Parallel chain B: extra bits (`LL`, `ML`, max 16+16 = 32 bits).
-                let ll_inf = *(ll_info_p + lc);
-                let ml_inf = *(ml_info_p + mc);
+                let ml_tt = ml_tbl.sym_tt[mc];
+                let ml_fnb = st_ml.wrapping_add(ml_tt as u32) >> 16;
+                bit_buf |= (st_ml as u64 & ~0xFFFFFFFFFFFFFFFFu64.wrapping_shl(ml_fnb)).wrapping_shl(nbits);
+                nbits = nbits.wrapping_add(ml_fnb);
+                st_ml = ml_tbl.state_table[(st_ml.wrapping_shr(ml_fnb) as i32).wrapping_add((ml_tt >> 32) as i32) as usize & 511];
+
+                let ll_tt = ll_tbl.sym_tt[lc];
+                let ll_fnb = st_ll.wrapping_add(ll_tt as u32) >> 16;
+                bit_buf |= (st_ll as u64 & ~0xFFFFFFFFFFFFFFFFu64.wrapping_shl(ll_fnb)).wrapping_shl(nbits);
+                nbits = nbits.wrapping_add(ll_fnb);
+                st_ll = ll_tbl.state_table[(st_ll.wrapping_shr(ll_fnb) as i32).wrapping_add((ll_tt >> 32) as i32) as usize & 511];
+
+                let ll_inf = *(info_p + lc);
+                let ml_inf = *(info_p + 36 + mc);
                 let ll_nb = (ll_inf >> 32) as u32;
                 let ml_nb = (ml_inf >> 32) as u32;
                 let of_nb = oc as u32;
                 let ll_v = seq_ll(s).wrapping_sub(ll_inf as u32) as u64;
                 let ml_v = seq_ml3(s).wrapping_sub(ml_inf as u32) as u64;
                 let of_v = (seq_of(s) ^ 1u32.wrapping_shl(of_nb)) as u64;
-
-                let of_ml_fnb = of_fnb.wrapping_add(ml_fnb);
-                let fse_bits = of_fv | ml_fv.wrapping_shl(of_fnb) | ll_fv.wrapping_shl(of_ml_fnb);
-                let fse_nb = of_ml_fnb.wrapping_add(ll_fnb);
                 let lm_bits = ll_v | ml_v.wrapping_shl(ll_nb);
                 let lm_nb = ll_nb.wrapping_add(ml_nb);
-
-                bit_buf |= fse_bits.wrapping_shl(nbits);
-                nbits = nbits.wrapping_add(fse_nb);
                 if unlikely(nbits.wrapping_add(lm_nb).wrapping_add(of_nb) > 63) {
-                    // Safe fallback when `nbits(<=33) + ll(<=16) + ml(<=16) + of(<=27) > 63`.
                     bit_buf |= ll_v.wrapping_shl(nbits);
                     nbits = nbits.wrapping_add(ll_nb);
                     fse::write_le_u64(op, bit_buf);
@@ -4468,8 +4477,8 @@ extend ZstdCompressor {
                     let idx = (st_ll.wrapping_shr(nb) as i32).wrapping_add((tt >> 32) as i32) as usize;
                     st_ll = ll_tbl.state_table[idx & 511];
                 }
-                let ll_inf = *(ll_info_p + lc);
-                let ml_inf = *(ml_info_p + mc);
+                let ll_inf = *(info_p + lc);
+                let ml_inf = *(info_p + 36 + mc);
                 let ll_nb = (ll_inf >> 32) as u32;
                 let ml_nb = (ml_inf >> 32) as u32;
                 let of_nb = oc as u32;

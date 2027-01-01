@@ -10,8 +10,9 @@
 | `SC_STD_DIR` | Override `std/` path (`ffi/` resolves beside it; `exe_std_dir` in `src/main.spc`) |
 | `SC_CACHE_DIR` | Override build cache base (`.prelude/` images, `.prove/` proofs, `.obj/` shared native objects) |
 | `SC_NO_CACHE` | Disable prelude image, shared proof, shared `.obj/`, and workspace image (`.ws_image`) caches |
-| `SC_PROVE_FULL_STD` | `1` (all `std` modules) or comma-separated `std::...` list: write subset-independent full-module proof records to `.prove/` |
-| `SC_STD_PROVE_DIR` | Override read-only bundled `std` proof directory (default `<std_root>/../prove`) |
+| `SC_PROVE_FULL_STD` | `1` (all `std`/`ffi` modules) or comma-separated `std::...` list: write subset-independent full-module proof records to `.prove/` |
+| `SC_STD_PROVE_DIR` | Override read-only bundled `std`/`ffi` proof directory (default `<std_root>/prove`) |
+| `SC_STD_PRELUDE_DIR` | Override read-only bundled prelude image directory (default `<std_root>/prelude`) |
 | `SC_NO_UPDATE_CHECK` | Disable automatic 24h release update checks (`src/build_system/update.spc`) |
 | `SC_TOOLS_RUN` | Internal guard set by `src/build_system/build.spc` while executing `[tools]` hooks/analyzers |
 | `SC_TEST_CACHE_DIR` | Persistent cache base for `super-c test` subprocesses (default `<out-dir>/test/cache`) |

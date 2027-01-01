@@ -5,6 +5,7 @@
 import std::compress::deflate::tables as tbl;
 import std::compress::lz as lz;
 import std::mem::ptr;
+import std::simd as simd;
 
 const WINDOW_SIZE: usize = 32768;
 const WINDOW_MASK: usize = 32767;
@@ -13,10 +14,10 @@ const MAX_MATCH: usize = 258;
 
 const HASH1_BITS: u32 = 13;
 const HASH1_SIZE: usize = 8192;
-const HASH4_BITS: u32 = 15;
-const HASH4_SIZE: usize = 32768;
-const HASH3_BITS: u32 = 14;
-const HASH3_SIZE: usize = 16384;
+const HASH4_BITS: u32 = 16;
+const HASH4_SIZE: usize = 65536;
+const HASH3_BITS: u32 = 15;
+const HASH3_SIZE: usize = 32768;
 
 const HASH_MULT4: u32 = 0x1E35A7BD;
 const HASH_MULT3: u32 = 0x506D32A7;
@@ -1311,357 +1312,1308 @@ struct ChainCtx {
     seqs_out: *mut u64,
     litlen_freqs: *mut u32,
     dist_freqs: *mut u32,
-    max_chain: u32,
-    nice_len: usize,
-    max_lazy: usize,
     max_insert: usize,
 }
 
-// Pure-leaf hash-chain scanner over 64 KiB `u16` delta chains (`8` register args, zero stack args).
-// Tracks `cand_pos: i64` directly (`min_pos <= cand_pos < pos`): each miss step is a 6-cycle
-// `and + ldrh + sub` pointer chase with zero `neg` or `pos - dist` subtraction on the critical path.
 @noinline
-unsafe const fn scan_hash_chain(
-    ctx: &ChainCtx,
-    cur_ptr: *const u8,
-    pos: usize,
-    max_l: usize,
-    v4: u32,
-    dist: usize,
-    mut best_len: usize,
-    best_dist_and_chain: u64,
-) (usize, u32) {
-    let src_base = ctx.src_base;
-    let prev = ctx.prev;
-    let nice = if ctx.nice_len < max_l {
-        ctx.nice_len
-    } else {
-        max_l
-    };
-    let max_dist = if pos < BT_MAX_DIST as usize {
-        pos
-    } else {
-        BT_MAX_DIST as usize
-    };
-    let mut best_dist = (best_dist_and_chain & 0xFFFF_FFFF) as u32;
-    if unlikely(dist > max_dist) {
-        return best_len, best_dist;
-    }
-
-    let mut chain = (best_dist_and_chain >> 32) as u32;
-    let min_pos: i64 = pos.wrapping_sub(max_dist) as i64;
-    let mut cand_pos: i64 = pos.wrapping_sub(dist) as i64;
-    let end_off = if best_len >= 3 {
-        best_len.wrapping_sub(3)
-    } else {
-        0usize
-    };
-    let mut end_base = src_base + end_off;
-    let mut end_u32 = read_le_u32(cur_ptr + end_off);
-    let rem4 = max_l.wrapping_sub(4);
-
-    while chain != 0 && cand_pos >= min_pos {
-        let cp = cand_pos as usize;
-        let step = (*(prev + (cp & WINDOW_MASK))) as i64;
-        if unlikely(read_le_u32(end_base + cp) == end_u32) {
-            let cand_ptr = src_base + cp;
-            if read_le_u32(cand_ptr) == v4 {
-                let ml = if likely(rem4 >= 8) {
-                    let diff = read_le_u64(cur_ptr + 4) ^ read_le_u64(cand_ptr + 4);
-                    if diff != 0 {
-                        4usize.wrapping_add(diff.trailing_zeros() >> 3)
-                    } else {
-                        12usize.wrapping_add(bt_extend_match(cur_ptr + 12, cand_ptr + 12, rem4.wrapping_sub(8)))
-                    }
-                } else {
-                    4usize.wrapping_add(bt_extend_match(cur_ptr + 4, cand_ptr + 4, rem4))
-                };
-                if ml > best_len {
-                    best_len = ml;
-                    best_dist = pos.wrapping_sub(cp) as u32;
-                    if best_len >= nice {
-                        break;
-                    }
-                    let new_off = best_len.wrapping_sub(3);
-                    end_base = src_base + new_off;
-                    end_u32 = read_le_u32(cur_ptr + new_off);
-                }
-            }
-        }
-        cand_pos = cand_pos.wrapping_sub(step);
-        chain = chain.wrapping_sub(1);
-    }
-    return best_len, best_dist;
+unsafe const fn chain_extend_from12(cur_ptr: *const u8, cand_ptr: *const u8) usize {
+    return 12usize.wrapping_add(bt_extend_match(cur_ptr + 12, cand_ptr + 12, 246));
 }
 
 @always_inline
-unsafe const fn find_best_match(ctx: &ChainCtx, pos: usize, mut best_len: usize, max_chain: u32, use_hash3: bool) (
-    usize,
-    u32
-) {
-    let src_base = ctx.src_base;
-    let pos_offset = ctx.pos_offset;
-    let cur_ptr = src_base + pos;
-    let rem = ctx.block_end.wrapping_sub(pos);
-    let max_l = if rem > MAX_MATCH {
-        MAX_MATCH
-    } else {
-        rem
-    };
-    let vpos = pos_offset.wrapping_add(pos as u32);
-    let v4 = read_le_u32(cur_ptr);
-    let mut best_dist: u32 = 0;
-
-    // 1-way 3-byte hash probe: detects close 3-byte matches in 5 instructions without calling `match_len`
-    // (any >=4-byte match shares `v4` and is found by `scan_hash_chain` right below).
-    if use_hash3 {
-        let head3 = ctx.head3;
-        let h3 = hash3(v4);
-        let c3 = *(head3 + h3);
-        *(head3 + h3) = vpos;
-        if best_len < 3 {
-            let d3 = vpos.wrapping_sub(c3);
-            if d3.wrapping_sub(1) < 4096u32 && d3 as usize <= pos {
-                let p3 = cur_ptr - d3 as usize;
-                if (read_le_u32(p3) & 0xFFFFFF) == (v4 & 0xFFFFFF) {
-                    best_len = 3;
-                    best_dist = d3;
-                }
-            }
-        }
-    }
-
-    let head4 = ctx.head4;
-    let h4 = hash4(v4, HASH4_BITS);
-    let cand_vpos = *(head4 + h4);
-    let raw_delta = vpos.wrapping_sub(cand_vpos);
-    let delta16: u16 = if raw_delta < WINDOW_SIZE as u32 {
-        raw_delta as u16
-    } else {
-        WINDOW_SIZE as u16
-    };
-    *(ctx.prev + (pos & WINDOW_MASK)) = delta16;
-    *(head4 + h4) = vpos;
-
-    if max_l >= 4 && best_len < ctx.nice_len {
-        let max_d = if pos < BT_MAX_DIST as usize {
-            pos as u32
-        } else {
-            BT_MAX_DIST
-        };
-        if raw_delta.wrapping_sub(1) < max_d {
-            let packed = best_dist as u64 | max_chain as u64 << 32;
-            return scan_hash_chain(ctx, cur_ptr, pos, max_l, v4, raw_delta as usize, best_len, packed);
-        }
-    }
-
-    return best_len, best_dist;
-}
-
-@noinline
-unsafe const fn insert_match_positions<const USE_HASH3: u32>(
+unsafe const fn chain_record_match(
     ctx: &ChainCtx,
-    mut p: usize,
-    ins_end: usize,
-    match_limit: usize,
-) {
+    anchor: usize,
+    match_pos: usize,
+    emit_len: usize,
+    emit_dist: u32,
+    num_seqs: usize,
+) usize {
     let src_base = ctx.src_base;
-    let pos_offset = ctx.pos_offset;
-    let head4 = ctx.head4;
-    let head3 = ctx.head3;
-    let prev = ctx.prev;
-    let limit = if ins_end <= match_limit.wrapping_add(1) {
-        ins_end
-    } else {
-        match_limit.wrapping_add(1)
-    };
-    while p < limit {
-        let v4 = read_le_u32(src_base + p);
-        let vpos = pos_offset.wrapping_add(p as u32);
-        if USE_HASH3 != 0 {
-            *(head3 + hash3(v4)) = vpos;
-        }
-        let h4 = hash4(v4, HASH4_BITS);
-        let prev_vpos = *(head4 + h4);
-        let raw_delta = vpos.wrapping_sub(prev_vpos);
-        let delta16: u16 = if raw_delta < WINDOW_SIZE as u32 {
-            raw_delta as u16
-        } else {
-            WINDOW_SIZE as u16
-        };
-        *(prev + (p & WINDOW_MASK)) = delta16;
-        *(head4 + h4) = vpos;
-        p = p.wrapping_add(1);
+    let litlen_freqs = ctx.litlen_freqs;
+    let litrunlen = match_pos.wrapping_sub(anchor) as u32;
+    if litrunlen != 0 {
+        tally_literals(src_base + anchor, src_base + match_pos, litlen_freqs);
     }
+
+    let lsym_p: *const u16 = &tbl::LEN_SYM_LUT[0];
+    let lsym = (*(lsym_p + emit_len)) as usize;
+    let dsym = tbl::dist_sym_unchecked(emit_dist) as usize;
+    *(ctx.seqs_out + num_seqs) = pack_seq(litrunlen, emit_len, emit_dist, dsym);
+    *(litlen_freqs + lsym) = (*(litlen_freqs + lsym)).wrapping_add(1);
+    *(ctx.dist_freqs + dsym) = (*(ctx.dist_freqs + dsym)).wrapping_add(1);
+    return num_seqs.wrapping_add(1);
 }
 
 @noinline
-unsafe const fn lz77_chain_block<const MODE: u32>(ctx: &ChainCtx) usize {
-    let use_hash3 = MODE != MODE_FAST;
+unsafe const fn chain_insert_span<const INSERT_HASH3: u32, const STRIDED: u32>(
+    ctx: &ChainCtx,
+    emit_len: usize,
+    ins_start: usize,
+    next_pos: usize,
+) {
+    if ins_start >= next_pos || STRIDED == 0 && emit_len > ctx.max_insert {
+        return;
+    }
     let src_base = ctx.src_base;
     let block_end = ctx.block_end;
-    let litlen_freqs = ctx.litlen_freqs;
-
-    let mut pos = ctx.block_start;
     let match_limit = if block_end >= 5 {
         block_end - 5
     } else {
         ctx.block_start
     };
-    let mut litrunlen: u32 = 0;
-    let mut num_seqs: usize = 0;
+    let limit = if next_pos <= match_limit.wrapping_add(1) {
+        next_pos
+    } else {
+        match_limit.wrapping_add(1)
+    };
+    let pos_offset = ctx.pos_offset;
+    let head4 = ctx.head4;
+    let head3 = ctx.head3;
+    let prev = ctx.prev;
+    let mut p = ins_start;
 
-    // Single-call lazy state machine with ONE shared emit path so register pressure stays minimal.
-    let mut prev_len: usize = 0;
-    let mut prev_dist: u32 = 0;
-    let mut lazy_depth: u32 = 0;
-
-    while pos <= match_limit {
-        let mc = ctx.max_chain;
-        let search_chain = if prev_len >= 16 {
-            let c = mc >> 2;
-            if c == 0 {
-                1u32
-            } else {
-                c
+    if STRIDED == 0 || INSERT_HASH3 == 0 && emit_len <= 12 || INSERT_HASH3 == 1 && emit_len <= 48 || INSERT_HASH3 == 2 && emit_len <= 16 || INSERT_HASH3 == 3 && emit_len <= 8 {
+        while p < limit {
+            let v4 = read_le_u32(src_base + p);
+            let vpos = pos_offset.wrapping_add(p as u32);
+            if INSERT_HASH3 == 1 || (INSERT_HASH3 == 2 || INSERT_HASH3 == 3) && (emit_len <= 8 || p == ins_start || p.wrapping_add(
+                1,
+            ) == limit) {
+                *(head3 + hash3(v4)) = vpos;
             }
-        } else if prev_len >= 8 {
-            let c = mc >> 1;
-            if c == 0 {
-                1u32
+            let h4 = hash4(v4, HASH4_BITS);
+            let prev_vpos = *(head4 + h4);
+            let raw_delta = vpos.wrapping_sub(prev_vpos);
+            let delta16: u16 = if raw_delta < WINDOW_SIZE as u32 {
+                raw_delta as u16
             } else {
-                c
-            }
-        } else {
-            mc
-        };
-        let min_len = if prev_len >= MIN_MATCH {
-            prev_len
-        } else {
-            2usize
-        };
-        let (mlen, mdist) = find_best_match(ctx, pos, min_len, search_chain, use_hash3);
-
-        let mut emit_len: usize = 0;
-        let mut emit_dist: u32 = 0;
-        let mut next_pos: usize = pos;
-
-        if MODE == MODE_FAST {
-            if mlen < MIN_MATCH {
-                let b = (*(src_base + pos)) as usize;
-                *(litlen_freqs + b) = (*(litlen_freqs + b)).wrapping_add(1);
-                litrunlen = litrunlen.wrapping_add(1);
-                pos = pos.wrapping_add(1);
-                continue;
-            }
-            emit_len = mlen;
-            emit_dist = mdist;
-            next_pos = pos.wrapping_add(mlen);
-        } else if prev_len >= MIN_MATCH {
-            let better = if lazy_depth == 0 {
-                mlen > prev_len && (mlen > prev_len.wrapping_add(1) || mdist < prev_dist << 2)
-            } else {
-                mlen >= prev_len.wrapping_add(2)
+                WINDOW_SIZE as u16
             };
-            if better {
-                if lazy_depth != 0 {
-                    let b_old = (*(src_base + pos.wrapping_sub(2))) as usize;
-                    *(litlen_freqs + b_old) = (*(litlen_freqs + b_old)).wrapping_add(1);
-                    litrunlen = litrunlen.wrapping_add(1);
+            *(prev + (p & WINDOW_MASK)) = delta16;
+            *(head4 + h4) = vpos;
+            p = p.wrapping_add(1);
+        }
+    } else {
+        // Long match: insert dense head, strided interior (avoids O(emit_len) hash churn
+        // without creating blind spots), and final 2 positions for tight overlap chaining.
+        let head_cnt: usize = if INSERT_HASH3 == 1 {
+            16
+        } else if INSERT_HASH3 == 2 {
+            8
+        } else {
+            4
+        };
+        let head_end = if ins_start.wrapping_add(head_cnt) < limit {
+            ins_start.wrapping_add(head_cnt)
+        } else {
+            limit
+        };
+        while p < head_end {
+            let v4 = read_le_u32(src_base + p);
+            let vpos = pos_offset.wrapping_add(p as u32);
+            if INSERT_HASH3 == 1 || INSERT_HASH3 == 2 && p == ins_start {
+                *(head3 + hash3(v4)) = vpos;
+            }
+            let h4 = hash4(v4, HASH4_BITS);
+            let prev_vpos = *(head4 + h4);
+            let raw_delta = vpos.wrapping_sub(prev_vpos);
+            let delta16: u16 = if raw_delta < WINDOW_SIZE as u32 {
+                raw_delta as u16
+            } else {
+                WINDOW_SIZE as u16
+            };
+            *(prev + (p & WINDOW_MASK)) = delta16;
+            *(head4 + h4) = vpos;
+            p = p.wrapping_add(1);
+        }
+        let step: usize = if INSERT_HASH3 == 1 {
+            2
+        } else if emit_len <= 36 {
+            2
+        } else if emit_len <= 80 {
+            3
+        } else {
+            4
+        };
+        let tail_start = if limit >= 2 {
+            limit - 2
+        } else {
+            limit
+        };
+        while p < tail_start {
+            let v4 = read_le_u32(src_base + p);
+            let vpos = pos_offset.wrapping_add(p as u32);
+            if INSERT_HASH3 == 1 {
+                *(head3 + hash3(v4)) = vpos;
+            }
+            let h4 = hash4(v4, HASH4_BITS);
+            let prev_vpos = *(head4 + h4);
+            let raw_delta = vpos.wrapping_sub(prev_vpos);
+            let delta16: u16 = if raw_delta < WINDOW_SIZE as u32 {
+                raw_delta as u16
+            } else {
+                WINDOW_SIZE as u16
+            };
+            *(prev + (p & WINDOW_MASK)) = delta16;
+            *(head4 + h4) = vpos;
+            p = p.wrapping_add(step);
+        }
+        let mut tp = if tail_start > p.wrapping_sub(step) {
+            tail_start
+        } else {
+            p
+        };
+        while tp < limit {
+            let v4 = read_le_u32(src_base + tp);
+            let vpos = pos_offset.wrapping_add(tp as u32);
+            if INSERT_HASH3 == 1 || INSERT_HASH3 == 2 {
+                *(head3 + hash3(v4)) = vpos;
+            }
+            let h4 = hash4(v4, HASH4_BITS);
+            let prev_vpos = *(head4 + h4);
+            let raw_delta = vpos.wrapping_sub(prev_vpos);
+            let delta16: u16 = if raw_delta < WINDOW_SIZE as u32 {
+                raw_delta as u16
+            } else {
+                WINDOW_SIZE as u16
+            };
+            *(prev + (tp & WINDOW_MASK)) = delta16;
+            *(head4 + h4) = vpos;
+            tp = tp.wrapping_add(1);
+        }
+    }
+}
+
+// Pure-leaf hash-chain scanner over 64 KiB `u16` delta chains (`8` register args, zero stack args).
+// Tracks `cand_pos: i64` directly (`min_pos <= cand_pos < pos`): each miss step is a 6-cycle
+// `and + ldrh + sub` pointer chase with zero `neg` or `pos - dist` subtraction on the critical path.
+// Single-function LZ77 matchfinder + lazy state machine.
+// Only `chain_insert_span` is called on multi-byte match skips; `MAX_CHAIN`, `NICE_LEN`, and
+// `MAX_LAZY` are const generics so zero parameter loads or spills touch the stack.
+@noinline
+unsafe const fn chain_emit_match<const INSERT_HASH3: u32, const STRIDED: u32>(
+    ctx: &ChainCtx,
+    anchor: usize,
+    match_pos: usize,
+    emit_len: usize,
+    emit_dist: u32,
+    num_seqs: usize,
+    ins_start: usize,
+    next_pos: usize,
+) usize {
+    let next_seqs = chain_record_match(ctx, anchor, match_pos, emit_len, emit_dist, num_seqs);
+    chain_insert_span::<INSERT_HASH3, STRIDED>(ctx, emit_len, ins_start, next_pos);
+    return next_seqs;
+}
+
+@noinline
+unsafe const fn lz77_chain_tail<
+    const MODE: u32,
+    const INSERT_HASH3: u32,
+    const STRIDED: u32,
+    const H3_POLICY: u32,
+    const MAX_CHAIN: u32,
+    const NICE_LEN: usize,
+    const MAX_LAZY: usize,
+    const LAZY_MIN: usize
+>(ctx: &ChainCtx, mut pos: usize, mut anchor: usize, mut num_seqs: usize, mut prev_state: u64) usize {
+    let src_base = ctx.src_base;
+    let head4 = ctx.head4;
+    let prev = ctx.prev;
+    let block_end = ctx.block_end;
+
+    if block_end >= 5 {
+        let match_limit = block_end - 5;
+        while pos <= match_limit {
+            let cur_ptr = src_base + pos;
+            let v4 = read_le_u32(cur_ptr);
+            let vpos = ctx.pos_offset.wrapping_add(pos as u32);
+
+            let h4 = hash4(v4, HASH4_BITS);
+            let cand_vpos = *(head4 + h4);
+            let raw_delta = vpos.wrapping_sub(cand_vpos);
+            let delta16: u16 = if raw_delta < WINDOW_SIZE as u32 {
+                raw_delta as u16
+            } else {
+                WINDOW_SIZE as u16
+            };
+            *(prev + (pos & WINDOW_MASK)) = delta16;
+            *(head4 + h4) = vpos;
+
+            let prev_len = (prev_state >> 16 & 0xFFFF) as usize;
+            let mut mlen: usize = if MODE != MODE_FAST && prev_len >= MIN_MATCH {
+                prev_len
+            } else {
+                2usize
+            };
+            let mut mdist: u32 = 0;
+
+            let rem = block_end.wrapping_sub(pos);
+            let max_l = if rem > MAX_MATCH {
+                MAX_MATCH
+            } else {
+                rem
+            };
+            let nice = if NICE_LEN < max_l {
+                NICE_LEN
+            } else {
+                max_l
+            };
+
+            if mlen < nice {
+                let max_dist = if pos < BT_MAX_DIST as usize {
+                    pos
+                } else {
+                    BT_MAX_DIST as usize
+                };
+                if (raw_delta as usize).wrapping_sub(1) < max_dist {
+                    let mut chain = MAX_CHAIN;
+                    if MODE != MODE_FAST && prev_len >= 3 {
+                        chain = if prev_len >= 8 {
+                            let c = MAX_CHAIN >> 2;
+                            if c == 0 {
+                                1u32
+                            } else {
+                                c
+                            }
+                        } else {
+                            let c = MAX_CHAIN >> 1;
+                            if c == 0 {
+                                1u32
+                            } else {
+                                c
+                            }
+                        };
+                    }
+                    let min_pos: i64 = pos.wrapping_sub(max_dist) as i64;
+                    let mut cand_pos: i64 = pos.wrapping_sub(raw_delta as usize) as i64;
+                    let end_off = if mlen >= 4 {
+                        mlen.wrapping_sub(3)
+                    } else {
+                        0usize
+                    };
+                    let mut end_base = src_base + end_off;
+                    let mut end_u32 = read_le_u32(cur_ptr + end_off);
+
+                    loop {
+                        let cp = cand_pos as usize;
+                        let step = (*(prev + (cp & WINDOW_MASK))) as i64;
+                        if unlikely(read_le_u32(end_base + cp) == end_u32) {
+                            let cand_ptr = src_base + cp;
+                            if mlen < 4 || read_le_u32(cand_ptr) == v4 {
+                                let ml = 4usize.wrapping_add(
+                                    bt_extend_match(cur_ptr + 4, cand_ptr + 4, max_l.wrapping_sub(4)),
+                                );
+                                if ml > mlen {
+                                    mlen = ml;
+                                    mdist = pos.wrapping_sub(cp) as u32;
+                                    if mlen >= nice {
+                                        break;
+                                    }
+                                    let new_off = mlen.wrapping_sub(3);
+                                    end_base = src_base + new_off;
+                                    end_u32 = read_le_u32(cur_ptr + new_off);
+                                }
+                            }
+                        }
+                        cand_pos = cand_pos.wrapping_sub(step);
+                        chain = chain.wrapping_sub(1);
+                        if chain == 0 || cand_pos < min_pos {
+                            break;
+                        }
+                    }
                 }
-                let prev_b = (*(src_base + pos.wrapping_sub(1))) as usize;
-                *(litlen_freqs + prev_b) = (*(litlen_freqs + prev_b)).wrapping_add(1);
-                litrunlen = litrunlen.wrapping_add(1);
-                lazy_depth = 0;
-                if mlen < ctx.max_lazy && pos.wrapping_add(1) <= match_limit {
-                    prev_len = mlen;
-                    prev_dist = mdist;
+            }
+
+            if MODE != MODE_FAST && H3_POLICY != 3 && (H3_POLICY == 2 || H3_POLICY == 1 && mlen < 4 || mlen < 3) {
+                let head3 = ctx.head3;
+                let h3 = hash3(v4);
+                let c3 = *(head3 + h3);
+                *(head3 + h3) = vpos;
+                if mlen < 3 {
+                    let d3 = vpos.wrapping_sub(c3);
+                    if d3.wrapping_sub(1) < 8192u32 && d3 as usize <= pos {
+                        let p3 = cur_ptr - d3 as usize;
+                        if ((read_le_u32(p3) ^ v4) & 0xFFFFFF) == 0 {
+                            mlen = 3;
+                            mdist = d3;
+                        }
+                    }
+                }
+            }
+
+            let mut match_pos: usize = pos;
+            let mut emit_len: usize = 0;
+            let mut emit_dist: u32 = 0;
+            let mut next_pos: usize = pos;
+
+            if MODE == MODE_FAST {
+                if mlen < MIN_MATCH {
                     pos = pos.wrapping_add(1);
                     continue;
                 }
                 emit_len = mlen;
                 emit_dist = mdist;
                 next_pos = pos.wrapping_add(mlen);
-                prev_len = 0;
-            } else if MODE == MODE_LAZY2 && lazy_depth == 0 && prev_len < ctx.max_lazy >> 1 && pos.wrapping_add(1) <= match_limit {
-                lazy_depth = 1;
-                pos = pos.wrapping_add(1);
-                continue;
+            } else if prev_len >= MIN_MATCH {
+                let prev_dist = (prev_state & 0xFFFF) as u32;
+                let lazy_depth = (prev_state >> 32) as u32;
+                let better = if MODE == MODE_LAZY || lazy_depth == 0 {
+                    mlen > prev_len && (mlen > prev_len.wrapping_add(1) || mdist < prev_dist << 5)
+                } else {
+                    mlen >= prev_len.wrapping_add(2)
+                };
+                if better {
+                    if mlen < MAX_LAZY && pos.wrapping_add(1) <= match_limit {
+                        prev_state = mdist as u64 | mlen as u64 << 16;
+                        pos = pos.wrapping_add(1);
+                        continue;
+                    }
+                    emit_len = mlen;
+                    emit_dist = mdist;
+                    next_pos = pos.wrapping_add(mlen);
+                    prev_state = 0;
+                } else if MODE == MODE_LAZY2 && lazy_depth == 0 && prev_len < MAX_LAZY >> 1 && pos.wrapping_add(1) <= match_limit {
+                    prev_state = prev_dist as u64 | prev_len as u64 << 16 | 1u64 << 32;
+                    pos = pos.wrapping_add(1);
+                    continue;
+                } else {
+                    match_pos = if MODE == MODE_LAZY {
+                        pos.wrapping_sub(1)
+                    } else {
+                        pos.wrapping_sub(1usize.wrapping_add(lazy_depth as usize))
+                    };
+                    emit_len = prev_len;
+                    emit_dist = prev_dist;
+                    next_pos = match_pos.wrapping_add(prev_len);
+                    prev_state = 0;
+                }
             } else {
-                let match_pos = pos.wrapping_sub(1usize.wrapping_add(lazy_depth as usize));
-                emit_len = prev_len;
-                emit_dist = prev_dist;
-                next_pos = match_pos.wrapping_add(prev_len);
-                prev_len = 0;
-                lazy_depth = 0;
+                if mlen < MIN_MATCH {
+                    pos = pos.wrapping_add(1);
+                    continue;
+                }
+                if mlen >= LAZY_MIN && mlen < MAX_LAZY && pos.wrapping_add(1) <= match_limit {
+                    prev_state = mdist as u64 | mlen as u64 << 16;
+                    pos = pos.wrapping_add(1);
+                    continue;
+                }
+                emit_len = mlen;
+                emit_dist = mdist;
+                next_pos = pos.wrapping_add(mlen);
             }
+
+            num_seqs = chain_emit_match::<INSERT_HASH3, STRIDED>(
+                ctx,
+                anchor,
+                match_pos,
+                emit_len,
+                emit_dist,
+                num_seqs,
+                pos.wrapping_add(1),
+                next_pos,
+            );
+            pos = next_pos;
+            anchor = next_pos;
+        }
+    }
+
+    let tail_prev_len = (prev_state >> 16 & 0xFFFF) as usize;
+    if MODE != MODE_FAST && tail_prev_len >= MIN_MATCH {
+        let prev_dist = (prev_state & 0xFFFF) as u32;
+        let lazy_depth = if MODE == MODE_LAZY {
+            0usize
         } else {
-            if mlen < MIN_MATCH {
-                let b = (*(src_base + pos)) as usize;
-                *(litlen_freqs + b) = (*(litlen_freqs + b)).wrapping_add(1);
-                litrunlen = litrunlen.wrapping_add(1);
-                pos = pos.wrapping_add(1);
-                continue;
-            }
-            if mlen < ctx.max_lazy && pos.wrapping_add(1) <= match_limit {
-                prev_len = mlen;
-                prev_dist = mdist;
-                lazy_depth = 0;
-                pos = pos.wrapping_add(1);
-                continue;
-            }
-            emit_len = mlen;
-            emit_dist = mdist;
-            next_pos = pos.wrapping_add(mlen);
-        }
-
-        // Shared match emit + skipped-position hash insertion.
-        let lsym_p: *const u16 = &tbl::LEN_SYM_LUT[0];
-        let lsym = (*(lsym_p + emit_len)) as usize;
-        let dsym = tbl::dist_sym_unchecked(emit_dist) as usize;
-        *(ctx.seqs_out + num_seqs) = pack_seq(litrunlen, emit_len, emit_dist, dsym);
-        num_seqs = num_seqs.wrapping_add(1);
-        litrunlen = 0;
-        *(litlen_freqs + lsym) = (*(litlen_freqs + lsym)).wrapping_add(1);
-        *(ctx.dist_freqs + dsym) = (*(ctx.dist_freqs + dsym)).wrapping_add(1);
-
-        let ins_start = pos.wrapping_add(1);
-        if emit_len <= ctx.max_insert && ins_start < next_pos {
-            if MODE == MODE_FAST {
-                insert_match_positions::<0>(ctx, ins_start, next_pos, match_limit);
-            } else {
-                insert_match_positions::<1>(ctx, ins_start, next_pos, match_limit);
-            }
-        }
-        pos = next_pos;
+            (prev_state >> 32) as usize
+        };
+        let match_pos = pos.wrapping_sub(1usize.wrapping_add(lazy_depth));
+        let next_pos = match_pos.wrapping_add(tail_prev_len);
+        num_seqs = chain_emit_match::<INSERT_HASH3, STRIDED>(
+            ctx,
+            anchor,
+            match_pos,
+            tail_prev_len,
+            prev_dist,
+            num_seqs,
+            next_pos,
+            next_pos,
+        );
+        anchor = next_pos;
     }
 
-    // Flush any uncommitted lazy match before trailing literals.
-    if prev_len >= MIN_MATCH {
-        let match_pos = pos.wrapping_sub(1usize.wrapping_add(lazy_depth as usize));
-        let lsym_p: *const u16 = &tbl::LEN_SYM_LUT[0];
-        let lsym = (*(lsym_p + prev_len)) as usize;
-        let dsym = tbl::dist_sym_unchecked(prev_dist) as usize;
-        *(ctx.seqs_out + num_seqs) = pack_seq(litrunlen, prev_len, prev_dist, dsym);
-        num_seqs = num_seqs.wrapping_add(1);
-        litrunlen = 0;
-        *(litlen_freqs + lsym) = (*(litlen_freqs + lsym)).wrapping_add(1);
-        *(ctx.dist_freqs + dsym) = (*(ctx.dist_freqs + dsym)).wrapping_add(1);
-        pos = match_pos.wrapping_add(prev_len);
-    }
-
-    while pos < block_end {
-        let b = (*(src_base + pos)) as usize;
-        *(litlen_freqs + b) = (*(litlen_freqs + b)).wrapping_add(1);
-        litrunlen = litrunlen.wrapping_add(1);
-        pos = pos.wrapping_add(1);
-    }
-    if litrunlen != 0 {
-        *(ctx.seqs_out + num_seqs) = pack_seq(litrunlen, 0, 0, 0);
+    let litlen_freqs = ctx.litlen_freqs;
+    let tail_lits = block_end.wrapping_sub(anchor) as u32;
+    if tail_lits != 0 {
+        tally_literals(src_base + anchor, src_base + block_end, litlen_freqs);
+        *(ctx.seqs_out + num_seqs) = pack_seq(tail_lits, 0, 0, 0);
         num_seqs = num_seqs.wrapping_add(1);
     }
     *(litlen_freqs + 256) = 1;
     return num_seqs;
+}
+
+@noinline
+unsafe const fn lz77_chain_block<
+    const MODE: u32,
+    const INSERT_HASH3: u32,
+    const STRIDED: u32,
+    const H3_POLICY: u32,
+    const MAX_CHAIN: u32,
+    const NICE_LEN: usize,
+    const MAX_LAZY: usize,
+    const LAZY_MIN: usize
+>(ctx: &ChainCtx) usize {
+    let src_base = ctx.src_base;
+    let head4 = ctx.head4;
+    let head3 = ctx.head3;
+    let prev = ctx.prev;
+    let block_end = ctx.block_end;
+
+    let mut pos = ctx.block_start;
+    // Pack `(anchor | num_seqs << 32)` and `(pos_offset | fast_limit << 32)` to avoid stack spills
+    // across `chain_insert_span` and `chain_extend_from12` calls.
+    let mut anchor_seqs: u64 = pos as u64;
+
+    // Bits `0..=15`: `prev_dist`; bits `16..=31`: `prev_len`; bit `32`: `lazy_depth`.
+    let mut prev_state: u64 = 0;
+
+    // Main loop guarantees `pos + MAX_MATCH <= block_end`, making `max_l == 258` and `nice == NICE_LEN`
+    // compile-time constants with zero bounds-related register spills inside the chain search.
+    if block_end >= pos.wrapping_add(MAX_MATCH) {
+        let fast_limit = block_end - MAX_MATCH;
+        let off_lim: u64 = ctx.pos_offset as u64 | fast_limit as u64 << 32;
+        while pos <= (off_lim >> 32) as usize {
+            let cur_ptr = src_base + pos;
+            let v4 = read_le_u32(cur_ptr);
+            let vpos = (off_lim as u32).wrapping_add(pos as u32);
+
+            let h4 = hash4(v4, HASH4_BITS);
+            let cand_vpos = *(head4 + h4);
+            let h3 = if H3_POLICY != 3 {
+                hash3(v4)
+            } else {
+                0usize
+            };
+            let c3 = if H3_POLICY != 3 {
+                *(head3 + h3)
+            } else {
+                0u32
+            };
+            if H3_POLICY == 2 {
+                *(head3 + h3) = vpos;
+            }
+            let raw_delta = vpos.wrapping_sub(cand_vpos);
+            let delta16: u16 = if raw_delta < WINDOW_SIZE as u32 {
+                raw_delta as u16
+            } else {
+                WINDOW_SIZE as u16
+            };
+            *(prev + (pos & WINDOW_MASK)) = delta16;
+            *(head4 + h4) = vpos;
+
+            let prev_len = (prev_state >> 16 & 0xFFFF) as usize;
+            let mut mlen: usize = if MODE != MODE_FAST && prev_len >= MIN_MATCH {
+                prev_len
+            } else {
+                2usize
+            };
+            let mut mdist: u32 = 0;
+
+            if mlen < NICE_LEN {
+                let max_dist = if pos < BT_MAX_DIST as usize {
+                    pos
+                } else {
+                    BT_MAX_DIST as usize
+                };
+                if (raw_delta as usize).wrapping_sub(1) < max_dist {
+                    let mut chain = MAX_CHAIN;
+                    if MODE != MODE_FAST && prev_len >= 8 {
+                        chain = if prev_len >= 16 {
+                            let c = MAX_CHAIN >> 2;
+                            if c == 0 {
+                                1u32
+                            } else {
+                                c
+                            }
+                        } else {
+                            let c = MAX_CHAIN >> 1;
+                            if c == 0 {
+                                1u32
+                            } else {
+                                c
+                            }
+                        };
+                    }
+                    let min_pos: i64 = pos.wrapping_sub(max_dist) as i64;
+                    let mut cand_pos: i64 = pos.wrapping_sub(raw_delta as usize) as i64;
+                    let end_off = if mlen >= 4 {
+                        mlen.wrapping_sub(3)
+                    } else {
+                        0usize
+                    };
+                    let mut end_base = src_base + end_off;
+                    let mut end_u32 = read_le_u32(cur_ptr + end_off);
+
+                    loop {
+                        let cp = cand_pos as usize;
+                        let step = (*(prev + (cp & WINDOW_MASK))) as i64;
+                        if unlikely(read_le_u32(end_base + cp) == end_u32) {
+                            let cand_ptr = src_base + cp;
+                            if mlen < 4 || read_le_u32(cand_ptr) == v4 {
+                                let diff = read_le_u64(cur_ptr + 4) ^ read_le_u64(cand_ptr + 4);
+                                let mut ml: usize = 4;
+                                if diff != 0 {
+                                    ml = 4usize.wrapping_add(diff.trailing_zeros() >> 3);
+                                } else {
+                                    ml = chain_extend_from12(cur_ptr, cand_ptr);
+                                }
+                                if ml > mlen {
+                                    mlen = ml;
+                                    mdist = pos.wrapping_sub(cp) as u32;
+                                    if mlen >= NICE_LEN {
+                                        break;
+                                    }
+                                    let new_off = mlen.wrapping_sub(3);
+                                    end_base = src_base + new_off;
+                                    end_u32 = read_le_u32(cur_ptr + new_off);
+                                }
+                            }
+                        }
+                        cand_pos = cand_pos.wrapping_sub(step);
+                        chain = chain.wrapping_sub(1);
+                        if chain == 0 || cand_pos < min_pos {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Probe/update `head3` according to H3_POLICY.
+            if H3_POLICY != 3 {
+                if H3_POLICY != 2 && (H3_POLICY == 1 && mlen < 4 || mlen < 3) {
+                    *(head3 + h3) = vpos;
+                }
+                if mlen < 3 {
+                    let d3 = vpos.wrapping_sub(c3);
+                    if d3.wrapping_sub(1) < 8192u32 && d3 as usize <= pos {
+                        let p3 = cur_ptr - d3 as usize;
+                        if ((read_le_u32(p3) ^ v4) & 0xFFFFFF) == 0 {
+                            mlen = 3;
+                            mdist = d3;
+                        }
+                    }
+                }
+            }
+
+            let mut match_pos: usize = pos;
+            let mut emit_len: usize = 0;
+            let mut emit_dist: u32 = 0;
+            let mut next_pos: usize = pos;
+
+            if MODE == MODE_FAST {
+                if mlen < MIN_MATCH {
+                    pos = pos.wrapping_add(1);
+                    continue;
+                }
+                emit_len = mlen;
+                emit_dist = mdist;
+                next_pos = pos.wrapping_add(mlen);
+            } else if prev_len >= MIN_MATCH {
+                let prev_dist = (prev_state & 0xFFFF) as u32;
+                let lazy_depth = (prev_state >> 32) as u32;
+                let better = if MODE == MODE_LAZY || lazy_depth == 0 {
+                    mlen > prev_len && (mlen > prev_len.wrapping_add(1) || mdist < prev_dist << 5)
+                } else {
+                    mlen >= prev_len.wrapping_add(2)
+                };
+                if better {
+                    if mlen < MAX_LAZY {
+                        prev_state = mdist as u64 | mlen as u64 << 16;
+                        pos = pos.wrapping_add(1);
+                        continue;
+                    }
+                    emit_len = mlen;
+                    emit_dist = mdist;
+                    next_pos = pos.wrapping_add(mlen);
+                    prev_state = 0;
+                } else if MODE == MODE_LAZY2 && lazy_depth == 0 && prev_len < MAX_LAZY >> 1 {
+                    prev_state = prev_dist as u64 | prev_len as u64 << 16 | 1u64 << 32;
+                    pos = pos.wrapping_add(1);
+                    continue;
+                } else {
+                    match_pos = if MODE == MODE_LAZY {
+                        pos.wrapping_sub(1)
+                    } else {
+                        pos.wrapping_sub(1usize.wrapping_add(lazy_depth as usize))
+                    };
+                    emit_len = prev_len;
+                    emit_dist = prev_dist;
+                    next_pos = match_pos.wrapping_add(prev_len);
+                    prev_state = 0;
+                }
+            } else {
+                if mlen < MIN_MATCH {
+                    pos = pos.wrapping_add(1);
+                    continue;
+                }
+                if mlen >= LAZY_MIN && mlen < MAX_LAZY {
+                    prev_state = mdist as u64 | mlen as u64 << 16;
+                    pos = pos.wrapping_add(1);
+                    continue;
+                }
+                emit_len = mlen;
+                emit_dist = mdist;
+                next_pos = pos.wrapping_add(mlen);
+            }
+
+            let cur_anchor = (anchor_seqs & 0xFFFF_FFFF) as usize;
+            let cur_seqs = (anchor_seqs >> 32) as usize;
+            let next_seqs = chain_emit_match::<INSERT_HASH3, STRIDED>(
+                ctx,
+                cur_anchor,
+                match_pos,
+                emit_len,
+                emit_dist,
+                cur_seqs,
+                pos.wrapping_add(1),
+                next_pos,
+            );
+            anchor_seqs = next_pos as u64 | next_seqs as u64 << 32;
+            pos = next_pos;
+        }
+    }
+
+    return lz77_chain_tail::<MODE, INSERT_HASH3, STRIDED, H3_POLICY, MAX_CHAIN, NICE_LEN, MAX_LAZY, LAZY_MIN>(
+        ctx,
+        pos,
+        (anchor_seqs & 0xFFFF_FFFF) as usize,
+        (anchor_seqs >> 32) as usize,
+        prev_state,
+    );
+}
+
+struct U16Ctx {
+    src_base: *const u8,
+    block_start: usize,
+    block_end: usize,
+    slide_base: usize,
+    head4: *mut u16,
+    head3: *mut u16,
+    prev: *mut u16,
+    seqs_out: *mut u64,
+    litlen_freqs: *mut u32,
+    dist_freqs: *mut u32,
+}
+
+@noinline
+unsafe const fn slide_u16_tables(head4: *mut u16, head3: *mut u16, prev: *mut u16) {
+    let v32k = Simd::<u16, 8>::splat(WINDOW_SIZE as u16);
+    let mut i: usize = 0;
+    while i < HASH4_SIZE {
+        let a = simd::load_unaligned::<u16, 8>(head4 + i);
+        let b = simd::load_unaligned::<u16, 8>(head4 + i.wrapping_add(8));
+        let c = simd::load_unaligned::<u16, 8>(head4 + i.wrapping_add(16));
+        let d = simd::load_unaligned::<u16, 8>(head4 + i.wrapping_add(24));
+        simd::store_unaligned::<u16, 8>(head4 + i, a.saturating_sub(v32k));
+        simd::store_unaligned::<u16, 8>(head4 + i.wrapping_add(8), b.saturating_sub(v32k));
+        simd::store_unaligned::<u16, 8>(head4 + i.wrapping_add(16), c.saturating_sub(v32k));
+        simd::store_unaligned::<u16, 8>(head4 + i.wrapping_add(24), d.saturating_sub(v32k));
+        i = i.wrapping_add(32);
+    }
+    let mut j: usize = 0;
+    while j < HASH3_SIZE {
+        let a = simd::load_unaligned::<u16, 8>(head3 + j);
+        let b = simd::load_unaligned::<u16, 8>(head3 + j.wrapping_add(8));
+        let pa = simd::load_unaligned::<u16, 8>(prev + j);
+        let pb = simd::load_unaligned::<u16, 8>(prev + j.wrapping_add(8));
+        simd::store_unaligned::<u16, 8>(head3 + j, a.saturating_sub(v32k));
+        simd::store_unaligned::<u16, 8>(head3 + j.wrapping_add(8), b.saturating_sub(v32k));
+        simd::store_unaligned::<u16, 8>(prev + j, pa.saturating_sub(v32k));
+        simd::store_unaligned::<u16, 8>(prev + j.wrapping_add(8), pb.saturating_sub(v32k));
+        j = j.wrapping_add(16);
+    }
+}
+
+@noinline
+unsafe const fn u16_emit_match<const INSERT_HASH3: u32, const STRIDED: u32>(
+    ctx: &U16Ctx,
+    anchor_seqs: u64,
+    match_wpos: usize,
+    emit_len: usize,
+    emit_dist: u32,
+    cur_wpos: usize,
+    next_wpos: usize,
+) u64 {
+    let anchor = (anchor_seqs & 0xFFFF_FFFF) as usize;
+    let num_seqs = (anchor_seqs >> 32) as usize;
+    let src_base = ctx.src_base;
+    let slide_base = ctx.slide_base;
+    let win_m1 = src_base + slide_base - 1;
+    let match_pos = slide_base.wrapping_add(match_wpos.wrapping_sub(1));
+    let litlen_freqs = ctx.litlen_freqs;
+    let litrunlen = match_pos.wrapping_sub(anchor) as u32;
+    if litrunlen != 0 {
+        tally_literals(src_base + anchor, win_m1 + match_wpos, litlen_freqs);
+    }
+
+    let lsym_p: *const u16 = &tbl::LEN_SYM_LUT[0];
+    let lsym = (*(lsym_p + emit_len)) as usize;
+    let dsym = tbl::dist_sym_unchecked(emit_dist) as usize;
+    *(ctx.seqs_out + num_seqs) = pack_seq(litrunlen, emit_len, emit_dist, dsym);
+    *(litlen_freqs + lsym) = (*(litlen_freqs + lsym)).wrapping_add(1);
+    *(ctx.dist_freqs + dsym) = (*(ctx.dist_freqs + dsym)).wrapping_add(1);
+
+    let ins_wstart = cur_wpos.wrapping_add(1);
+    if ins_wstart < next_wpos {
+        let block_end = ctx.block_end;
+        let match_limit = if block_end >= 5 {
+            block_end - 5
+        } else {
+            ctx.block_start
+        };
+        let max_w = match_limit.wrapping_sub(slide_base).wrapping_add(2);
+        let limit = if next_wpos <= max_w {
+            next_wpos
+        } else {
+            max_w
+        };
+        let head4 = ctx.head4;
+        let head3 = ctx.head3;
+        let prev = ctx.prev;
+        let mut w = ins_wstart;
+
+        if STRIDED == 0 || INSERT_HASH3 == 1 && emit_len <= 32 || INSERT_HASH3 == 2 && emit_len <= 16 || INSERT_HASH3 == 0 && emit_len <= 12 {
+            let mut ptr = win_m1 + w;
+            while w < limit {
+                let v4 = read_le_u32(ptr);
+                ptr = ptr + 1;
+                if INSERT_HASH3 == 1 || INSERT_HASH3 == 2 && (emit_len <= 8 || w == ins_wstart || w.wrapping_add(1) == limit) {
+                    *(head3 + hash3(v4)) = w as u16;
+                }
+                let h4 = hash4(v4, HASH4_BITS);
+                *(prev + (w & WINDOW_MASK)) = *(head4 + h4);
+                *(head4 + h4) = w as u16;
+                w = w.wrapping_add(1);
+            }
+        } else {
+            let head_cnt: usize = if INSERT_HASH3 == 1 {
+                12
+            } else {
+                8
+            };
+            let head_end = if ins_wstart.wrapping_add(head_cnt) < limit {
+                ins_wstart.wrapping_add(head_cnt)
+            } else {
+                limit
+            };
+            while w < head_end {
+                let v4 = read_le_u32(win_m1 + w);
+                if INSERT_HASH3 == 1 || INSERT_HASH3 == 2 && w == ins_wstart {
+                    *(head3 + hash3(v4)) = w as u16;
+                }
+                let h4 = hash4(v4, HASH4_BITS);
+                *(prev + (w & WINDOW_MASK)) = *(head4 + h4);
+                *(head4 + h4) = w as u16;
+                w = w.wrapping_add(1);
+            }
+            let step: usize = if INSERT_HASH3 == 1 {
+                2
+            } else if emit_len <= 36 {
+                2
+            } else if emit_len <= 80 {
+                3
+            } else {
+                4
+            };
+            let tail_start = if limit >= 2 {
+                limit - 2
+            } else {
+                limit
+            };
+            while w < tail_start {
+                let v4 = read_le_u32(win_m1 + w);
+                if INSERT_HASH3 == 1 {
+                    *(head3 + hash3(v4)) = w as u16;
+                }
+                let h4 = hash4(v4, HASH4_BITS);
+                *(prev + (w & WINDOW_MASK)) = *(head4 + h4);
+                *(head4 + h4) = w as u16;
+                w = w.wrapping_add(step);
+            }
+            let mut tw = if tail_start > w.wrapping_sub(step) {
+                tail_start
+            } else {
+                w
+            };
+            while tw < limit {
+                let v4 = read_le_u32(win_m1 + tw);
+                if INSERT_HASH3 == 1 || INSERT_HASH3 == 2 {
+                    *(head3 + hash3(v4)) = tw as u16;
+                }
+                let h4 = hash4(v4, HASH4_BITS);
+                *(prev + (tw & WINDOW_MASK)) = *(head4 + h4);
+                *(head4 + h4) = tw as u16;
+                tw = tw.wrapping_add(1);
+            }
+        }
+    }
+    let next_pos = slide_base.wrapping_add(next_wpos.wrapping_sub(1));
+    return next_pos as u64 | num_seqs.wrapping_add(1) as u64 << 32;
+}
+
+@noinline
+unsafe const fn lz77_u16_tail<
+    const MODE: u32,
+    const INSERT_HASH3: u32,
+    const STRIDED: u32,
+    const H3_POLICY: u32,
+    const MAX_CHAIN: u32,
+    const NICE_LEN: usize,
+    const MAX_LAZY: usize
+>(ctx: &mut U16Ctx, mut pos: usize, mut anchor: usize, mut num_seqs: usize, mut prev_state: u64) usize {
+    let src_base = ctx.src_base;
+    let head4 = ctx.head4;
+    let head3 = ctx.head3;
+    let prev = ctx.prev;
+    let block_end = ctx.block_end;
+
+    if pos >= ctx.slide_base.wrapping_add(65000) {
+        slide_u16_tables(head4, head3, prev);
+        ctx.slide_base = ctx.slide_base.wrapping_add(WINDOW_SIZE);
+    }
+
+    if block_end >= 5 {
+        let match_limit = block_end - 5;
+        let slide_base = ctx.slide_base;
+        let win_ptr = src_base + slide_base;
+        while pos <= match_limit {
+            let cur_ptr = src_base + pos;
+            let v4 = read_le_u32(cur_ptr);
+            let wpos = pos.wrapping_sub(slide_base).wrapping_add(1);
+            let h4 = hash4(v4, HASH4_BITS);
+            let mut cand = (*(head4 + h4)) as usize;
+            let h3 = hash3(v4);
+            let c3 = (*(head3 + h3)) as usize;
+            if H3_POLICY == 2 {
+                *(head3 + h3) = wpos as u16;
+            }
+            *(prev + (wpos & WINDOW_MASK)) = cand as u16;
+            *(head4 + h4) = wpos as u16;
+
+            let prev_len = (prev_state >> 16 & 0xFFFF) as usize;
+            let mut mlen: usize = if MODE != MODE_FAST && prev_len >= MIN_MATCH {
+                prev_len
+            } else {
+                2usize
+            };
+            let mut mdist: u32 = 0;
+
+            let rem = block_end - pos;
+            let max_l = if rem < MAX_MATCH {
+                rem
+            } else {
+                MAX_MATCH
+            };
+            let nice = if NICE_LEN < max_l {
+                NICE_LEN
+            } else {
+                max_l
+            };
+
+            let min_wpos = if wpos > BT_MAX_DIST as usize {
+                wpos - BT_MAX_DIST as usize
+            } else {
+                1usize
+            };
+            if mlen < nice && cand >= min_wpos {
+                let mut chain = MAX_CHAIN;
+                while chain > 0 && cand >= min_wpos {
+                    let cp = cand.wrapping_sub(1);
+                    let cand_ptr = win_ptr + cp;
+                    let next_cand = (*(prev + (cand & WINDOW_MASK))) as usize;
+                    if read_le_u32(cand_ptr) == v4 {
+                        let ml = 4usize.wrapping_add(bt_extend_match(cur_ptr + 4, cand_ptr + 4, max_l - 4));
+                        if ml > mlen {
+                            mlen = ml;
+                            mdist = wpos.wrapping_sub(cand) as u32;
+                            if mlen >= nice {
+                                break;
+                            }
+                        }
+                    }
+                    cand = next_cand;
+                    chain = chain.wrapping_sub(1);
+                }
+            }
+
+            if H3_POLICY != 2 && (H3_POLICY == 1 && mlen < 4 || mlen < 3) {
+                *(head3 + h3) = wpos as u16;
+            }
+            if mlen < 3 {
+                let d3 = wpos.wrapping_sub(c3);
+                if d3 < 8192 && d3 < wpos {
+                    let p3 = cur_ptr - d3;
+                    if ((read_le_u32(p3) ^ v4) & 0xFFFFFF) == 0 {
+                        mlen = 3;
+                        mdist = d3 as u32;
+                    }
+                }
+            }
+
+            let mut match_pos: usize = pos;
+            let mut emit_len: usize = 0;
+            let mut emit_dist: u32 = 0;
+            let mut next_pos: usize = pos;
+
+            if MODE == MODE_FAST {
+                if mlen < MIN_MATCH {
+                    pos = pos.wrapping_add(1);
+                    continue;
+                }
+                emit_len = mlen;
+                emit_dist = mdist;
+                next_pos = pos.wrapping_add(mlen);
+            } else if prev_len >= MIN_MATCH {
+                let prev_dist = (prev_state & 0xFFFF) as u32;
+                let lazy_depth = (prev_state >> 32) as u32;
+                let better = if MODE == MODE_LAZY || lazy_depth == 0 {
+                    mlen > prev_len && (mlen > prev_len.wrapping_add(1) || mdist < prev_dist << 5)
+                } else {
+                    mlen >= prev_len.wrapping_add(2)
+                };
+                if better {
+                    if mlen < MAX_LAZY {
+                        prev_state = mdist as u64 | mlen as u64 << 16;
+                        pos = pos.wrapping_add(1);
+                        continue;
+                    }
+                    emit_len = mlen;
+                    emit_dist = mdist;
+                    next_pos = pos.wrapping_add(mlen);
+                    prev_state = 0;
+                } else {
+                    match_pos = pos.wrapping_sub(1);
+                    emit_len = prev_len;
+                    emit_dist = prev_dist;
+                    next_pos = match_pos.wrapping_add(prev_len);
+                    prev_state = 0;
+                }
+            } else {
+                if mlen < MIN_MATCH {
+                    pos = pos.wrapping_add(1);
+                    continue;
+                }
+                if mlen < MAX_LAZY {
+                    prev_state = mdist as u64 | mlen as u64 << 16;
+                    pos = pos.wrapping_add(1);
+                    continue;
+                }
+                emit_len = mlen;
+                emit_dist = mdist;
+                next_pos = pos.wrapping_add(mlen);
+            }
+
+            let match_w = match_pos.wrapping_sub(slide_base).wrapping_add(1);
+            let cur_w = pos.wrapping_sub(slide_base).wrapping_add(1);
+            let next_w = next_pos.wrapping_sub(slide_base).wrapping_add(1);
+            let packed = u16_emit_match::<INSERT_HASH3, STRIDED>(
+                ctx,
+                anchor as u64 | num_seqs as u64 << 32,
+                match_w,
+                emit_len,
+                emit_dist,
+                cur_w,
+                next_w,
+            );
+            num_seqs = (packed >> 32) as usize;
+            pos = next_pos;
+            anchor = next_pos;
+        }
+    }
+
+    if MODE != MODE_FAST && (prev_state >> 16 & 0xFFFF) >= MIN_MATCH as u64 {
+        let prev_len = (prev_state >> 16 & 0xFFFF) as usize;
+        let prev_dist = (prev_state & 0xFFFF) as u32;
+        let match_pos = pos.wrapping_sub(1);
+        let next_pos = match_pos.wrapping_add(prev_len);
+        let next_w = next_pos.wrapping_sub(ctx.slide_base).wrapping_add(1);
+        let packed = u16_emit_match::<INSERT_HASH3, STRIDED>(
+            ctx,
+            anchor as u64 | num_seqs as u64 << 32,
+            match_pos.wrapping_sub(ctx.slide_base).wrapping_add(1),
+            prev_len,
+            prev_dist,
+            next_w,
+            next_w,
+        );
+        num_seqs = (packed >> 32) as usize;
+        anchor = next_pos;
+    }
+
+    let tail_lits = block_end.wrapping_sub(anchor);
+    if tail_lits != 0 {
+        tally_literals(src_base + anchor, src_base + block_end, ctx.litlen_freqs);
+        *(ctx.seqs_out + num_seqs) = pack_seq(tail_lits as u32, 0, 0, 0);
+        num_seqs = num_seqs.wrapping_add(1);
+    }
+    *(ctx.litlen_freqs + 256) = 1;
+    return num_seqs;
+}
+
+@noinline
+unsafe const fn lz77_u16_block<
+    const MODE: u32,
+    const INSERT_HASH3: u32,
+    const STRIDED: u32,
+    const H3_POLICY: u32,
+    const MAX_CHAIN: u32,
+    const NICE_LEN: usize,
+    const MAX_LAZY: usize
+>(ctx: &mut U16Ctx) usize {
+    let head4 = ctx.head4;
+    let prev = ctx.prev;
+
+    let mut pos = ctx.block_start;
+    let mut anchor_seqs: u64 = pos as u64;
+    let mut prev_state: u64 = 0;
+
+    if ctx.block_end >= pos.wrapping_add(MAX_MATCH) {
+        while pos <= ctx.block_end - MAX_MATCH {
+            let fast_limit = ctx.block_end - MAX_MATCH;
+            if pos >= ctx.slide_base.wrapping_add(65000) {
+                slide_u16_tables(head4, ctx.head3, prev);
+                ctx.slide_base = ctx.slide_base.wrapping_add(WINDOW_SIZE);
+            }
+            let slide_base = ctx.slide_base;
+            let win_m1 = ctx.src_base + slide_base - 1;
+            let mut sub_limit = slide_base.wrapping_add(65000);
+            if sub_limit > fast_limit {
+                sub_limit = fast_limit;
+            }
+            let mut wpos = pos.wrapping_sub(slide_base).wrapping_add(1);
+            let w_sub_limit = sub_limit.wrapping_sub(slide_base).wrapping_add(1);
+            while wpos <= w_sub_limit {
+                let cur_ptr = win_m1 + wpos;
+                let v4 = read_le_u32(cur_ptr);
+
+                let h4 = hash4(v4, HASH4_BITS);
+                let mut cand = (*(head4 + h4)) as usize;
+                let c3 = if H3_POLICY == 2 {
+                    let h3p = ctx.head3;
+                    let h3 = hash3(v4);
+                    let old3 = (*(h3p + h3)) as usize;
+                    *(h3p + h3) = wpos as u16;
+                    old3
+                } else {
+                    0usize
+                };
+                *(prev + (wpos & WINDOW_MASK)) = cand as u16;
+                *(head4 + h4) = wpos as u16;
+
+                let prev_len = (prev_state >> 16 & 0xFFFF) as usize;
+                let mut mlen: usize = if MODE != MODE_FAST && prev_len >= MIN_MATCH {
+                    prev_len
+                } else {
+                    2usize
+                };
+                let mut mdist: u32 = 0;
+
+                if mlen < NICE_LEN {
+                    let min_wpos = if wpos > BT_MAX_DIST as usize {
+                        wpos - BT_MAX_DIST as usize
+                    } else {
+                        1usize
+                    };
+                    if cand >= min_wpos {
+                        let mut chain = MAX_CHAIN;
+                        if MODE != MODE_FAST && prev_len >= 4 {
+                            chain = if prev_len >= 12 {
+                                let c = MAX_CHAIN >> 2;
+                                if c == 0 {
+                                    1u32
+                                } else {
+                                    c
+                                }
+                            } else {
+                                let c = MAX_CHAIN >> 1;
+                                if c == 0 {
+                                    1u32
+                                } else {
+                                    c
+                                }
+                            };
+                        }
+                        let mut end_base = win_m1;
+                        let mut end_u32: u32 = v4;
+                        if mlen >= 4 {
+                            let end_off = mlen.wrapping_sub(3);
+                            end_base = win_m1 + end_off;
+                            end_u32 = read_le_u32(cur_ptr + end_off);
+                        }
+
+                        loop {
+                            let next_cand = (*(prev + (cand & WINDOW_MASK))) as usize;
+                            if unlikely(read_le_u32(end_base + cand) == end_u32) {
+                                let cand_ptr = win_m1 + cand;
+                                if mlen < 4 || read_le_u32(cand_ptr) == v4 {
+                                    let diff = read_le_u64(cur_ptr + 4) ^ read_le_u64(cand_ptr + 4);
+                                    let mut ml: usize = 4;
+                                    if likely(diff != 0) {
+                                        ml = 4usize.wrapping_add(diff.trailing_zeros() >> 3);
+                                    } else {
+                                        ml = 12;
+                                        while ml <= 250 {
+                                            let d = read_le_u64(cur_ptr + ml) ^ read_le_u64(cand_ptr + ml);
+                                            if d != 0 {
+                                                ml = ml.wrapping_add(d.trailing_zeros() >> 3);
+                                                break;
+                                            }
+                                            ml = ml.wrapping_add(8);
+                                        }
+                                        if ml == 252 {
+                                            let d = read_le_u64(cur_ptr + 250) ^ read_le_u64(cand_ptr + 250);
+                                            if d != 0 {
+                                                ml = 250usize.wrapping_add(d.trailing_zeros() >> 3);
+                                            } else {
+                                                ml = MAX_MATCH;
+                                            }
+                                        }
+                                    }
+                                    if ml > mlen {
+                                        mlen = ml;
+                                        mdist = wpos.wrapping_sub(cand) as u32;
+                                        if mlen >= NICE_LEN {
+                                            break;
+                                        }
+                                        let new_off = mlen.wrapping_sub(3);
+                                        end_base = win_m1 + new_off;
+                                        end_u32 = read_le_u32(cur_ptr + new_off);
+                                    }
+                                }
+                            }
+                            cand = next_cand;
+                            chain = chain.wrapping_sub(1);
+                            if chain == 0 || cand < min_wpos {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if H3_POLICY == 2 {
+                    if mlen < 3 {
+                        let d3 = wpos.wrapping_sub(c3);
+                        if d3 < 8192 && d3 < wpos {
+                            let p3 = cur_ptr - d3;
+                            if ((read_le_u32(p3) ^ v4) & 0xFFFFFF) == 0 {
+                                mlen = 3;
+                                mdist = d3 as u32;
+                            }
+                        }
+                    }
+                } else if H3_POLICY != 3 {
+                    if mlen < 3 {
+                        let h3p = ctx.head3;
+                        let h3l = hash3(v4);
+                        let c3l = (*(h3p + h3l)) as usize;
+                        *(h3p + h3l) = wpos as u16;
+                        let d3 = wpos.wrapping_sub(c3l);
+                        if d3 < 8192 && d3 < wpos {
+                            let p3 = cur_ptr - d3;
+                            if ((read_le_u32(p3) ^ v4) & 0xFFFFFF) == 0 {
+                                mlen = 3;
+                                mdist = d3 as u32;
+                            }
+                        }
+                    } else if H3_POLICY == 1 && mlen < 4 {
+                        *(ctx.head3 + hash3(v4)) = wpos as u16;
+                    }
+                }
+
+                let mut match_wpos: usize = wpos;
+                let mut emit_len: usize = 0;
+                let mut emit_dist: u32 = 0;
+                let mut next_wpos: usize = wpos;
+
+                if MODE == MODE_FAST {
+                    if mlen < MIN_MATCH {
+                        wpos = wpos.wrapping_add(1);
+                        continue;
+                    }
+                    emit_len = mlen;
+                    emit_dist = mdist;
+                    next_wpos = wpos.wrapping_add(mlen);
+                } else if prev_len >= MIN_MATCH {
+                    let prev_dist = (prev_state & 0xFFFF) as u32;
+                    let lazy_depth = (prev_state >> 32) as u32;
+                    let better = if MODE == MODE_LAZY || lazy_depth == 0 {
+                        mlen > prev_len && (mlen > prev_len.wrapping_add(1) || mdist < prev_dist << 5)
+                    } else {
+                        mlen >= prev_len.wrapping_add(2)
+                    };
+                    if better {
+                        if mlen < MAX_LAZY {
+                            prev_state = mdist as u64 | mlen as u64 << 16;
+                            wpos = wpos.wrapping_add(1);
+                            continue;
+                        }
+                        emit_len = mlen;
+                        emit_dist = mdist;
+                        next_wpos = wpos.wrapping_add(mlen);
+                        prev_state = 0;
+                    } else if MODE == MODE_LAZY2 && lazy_depth == 0 && prev_len < MAX_LAZY >> 1 {
+                        prev_state = prev_dist as u64 | prev_len as u64 << 16 | 1u64 << 32;
+                        wpos = wpos.wrapping_add(1);
+                        continue;
+                    } else {
+                        match_wpos = if MODE == MODE_LAZY {
+                            wpos.wrapping_sub(1)
+                        } else {
+                            wpos.wrapping_sub(1usize.wrapping_add(lazy_depth as usize))
+                        };
+                        emit_len = prev_len;
+                        emit_dist = prev_dist;
+                        next_wpos = match_wpos.wrapping_add(prev_len);
+                        prev_state = 0;
+                    }
+                } else {
+                    if mlen < MIN_MATCH {
+                        wpos = wpos.wrapping_add(1);
+                        continue;
+                    }
+                    if mlen < MAX_LAZY {
+                        prev_state = mdist as u64 | mlen as u64 << 16;
+                        wpos = wpos.wrapping_add(1);
+                        continue;
+                    }
+                    emit_len = mlen;
+                    emit_dist = mdist;
+                    next_wpos = wpos.wrapping_add(mlen);
+                }
+
+                anchor_seqs = u16_emit_match::<INSERT_HASH3, STRIDED>(
+                    ctx,
+                    anchor_seqs,
+                    match_wpos,
+                    emit_len,
+                    emit_dist,
+                    wpos,
+                    next_wpos,
+                );
+                wpos = next_wpos;
+            }
+            pos = ctx.slide_base.wrapping_add(wpos.wrapping_sub(1));
+        }
+    }
+
+    return lz77_u16_tail::<MODE, INSERT_HASH3, STRIDED, H3_POLICY, MAX_CHAIN, NICE_LEN, MAX_LAZY>(
+        ctx,
+        pos,
+        (anchor_seqs & 0xFFFF_FFFF) as usize,
+        (anchor_seqs >> 32) as usize,
+        prev_state,
+    );
 }
 
 // ============================================================================
@@ -2186,6 +3138,8 @@ pub struct DeflateCompressor {
     head1: Vector<u16>,
     head4: Vector<u32>,
     head3: Vector<u32>,
+    head4_u16: Vector<u16>,
+    head3_u16: Vector<u16>,
     prev: Vector<u16>,
     bt_child: Vector<u32>,
     seqs: Vector<u64>,
@@ -2202,6 +3156,8 @@ extend DeflateCompressor {
             head1: Vector::<u16>::new(),
             head4: Vector::<u32>::new(),
             head3: Vector::<u32>::new(),
+            head4_u16: Vector::<u16>::new(),
+            head3_u16: Vector::<u16>::new(),
             prev: Vector::<u16>::new(),
             bt_child: Vector::<u32>::new(),
             seqs: Vector::<u64>::new(),
@@ -2219,6 +3175,18 @@ extend DeflateCompressor {
             }
             return;
         }
+        if level >= 4 && level <= 7 {
+            if self.head4_u16.len() < HASH4_SIZE {
+                self.head4_u16.resize_default(HASH4_SIZE);
+            }
+            if self.head3_u16.len() < HASH3_SIZE {
+                self.head3_u16.resize_default(HASH3_SIZE);
+            }
+            if self.prev.len() < WINDOW_SIZE {
+                self.prev.resize_default(WINDOW_SIZE);
+            }
+            return;
+        }
         if self.head4.len() < HASH4_SIZE {
             self.head4.resize_default(HASH4_SIZE);
         }
@@ -2226,7 +3194,7 @@ extend DeflateCompressor {
             if self.prev.len() < WINDOW_SIZE {
                 self.prev.resize_default(WINDOW_SIZE);
             }
-            if level >= 5 && self.head3.len() < HASH3_SIZE {
+            if level >= 2 && self.head3.len() < HASH3_SIZE {
                 self.head3.resize_default(HASH3_SIZE);
             }
         } else {
@@ -2310,7 +3278,15 @@ extend DeflateCompressor {
         }
 
         self.ensure_tables(level);
-        self.prepare_epoch(n);
+        if level >= 4 && level <= 7 {
+            unsafe {
+                ptr::write_bytes(self.head4_u16.as_mut_ptr(), 0, HASH4_SIZE);
+                ptr::write_bytes(self.head3_u16.as_mut_ptr(), 0, HASH3_SIZE);
+            }
+        } else {
+            self.prepare_epoch(n);
+        }
+        let mut slide_base: usize = 0;
         let pos_offset = self.pos_offset;
         let src_base = src.as_ptr();
 
@@ -2326,11 +3302,12 @@ extend DeflateCompressor {
                 131072
             }
         } else {
-            65536
+            262144
         };
 
         // Ensure sequence buffer can hold worst-case sequences (`eff_block / 4 + 4` for L1 since
         // `lz77_turbo_block` only emits matches of length >= 4; `eff_block / 3 + 4` otherwise).
+        self.seqs.clear();
         let eff_block = if n < block_size {
             n
         } else {
@@ -2342,7 +3319,7 @@ extend DeflateCompressor {
             eff_block / 3 + 4
         };
         if self.seqs.capacity() < max_seqs {
-            self.seqs.reserve(max_seqs - self.seqs.len());
+            self.seqs.reserve(max_seqs);
         }
 
         let mut hc = HuffCodes {
@@ -2430,59 +3407,7 @@ extend DeflateCompressor {
                                 &mut dist_freqs[0],
                             )
                         }
-                    } else if level <= 4 {
-                        let (mc, nice, mins) = if level == 2 {
-                            (4u32, 16usize, 2usize)
-                        } else if level == 3 {
-                            (8u32, 32usize, 4usize)
-                        } else {
-                            (16u32, 64usize, 8usize)
-                        };
-                        let cctx = ChainCtx {
-                            src_base: src_base,
-                            block_start: block_start,
-                            block_end: block_end,
-                            pos_offset: pos_offset,
-                            head4: self.head4.as_mut_ptr(),
-                            head3: self.head3.as_mut_ptr(),
-                            prev: self.prev.as_mut_ptr(),
-                            seqs_out: self.seqs.as_mut_ptr(),
-                            litlen_freqs: &mut litlen_freqs[0],
-                            dist_freqs: &mut dist_freqs[0],
-                            max_chain: mc,
-                            nice_len: nice,
-                            max_lazy: 0,
-                            max_insert: mins,
-                        };
-                        lz77_chain_block::<MODE_FAST>(&cctx)
-                    } else if level == 5 {
-                        let cctx = ChainCtx {
-                            src_base: src_base,
-                            block_start: block_start,
-                            block_end: block_end,
-                            pos_offset: pos_offset,
-                            head4: self.head4.as_mut_ptr(),
-                            head3: self.head3.as_mut_ptr(),
-                            prev: self.prev.as_mut_ptr(),
-                            seqs_out: self.seqs.as_mut_ptr(),
-                            litlen_freqs: &mut litlen_freqs[0],
-                            dist_freqs: &mut dist_freqs[0],
-                            max_chain: 16,
-                            nice_len: 32,
-                            max_lazy: 16,
-                            max_insert: 16,
-                        };
-                        lz77_chain_block::<MODE_LAZY>(&cctx)
                     } else {
-                        let (mc, nice, mlazy, mins) = if level == 6 {
-                            (64u32, 128usize, 48usize, 128usize)
-                        } else if level == 7 {
-                            (64u32, 128usize, 64usize, 64usize)
-                        } else if level == 8 {
-                            (128u32, 258usize, 128usize, 128usize)
-                        } else {
-                            (256u32, 258usize, 258usize, 258usize)
-                        };
                         let cctx = ChainCtx {
                             src_base: src_base,
                             block_start: block_start,
@@ -2494,12 +3419,41 @@ extend DeflateCompressor {
                             seqs_out: self.seqs.as_mut_ptr(),
                             litlen_freqs: &mut litlen_freqs[0],
                             dist_freqs: &mut dist_freqs[0],
-                            max_chain: mc,
-                            nice_len: nice,
-                            max_lazy: mlazy,
-                            max_insert: mins,
+                            max_insert: 258,
                         };
-                        lz77_chain_block::<MODE_LAZY2>(&cctx)
+                        if level == 2 {
+                            lz77_chain_block::<MODE_LAZY, 0, 1, 0, 12, 48, 24, 4>(&cctx)
+                        } else if level == 3 {
+                            lz77_chain_block::<MODE_LAZY, 2, 1, 0, 12, 48, 24, 4>(&cctx)
+                        } else if level >= 4 && level <= 7 {
+                            let mut uctx = U16Ctx {
+                                src_base: src_base,
+                                block_start: block_start,
+                                block_end: block_end,
+                                slide_base: slide_base,
+                                head4: self.head4_u16.as_mut_ptr(),
+                                head3: self.head3_u16.as_mut_ptr(),
+                                prev: self.prev.as_mut_ptr(),
+                                seqs_out: self.seqs.as_mut_ptr(),
+                                litlen_freqs: &mut litlen_freqs[0],
+                                dist_freqs: &mut dist_freqs[0],
+                            };
+                            let ns = if level == 4 {
+                                lz77_u16_block::<MODE_LAZY, 2, 1, 2, 12, 48, 24>(&mut uctx)
+                            } else if level == 5 {
+                                lz77_u16_block::<MODE_LAZY, 2, 1, 2, 16, 96, 24>(&mut uctx)
+                            } else if level == 6 {
+                                lz77_u16_block::<MODE_LAZY, 1, 1, 2, 16, 96, 24>(&mut uctx)
+                            } else {
+                                lz77_u16_block::<MODE_LAZY2, 1, 1, 2, 24, 96, 32>(&mut uctx)
+                            };
+                            slide_base = uctx.slide_base;
+                            ns
+                        } else if level == 8 {
+                            lz77_chain_block::<MODE_LAZY2, 1, 1, 2, 48, 128, 64, 3>(&cctx)
+                        } else {
+                            lz77_chain_block::<MODE_LAZY2, 1, 1, 2, 128, 258, 128, 3>(&cctx)
+                        }
                     }
                 };
                 unsafe self.seqs.set_len(num_seqs);

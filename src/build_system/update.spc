@@ -733,8 +733,18 @@ pub(package) fn update_from(base_url: str, exe: str) i32 {
     } else {
         String::new()
     };
+    let dist_prelude = if dist_root.len() != 0 {
+        loader::join2(&dist_root, "prelude")
+    } else {
+        String::new()
+    };
 
-    if files_equal(exe, &new_bin) && (dist_root.len() == 0 || is_dir(&dist_std) && is_dir(&dist_ffi)) {
+    let src_prove = loader::join2(&root, "prove");
+    let src_prelude = loader::join2(&root, "prelude");
+    let dist_ready = dist_root.len() == 0 || is_dir(&dist_std) && is_dir(&dist_ffi) && (!is_dir(&src_prove) || is_dir(
+        &dist_prove,
+    )) && (!is_dir(&src_prelude) || is_dir(&dist_prelude));
+    if files_equal(exe, &new_bin) && dist_ready {
         let _ = fs::remove_all(&tmp_dir);
         println("already up to date ({})", exe);
         return 0;
@@ -752,12 +762,13 @@ pub(package) fn update_from(base_url: str, exe: str) i32 {
     let mut staged_std = String::new();
     let mut staged_ffi = String::new();
     let mut staged_prove = String::new();
+    let mut staged_prelude = String::new();
     if dist_root.len() != 0 {
         let mut stage_ok = true;
-        let sub_names: [str; 3] = ["std", "ffi", "prove"];
-        let dists: [str; 3] = [dist_std.as_str(), dist_ffi.as_str(), dist_prove.as_str()];
-        let mut staged_paths = [String::new(), String::new(), String::new()];
-        for si in 0..3usize {
+        let sub_names: [str; 4] = ["std", "ffi", "prove", "prelude"];
+        let dists: [str; 4] = [dist_std.as_str(), dist_ffi.as_str(), dist_prove.as_str(), dist_prelude.as_str()];
+        let mut staged_paths = [String::new(), String::new(), String::new(), String::new()];
+        for si in 0..4usize {
             let src_sub = loader::join2(&root, sub_names[si]);
             if is_dir(&src_sub) {
                 let st = format("{}.new.{}", dists[si], pid);
@@ -774,9 +785,10 @@ pub(package) fn update_from(base_url: str, exe: str) i32 {
         staged_std = replace(&mut staged_paths[0], String::new());
         staged_ffi = replace(&mut staged_paths[1], String::new());
         staged_prove = replace(&mut staged_paths[2], String::new());
+        staged_prelude = replace(&mut staged_paths[3], String::new());
         if !stage_ok {
             let _ = fs::unlink(&tmp_bin);
-            for s in [&staged_std, &staged_ffi, &staged_prove] {
+            for s in [&staged_std, &staged_ffi, &staged_prove, &staged_prelude] {
                 if s.len() != 0 {
                     let _ = fs::remove_all(s.as_str());
                 }
@@ -788,7 +800,7 @@ pub(package) fn update_from(base_url: str, exe: str) i32 {
 
     if fs::rename(&tmp_bin, exe).is_err() {
         let _ = fs::unlink(&tmp_bin);
-        for s in [&staged_std, &staged_ffi, &staged_prove] {
+        for s in [&staged_std, &staged_ffi, &staged_prove, &staged_prelude] {
             if s.len() != 0 {
                 let _ = fs::remove_all(s.as_str());
             }
@@ -811,12 +823,20 @@ pub(package) fn update_from(base_url: str, exe: str) i32 {
         eprintln("update: cannot replace '{}'", dist_prove.as_str());
         trees_ok = false;
     }
+    if staged_prelude.len() != 0 && !swap_staged_dir(&staged_prelude, &dist_prelude, pid) {
+        eprintln("update: cannot replace '{}'", dist_prelude.as_str());
+        trees_ok = false;
+    }
     let _ = fs::remove_all(&tmp_dir);
     if !trees_ok {
         return 1;
     }
-    if staged_prove.len() != 0 {
+    if staged_prove.len() != 0 && staged_prelude.len() != 0 {
+        println("updated {} (+ std, ffi, prove, prelude)", exe);
+    } else if staged_prove.len() != 0 {
         println("updated {} (+ std, ffi, prove)", exe);
+    } else if staged_prelude.len() != 0 {
+        println("updated {} (+ std, ffi, prelude)", exe);
     } else if staged_std.len() != 0 || staged_ffi.len() != 0 {
         println("updated {} (+ std, ffi)", exe);
     } else {

@@ -264,6 +264,8 @@ pub fn compress_frame_with(src: []u8, opts: &FrameOptions) Vector<u8> {
 pub fn compress_frame_into(src: []u8, opts: &FrameOptions, out: &mut Vector<u8>) {
     encode_frame_header(opts, out);
     let n = src.len();
+    let want_cck = opts.content_checksum;
+    let mut content_xxh = ck::Xxh32::new(0);
     if n != 0 {
         let bmax = opts.block_max_size.bytes();
         let mut comp = blk::Lz4Compressor::new();
@@ -285,6 +287,9 @@ pub fn compress_frame_into(src: []u8, opts: &FrameOptions, out: &mut Vector<u8>)
                     comp.compress_block_hc_into(raw, opts.level, out);
                 } else {
                     comp.compress_block_into(raw, out);
+                }
+                if want_cck {
+                    content_xxh.update(raw);
                 }
                 let comp_len = out.len().wrapping_sub(pay_pos);
                 if comp_len < raw_len {
@@ -331,6 +336,9 @@ pub fn compress_frame_into(src: []u8, opts: &FrameOptions, out: &mut Vector<u8>)
                 endian::append_le::<u32>(out, 0u32);
                 let pay_pos = out.len();
                 comp.compress_linked_range(src, pos, end, 0, opts.level, ep, &mut next_to_update, out);
+                if want_cck {
+                    content_xxh.update(raw);
+                }
                 let comp_len = out.len().wrapping_sub(pay_pos);
                 if comp_len < raw_len {
                     let hdr_le = if ENDIAN == Endian::Big {
@@ -364,8 +372,8 @@ pub fn compress_frame_into(src: []u8, opts: &FrameOptions, out: &mut Vector<u8>)
 
     // EndMark (`0x00000000`) and optional content XXH32 checksum.
     endian::append_le::<u32>(out, 0u32);
-    if opts.content_checksum {
-        endian::append_le::<u32>(out, ck::xxh32(0, src));
+    if want_cck {
+        endian::append_le::<u32>(out, content_xxh.digest());
     }
 }
 
@@ -734,7 +742,8 @@ pub fn decompress_frame_into(src: []u8, limits: err::DecodeLimits, out: &mut Vec
         pos = pos.wrapping_add(hlen);
 
         let bmax = hdr.block_max_size.bytes();
-        let frame_start = out.len();
+        let want_cck = hdr.content_checksum;
+        let mut content_xxh = ck::Xxh32::new(0);
 
         // Pre-validate declared content size against `limits` before reserving output memory.
         if let Some(csz) = hdr.content_size {
@@ -804,6 +813,7 @@ pub fn decompress_frame_into(src: []u8, limits: err::DecodeLimits, out: &mut Vec
                 }
             }
 
+            let blk_out_start = out.len();
             if is_uncompressed {
                 if bsize > max_block_out {
                     out.truncate(base_len);
@@ -832,17 +842,19 @@ pub fn decompress_frame_into(src: []u8, limits: err::DecodeLimits, out: &mut Vec
                     },
                 }
             }
+            if want_cck {
+                content_xxh.update(out.as_slice()[blk_out_start..out.len()]);
+            }
         }
 
-        if hdr.content_checksum {
+        if want_cck {
             if sn.wrapping_sub(pos) < 4 {
                 out.truncate(base_len);
                 return Err(err::CompressError::new(err::CompressErrorKind::UnexpectedEof, pos));
             }
             let expected_cck = endian::read_le::<u32>(src, pos);
             pos = pos.wrapping_add(4);
-            let actual_cck = ck::xxh32(0, out.as_slice()[frame_start..out.len()]);
-            if actual_cck != expected_cck {
+            if content_xxh.digest() != expected_cck {
                 out.truncate(base_len);
                 return Err(err::CompressError::new(err::CompressErrorKind::ChecksumMismatch, pos.wrapping_sub(4)));
             }

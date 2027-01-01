@@ -9,7 +9,7 @@ import std::mem::ptr;
 import std::simd as simd;
 
 @arch(aarch64)
-import std::simd::aarch64 as a64;
+import arm_neon;
 
 @arch(x86_64)
 import std::simd::x86 as x86;
@@ -124,93 +124,238 @@ fn adler32_on(adler: u32, data: []u8) u32 {
     return adler32_scalar(adler, data);
 }
 
-// Pure leaf AArch64 NEON DotProd Adler-32 kernel: 64 bytes per iteration via 8 `udot` ops.
+// Single-loop leaf 256 B/iter 8-accumulator NEON DotProd chunk kernel (up to 65,536 B):
+// 8 independent 32 B lanes break the 4-cycle `udot` latency wall (32 B/cyc ceiling vs 16 B/cyc)
+// using 20 permanent V regs (8 s1 + 8 s2 + 1 p_acc + 3 constants) with ZERO stack spills!
 @noinline
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon, cpu::Feature::Dotprod])
-fn adler32_neon_dotprod(adler: u32, data: []u8) u32 {
+fn adler32_chunk_256(mut cur: *const u8, end_p: *const u8) (u64, u64) {
+    let ones = arm_neon::vdupq_n_u8(1);
+    let w0_a: [u8; 16] = [32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17];
+    let w1_a: [u8; 16] = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+    let w0 = unsafe arm_neon::vld1q_u8(&w0_a[0]);
+    let w1 = unsafe arm_neon::vld1q_u8(&w1_a[0]);
+
+    let mut s1_0 = arm_neon::vdupq_n_u32(0);
+    let mut s1_1 = arm_neon::vdupq_n_u32(0);
+    let mut s1_2 = arm_neon::vdupq_n_u32(0);
+    let mut s1_3 = arm_neon::vdupq_n_u32(0);
+    let mut s1_4 = arm_neon::vdupq_n_u32(0);
+    let mut s1_5 = arm_neon::vdupq_n_u32(0);
+    let mut s1_6 = arm_neon::vdupq_n_u32(0);
+    let mut s1_7 = arm_neon::vdupq_n_u32(0);
+    let mut p0 = arm_neon::vdupq_n_u32(0);
+    let mut p1 = arm_neon::vdupq_n_u32(0);
+    let mut s2_0 = arm_neon::vdupq_n_u32(0);
+    let mut s2_1 = arm_neon::vdupq_n_u32(0);
+    let mut s2_2 = arm_neon::vdupq_n_u32(0);
+    let mut s2_3 = arm_neon::vdupq_n_u32(0);
+    let mut s2_4 = arm_neon::vdupq_n_u32(0);
+    let mut s2_5 = arm_neon::vdupq_n_u32(0);
+    let mut s2_6 = arm_neon::vdupq_n_u32(0);
+    let mut s2_7 = arm_neon::vdupq_n_u32(0);
+
+    while cur < end_p {
+        // 100% sequential 32B `ldp` streaming across 8 independent 32B lanes (`0..255`).
+        p0 = arm_neon::vaddq_u32(p0, s1_0);
+        let a0 = unsafe arm_neon::vld1q_u8(cur);
+        let a1 = unsafe arm_neon::vld1q_u8(cur + 16);
+        s1_0 = arm_neon::vdotq_u32(s1_0, a0, ones);
+        s2_0 = arm_neon::vdotq_u32(s2_0, a0, w0);
+        p1 = arm_neon::vaddq_u32(p1, s1_1);
+        let b0 = unsafe arm_neon::vld1q_u8(cur + 32);
+        let b1 = unsafe arm_neon::vld1q_u8(cur + 48);
+        s1_1 = arm_neon::vdotq_u32(s1_1, b0, ones);
+        s2_1 = arm_neon::vdotq_u32(s2_1, b0, w0);
+        s1_0 = arm_neon::vdotq_u32(s1_0, a1, ones);
+        s2_0 = arm_neon::vdotq_u32(s2_0, a1, w1);
+        s1_1 = arm_neon::vdotq_u32(s1_1, b1, ones);
+        s2_1 = arm_neon::vdotq_u32(s2_1, b1, w1);
+
+        p0 = arm_neon::vaddq_u32(p0, s1_2);
+        let c0 = unsafe arm_neon::vld1q_u8(cur + 64);
+        let c1 = unsafe arm_neon::vld1q_u8(cur + 80);
+        s1_2 = arm_neon::vdotq_u32(s1_2, c0, ones);
+        s2_2 = arm_neon::vdotq_u32(s2_2, c0, w0);
+        p1 = arm_neon::vaddq_u32(p1, s1_3);
+        let d0 = unsafe arm_neon::vld1q_u8(cur + 96);
+        let d1 = unsafe arm_neon::vld1q_u8(cur + 112);
+        s1_3 = arm_neon::vdotq_u32(s1_3, d0, ones);
+        s2_3 = arm_neon::vdotq_u32(s2_3, d0, w0);
+        s1_2 = arm_neon::vdotq_u32(s1_2, c1, ones);
+        s2_2 = arm_neon::vdotq_u32(s2_2, c1, w1);
+        s1_3 = arm_neon::vdotq_u32(s1_3, d1, ones);
+        s2_3 = arm_neon::vdotq_u32(s2_3, d1, w1);
+
+        p0 = arm_neon::vaddq_u32(p0, s1_4);
+        let e0 = unsafe arm_neon::vld1q_u8(cur + 128);
+        let e1 = unsafe arm_neon::vld1q_u8(cur + 144);
+        s1_4 = arm_neon::vdotq_u32(s1_4, e0, ones);
+        s2_4 = arm_neon::vdotq_u32(s2_4, e0, w0);
+        p1 = arm_neon::vaddq_u32(p1, s1_5);
+        let f0 = unsafe arm_neon::vld1q_u8(cur + 160);
+        let f1 = unsafe arm_neon::vld1q_u8(cur + 176);
+        s1_5 = arm_neon::vdotq_u32(s1_5, f0, ones);
+        s2_5 = arm_neon::vdotq_u32(s2_5, f0, w0);
+        s1_4 = arm_neon::vdotq_u32(s1_4, e1, ones);
+        s2_4 = arm_neon::vdotq_u32(s2_4, e1, w1);
+        s1_5 = arm_neon::vdotq_u32(s1_5, f1, ones);
+        s2_5 = arm_neon::vdotq_u32(s2_5, f1, w1);
+
+        p0 = arm_neon::vaddq_u32(p0, s1_6);
+        let g0 = unsafe arm_neon::vld1q_u8(cur + 192);
+        let g1 = unsafe arm_neon::vld1q_u8(cur + 208);
+        s1_6 = arm_neon::vdotq_u32(s1_6, g0, ones);
+        s2_6 = arm_neon::vdotq_u32(s2_6, g0, w0);
+        p1 = arm_neon::vaddq_u32(p1, s1_7);
+        let h0 = unsafe arm_neon::vld1q_u8(cur + 224);
+        let h1 = unsafe arm_neon::vld1q_u8(cur + 240);
+        s1_7 = arm_neon::vdotq_u32(s1_7, h0, ones);
+        s2_7 = arm_neon::vdotq_u32(s2_7, h0, w0);
+        s1_6 = arm_neon::vdotq_u32(s1_6, g1, ones);
+        s2_6 = arm_neon::vdotq_u32(s2_6, g1, w1);
+        s1_7 = arm_neon::vdotq_u32(s1_7, h1, ones);
+        s2_7 = arm_neon::vdotq_u32(s2_7, h1, w1);
+
+        cur = unsafe {
+            cur + 256
+        };
+    }
+
+    let v0 = arm_neon::vaddvq_u32(s1_0) as u64;
+    let v1 = arm_neon::vaddvq_u32(s1_1) as u64;
+    let v2 = arm_neon::vaddvq_u32(s1_2) as u64;
+    let v3 = arm_neon::vaddvq_u32(s1_3) as u64;
+    let v4 = arm_neon::vaddvq_u32(s1_4) as u64;
+    let v5 = arm_neon::vaddvq_u32(s1_5) as u64;
+    let v6 = arm_neon::vaddvq_u32(s1_6) as u64;
+    let v7 = arm_neon::vaddvq_u32(s1_7) as u64;
+    let sum_s1 = v0.wrapping_add(v1).wrapping_add(v2).wrapping_add(v3).wrapping_add(v4).wrapping_add(v5).wrapping_add(
+        v6,
+    ).wrapping_add(v7);
+    let sum_p = arm_neon::vaddvq_u32(arm_neon::vaddq_u32(p0, p1)) as u64;
+    let s2_a = arm_neon::vaddq_u32(arm_neon::vaddq_u32(s2_0, s2_1), arm_neon::vaddq_u32(s2_2, s2_3));
+    let s2_b = arm_neon::vaddq_u32(arm_neon::vaddq_u32(s2_4, s2_5), arm_neon::vaddq_u32(s2_6, s2_7));
+    let sum_ramp = arm_neon::vaddvq_u32(arm_neon::vaddq_u32(s2_a, s2_b)) as u64;
+    let off_s2 = v0.wrapping_mul(7).wrapping_add(v1.wrapping_mul(6)).wrapping_add(v2.wrapping_mul(5)).wrapping_add(
+        v3 << 2,
+    ).wrapping_add(v4.wrapping_mul(3)).wrapping_add(v5 << 1).wrapping_add(v6) << 5;
+    return sum_s1, (sum_p << 8).wrapping_add(sum_ramp).wrapping_add(off_s2);
+}
+
+// 4-accumulator 256 B/iter AArch64 NEON DotProd Adler-32 outer chunk driver.
+@noinline
+@arch(aarch64)
+@target_feature([cpu::Feature::Neon, cpu::Feature::Dotprod])
+fn adler32_neon_dotprod_256(adler: u32, base: *const u8, n: usize) u32 {
     let mut s1 = adler & 0xFFFF;
     let mut s2 = adler >> 16 & 0xFFFF;
+    let mut i: usize = 0;
+
+    // 65536 = 256 * 256: max `sum_p` across all 4 lanes = 256*255/2 * 256 * 255 = 2.13B < 2^31.
+    let limit256 = n - 256;
+    while i <= limit256 {
+        let rem = n - i;
+        let blocks = if rem >= 65536 {
+            256usize
+        } else {
+            rem >> 8
+        };
+        let bytes = blocks << 8;
+        let cur = unsafe {
+            base + i
+        };
+        let (sum_s1, sum_s2_part) = unsafe adler32_chunk_256(cur, cur + bytes);
+        i = i.wrapping_add(bytes);
+        let s2_64 = (s2 as u64).wrapping_add((s1 as u64).wrapping_mul(bytes as u64)).wrapping_add(sum_s2_part);
+        s1 = ((s1 as u64).wrapping_add(sum_s1) % ADLER_MOD as u64) as u32;
+        s2 = (s2_64 % ADLER_MOD as u64) as u32;
+    }
+    return s2 << 16 | s1;
+}
+
+// AArch64 NEON DotProd Adler-32: 256 B/iter 4-way kernel for >= 256 B plus 64 B/iter tail.
+@noinline
+@arch(aarch64)
+@target_feature([cpu::Feature::Neon, cpu::Feature::Dotprod])
+fn adler32_neon_dotprod(mut adler: u32, data: []u8) u32 {
     let n = data.len();
     let base = data.as_ptr();
     let mut i: usize = 0;
 
-    let ones: u8x16 = Simd::<u8, 16>::splat(1);
-    // Single ramp [16..1] shared by all four lanes: lane weights [64..49], [48..33], [32..17]
-    // decompose into [16..1] + {48, 32, 16}, folded once per 32 KiB chunk via v_s1_0..2.
-    let w_ramp: u8x16 = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
-    let zero_u32: u32x4 = Simd::<u32, 4>::splat(0);
+    if n >= 256 {
+        let bulk = n & ~255usize;
+        adler = adler32_neon_dotprod_256(adler, base, bulk);
+        i = bulk;
+    }
 
-    // 32768 = 512 * 64: keeps every u32 vector lane and horizontal sum strictly below 2^31
-    // (max `sum_s1_acc` = 512 * 511 / 2 * 64 * 255 = 2,134,901,760 < 2^31) while cutting
-    // outer-loop reductions 6x. Nine accumulators + 2 constants fit in caller-saved V regs
-    // with zero constant rematerialization inside the inner loop.
-    if n >= 64 {
-        let limit64 = n - 64;
-        while i <= limit64 {
-            let rem = n - i;
-            let blocks = if rem >= 32768 {
-                512usize
-            } else {
-                rem >> 6
+    let mut s1 = adler & 0xFFFF;
+    let mut s2 = adler >> 16 & 0xFFFF;
+
+    if n.wrapping_sub(i) >= 64 {
+        let ones = arm_neon::vdupq_n_u8(1);
+        let w_ramp_a: [u8; 16] = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+        let w_ramp = unsafe arm_neon::vld1q_u8(&w_ramp_a[0]);
+        let blocks = n.wrapping_sub(i) >> 6;
+        let bytes = blocks << 6;
+
+        let mut v_s1_0 = arm_neon::vdupq_n_u32(0);
+        let mut v_s1_1 = arm_neon::vdupq_n_u32(0);
+        let mut v_s1_2 = arm_neon::vdupq_n_u32(0);
+        let mut v_s1_3 = arm_neon::vdupq_n_u32(0);
+        let mut v_s1_acc = arm_neon::vdupq_n_u32(0);
+        let mut v_s2_0 = arm_neon::vdupq_n_u32(0);
+        let mut v_s2_1 = arm_neon::vdupq_n_u32(0);
+        let mut v_s2_2 = arm_neon::vdupq_n_u32(0);
+        let mut v_s2_3 = arm_neon::vdupq_n_u32(0);
+        let mut cur = unsafe {
+            base + i
+        };
+        let end_p = unsafe {
+            cur + bytes
+        };
+        while cur < end_p {
+            let b0 = unsafe arm_neon::vld1q_u8(cur);
+            let b1 = unsafe arm_neon::vld1q_u8(cur + 16);
+            let b2 = unsafe arm_neon::vld1q_u8(cur + 32);
+            let b3 = unsafe arm_neon::vld1q_u8(cur + 48);
+
+            let s1_pair0 = arm_neon::vaddq_u32(v_s1_0, v_s1_1);
+            let s1_pair1 = arm_neon::vaddq_u32(v_s1_2, v_s1_3);
+            v_s1_acc = arm_neon::vaddq_u32(v_s1_acc, arm_neon::vaddq_u32(s1_pair0, s1_pair1));
+
+            v_s1_0 = arm_neon::vdotq_u32(v_s1_0, b0, ones);
+            v_s1_1 = arm_neon::vdotq_u32(v_s1_1, b1, ones);
+            v_s1_2 = arm_neon::vdotq_u32(v_s1_2, b2, ones);
+            v_s1_3 = arm_neon::vdotq_u32(v_s1_3, b3, ones);
+
+            v_s2_0 = arm_neon::vdotq_u32(v_s2_0, b0, w_ramp);
+            v_s2_1 = arm_neon::vdotq_u32(v_s2_1, b1, w_ramp);
+            v_s2_2 = arm_neon::vdotq_u32(v_s2_2, b2, w_ramp);
+            v_s2_3 = arm_neon::vdotq_u32(v_s2_3, b3, w_ramp);
+
+            cur = unsafe {
+                cur + 64
             };
-            let bytes = blocks << 6;
-
-            let mut v_s1_0 = zero_u32;
-            let mut v_s1_1 = zero_u32;
-            let mut v_s1_2 = zero_u32;
-            let mut v_s1_3 = zero_u32;
-            let mut v_s1_acc = zero_u32;
-            let mut v_s2_0 = zero_u32;
-            let mut v_s2_1 = zero_u32;
-            let mut v_s2_2 = zero_u32;
-            let mut v_s2_3 = zero_u32;
-            let mut cur = unsafe {
-                base + i
-            };
-            let end_p = unsafe {
-                cur + bytes
-            };
-            while cur < end_p {
-                let b0 = unsafe simd::load_unaligned::<u8, 16>(cur);
-                let b1 = unsafe simd::load_unaligned::<u8, 16>(cur + 16);
-                let b2 = unsafe simd::load_unaligned::<u8, 16>(cur + 32);
-                let b3 = unsafe simd::load_unaligned::<u8, 16>(cur + 48);
-
-                let s1_pair0 = v_s1_0.wrapping_add(v_s1_1);
-                let s1_pair1 = v_s1_2.wrapping_add(v_s1_3);
-                v_s1_acc = v_s1_acc.wrapping_add(s1_pair0.wrapping_add(s1_pair1));
-
-                v_s1_0 = a64::vdot_u32(b0, ones, v_s1_0);
-                v_s1_1 = a64::vdot_u32(b1, ones, v_s1_1);
-                v_s1_2 = a64::vdot_u32(b2, ones, v_s1_2);
-                v_s1_3 = a64::vdot_u32(b3, ones, v_s1_3);
-
-                v_s2_0 = a64::vdot_u32(b0, w_ramp, v_s2_0);
-                v_s2_1 = a64::vdot_u32(b1, w_ramp, v_s2_1);
-                v_s2_2 = a64::vdot_u32(b2, w_ramp, v_s2_2);
-                v_s2_3 = a64::vdot_u32(b3, w_ramp, v_s2_3);
-
-                cur = unsafe {
-                    cur + 64
-                };
-            }
-            i = i.wrapping_add(bytes);
-
-            let s0 = simd::reduce_add(v_s1_0) as u64;
-            let s1_1 = simd::reduce_add(v_s1_1) as u64;
-            let s1_2 = simd::reduce_add(v_s1_2) as u64;
-            let s1_3 = simd::reduce_add(v_s1_3) as u64;
-            let sum_s1 = s0.wrapping_add(s1_1).wrapping_add(s1_2).wrapping_add(s1_3);
-            let sum_s1_acc = simd::reduce_add(v_s1_acc) as u64;
-            let sum_s2_ramp = simd::reduce_add(v_s2_0.wrapping_add(v_s2_1).wrapping_add(v_s2_2.wrapping_add(v_s2_3))) as u64;
-            let sum_s2 = sum_s2_ramp.wrapping_add(s0.wrapping_mul(48)).wrapping_add(s1_1 << 5).wrapping_add(s1_2 << 4);
-            let s2_64 = (s2 as u64).wrapping_add((s1 as u64).wrapping_mul(bytes as u64)).wrapping_add(sum_s1_acc << 6).wrapping_add(
-                sum_s2,
-            );
-            s1 = ((s1 as u64).wrapping_add(sum_s1) % ADLER_MOD as u64) as u32;
-            s2 = (s2_64 % ADLER_MOD as u64) as u32;
         }
+        i = i.wrapping_add(bytes);
+
+        let s0 = arm_neon::vaddvq_u32(v_s1_0) as u64;
+        let s1_1 = arm_neon::vaddvq_u32(v_s1_1) as u64;
+        let s1_2 = arm_neon::vaddvq_u32(v_s1_2) as u64;
+        let s1_3 = arm_neon::vaddvq_u32(v_s1_3) as u64;
+        let sum_s1 = s0.wrapping_add(s1_1).wrapping_add(s1_2).wrapping_add(s1_3);
+        let sum_s1_acc = arm_neon::vaddvq_u32(v_s1_acc) as u64;
+        let sum_s2_ramp = arm_neon::vaddvq_u32(
+            arm_neon::vaddq_u32(arm_neon::vaddq_u32(v_s2_0, v_s2_1), arm_neon::vaddq_u32(v_s2_2, v_s2_3)),
+        ) as u64;
+        let sum_s2 = sum_s2_ramp.wrapping_add(s0.wrapping_mul(48)).wrapping_add(s1_1 << 5).wrapping_add(s1_2 << 4);
+        let s2_64 = (s2 as u64).wrapping_add((s1 as u64).wrapping_mul(bytes as u64)).wrapping_add(sum_s1_acc << 6).wrapping_add(
+            sum_s2,
+        );
+        s1 = ((s1 as u64).wrapping_add(sum_s1) % ADLER_MOD as u64) as u32;
+        s2 = (s2_64 % ADLER_MOD as u64) as u32;
     }
 
     if i < n {
@@ -347,111 +492,77 @@ const fn read_le_u32_ptr(p: *const u8) u32 {
     return v;
 }
 
-/// Compute the 32-bit XXH32 digest of `data` with initial `seed` (LZ4 Frame uses `seed = 0`).
-///
-/// Complexity: O(n) time, O(1) space, zero allocations.
-///
-/// ```superc
-/// # import std::compress::checksum;
-/// # fn main() i32 {
-/// let empty: [u8; 0] = [];
-/// assert(checksum::xxh32(0, &empty[0..0]) == 0x02CC5D05);
-/// # return 0;
-/// # }
-/// ```
-pub const fn xxh32(seed: u32, data: []u8) u32 {
-    let n = data.len();
-    let p = data.as_ptr();
-    let mut i: usize = 0;
-    let mut h: u32 = 0;
-
-    if n >= 16 {
-        // Software-pipeline the `* XXH32_P1` multiply across iterations: carrying `u_k` (pre-P1)
-        // lets AArch64 fuse `u_k * P1 + (lane * P2)` into a single `madd` (4-cycle critical path
-        // per 16 bytes instead of 7 cycles: `mul` off critical path + `madd` + `extr`).
-        let mut u1 = seed.wrapping_add(XXH32_P1).wrapping_add(XXH32_P2).wrapping_add(
-            read_le_u32_ptr(p).wrapping_mul(XXH32_P2),
-        ).rotate_left(13);
-        let mut u2 = seed.wrapping_add(XXH32_P2).wrapping_add(
-            read_le_u32_ptr(
-                unsafe {
-                    p + 4
-                },
-            ).wrapping_mul(XXH32_P2),
-        ).rotate_left(13);
-        let mut u3 = seed.wrapping_add(
-            read_le_u32_ptr(
-                unsafe {
-                    p + 8
-                },
-            ).wrapping_mul(XXH32_P2),
-        ).rotate_left(13);
-        let mut u4 = seed.wrapping_sub(XXH32_P1).wrapping_add(
-            read_le_u32_ptr(
-                unsafe {
-                    p + 12
-                },
-            ).wrapping_mul(XXH32_P2),
-        ).rotate_left(13);
-        let mut cur = unsafe {
-            p + 16
+// Consume full 16-byte stripes starting from pre-P1 pipelined states `(u1..u4)` over `[cur, end)`
+// and return finalized `(v1..v4, next_cur)`.
+@noinline
+const fn xxh32_stripes_from(mut u1: u32, mut u2: u32, mut u3: u32, mut u4: u32, mut cur: *const u8, end: *const u8) (
+    u32,
+    u32,
+    u32,
+    u32,
+    *const u8
+) {
+    if unsafe {
+        (end - cur) as usize
+    } >= 32 {
+        let end32 = unsafe {
+            end - 32
         };
-        if n >= 48 {
-            let end32 = unsafe {
-                p + n.wrapping_sub(32)
+        while cur <= end32 {
+            let m0 = read_le_u32_ptr(cur).wrapping_mul(XXH32_P2);
+            let m1 = read_le_u32_ptr(
+                unsafe {
+                    cur + 4
+                },
+            ).wrapping_mul(XXH32_P2);
+            let m2 = read_le_u32_ptr(
+                unsafe {
+                    cur + 8
+                },
+            ).wrapping_mul(XXH32_P2);
+            let m3 = read_le_u32_ptr(
+                unsafe {
+                    cur + 12
+                },
+            ).wrapping_mul(XXH32_P2);
+            u1 = u1.wrapping_mul(XXH32_P1).wrapping_add(m0).rotate_left(13);
+            u2 = u2.wrapping_mul(XXH32_P1).wrapping_add(m1).rotate_left(13);
+            u3 = u3.wrapping_mul(XXH32_P1).wrapping_add(m2).rotate_left(13);
+            u4 = u4.wrapping_mul(XXH32_P1).wrapping_add(m3).rotate_left(13);
+            let m4 = read_le_u32_ptr(
+                unsafe {
+                    cur + 16
+                },
+            ).wrapping_mul(XXH32_P2);
+            let m5 = read_le_u32_ptr(
+                unsafe {
+                    cur + 20
+                },
+            ).wrapping_mul(XXH32_P2);
+            let m6 = read_le_u32_ptr(
+                unsafe {
+                    cur + 24
+                },
+            ).wrapping_mul(XXH32_P2);
+            let m7 = read_le_u32_ptr(
+                unsafe {
+                    cur + 28
+                },
+            ).wrapping_mul(XXH32_P2);
+            u1 = u1.wrapping_mul(XXH32_P1).wrapping_add(m4).rotate_left(13);
+            u2 = u2.wrapping_mul(XXH32_P1).wrapping_add(m5).rotate_left(13);
+            u3 = u3.wrapping_mul(XXH32_P1).wrapping_add(m6).rotate_left(13);
+            u4 = u4.wrapping_mul(XXH32_P1).wrapping_add(m7).rotate_left(13);
+            cur = unsafe {
+                cur + 32
             };
-            while cur <= end32 {
-                let m0 = read_le_u32_ptr(cur).wrapping_mul(XXH32_P2);
-                let m1 = read_le_u32_ptr(
-                    unsafe {
-                        cur + 4
-                    },
-                ).wrapping_mul(XXH32_P2);
-                let m2 = read_le_u32_ptr(
-                    unsafe {
-                        cur + 8
-                    },
-                ).wrapping_mul(XXH32_P2);
-                let m3 = read_le_u32_ptr(
-                    unsafe {
-                        cur + 12
-                    },
-                ).wrapping_mul(XXH32_P2);
-                u1 = u1.wrapping_mul(XXH32_P1).wrapping_add(m0).rotate_left(13);
-                u2 = u2.wrapping_mul(XXH32_P1).wrapping_add(m1).rotate_left(13);
-                u3 = u3.wrapping_mul(XXH32_P1).wrapping_add(m2).rotate_left(13);
-                u4 = u4.wrapping_mul(XXH32_P1).wrapping_add(m3).rotate_left(13);
-                let m4 = read_le_u32_ptr(
-                    unsafe {
-                        cur + 16
-                    },
-                ).wrapping_mul(XXH32_P2);
-                let m5 = read_le_u32_ptr(
-                    unsafe {
-                        cur + 20
-                    },
-                ).wrapping_mul(XXH32_P2);
-                let m6 = read_le_u32_ptr(
-                    unsafe {
-                        cur + 24
-                    },
-                ).wrapping_mul(XXH32_P2);
-                let m7 = read_le_u32_ptr(
-                    unsafe {
-                        cur + 28
-                    },
-                ).wrapping_mul(XXH32_P2);
-                u1 = u1.wrapping_mul(XXH32_P1).wrapping_add(m4).rotate_left(13);
-                u2 = u2.wrapping_mul(XXH32_P1).wrapping_add(m5).rotate_left(13);
-                u3 = u3.wrapping_mul(XXH32_P1).wrapping_add(m6).rotate_left(13);
-                u4 = u4.wrapping_mul(XXH32_P1).wrapping_add(m7).rotate_left(13);
-                cur = unsafe {
-                    cur + 32
-                };
-            }
         }
+    }
+    if unsafe {
+        (end - cur) as usize
+    } >= 16 {
         let end16 = unsafe {
-            p + n.wrapping_sub(16)
+            end - 16
         };
         while cur <= end16 {
             let m0 = read_le_u32_ptr(cur).wrapping_mul(XXH32_P2);
@@ -478,12 +589,75 @@ pub const fn xxh32(seed: u32, data: []u8) u32 {
                 cur + 16
             };
         }
-        let v1 = u1.wrapping_mul(XXH32_P1);
-        let v2 = u2.wrapping_mul(XXH32_P1);
-        let v3 = u3.wrapping_mul(XXH32_P1);
-        let v4 = u4.wrapping_mul(XXH32_P1);
+    }
+    return (
+        u1.wrapping_mul(XXH32_P1),
+        u2.wrapping_mul(XXH32_P1),
+        u3.wrapping_mul(XXH32_P1),
+        u4.wrapping_mul(XXH32_P1),
+        cur
+    );
+}
+
+/// Compute the 32-bit XXH32 digest of `data` with initial `seed` (LZ4 Frame uses `seed = 0`).
+///
+/// Complexity: O(n) time, O(1) space, zero allocations.
+///
+/// ```superc
+/// # import std::compress::checksum;
+/// # fn main() i32 {
+/// let empty: [u8; 0] = [];
+/// assert(checksum::xxh32(0, &empty[0..0]) == 0x02CC5D05);
+/// # return 0;
+/// # }
+/// ```
+pub const fn xxh32(seed: u32, data: []u8) u32 {
+    let n = data.len();
+    let p = data.as_ptr();
+    let mut i: usize = 0;
+    let mut h: u32 = 0;
+
+    if n >= 16 {
+        // Software-pipeline the `* XXH32_P1` multiply across iterations: carrying `u_k` (pre-P1)
+        // lets AArch64 fuse `u_k * P1 + (lane * P2)` into a single `madd`.
+        let u1 = seed.wrapping_add(XXH32_P1).wrapping_add(XXH32_P2).wrapping_add(
+            read_le_u32_ptr(p).wrapping_mul(XXH32_P2),
+        ).rotate_left(13);
+        let u2 = seed.wrapping_add(XXH32_P2).wrapping_add(
+            read_le_u32_ptr(
+                unsafe {
+                    p + 4
+                },
+            ).wrapping_mul(XXH32_P2),
+        ).rotate_left(13);
+        let u3 = seed.wrapping_add(
+            read_le_u32_ptr(
+                unsafe {
+                    p + 8
+                },
+            ).wrapping_mul(XXH32_P2),
+        ).rotate_left(13);
+        let u4 = seed.wrapping_sub(XXH32_P1).wrapping_add(
+            read_le_u32_ptr(
+                unsafe {
+                    p + 12
+                },
+            ).wrapping_mul(XXH32_P2),
+        ).rotate_left(13);
+        let (v1, v2, v3, v4, next_cur) = xxh32_stripes_from(
+            u1,
+            u2,
+            u3,
+            u4,
+            unsafe {
+                p + 16
+            },
+            unsafe {
+                p + n
+            },
+        );
         i = unsafe {
-            (cur - p) as usize
+            (next_cur - p) as usize
         };
         h = v1.rotate_left(1).wrapping_add(v2.rotate_left(7)).wrapping_add(v3.rotate_left(12)).wrapping_add(
             v4.rotate_left(18),
@@ -569,40 +743,51 @@ extend Xxh32 {
             self.buf_len = 0;
         }
 
-        while i + 16 <= n {
-            self.v1 = xxh32_round(
-                self.v1,
+        if i + 16 <= n {
+            let cur0 = unsafe {
+                p + i
+            };
+            let u1 = self.v1.wrapping_add(read_le_u32_ptr(cur0).wrapping_mul(XXH32_P2)).rotate_left(13);
+            let u2 = self.v2.wrapping_add(
                 read_le_u32_ptr(
                     unsafe {
-                        p + i
+                        cur0 + 4
                     },
-                ),
-            );
-            self.v2 = xxh32_round(
-                self.v2,
+                ).wrapping_mul(XXH32_P2),
+            ).rotate_left(13);
+            let u3 = self.v3.wrapping_add(
                 read_le_u32_ptr(
                     unsafe {
-                        p + i.wrapping_add(4)
+                        cur0 + 8
                     },
-                ),
-            );
-            self.v3 = xxh32_round(
-                self.v3,
+                ).wrapping_mul(XXH32_P2),
+            ).rotate_left(13);
+            let u4 = self.v4.wrapping_add(
                 read_le_u32_ptr(
                     unsafe {
-                        p + i.wrapping_add(8)
+                        cur0 + 12
                     },
-                ),
+                ).wrapping_mul(XXH32_P2),
+            ).rotate_left(13);
+            let (v1, v2, v3, v4, next_cur) = xxh32_stripes_from(
+                u1,
+                u2,
+                u3,
+                u4,
+                unsafe {
+                    cur0 + 16
+                },
+                unsafe {
+                    p + n
+                },
             );
-            self.v4 = xxh32_round(
-                self.v4,
-                read_le_u32_ptr(
-                    unsafe {
-                        p + i.wrapping_add(12)
-                    },
-                ),
-            );
-            i = i.wrapping_add(16);
+            self.v1 = v1;
+            self.v2 = v2;
+            self.v3 = v3;
+            self.v4 = v4;
+            i = unsafe {
+                (next_cur - p) as usize
+            };
         }
 
         while i < n {

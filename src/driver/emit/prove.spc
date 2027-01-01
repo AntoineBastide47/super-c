@@ -813,8 +813,8 @@ fn bundled_prove_dir(p: &loader::Package) String {
     if p.std_root.len() == 0 {
         return String::new();
     }
-    let d = loader::join2(loader::dirname_of(&p.std_root), "prove");
-    if file_mtime(&d) != 0 {
+    let d = loader::join2(&p.std_root, "prove");
+    if is_dir(&d) {
         return d;
     }
     return String::new();
@@ -869,7 +869,7 @@ fn std_full_keys(p: &loader::Package, target: i32, mh_id: &Vector<u64>, mod_shel
     seen.resize_default(n);
     let mut work = Vector::<u32>::with_capacity(n);
     for m in 0..n {
-        if !p.in_std(m) || !p.modules.at(m).has_ast || m as i32 == bmod {
+        if !p.in_std(m) && !in_std_tree(p, m) || !p.modules.at(m).has_ast || m as i32 == bmod {
             fkeys.push(0);
             fkeys.push(0);
             fok.push(false);

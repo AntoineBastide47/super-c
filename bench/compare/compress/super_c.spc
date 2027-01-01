@@ -1,4 +1,4 @@
-// Head-to-head compression benchmark (Super-C std::compress): checksums, LZ4, DEFLATE, zlib, gzip.
+// Head-to-head compression benchmark (Super-C std::compress): checksums, LZ4, DEFLATE, zlib, gzip, Zstd.
 import std::compress::checksum as ck;
 import std::compress::deflate as deflate;
 import std::compress::error as cerr;
@@ -44,14 +44,7 @@ fn report(algo: str, raw_len: usize, comp_len: usize, times: &mut Vector<f64>, c
     } else {
         0.0
     };
-    println(
-        "Super-C      {:<28} {:8.1} MB/s  (peak {:8.1})  ratio {:6.3}x  ck={:016x}",
-        algo,
-        med_mbs,
-        peak_mbs,
-        ratio,
-        ck_val,
-    );
+    println("ROW\tSuper-C\t{}\t{:.3}\t{:.3}\t{:.4}\t{:016x}", algo, med_mbs, peak_mbs, ratio, ck_val);
 }
 
 fn read_file_bytes(path: str) Vector<u8> {
@@ -77,6 +70,112 @@ fn read_file_bytes(path: str) Vector<u8> {
     return buf;
 }
 
+fn run_mem_lane(lane: str, raw: []u8, want_ck: u64) i32 {
+    let n = raw.len();
+    if lane == "lz4-block-fast comp" || lane == "lz4-block-fast decomp" {
+        let mut lz4_comp = lz4::Lz4Compressor::new();
+        let mut comp = Vector::<u8>::with_capacity(lz4::compress_block_bound(n) + 64);
+        lz4_comp.compress_block_into(raw, &mut comp);
+        if lane == "lz4-block-fast decomp" {
+            let mut dec = Vector::<u8>::with_capacity(n + 64);
+            let _ = lz4::decompress_block_into(&comp, n, &mut dec).unwrap();
+            if fnv64(&dec) != want_ck {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if lane == "lz4-frame comp" || lane == "lz4-frame decomp" {
+        let fopts = lz4::FrameOptions::default();
+        let mut fbuf = Vector::<u8>::with_capacity(n + 65536);
+        lz4::compress_frame_into(raw, &fopts, &mut fbuf);
+        if lane == "lz4-frame decomp" {
+            let mut dec = Vector::<u8>::with_capacity(n + 64);
+            let _ = lz4::decompress_frame_into(&fbuf, cerr::DecodeLimits::unlimited(), &mut dec).unwrap();
+            if fnv64(&dec) != want_ck {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if lane == "deflate-L6 comp" || lane == "deflate-L6 inflate" {
+        let mut dcomp = deflate::DeflateCompressor::new();
+        let mut comp = Vector::<u8>::with_capacity(n + 65536);
+        dcomp.compress_into(raw, 6, &mut comp);
+        if lane == "deflate-L6 inflate" {
+            let mut ddec = deflate::InflateDecompressor::new();
+            let mut dec = Vector::<u8>::with_capacity(n + 64);
+            let _ = ddec.decompress_into(&comp, &mut dec, cerr::DecodeLimits::unlimited()).unwrap();
+            if fnv64(&dec) != want_ck {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if lane == "gzip-L6 comp" || lane == "gzip-L6 decomp" {
+        let mut gcomp = gzip::GzipCompressor::new();
+        let mut comp = Vector::<u8>::with_capacity(n + 65536);
+        gcomp.compress_into(raw, 6, &mut comp);
+        if lane == "gzip-L6 decomp" {
+            let mut gdec = gzip::GzipDecompressor::new();
+            let mut dec = Vector::<u8>::with_capacity(n + 64);
+            let _ = gdec.decompress_into(&comp, &mut dec, cerr::DecodeLimits::unlimited()).unwrap();
+            if fnv64(&dec) != want_ck {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if lane == "zlib-L6 comp" || lane == "zlib-L6 decomp" {
+        let mut zcomp = zlib::ZlibCompressor::new();
+        let mut comp = Vector::<u8>::with_capacity(n + 65536);
+        zcomp.compress_into(raw, 6, &mut comp);
+        if lane == "zlib-L6 decomp" {
+            let mut zdec = zlib::ZlibDecompressor::new();
+            let mut dec = Vector::<u8>::with_capacity(n + 64);
+            let _ = zdec.decompress_into(&comp, &mut dec, cerr::DecodeLimits::unlimited()).unwrap();
+            if fnv64(&dec) != want_ck {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if lane == "zstd-L1 comp" || lane == "zstd-L1 decomp" || lane == "zstd-L3 comp" || lane == "zstd-L3 decomp" || lane == "zstd-L6 comp" || lane == "zstd-L6 decomp" {
+        let lv: u32 = if lane.starts_with("zstd-L1") {
+            1u32
+        } else if lane.starts_with("zstd-L6") {
+            6u32
+        } else {
+            3u32
+        };
+        let mut zcomp = zstd::ZstdCompressor::new();
+        let mut comp = Vector::<u8>::with_capacity(n + 65536);
+        let _ = zcomp.compress_into(raw, zstd::ZstdOptions::with_level(lv), None, &mut comp);
+        if lane.ends_with("decomp") {
+            let mut zdec = zstd::ZstdDecompressor::new();
+            let mut dec = Vector::<u8>::with_capacity(n + 64);
+            let _ = zdec.decompress_into(&comp, None, cerr::DecodeLimits::unlimited(), &mut dec).unwrap();
+            if fnv64(&dec) != want_ck {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if lane == "zstd-parallel-L1 comp" || lane == "zstd-parallel-L3 comp" {
+        let lv: u32 = if lane == "zstd-parallel-L1 comp" {
+            1u32
+        } else {
+            3u32
+        };
+        let pz = zstd::compress_parallel(raw, zstd::ZstdOptions::with_level(lv), 0);
+        if pz.len() == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
 fn main(args: Vector<str>) i32 {
     if args.len() < 2 {
         eprintln("usage: super_c <input-file> [iters]");
@@ -85,8 +184,25 @@ fn main(args: Vector<str>) i32 {
     let raw = read_file_bytes(args[1]);
     let n = raw.len();
     let want_ck = fnv64(&raw);
-    let iters: usize = 15;
-    let slow_iters: usize = 5;
+
+    let mem_p = stdlib::getenv("SC_MEM_LANE");
+    if mem_p != null {
+        let lane = unsafe str::from_cstr(mem_p);
+        if lane.len() > 0 {
+            return run_mem_lane(lane, &raw, want_ck);
+        }
+    }
+
+    let iters: usize = if args.len() >= 3 {
+        args[2].parse_u64_radix(10).unwrap_or(15) as usize
+    } else {
+        15usize
+    };
+    let slow_iters: usize = if iters > 5 {
+        5usize
+    } else {
+        iters
+    };
     let mut times = Vector::<f64>::with_capacity(iters);
 
     // Checksums
@@ -210,7 +326,7 @@ fn main(args: Vector<str>) i32 {
     }
     report("lz4-block-hc9 decomp", n, hc9_sz, &mut times, fnv64(&dec));
 
-    // LZ4 frame serial & parallel
+    // LZ4 frame serial, decomp & parallel
     let fopts = lz4::FrameOptions::default();
     let mut fbuf = Vector::<u8>::with_capacity(n + 65536);
     times.clear();
@@ -223,8 +339,21 @@ fn main(args: Vector<str>) i32 {
             times.push((t1 - t0) as f64);
         }
     }
-    let fdec = lz4::decompress_frame(&fbuf).unwrap();
-    report("lz4-frame comp", n, fbuf.len(), &mut times, fnv64(&fdec));
+    dec.clear();
+    let _ = lz4::decompress_frame_into(&fbuf, cerr::DecodeLimits::unlimited(), &mut dec).unwrap();
+    report("lz4-frame comp", n, fbuf.len(), &mut times, fnv64(&dec));
+
+    times.clear();
+    for i in 0..iters + 2 {
+        dec.clear();
+        let t0 = clock::monotonic_ns();
+        let _ = lz4::decompress_frame_into(&fbuf, cerr::DecodeLimits::unlimited(), &mut dec).unwrap();
+        let t1 = clock::monotonic_ns();
+        if i >= 2 {
+            times.push((t1 - t0) as f64);
+        }
+    }
+    report("lz4-frame decomp", n, fbuf.len(), &mut times, fnv64(&dec));
 
     let mut pfbuf = Vector::<u8>::new();
     times.clear();
@@ -261,7 +390,9 @@ fn main(args: Vector<str>) i32 {
     let mut d6_buf = Vector::<u8>::new();
     for li in 0..4usize {
         let lv = levels[li];
-        let cnt = if lv >= 6 {
+        let cnt = if lv >= 12 {
+            3usize
+        } else if lv >= 6 {
             slow_iters
         } else {
             iters

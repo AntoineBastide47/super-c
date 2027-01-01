@@ -26,20 +26,23 @@ pub const MAX_PRECODE_LEN: usize = 7;
 /// Root table bit width for literal/length Huffman decoding (`2048` root entries = 8 KiB).
 pub const LITLEN_TABLEBITS: usize = 11;
 
+/// Extended root table bit width for large dynamic blocks (`16384` root entries = 64 KiB, fits in L1d).
+pub const LITLEN_LARGE_TABLEBITS: usize = 14;
+
 /// Bit mask selecting root literal/length table index (`(1 << LITLEN_TABLEBITS) - 1`).
 pub const LITLEN_TABLEMASK: u64 = 2047;
 
-/// Worst-case total `u32` entries (root + all subtables) for literal/length decoding.
-pub const LITLEN_ENOUGH: usize = 3072;
+/// Worst-case total `u32` entries (root + all subtables) for literal/length decoding up to 14-bit root.
+pub const LITLEN_ENOUGH: usize = 18432;
 
-/// Root table bit width for distance Huffman decoding (`1024` root entries = 8 KiB).
-pub const DIST_TABLEBITS: usize = 10;
+/// Root table bit width for distance Huffman decoding (`512` root entries = 2 KiB).
+pub const DIST_TABLEBITS: usize = 9;
 
 /// Bit mask selecting root distance table index (`(1 << DIST_TABLEBITS) - 1`).
-pub const DIST_TABLEMASK: u64 = 1023;
+pub const DIST_TABLEMASK: u64 = 511;
 
-/// Worst-case total `u64` entries (root + all subtables) for distance decoding.
-pub const DIST_ENOUGH: usize = 2048;
+/// Worst-case total `u32` entries (root + all subtables) for distance decoding.
+pub const DIST_ENOUGH: usize = 768;
 
 /// Root table bit width for precode Huffman decoding (`128` entries; never needs subtables).
 pub const PRECODE_TABLEBITS: usize = 7;
@@ -58,6 +61,15 @@ pub const HUFFDEC_EXCEPTIONAL: u32 = 0x00008000;
 
 /// Bit 14 flag (with [`HUFFDEC_EXCEPTIONAL`]) marking a subtable pointer entry.
 pub const HUFFDEC_SUBTABLE_PTR: u32 = 0x00004000;
+
+/// Bit 14 flag (with `HUFFDEC_EXCEPTIONAL` == 0 and `HUFFDEC_LITERAL` == 0) marking a packed
+/// `(length + distance)` root decode entry (`bits 26..=30` `dist_sym`, `bits 16..=24` exact
+/// `length`, `bits 6..=9` `len_total + dist_cw`, `bits 0..=5` `len_total + dist_cw + dist_extra`).
+pub const HUFFDEC_LEN_DIST: u32 = 0x00004000;
+
+/// Bit 13 flag (with `HUFFDEC_EXCEPTIONAL` == 0 and `HUFFDEC_LITERAL` == 0) marking a packed
+/// `(literal + length)` root decode entry (`bits 23..=30` literal, `bits 16..=22` length base).
+pub const HUFFDEC_SUBLITERAL: u32 = 0x00002000;
 
 /// Bit 13 flag (with [`HUFFDEC_EXCEPTIONAL`]) marking an invalid/unused codeword entry.
 pub const HUFFDEC_INVALID: u32 = 0x00002000;
@@ -314,8 +326,8 @@ pub unsafe const fn dist_sym_unchecked(dist: u32) u32 {
 /// mod-64 `bitsleft` subtraction directly on the raw entry without masking.
 /// Layout for literals (`sym < 256`): bit 31 `HUFFDEC_LITERAL`, bits `24..=27` `cw_len`,
 /// bits `8..=15` `sym`, bits `6..=7` literal count (`1`), bits `0..=5` total bits (`cw_len`).
-/// Layout for lengths/control (`sym >= 256`): bits `16..=24` value/base, bit 29 `HUFFDEC_LENGTH_EXTRA`,
-/// bits `13..=15` flags, bits `10..=12` extra bits, bits `6..=9` codeword length, bits `0..=5` total bits.
+/// Layout for lengths/control (`sym >= 256`): bits `16..=24` value/base, bits `13..=15` flags,
+/// bits `6..=9` codeword length, bits `0..=5` total bits (`cw_len + extra`).
 @always_inline
 pub const fn make_litlen_entry(sym: usize, cw_len: u32) u32 {
     if sym < 256 {
@@ -329,7 +341,7 @@ pub const fn make_litlen_entry(sym: usize, cw_len: u32) u32 {
         let base: u32 = LEN_BASE[idx];
         let extra: u32 = LEN_EXTRA[idx];
         let total = cw_len.wrapping_add(extra);
-        return base << 16 | extra << 10 | cw_len << 6 | total;
+        return base << 16 | cw_len << 6 | total;
     }
     return HUFFDEC_EXCEPTIONAL | HUFFDEC_INVALID | cw_len << 6 | cw_len;
 }
@@ -345,19 +357,26 @@ pub const fn make_litlen_pair_entry(sym1: usize, l1: u32, sym2: usize, l2: u32) 
     return HUFFDEC_LITERAL | HUFFDEC_LITERAL2 | l1 << 24 | sym2 as u32 << 16 | sym1 as u32 << 8 | 2u32 << 6 | total;
 }
 
-/// Pack a 64-bit distance decode entry for symbol `sym` (`0..=31`) with codeword length `cw_len`.
+/// Pack a `(literal + length)` root decode entry (`l1 + l2 <= table_bits`, `len_base <= 127`).
 ///
-/// Layout: bits `0..=5` total bits (`cw + extra`, bit 5 always `0`), bits `6..=9` codeword length,
-/// bits `13..=15` exception flags, bits `16..=31` base distance, bits `32..=47` precomputed
-/// extra-bit mask `((1 << extra) - 1)`.
+/// Layout: bits `23..=30` `lit_sym`, bits `16..=22` `len_base`, bit `13` [`HUFFDEC_SUBLITERAL`],
+/// bits `6..=9` `cw_len`, bits `0..=5` `total` (`cw_len + extra <= 17`, bit 5 always `0`).
 @always_inline
-pub const fn make_dist_entry(sym: usize, cw_len: u32) u64 {
+pub const fn make_litlen_len_pair_entry(lit_sym: usize, len_base: u32, cw_len: u32, total: u32) u32 {
+    return lit_sym as u32 << 23 | len_base << 16 | HUFFDEC_SUBLITERAL | cw_len << 6 | total;
+}
+
+/// Pack a 32-bit distance decode entry for symbol `sym` (`0..=31`) with codeword length `cw_len`.
+///
+/// Layout: bits `0..=4` total bits (`cw + extra <= 28`, bit 5 always `0`), bits `6..=9` codeword
+/// length, bit `15` `HUFFDEC_EXCEPTIONAL` (`0`), bits `16..=30` base distance (`1..=24577`).
+@always_inline
+pub const fn make_dist_entry(sym: usize, cw_len: u32) u32 {
     if sym < 30 {
-        let base: u64 = DIST_BASE[sym];
+        let base: u32 = DIST_BASE[sym];
         let extra: u32 = DIST_EXTRA[sym];
-        let total: u64 = cw_len.wrapping_add(extra);
-        let mask: u64 = (1u64 << extra).wrapping_sub(1);
-        return mask << 32 | base << 16 | cw_len as u64 << 6 | total;
+        let total = cw_len.wrapping_add(extra);
+        return base << 16 | cw_len << 6 | total;
     }
     return HUFFDEC_EXCEPTIONAL | HUFFDEC_INVALID | cw_len << 6 | cw_len;
 }
@@ -430,7 +449,7 @@ const fn make_fixed_litlen_table() [u32; 2048] {
                 let n_ev = 1usize << extra as usize;
                 let rev = codes[sym] as usize;
                 for ev in 0..n_ev {
-                    let entry = base.wrapping_add(ev as u32) << 16 | total;
+                    let entry = base.wrapping_add(ev as u32) << 16 | total << 6 | total;
                     let mut idx = rev | ev << l as usize;
                     while idx < 2048 {
                         table[idx] = entry;
@@ -438,7 +457,7 @@ const fn make_fixed_litlen_table() [u32; 2048] {
                     }
                 }
             } else {
-                let entry = make_litlen_entry(sym, l) | HUFFDEC_EXCEPTIONAL | HUFFDEC_LENGTH_EXTRA;
+                let entry = make_litlen_entry(sym, l);
                 let step = 1usize << l as usize;
                 let mut idx = codes[sym] as usize;
                 while idx < 2048 {
@@ -459,13 +478,13 @@ const fn make_fixed_litlen_table() [u32; 2048] {
     return table;
 }
 
-const fn make_fixed_dist_table() [u64; 1024] {
+const fn make_fixed_dist_table() [u32; 512] {
     let codes = make_fixed_dist_code();
-    let mut table: [u64; 1024] = [0; 1024];
+    let mut table: [u32; 512] = [0; 512];
     for sym in 0..32usize {
         let entry = make_dist_entry(sym, 5);
         let mut idx = codes[sym] as usize;
-        while idx < 1024 {
+        while idx < 512 {
             table[idx] = entry;
             idx += 32;
         }
@@ -488,5 +507,5 @@ pub const FIXED_DIST_CODE: [u16; 32] = make_fixed_dist_code();
 /// Prebuilt packed 32-bit root decode table for RFC 1951 fixed literal/length blocks (no subtables).
 pub const FIXED_LITLEN_TABLE: [u32; 2048] = make_fixed_litlen_table();
 
-/// Prebuilt packed 64-bit root decode table for RFC 1951 fixed distance blocks (no subtables).
-pub const FIXED_DIST_TABLE: [u64; 1024] = make_fixed_dist_table();
+/// Prebuilt packed 32-bit root decode table for RFC 1951 fixed distance blocks (no subtables).
+pub const FIXED_DIST_TABLE: [u32; 512] = make_fixed_dist_table();
