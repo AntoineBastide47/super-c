@@ -964,6 +964,8 @@ extend Package {
             q.profiles.push(self.profiles.at(i).clone());
         }
         q.bootstrap = self.bootstrap;
+        q.prove_dir = self.prove_dir.clone();
+        q.obj_dir = self.obj_dir.clone();
         return q;
     }
 

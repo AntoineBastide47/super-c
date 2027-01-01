@@ -356,6 +356,13 @@ fn inspect_uses_and_preserves_cache_parity() {
     assert(fs::stat(&p_tuc).is_ok(), "inspect writes .tu_cache");
     assert(fs::stat(&p_nat).is_ok(), "inspect writes __sc_native");
     assert(fs::stat(&p_oc).is_ok(), "inspect writes .opt_cache/index");
+    let p_prove = format("{}/.prove", cdir.as_str());
+    let mut pd = fs::read_dir(&p_prove).unwrap();
+    let mut prove_files: usize = 0;
+    while let Some(Ok(_)) = pd.next() {
+        prove_files += 1;
+    }
+    assert(prove_files > 0, "inspect populates shared .prove cache");
 
     let r2 = cli::superc_env_in(root, "SC_CACHE_DIR", &cdir, "inspect --asm -O2 --target=linux --arch=x86_64 main.spc");
     assert(r2.ok(), "warm cached inspect succeeds");
