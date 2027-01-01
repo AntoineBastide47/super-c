@@ -34,6 +34,7 @@ import bindgen::bindgen as bg;
 import bindgen::ctarget as ct;
 import build_system::manifest as bman;
 import build_system::objcache as ocache;
+import std::compress::lz4::block as lz4;
 import emit::mangle as mbe;
 import emit::simd_plan as sp;
 import utils::errors as diag;
@@ -2172,7 +2173,8 @@ fn nat_shared_obj_read(
     }
     let mut obj = Vector::<u8>::new();
     if (flags & SHARED_OBJ_LZ4) != 0 {
-        if !ocache::lz4_decode(raw[hdr_end..raw.len()], obj_len, &mut obj) {
+        obj.truncate(0);
+        if lz4::decompress_block_into(raw[hdr_end..raw.len()], obj_len, &mut obj).is_err() {
             return false;
         }
     } else {
@@ -2218,7 +2220,7 @@ fn nat_shared_obj_write(
     let mut flags: u32 = 0u32;
     if obj.len() >= 64 {
         comp.reserve(obj.len() / 2 + 16);
-        ocache::lz4_encode(obj[0..obj.len()], &mut comp);
+        lz4::compress_block_into(obj[0..obj.len()], &mut comp);
         if comp.len() < obj.len() {
             flags = SHARED_OBJ_LZ4;
         }

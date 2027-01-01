@@ -2875,3 +2875,37 @@ b0:
 
     same_result(&sb, &sa, "str_clear_safe", no_args, 0);
 }
+
+// `Opt::sink_cold_ptradds` sinking a hot `ptradd` into a 1-instruction `unlikely` block (`bk.len == 1`,
+// such as a `jmp` preheader) must insert at the start of the block rather than before the terminator slot
+// that `rebuild_with` skips; otherwise the sunk value is dropped and becomes `none` in the terminator.
+@test
+fn sink_cold_ptradds_keeps_single_terminator_rare_block_valid() {
+    let text = M"(lir ptr 8
+sym @f fn global
+fn @f
+  sig (ptr, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64):
+  v3 = ptradd v0, v1 * 1
+  v4 = iconst.i64 0
+  v5 = icmp.ult v1, v2
+  br v5, b1, b3
+b1: unlikely
+  jmp b2(v3, v4)
+b2(v6: ptr, v7: i64):
+  v8 = load.i8 v6 align 0
+  v9 = zext.i64 v8
+  v10 = add.i64 v7, v9
+  v11 = iconst.i64 1
+  v12 = ptradd v6, v11 * 1
+  v13 = icmp.ult v10, v2
+  br v13, b2(v12, v10), b3
+b3:
+  ret v4
+)";
+    let (sb, sa) = optimized(text);
+    verified(&sa);
+    let body = text_of(&sa, "f");
+    assert(!body.contains("none"), body.as_str());
+    let _ = sb;
+}

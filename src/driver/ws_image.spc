@@ -5,7 +5,6 @@
 // byte-identical native output relative to a cold build.
 import ast::ast as *;
 import ast::parser as par;
-import build_system::objcache as ocache;
 import driver::prelude_image as pimg;
 import driver::util as *;
 import ir::capture as cap;
@@ -19,6 +18,7 @@ import lexer::token_type as tt;
 import lir::chash as ch;
 import lir::ir as lir_ir;
 import module::loader as loader;
+import std::compress::lz4::block as lz4;
 import std::platform::clock;
 import std::platform::fs;
 import stdlib;
@@ -1555,7 +1555,7 @@ fn comp_chunk_job(ctx: *mut void, c: usize) {
     unsafe x.hashes[c] = fnv(s);
     if n >= 64 {
         let mut comp = Vector::<u8>::with_capacity(n / 2 + 16);
-        ocache::lz4_encode(str_bytes(s), &mut comp);
+        lz4::compress_block_into(str_bytes(s), &mut comp);
         if comp.len() < n {
             unsafe *(x.out + c) = comp;
             unsafe x.cflag[c] = 1;
@@ -1588,7 +1588,7 @@ fn decomp_chunk_job(ctx: *mut void, c: usize) {
     if cf == 1 {
         let mut tmp = Vector::<u8>::new();
         let src_s = unsafe Slice::<u8> { ptr: sp, len: sl };
-        if !ocache::lz4_decode(src_s, rl, &mut tmp) || tmp.len() != rl {
+        if lz4::decompress_block_into(src_s, rl, &mut tmp).is_err() || tmp.len() != rl {
             unsafe x.ok[c] = false;
             return;
         }
@@ -2287,7 +2287,8 @@ pub(package) fn load_payload(
         }
         (decoded.as_ptr(), decoded.len())
     } else if (plan.pay_flags & WS_LZ4) != 0 {
-        if !ocache::lz4_decode(str_bytes(pay_slice), plan.pay_raw_len, &mut decoded) {
+        decoded.truncate(0);
+        if lz4::decompress_block_into(str_bytes(pay_slice), plan.pay_raw_len, &mut decoded).is_err() {
             return false;
         }
         if decoded.len() != plan.pay_raw_len || fnv(unsafe str::from_raw(decoded.as_ptr(), decoded.len())) != plan.pay_hash {

@@ -2536,11 +2536,23 @@ pub(package) fn emit(
         }
     }
 
-    // Build emission order: all warm blocks before all `MBF_AFTER` blocks, with single-predecessor
-    // fallthrough edge blocks inlined right between their predecessor and their target block.
+    // Build emission order: all warm blocks before all `MBF_AFTER` blocks. Place single-pred
+    // unconditional tail edge blocks immediately after their predecessor, invert loop-exit
+    // conditional branches into hotter loop-latch edge blocks so the hot back-edge falls through,
+    // and anchor remaining hot/warm phi-copy edge blocks inline after the nearest non-falling-through
+    // block in the same loop/region instead of dumping them at the end of the function.
     let mut emit_order = Vector::<u32>::with_capacity(nb);
     let mut placed = Vector::<bool>::new();
     placed.resize_default(nb);
+    let mut inv_br_inst = Vector::<u32>::new();
+    let mut inv_br_tgt = Vector::<u32>::new();
+    let mut inv_jmp_inst = Vector::<u32>::new();
+    let mut inv_jmp_tgt = Vector::<u32>::new();
+    fill(&mut inv_br_inst, nb, m::NO_REG);
+    fill(&mut inv_br_tgt, nb, m::NONE_BLK);
+    fill(&mut inv_jmp_inst, nb, m::NO_REG);
+    fill(&mut inv_jmp_tgt, nb, m::NONE_BLK);
+
     for pass in 0..2u32 {
         let want_after = pass == 1;
         // Collect main blocks (`lir_blk != NONE_BLK` or block 0) in this region first.
@@ -2555,39 +2567,232 @@ pub(package) fn emit(
             }
             if mf.blocks[b].lir_blk != m::NONE_BLK || b == 0 {
                 main_blks.push(b as u32);
+                placed[b] = true;
             }
         }
-        for mi in 0..main_blks.len() {
+        let nm = main_blks.len();
+        let mut inline_after = Vector::<u32>::new();
+        let mut can_anchor = Vector::<bool>::new();
+        fill(&mut inline_after, nm, m::NONE_BLK);
+        fill(&mut can_anchor, nm, false);
+
+        for mi in 0..nm {
             let b = main_blks[mi] as usize;
-            if placed[b] {
+            let next_main: u32 = if mi + 1 < nm {
+                main_blks[mi + 1]
+            } else {
+                m::NONE_BLK
+            };
+            let blk = mf.blocks[b];
+            let mut last_i: u32 = m::NO_REG;
+            let mut prev_i: u32 = m::NO_REG;
+            let mut k = blk.hi as usize;
+            while k > blk.lo as usize {
+                k -= 1;
+                let ins = mf.insts[k];
+                if (ins.fl & m::AIF_DEAD) != 0 || ins.op == m::AI_NOP {
+                    continue;
+                }
+                if last_i == m::NO_REG {
+                    last_i = k as u32;
+                } else {
+                    prev_i = k as u32;
+                    break;
+                }
+            }
+            if last_i == m::NO_REG {
                 continue;
             }
-            placed[b] = true;
-            emit_order.push(b as u32);
-            // Inline any single-predecessor unplaced same-region edge block right after its
-            // predecessor `b` whenever `b` ends in an unconditional `AI_JMP eb` (including backedges).
-            let mut cur_b = b;
-            for _ in 0..16u32 {
-                let blk = mf.blocks[cur_b];
-                let mut last_jmp: u32 = m::NONE_BLK;
-                let mut k = blk.hi as usize;
-                while k > blk.lo as usize {
-                    k -= 1;
-                    let ins = mf.insts[k];
-                    if (ins.fl & m::AIF_DEAD) != 0 {
-                        continue;
+            let lins = mf.insts[last_i as usize];
+            let mut placed_inline = false;
+            if lins.op == m::AI_JMP && lins.disp >= 0 && lins.disp as usize < nb {
+                let last_jmp = alias_blk[lins.disp as usize];
+                // Rule 1: single-pred unconditional jump to an edge block -> inline directly after `b`.
+                if last_jmp as usize < nb && !placed[last_jmp as usize] && !skip_blk[last_jmp as usize] && mf.blocks[last_jmp as usize].lir_blk == m::NONE_BLK && ref_cnt[last_jmp as usize] == 1 && (mf.blocks[last_jmp as usize].flags & m::MBF_AFTER) != 0 == want_after {
+                    let eblk = mf.blocks[last_jmp as usize];
+                    let mut e_last: u32 = m::NO_REG;
+                    let mut ek = eblk.hi as usize;
+                    while ek > eblk.lo as usize {
+                        ek -= 1;
+                        let eins = mf.insts[ek];
+                        if (eins.fl & m::AIF_DEAD) != 0 || eins.op == m::AI_NOP {
+                            continue;
+                        }
+                        e_last = ek as u32;
+                        break;
                     }
-                    if ins.op == m::AI_JMP && ins.disp >= 0 && ins.disp as usize < nb {
-                        last_jmp = alias_blk[ins.disp as usize];
+                    if e_last != m::NO_REG {
+                        let el = mf.insts[e_last as usize];
+                        let e_uncond = el.op == m::AI_JMP || el.op == m::AI_RET || el.op == m::AI_TAILCALL || el.op == m::AI_TRAP || el.op == m::AI_JTBL;
+                        if e_uncond {
+                            let e_tgt = if el.op == m::AI_JMP && el.disp >= 0 && el.disp as usize < nb {
+                                alias_blk[el.disp as usize]
+                            } else {
+                                m::NONE_BLK
+                            };
+                            placed[last_jmp as usize] = true;
+                            inline_after[mi] = last_jmp;
+                            can_anchor[mi] = e_tgt == m::NONE_BLK || e_tgt != next_main;
+                            placed_inline = true;
+                        }
                     }
+                }
+                // Rule 2: conditional branch to a hotter loop-latch edge block + fallthrough `AI_JMP next_main` ->
+                // invert branch to jump to `next_main` and fall straight through into the hot edge block.
+                if !placed_inline && !cfg.far && next_main != m::NONE_BLK && last_jmp == next_main && prev_i != m::NO_REG {
+                    let pins = mf.insts[prev_i as usize];
+                    if (pins.op == m::AI_BCC || pins.op == m::AI_CBZ || pins.op == m::AI_TBZ) && pins.disp >= 0 && pins.disp as usize < nb {
+                        let eb = alias_blk[pins.disp as usize];
+                        if eb as usize < nb && !placed[eb as usize] && !skip_blk[eb as usize] && mf.blocks[eb as usize].lir_blk == m::NONE_BLK && (mf.blocks[eb as usize].flags & m::MBF_AFTER) != 0 == want_after && mf.blocks[eb as usize].loop_depth > mf.blocks[next_main as usize].loop_depth {
+                            let eblk = mf.blocks[eb as usize];
+                            let mut e_last: u32 = m::NO_REG;
+                            let mut ek = eblk.hi as usize;
+                            while ek > eblk.lo as usize {
+                                ek -= 1;
+                                let eins = mf.insts[ek];
+                                if (eins.fl & m::AIF_DEAD) != 0 || eins.op == m::AI_NOP {
+                                    continue;
+                                }
+                                e_last = ek as u32;
+                                break;
+                            }
+                            if e_last != m::NO_REG {
+                                let el = mf.insts[e_last as usize];
+                                let e_uncond = el.op == m::AI_JMP || el.op == m::AI_RET || el.op == m::AI_TAILCALL || el.op == m::AI_TRAP;
+                                let e_tgt = if el.op == m::AI_JMP && el.disp >= 0 && el.disp as usize < nb {
+                                    alias_blk[el.disp as usize]
+                                } else {
+                                    m::NONE_BLK
+                                };
+                                if e_uncond && e_tgt != next_main {
+                                    placed[eb as usize] = true;
+                                    inline_after[mi] = eb;
+                                    inv_br_inst[b] = prev_i;
+                                    inv_br_tgt[b] = next_main;
+                                    inv_jmp_inst[b] = last_i;
+                                    inv_jmp_tgt[b] = eb;
+                                    can_anchor[mi] = true;
+                                    placed_inline = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !placed_inline {
+                if lins.op == m::AI_RET || lins.op == m::AI_TAILCALL || lins.op == m::AI_TRAP || lins.op == m::AI_JTBL || lins.op == m::AI_CALL && lins.imm_idx as usize < mf.calls.len() && mf.calls[lins.imm_idx as usize].is_noret {
+                    can_anchor[mi] = true;
+                } else if lins.op == m::AI_JMP && lins.disp >= 0 && lins.disp as usize < nb {
+                    let tgt = alias_blk[lins.disp as usize];
+                    can_anchor[mi] = next_main == m::NONE_BLK || tgt != next_main;
+                }
+            }
+        }
+
+        // Rule 3: anchor remaining hot/warm phi-copy edge blocks after the nearest non-falling-through
+        // main block in the same loop (or warm region) starting at their last predecessor.
+        let mut last_pred_mi = Vector::<u32>::new();
+        fill(&mut last_pred_mi, nb, m::NONE_BLK);
+        for mi in 0..nm {
+            let b = main_blks[mi] as usize;
+            let blk = mf.blocks[b];
+            for ii in blk.lo as usize..blk.hi as usize {
+                let ins = mf.insts[ii];
+                if (ins.fl & m::AIF_DEAD) != 0 {
+                    continue;
+                }
+                if (ins.op == m::AI_JMP || ins.op == m::AI_BCC || ins.op == m::AI_CBZ || ins.op == m::AI_TBZ) && ins.disp >= 0 && ins.disp as usize < nb {
+                    let t = alias_blk[ins.disp as usize] as usize;
+                    last_pred_mi[t] = mi as u32;
+                }
+            }
+        }
+        let mut anchor_head = Vector::<u32>::new();
+        let mut anchor_tail = Vector::<u32>::new();
+        let mut anchor_next = Vector::<u32>::new();
+        fill(&mut anchor_head, nm, m::NONE_BLK);
+        fill(&mut anchor_tail, nm, m::NONE_BLK);
+        fill(&mut anchor_next, nb, m::NONE_BLK);
+        for eb in 0..nb {
+            if skip_blk[eb] || placed[eb] || mf.blocks[eb].lir_blk != m::NONE_BLK {
+                continue;
+            }
+            let eblk = mf.blocks[eb];
+            if (eblk.flags & m::MBF_AFTER) != 0 != want_after {
+                continue;
+            }
+            let pred_mi = last_pred_mi[eb];
+            if pred_mi == m::NONE_BLK {
+                continue;
+            }
+            if eblk.loop_depth == 0 && (eblk.flags & m::MBF_COLD) != 0 {
+                continue;
+            }
+            let mut e_last: u32 = m::NO_REG;
+            let mut ek = eblk.hi as usize;
+            while ek > eblk.lo as usize {
+                ek -= 1;
+                let eins = mf.insts[ek];
+                if (eins.fl & m::AIF_DEAD) != 0 || eins.op == m::AI_NOP {
+                    continue;
+                }
+                e_last = ek as u32;
+                break;
+            }
+            if e_last == m::NO_REG {
+                continue;
+            }
+            let el = mf.insts[e_last as usize];
+            if el.op != m::AI_JMP && el.op != m::AI_RET && el.op != m::AI_TAILCALL && el.op != m::AI_TRAP {
+                continue;
+            }
+            let mut anc = m::NONE_BLK;
+            for mi in pred_mi as usize..nm {
+                let mb = mf.blocks[main_blks[mi] as usize];
+                if eblk.loop_depth > 0 {
+                    if mb.loop_depth < eblk.loop_depth {
+                        break;
+                    }
+                } else if (mb.flags & m::MBF_COLD) != 0 {
                     break;
                 }
-                if last_jmp as usize >= nb || placed[last_jmp as usize] || skip_blk[last_jmp as usize] || mf.blocks[last_jmp as usize].lir_blk != m::NONE_BLK || ref_cnt[last_jmp as usize] != 1 || (mf.blocks[last_jmp as usize].flags & m::MBF_AFTER) != 0 != want_after {
+                if can_anchor[mi] {
+                    anc = mi as u32;
                     break;
                 }
-                placed[last_jmp as usize] = true;
-                emit_order.push(last_jmp);
-                cur_b = last_jmp as usize;
+            }
+            if anc == m::NONE_BLK && eblk.loop_depth > 0 {
+                for mi in pred_mi as usize..nm {
+                    if (mf.blocks[main_blks[mi] as usize].flags & m::MBF_COLD) != 0 {
+                        break;
+                    }
+                    if can_anchor[mi] {
+                        anc = mi as u32;
+                        break;
+                    }
+                }
+            }
+            if anc != m::NONE_BLK {
+                placed[eb] = true;
+                let ai = anc as usize;
+                if anchor_head[ai] == m::NONE_BLK {
+                    anchor_head[ai] = eb as u32;
+                } else {
+                    anchor_next[anchor_tail[ai] as usize] = eb as u32;
+                }
+                anchor_tail[ai] = eb as u32;
+            }
+        }
+
+        for mi in 0..nm {
+            emit_order.push(main_blks[mi]);
+            if inline_after[mi] != m::NONE_BLK {
+                emit_order.push(inline_after[mi]);
+            }
+            let mut cur_e = anchor_head[mi];
+            while cur_e != m::NONE_BLK {
+                emit_order.push(cur_e);
+                cur_e = anchor_next[cur_e as usize];
             }
         }
         // Append any remaining non-inlined edge/split blocks belonging to this region.
@@ -3054,7 +3259,9 @@ pub(package) fn emit(
                     }
                 },
                 m::AI_JMP => {
-                    let tgt = if ins.disp as usize < nb {
+                    let tgt = if i as u32 == inv_jmp_inst[b] {
+                        inv_jmp_tgt[b]
+                    } else if ins.disp as usize < nb {
                         alias_blk[ins.disp as usize]
                     } else {
                         ins.disp as u32
@@ -3066,28 +3273,39 @@ pub(package) fn emit(
                     }
                 },
                 m::AI_BCC => {
-                    let tgt = if ins.disp as usize < nb {
+                    let inv = i as u32 == inv_br_inst[b];
+                    let tgt = if inv {
+                        inv_br_tgt[b]
+                    } else if ins.disp as usize < nb {
                         alias_blk[ins.disp as usize]
                     } else {
                         ins.disp as u32
                     };
+                    let cc = if inv {
+                        a::invert(ins.sub)
+                    } else {
+                        ins.sub as u32
+                    };
                     if cfg.far {
-                        ctx.put(a::bcond(a::invert(ins.sub), 8));
+                        ctx.put(a::bcond(a::invert(cc), 8));
                         br_fixups.push((ctx.code.len() as u32, tgt));
                         ctx.put(a::b(0));
                     } else {
                         br_fixups.push((ctx.code.len() as u32, tgt));
-                        ctx.put(a::bcond(ins.sub, 0));
+                        ctx.put(a::bcond(cc, 0));
                     }
                 },
                 m::AI_CBZ => {
-                    let tgt = if ins.disp as usize < nb {
+                    let inv = i as u32 == inv_br_inst[b];
+                    let tgt = if inv {
+                        inv_br_tgt[b]
+                    } else if ins.disp as usize < nb {
                         alias_blk[ins.disp as usize]
                     } else {
                         ins.disp as u32
                     };
                     let sf = (ins.fl & m::AIF_64) != 0;
-                    let nz = ins.sub != 0;
+                    let nz = ins.sub != 0 != inv;
                     if cfg.far {
                         ctx.put(a::cbz(sf, !nz, ins.src0 & 31, 8));
                         br_fixups.push((ctx.code.len() as u32, tgt));
@@ -3098,12 +3316,15 @@ pub(package) fn emit(
                     }
                 },
                 m::AI_TBZ => {
-                    let tgt = if ins.disp as usize < nb {
+                    let inv = i as u32 == inv_br_inst[b];
+                    let tgt = if inv {
+                        inv_br_tgt[b]
+                    } else if ins.disp as usize < nb {
                         alias_blk[ins.disp as usize]
                     } else {
                         ins.disp as u32
                     };
-                    let nz = ins.imm_idx != 0;
+                    let nz = ins.imm_idx != 0 != inv;
                     if cfg.far {
                         ctx.put(a::tbz(!nz, ins.src0 & 31, ins.sub, 8));
                         br_fixups.push((ctx.code.len() as u32, tgt));

@@ -1,0 +1,639 @@
+// Hardware-accelerated checksums and fast non-cryptographic hashes for `std::compress`.
+// Exposes IEEE CRC-32 (`crc32`), SIMD-accelerated Adler-32 (`adler32`), and 4-lane unrolled
+// XXH32 (`xxh32`, `Xxh32`), with deterministic bit-exact results across x86-64, AArch64, and Wasm32.
+import std::cpu;
+import std::cpu::detect as detect;
+import std::hash::crc as hash_crc;
+import std::mem::endian as endian;
+import std::mem::ptr;
+import std::simd as simd;
+
+@arch(aarch64)
+import std::simd::aarch64 as a64;
+
+@arch(x86_64)
+import std::simd::x86 as x86;
+
+/// Compute the incremental IEEE 802.3 CRC-32 checksum of `data` continued from `crc` (start with `0`).
+///
+/// Complexity: O(n) time, O(1) space, zero allocations.
+pub fn crc32(crc: u32, data: []u8) u32 {
+    return hash_crc::crc32(crc, data);
+}
+
+// ============================================================================
+// Adler-32 (RFC 1950): SIMD dotprod (AArch64), SSE2/SSSE3 (x86_64), unrolled scalar fallback.
+// ============================================================================
+
+const ADLER_MOD: u32 = 65521;
+// Largest count of bytes processed without overflowing `u32` `s2` (5552 bytes -> max s2 < 2^32).
+const ADLER_NMAX: usize = 5552;
+
+/// Compute the incremental Adler-32 checksum (RFC 1950) of `data` continued from `adler`.
+///
+/// Note: pass `1` to start a new checksum; incremental calls satisfy
+/// `adler32(adler32(1, a), b) == adler32(1, a ++ b)`.
+/// Complexity: O(n) time, O(1) space, zero allocations.
+///
+/// ```superc
+/// # import std::compress::checksum;
+/// # fn main() i32 {
+/// let data: [u8; 9] = [b'W', b'i', b'k', b'i', b'p', b'e', b'd', b'i', b'a'];
+/// assert(checksum::adler32(1, &data[0..9]) == 0x11E60398);
+/// let p = checksum::adler32(1, &data[0..4]);
+/// assert(checksum::adler32(p, &data[4..9]) == 0x11E60398);
+/// # return 0;
+/// # }
+/// ```
+pub fn adler32(adler: u32, data: []u8) u32 {
+    if data.len() == 0 {
+        return adler;
+    }
+    return adler32_on(adler, data);
+}
+
+const fn adler32_scalar(adler: u32, data: []u8) u32 {
+    let mut s1 = adler & 0xFFFF;
+    let mut s2 = adler >> 16 & 0xFFFF;
+    let n = data.len();
+    let mut i: usize = 0;
+    while i < n {
+        let mut chunk = n - i;
+        if chunk > ADLER_NMAX {
+            chunk = ADLER_NMAX;
+        }
+        let end = i + chunk;
+        while i + 16 <= end {
+            s1 = s1.wrapping_add(data[i]);
+            s2 = s2.wrapping_add(s1);
+            s1 = s1.wrapping_add(data[i + 1]);
+            s2 = s2.wrapping_add(s1);
+            s1 = s1.wrapping_add(data[i + 2]);
+            s2 = s2.wrapping_add(s1);
+            s1 = s1.wrapping_add(data[i + 3]);
+            s2 = s2.wrapping_add(s1);
+            s1 = s1.wrapping_add(data[i + 4]);
+            s2 = s2.wrapping_add(s1);
+            s1 = s1.wrapping_add(data[i + 5]);
+            s2 = s2.wrapping_add(s1);
+            s1 = s1.wrapping_add(data[i + 6]);
+            s2 = s2.wrapping_add(s1);
+            s1 = s1.wrapping_add(data[i + 7]);
+            s2 = s2.wrapping_add(s1);
+            s1 = s1.wrapping_add(data[i + 8]);
+            s2 = s2.wrapping_add(s1);
+            s1 = s1.wrapping_add(data[i + 9]);
+            s2 = s2.wrapping_add(s1);
+            s1 = s1.wrapping_add(data[i + 10]);
+            s2 = s2.wrapping_add(s1);
+            s1 = s1.wrapping_add(data[i + 11]);
+            s2 = s2.wrapping_add(s1);
+            s1 = s1.wrapping_add(data[i + 12]);
+            s2 = s2.wrapping_add(s1);
+            s1 = s1.wrapping_add(data[i + 13]);
+            s2 = s2.wrapping_add(s1);
+            s1 = s1.wrapping_add(data[i + 14]);
+            s2 = s2.wrapping_add(s1);
+            s1 = s1.wrapping_add(data[i + 15]);
+            s2 = s2.wrapping_add(s1);
+            i = i.wrapping_add(16);
+        }
+        while i < end {
+            s1 = s1.wrapping_add(data[i]);
+            s2 = s2.wrapping_add(s1);
+            i = i.wrapping_add(1);
+        }
+        s1 %= ADLER_MOD;
+        s2 %= ADLER_MOD;
+    }
+    return s2 << 16 | s1;
+}
+
+@arch(aarch64)
+fn adler32_on(adler: u32, data: []u8) u32 {
+    if data.len() < 64 {
+        return adler32_scalar(adler, data);
+    }
+    let dot_bit = 1u64 << cpu::Feature::Dotprod as u64;
+    if (TARGET_FEATURES[0] & dot_bit) != 0 {
+        return unsafe adler32_neon_dotprod(adler, data);
+    }
+    if detect::has(cpu::Feature::Dotprod) {
+        return unsafe adler32_neon_dotprod(adler, data);
+    }
+    return adler32_scalar(adler, data);
+}
+
+// Pure leaf AArch64 NEON DotProd Adler-32 kernel: 64 bytes per iteration via 8 `udot` ops.
+@noinline
+@arch(aarch64)
+@target_feature([cpu::Feature::Neon, cpu::Feature::Dotprod])
+fn adler32_neon_dotprod(adler: u32, data: []u8) u32 {
+    let mut s1 = adler & 0xFFFF;
+    let mut s2 = adler >> 16 & 0xFFFF;
+    let n = data.len();
+    let base = data.as_ptr();
+    let mut i: usize = 0;
+
+    let ones: u8x16 = Simd::<u8, 16>::splat(1);
+    // Single ramp [16..1] shared by all four lanes: lane weights [64..49], [48..33], [32..17]
+    // decompose into [16..1] + {48, 32, 16}, folded once per 32 KiB chunk via v_s1_0..2.
+    let w_ramp: u8x16 = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+    let zero_u32: u32x4 = Simd::<u32, 4>::splat(0);
+
+    // 32768 = 512 * 64: keeps every u32 vector lane and horizontal sum strictly below 2^31
+    // (max `sum_s1_acc` = 512 * 511 / 2 * 64 * 255 = 2,134,901,760 < 2^31) while cutting
+    // outer-loop reductions 6x. Nine accumulators + 2 constants fit in caller-saved V regs
+    // with zero constant rematerialization inside the inner loop.
+    if n >= 64 {
+        let limit64 = n - 64;
+        while i <= limit64 {
+            let rem = n - i;
+            let blocks = if rem >= 32768 {
+                512usize
+            } else {
+                rem >> 6
+            };
+            let bytes = blocks << 6;
+
+            let mut v_s1_0 = zero_u32;
+            let mut v_s1_1 = zero_u32;
+            let mut v_s1_2 = zero_u32;
+            let mut v_s1_3 = zero_u32;
+            let mut v_s1_acc = zero_u32;
+            let mut v_s2_0 = zero_u32;
+            let mut v_s2_1 = zero_u32;
+            let mut v_s2_2 = zero_u32;
+            let mut v_s2_3 = zero_u32;
+            let mut cur = unsafe {
+                base + i
+            };
+            let end_p = unsafe {
+                cur + bytes
+            };
+            while cur < end_p {
+                let b0 = unsafe simd::load_unaligned::<u8, 16>(cur);
+                let b1 = unsafe simd::load_unaligned::<u8, 16>(cur + 16);
+                let b2 = unsafe simd::load_unaligned::<u8, 16>(cur + 32);
+                let b3 = unsafe simd::load_unaligned::<u8, 16>(cur + 48);
+
+                let s1_pair0 = v_s1_0.wrapping_add(v_s1_1);
+                let s1_pair1 = v_s1_2.wrapping_add(v_s1_3);
+                v_s1_acc = v_s1_acc.wrapping_add(s1_pair0.wrapping_add(s1_pair1));
+
+                v_s1_0 = a64::vdot_u32(b0, ones, v_s1_0);
+                v_s1_1 = a64::vdot_u32(b1, ones, v_s1_1);
+                v_s1_2 = a64::vdot_u32(b2, ones, v_s1_2);
+                v_s1_3 = a64::vdot_u32(b3, ones, v_s1_3);
+
+                v_s2_0 = a64::vdot_u32(b0, w_ramp, v_s2_0);
+                v_s2_1 = a64::vdot_u32(b1, w_ramp, v_s2_1);
+                v_s2_2 = a64::vdot_u32(b2, w_ramp, v_s2_2);
+                v_s2_3 = a64::vdot_u32(b3, w_ramp, v_s2_3);
+
+                cur = unsafe {
+                    cur + 64
+                };
+            }
+            i = i.wrapping_add(bytes);
+
+            let s0 = simd::reduce_add(v_s1_0) as u64;
+            let s1_1 = simd::reduce_add(v_s1_1) as u64;
+            let s1_2 = simd::reduce_add(v_s1_2) as u64;
+            let s1_3 = simd::reduce_add(v_s1_3) as u64;
+            let sum_s1 = s0.wrapping_add(s1_1).wrapping_add(s1_2).wrapping_add(s1_3);
+            let sum_s1_acc = simd::reduce_add(v_s1_acc) as u64;
+            let sum_s2_ramp = simd::reduce_add(v_s2_0.wrapping_add(v_s2_1).wrapping_add(v_s2_2.wrapping_add(v_s2_3))) as u64;
+            let sum_s2 = sum_s2_ramp.wrapping_add(s0.wrapping_mul(48)).wrapping_add(s1_1 << 5).wrapping_add(s1_2 << 4);
+            let s2_64 = (s2 as u64).wrapping_add((s1 as u64).wrapping_mul(bytes as u64)).wrapping_add(sum_s1_acc << 6).wrapping_add(
+                sum_s2,
+            );
+            s1 = ((s1 as u64).wrapping_add(sum_s1) % ADLER_MOD as u64) as u32;
+            s2 = (s2_64 % ADLER_MOD as u64) as u32;
+        }
+    }
+
+    if i < n {
+        while i < n {
+            s1 = s1.wrapping_add(unsafe *(base + i));
+            s2 = s2.wrapping_add(s1);
+            i = i.wrapping_add(1);
+        }
+        s1 %= ADLER_MOD;
+        s2 %= ADLER_MOD;
+    }
+    return s2 << 16 | s1;
+}
+
+@arch(x86_64)
+fn adler32_on(adler: u32, data: []u8) u32 {
+    if data.len() < 32 {
+        return adler32_scalar(adler, data);
+    }
+    let ssse3_bit = 1u64 << cpu::Feature::Ssse3 as u64;
+    if (TARGET_FEATURES[0] & ssse3_bit) != 0 {
+        return unsafe adler32_ssse3(adler, data);
+    }
+    if detect::has(cpu::Feature::Ssse3) {
+        return unsafe adler32_ssse3(adler, data);
+    }
+    return adler32_scalar(adler, data);
+}
+
+// Pure leaf x86-64 SSSE3 Adler-32 kernel: 32 bytes per iteration via `psadbw` + `pmaddubsw`/`pmaddwd`.
+@noinline
+@arch(x86_64)
+@target_feature([cpu::Feature::Sse2, cpu::Feature::Ssse3])
+fn adler32_ssse3(adler: u32, data: []u8) u32 {
+    let mut s1 = adler & 0xFFFF;
+    let mut s2 = adler >> 16 & 0xFFFF;
+    let n = data.len();
+    let base = data.as_ptr();
+    let mut i: usize = 0;
+
+    let zero_u8: u8x16 = Simd::<u8, 16>::splat(0);
+    let ones_i16: i16x8 = Simd::<i16, 8>::splat(1);
+    let w0: i8x16 = [32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17];
+    let w1: i8x16 = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+    let zero_u32: u32x4 = Simd::<u32, 4>::splat(0);
+    let zero_i32: i32x4 = Simd::<i32, 4>::splat(0);
+
+    // 5536 = 173 * 32 <= ADLER_NMAX (5552).
+    while i + 32 <= n {
+        let rem = n - i;
+        let blocks = if rem >= 5536 {
+            173usize
+        } else {
+            rem >> 5
+        };
+        let bytes = blocks << 5;
+        s2 = s2.wrapping_add(s1.wrapping_mul(bytes as u32));
+
+        let mut v_s1 = zero_u32;
+        let mut v_s1_acc = zero_u32;
+        let mut v_s2 = zero_i32;
+        let end = i.wrapping_add(bytes);
+        while i < end {
+            let b0 = unsafe simd::load_unaligned::<u8, 16>(base + i);
+            let b1 = unsafe simd::load_unaligned::<u8, 16>(base + i.wrapping_add(16));
+
+            v_s1_acc = v_s1_acc.wrapping_add(v_s1);
+            let sad0 = x86::sad_u8(b0, zero_u8).bitcast::<u32, 4>();
+            let sad1 = x86::sad_u8(b1, zero_u8).bitcast::<u32, 4>();
+            v_s1 = v_s1.wrapping_add(sad0).wrapping_add(sad1);
+
+            let p0 = x86::madd(x86::maddubs(b0, w0), ones_i16);
+            let p1 = x86::madd(x86::maddubs(b1, w1), ones_i16);
+            v_s2 = v_s2.wrapping_add(p0).wrapping_add(p1);
+
+            i = i.wrapping_add(32);
+        }
+
+        let sum_s1 = simd::reduce_add(v_s1);
+        let sum_s1_acc = simd::reduce_add(v_s1_acc);
+        let sum_s2 = simd::reduce_add(v_s2) as u32;
+        s1 = s1.wrapping_add(sum_s1) % ADLER_MOD;
+        s2 = s2.wrapping_add(sum_s1_acc.wrapping_mul(32)).wrapping_add(sum_s2) % ADLER_MOD;
+    }
+
+    if i < n {
+        while i < n {
+            s1 = s1.wrapping_add(unsafe *(base + i));
+            s2 = s2.wrapping_add(s1);
+            i = i.wrapping_add(1);
+        }
+        s1 %= ADLER_MOD;
+        s2 %= ADLER_MOD;
+    }
+    return s2 << 16 | s1;
+}
+
+@arch(wasm32)
+fn adler32_on(adler: u32, data: []u8) u32 {
+    return adler32_scalar(adler, data);
+}
+
+// ============================================================================
+// XXH32 (LZ4 Frame v1.6.4 header, block, and content checksums).
+// ============================================================================
+
+const XXH32_P1: u32 = 0x9E3779B1;
+const XXH32_P2: u32 = 0x85EBCA77;
+const XXH32_P3: u32 = 0xC2B2AE3D;
+const XXH32_P4: u32 = 0x27D4EB2F;
+const XXH32_P5: u32 = 0x165667B1;
+
+@always_inline
+const fn xxh32_round(acc: u32, lane: u32) u32 {
+    return acc.wrapping_add(lane.wrapping_mul(XXH32_P2)).rotate_left(13).wrapping_mul(XXH32_P1);
+}
+
+@always_inline
+const fn xxh32_avalanche(mut h: u32) u32 {
+    h ^= h >> 15;
+    h = h.wrapping_mul(XXH32_P2);
+    h ^= h >> 13;
+    h = h.wrapping_mul(XXH32_P3);
+    h ^= h >> 16;
+    return h;
+}
+
+@always_inline
+const fn read_le_u32_ptr(p: *const u8) u32 {
+    let v = unsafe ptr::read_unaligned::<u32>(p);
+    if ENDIAN == Endian::Big {
+        return v.swap_bytes();
+    }
+    return v;
+}
+
+/// Compute the 32-bit XXH32 digest of `data` with initial `seed` (LZ4 Frame uses `seed = 0`).
+///
+/// Complexity: O(n) time, O(1) space, zero allocations.
+///
+/// ```superc
+/// # import std::compress::checksum;
+/// # fn main() i32 {
+/// let empty: [u8; 0] = [];
+/// assert(checksum::xxh32(0, &empty[0..0]) == 0x02CC5D05);
+/// # return 0;
+/// # }
+/// ```
+pub const fn xxh32(seed: u32, data: []u8) u32 {
+    let n = data.len();
+    let p = data.as_ptr();
+    let mut i: usize = 0;
+    let mut h: u32 = 0;
+
+    if n >= 16 {
+        // Software-pipeline the `* XXH32_P1` multiply across iterations: carrying `u_k` (pre-P1)
+        // lets AArch64 fuse `u_k * P1 + (lane * P2)` into a single `madd` (4-cycle critical path
+        // per 16 bytes instead of 7 cycles: `mul` off critical path + `madd` + `extr`).
+        let mut u1 = seed.wrapping_add(XXH32_P1).wrapping_add(XXH32_P2).wrapping_add(
+            read_le_u32_ptr(p).wrapping_mul(XXH32_P2),
+        ).rotate_left(13);
+        let mut u2 = seed.wrapping_add(XXH32_P2).wrapping_add(
+            read_le_u32_ptr(
+                unsafe {
+                    p + 4
+                },
+            ).wrapping_mul(XXH32_P2),
+        ).rotate_left(13);
+        let mut u3 = seed.wrapping_add(
+            read_le_u32_ptr(
+                unsafe {
+                    p + 8
+                },
+            ).wrapping_mul(XXH32_P2),
+        ).rotate_left(13);
+        let mut u4 = seed.wrapping_sub(XXH32_P1).wrapping_add(
+            read_le_u32_ptr(
+                unsafe {
+                    p + 12
+                },
+            ).wrapping_mul(XXH32_P2),
+        ).rotate_left(13);
+        let mut cur = unsafe {
+            p + 16
+        };
+        if n >= 48 {
+            let end32 = unsafe {
+                p + n.wrapping_sub(32)
+            };
+            while cur <= end32 {
+                let m0 = read_le_u32_ptr(cur).wrapping_mul(XXH32_P2);
+                let m1 = read_le_u32_ptr(
+                    unsafe {
+                        cur + 4
+                    },
+                ).wrapping_mul(XXH32_P2);
+                let m2 = read_le_u32_ptr(
+                    unsafe {
+                        cur + 8
+                    },
+                ).wrapping_mul(XXH32_P2);
+                let m3 = read_le_u32_ptr(
+                    unsafe {
+                        cur + 12
+                    },
+                ).wrapping_mul(XXH32_P2);
+                u1 = u1.wrapping_mul(XXH32_P1).wrapping_add(m0).rotate_left(13);
+                u2 = u2.wrapping_mul(XXH32_P1).wrapping_add(m1).rotate_left(13);
+                u3 = u3.wrapping_mul(XXH32_P1).wrapping_add(m2).rotate_left(13);
+                u4 = u4.wrapping_mul(XXH32_P1).wrapping_add(m3).rotate_left(13);
+                let m4 = read_le_u32_ptr(
+                    unsafe {
+                        cur + 16
+                    },
+                ).wrapping_mul(XXH32_P2);
+                let m5 = read_le_u32_ptr(
+                    unsafe {
+                        cur + 20
+                    },
+                ).wrapping_mul(XXH32_P2);
+                let m6 = read_le_u32_ptr(
+                    unsafe {
+                        cur + 24
+                    },
+                ).wrapping_mul(XXH32_P2);
+                let m7 = read_le_u32_ptr(
+                    unsafe {
+                        cur + 28
+                    },
+                ).wrapping_mul(XXH32_P2);
+                u1 = u1.wrapping_mul(XXH32_P1).wrapping_add(m4).rotate_left(13);
+                u2 = u2.wrapping_mul(XXH32_P1).wrapping_add(m5).rotate_left(13);
+                u3 = u3.wrapping_mul(XXH32_P1).wrapping_add(m6).rotate_left(13);
+                u4 = u4.wrapping_mul(XXH32_P1).wrapping_add(m7).rotate_left(13);
+                cur = unsafe {
+                    cur + 32
+                };
+            }
+        }
+        let end16 = unsafe {
+            p + n.wrapping_sub(16)
+        };
+        while cur <= end16 {
+            let m0 = read_le_u32_ptr(cur).wrapping_mul(XXH32_P2);
+            let m1 = read_le_u32_ptr(
+                unsafe {
+                    cur + 4
+                },
+            ).wrapping_mul(XXH32_P2);
+            let m2 = read_le_u32_ptr(
+                unsafe {
+                    cur + 8
+                },
+            ).wrapping_mul(XXH32_P2);
+            let m3 = read_le_u32_ptr(
+                unsafe {
+                    cur + 12
+                },
+            ).wrapping_mul(XXH32_P2);
+            u1 = u1.wrapping_mul(XXH32_P1).wrapping_add(m0).rotate_left(13);
+            u2 = u2.wrapping_mul(XXH32_P1).wrapping_add(m1).rotate_left(13);
+            u3 = u3.wrapping_mul(XXH32_P1).wrapping_add(m2).rotate_left(13);
+            u4 = u4.wrapping_mul(XXH32_P1).wrapping_add(m3).rotate_left(13);
+            cur = unsafe {
+                cur + 16
+            };
+        }
+        let v1 = u1.wrapping_mul(XXH32_P1);
+        let v2 = u2.wrapping_mul(XXH32_P1);
+        let v3 = u3.wrapping_mul(XXH32_P1);
+        let v4 = u4.wrapping_mul(XXH32_P1);
+        i = unsafe {
+            (cur - p) as usize
+        };
+        h = v1.rotate_left(1).wrapping_add(v2.rotate_left(7)).wrapping_add(v3.rotate_left(12)).wrapping_add(
+            v4.rotate_left(18),
+        );
+    } else {
+        h = seed.wrapping_add(XXH32_P5);
+    }
+
+    h = h.wrapping_add(n as u32);
+    while i + 4 <= n {
+        h = h.wrapping_add(
+            read_le_u32_ptr(
+                unsafe {
+                    p + i
+                },
+            ).wrapping_mul(XXH32_P3),
+        ).rotate_left(17).wrapping_mul(XXH32_P4);
+        i = i.wrapping_add(4);
+    }
+    while i < n {
+        let b: u32 = unsafe *(p + i);
+        h = h.wrapping_add(b.wrapping_mul(XXH32_P5)).rotate_left(11).wrapping_mul(XXH32_P1);
+        i = i.wrapping_add(1);
+    }
+    return xxh32_avalanche(h);
+}
+
+/// Streaming 32-bit XXH32 hasher matching [`xxh32`] for any chunking of the input.
+@derive(Copy)
+pub struct Xxh32 {
+    v1: u32,
+    v2: u32,
+    v3: u32,
+    v4: u32,
+    total_len: u64,
+    buf: [u8; 16],
+    buf_len: usize,
+}
+
+extend Xxh32 {
+    /// Initialize a streaming [`Xxh32`] hasher with `seed`.
+    pub const fn new(seed: u32) Xxh32 {
+        return Xxh32 {
+            v1: seed.wrapping_add(XXH32_P1).wrapping_add(XXH32_P2),
+            v2: seed.wrapping_add(XXH32_P2),
+            v3: seed,
+            v4: seed.wrapping_sub(XXH32_P1),
+            total_len: 0,
+            buf: [0; 16],
+            buf_len: 0,
+        };
+    }
+
+    /// Feed `data` into the streaming hasher.
+    pub const fn update(self: &mut Xxh32, data: []u8) {
+        let n = data.len();
+        if n == 0 {
+            return;
+        }
+        self.total_len = self.total_len.wrapping_add(n as u64);
+        let p = data.as_ptr();
+        let mut i: usize = 0;
+
+        if self.buf_len + n < 16 {
+            while i < n {
+                self.buf[self.buf_len] = unsafe *(p + i);
+                self.buf_len = self.buf_len.wrapping_add(1);
+                i = i.wrapping_add(1);
+            }
+            return;
+        }
+
+        if self.buf_len != 0 {
+            while self.buf_len < 16 {
+                self.buf[self.buf_len] = unsafe *(p + i);
+                self.buf_len = self.buf_len.wrapping_add(1);
+                i = i.wrapping_add(1);
+            }
+            self.v1 = xxh32_round(self.v1, endian::read_le::<u32>(self.buf, 0));
+            self.v2 = xxh32_round(self.v2, endian::read_le::<u32>(self.buf, 4));
+            self.v3 = xxh32_round(self.v3, endian::read_le::<u32>(self.buf, 8));
+            self.v4 = xxh32_round(self.v4, endian::read_le::<u32>(self.buf, 12));
+            self.buf_len = 0;
+        }
+
+        while i + 16 <= n {
+            self.v1 = xxh32_round(
+                self.v1,
+                read_le_u32_ptr(
+                    unsafe {
+                        p + i
+                    },
+                ),
+            );
+            self.v2 = xxh32_round(
+                self.v2,
+                read_le_u32_ptr(
+                    unsafe {
+                        p + i.wrapping_add(4)
+                    },
+                ),
+            );
+            self.v3 = xxh32_round(
+                self.v3,
+                read_le_u32_ptr(
+                    unsafe {
+                        p + i.wrapping_add(8)
+                    },
+                ),
+            );
+            self.v4 = xxh32_round(
+                self.v4,
+                read_le_u32_ptr(
+                    unsafe {
+                        p + i.wrapping_add(12)
+                    },
+                ),
+            );
+            i = i.wrapping_add(16);
+        }
+
+        while i < n {
+            self.buf[self.buf_len] = unsafe *(p + i);
+            self.buf_len = self.buf_len.wrapping_add(1);
+            i = i.wrapping_add(1);
+        }
+    }
+
+    /// Finalize and return the 32-bit digest without consuming `self`.
+    pub const fn digest(self: &Xxh32) u32 {
+        let mut h = if self.total_len >= 16 {
+            self.v1.rotate_left(1).wrapping_add(self.v2.rotate_left(7)).wrapping_add(self.v3.rotate_left(12)).wrapping_add(
+                self.v4.rotate_left(18),
+            )
+        } else {
+            self.v3.wrapping_add(XXH32_P5)
+        };
+        h = h.wrapping_add(self.total_len as u32);
+        let mut i: usize = 0;
+        while i + 4 <= self.buf_len {
+            h = h.wrapping_add(endian::read_le::<u32>(self.buf, i).wrapping_mul(XXH32_P3)).rotate_left(17).wrapping_mul(
+                XXH32_P4,
+            );
+            i = i.wrapping_add(4);
+        }
+        while i < self.buf_len {
+            let b: u32 = self.buf[i];
+            h = h.wrapping_add(b.wrapping_mul(XXH32_P5)).rotate_left(11).wrapping_mul(XXH32_P1);
+            i = i.wrapping_add(1);
+        }
+        return xxh32_avalanche(h);
+    }
+}

@@ -1748,7 +1748,7 @@ extend Opt {
                     let v = self.ops[u as usize];
                     if (v & (VPARAM | VFLAG)) == 0 && v != VNONE && v as usize < ni && self.sn[v as usize] != 0 && self.work[v as usize] != k32 {
                         self.work[v as usize] = k32;
-                        let nv = self.before(b, k32, bk.start, b.insts[v as usize]);
+                        let nv = self.at_start(b, k32, b.insts[v as usize]);
                         self.mark[v as usize] = nv;
                         blk_any = true;
                     }

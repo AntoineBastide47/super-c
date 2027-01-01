@@ -2769,18 +2769,18 @@ extend Isel {
                             }
                         }
                     }
-                    // Parse `<mnem> <op0>, <op1>[, <op2>]` and verify register fields by dual assembly.
+                    // Parse `<mnem> <op0>, <op1>[, <op2>[, <op3>]]` and verify register fields by dual assembly.
                     let vt = vtext.as_str();
                     let sp = vt.find(" ");
                     if sp > 0 {
                         let mnem = vt.slice(0, sp as usize);
                         let ops_s = vt.slice(sp as usize + 1, vt.len());
-                        let mut op_reg: [u32; 3] = [NONE; 3];
-                        let mut op_suf: [str; 3] = [""; 3];
+                        let mut op_reg: [u32; 4] = [NONE; 4];
+                        let mut op_suf: [str; 4] = [""; 4];
                         let mut nops: usize = 0;
                         let mut pos: usize = 0;
                         let mut ops_ok = true;
-                        while pos < ops_s.len() && nops < 3 {
+                        while pos < ops_s.len() && nops < 4 {
                             let rem = ops_s.slice(pos, ops_s.len());
                             let cm = rem.find(", ");
                             let piece = if cm >= 0 {
@@ -2802,15 +2802,19 @@ extend Isel {
                                 pos += cm as usize + 2;
                             }
                         }
-                        if ops_ok && (nops == 2 && (np == 1 || np == 2) || nops == 3 && (np == 2 || np == 3)) {
+                        if ops_ok && pos == ops_s.len() && (nops == 2 && (np == 1 || np == 2) || nops == 3 && (np == 2 || np == 3) || nops == 4 && np == 3) {
                             let mut probe_s = String::from(mnem);
                             probe_s.push_str(" v10");
                             probe_s.push_str(op_suf[0]);
                             probe_s.push_str(", v11");
                             probe_s.push_str(op_suf[1]);
-                            if nops == 3 {
+                            if nops >= 3 {
                                 probe_s.push_str(", v12");
                                 probe_s.push_str(op_suf[2]);
+                            }
+                            if nops == 4 {
+                                probe_s.push_str(", v13");
+                                probe_s.push_str(op_suf[3]);
                             }
                             let mut w0 = Vector::<u32>::new();
                             let mut wp = Vector::<u32>::new();
@@ -2826,8 +2830,9 @@ extend Isel {
                                 let rd_p = pword & 31;
                                 let rn_p = pword >> 5 & 31;
                                 let rm_p = pword >> 16 & 31;
+                                let ra_p = pword >> 10 & 31;
                                 // Map each operand register number back to its LIR argument index.
-                                let mut op_arg: [u32; 3] = [NONE; 3];
+                                let mut op_arg: [u32; 4] = [NONE; 4];
                                 let mut map_ok = true;
                                 for oi in 0..nops {
                                     let mut found = NONE;
@@ -2891,6 +2896,34 @@ extend Isel {
                                         } else {
                                             self.emit_raw2(mf, pword & ~mask_f, dst, v_rn, v_rm, m::AIF_FP);
                                         }
+                                        return true;
+                                    }
+                                } else if map_ok && nops == 4 && np == 3 && rd_p == 10 && rn_p == 11 && (rm_p == 12 && ra_p == 13 || ra_p == 12 && rm_p == 13) {
+                                    let mask_f = 31u32 | 31u32 << 5 | 31u32 << 16 | 31u32 << 10;
+                                    if (pword & ~mask_f) == (oword & ~mask_f) {
+                                        let dst = self.ensure_vreg(mf, i, t.ty);
+                                        let v_rn = self.val_reg(cr, cfg, mf, arg_vals[op_arg[1] as usize]);
+                                        let v_rm = self.val_reg(
+                                            cr,
+                                            cfg,
+                                            mf,
+                                            arg_vals[if rm_p == 12 {
+                                                op_arg[2]
+                                            } else {
+                                                op_arg[3]
+                                            } as usize],
+                                        );
+                                        let v_ra = self.val_reg(
+                                            cr,
+                                            cfg,
+                                            mf,
+                                            arg_vals[if ra_p == 13 {
+                                                op_arg[3]
+                                            } else {
+                                                op_arg[2]
+                                            } as usize],
+                                        );
+                                        self.emit_raw3(mf, pword & ~mask_f, dst, v_rn, v_rm, v_ra, m::AIF_FP);
                                         return true;
                                     }
                                 }

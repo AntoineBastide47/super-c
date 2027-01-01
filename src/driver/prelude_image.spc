@@ -9,6 +9,7 @@ import ir::interp as iri;
 import ast::ast as *;
 import lexer::lexer as lexer;
 import build_system::objcache as ocache;
+import std::compress::lz4::block as lz4;
 import driver::util as *;
 import utils::persist as *;
 
@@ -390,7 +391,7 @@ pub(package) fn write(
     let mut flags: u64 = 0;
     if img.len() >= 64 {
         comp.reserve(img.len() / 2 + 16);
-        ocache::lz4_encode(str_bytes(img.as_str()), &mut comp);
+        lz4::compress_block_into(str_bytes(img.as_str()), &mut comp);
         if comp.len() < img.len() {
             flags = IMAGE_LZ4;
         }
@@ -431,7 +432,8 @@ pub(package) fn read(dir: str, key: u64, cid: u64, at: &mut usize) Option<String
     let _ = fs::set_times(&path, fs::FileTime::Now, fs::FileTime::Now);
     if (flags & IMAGE_LZ4) != 0 {
         let mut dec = Vector::<u8>::new();
-        if !ocache::lz4_decode(str_bytes(b.as_str().slice(pay_at, b.len())), raw_len, &mut dec) {
+        dec.truncate(0);
+        if lz4::decompress_block_into(str_bytes(b.as_str().slice(pay_at, b.len())), raw_len, &mut dec).is_err() {
             return None;
         }
         let mut out = String::with_capacity(dec.len());

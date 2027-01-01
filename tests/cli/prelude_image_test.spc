@@ -9,6 +9,7 @@ import module::loader as loader;
 import driver_shim as shim;
 import build_system::objcache as ocache;
 import build_system::build as bsys;
+import std::compress::lz4 as lz4;
 import time;
 import utils::persist as per;
 import std::platform::clock;
@@ -405,16 +406,17 @@ fn user_packages_share_native_object_cache_across_worktrees() {
     assert_eq(file_count(&cap_dir), 2);
 }
 
-// Pure-Super-C LZ4 block codec (`build_system::objcache`): round-trips empty, short, repetitive, and
+// Pure-Super-C LZ4 block codec (`std::compress::lz4`): round-trips empty, short, repetitive, and
 // incompressible buffers, compresses repetitive data, and rejects truncated or invalid streams.
 @test
 fn lz4_block_roundtrip_and_malformed_rejection() {
     let mut comp = Vector::<u8>::new();
     let mut dec = Vector::<u8>::new();
     let empty = Vector::<u8>::new();
-    ocache::lz4_encode(&empty, &mut comp);
+    lz4::compress_block_into(&empty, &mut comp);
     assert_eq(comp.len(), 0);
-    assert(ocache::lz4_decode(&comp, 0, &mut dec), "empty decodes");
+    dec.truncate(0);
+    assert(lz4::decompress_block_into(&comp, 0, &mut dec).is_ok(), "empty decodes");
     assert_eq(dec.len(), 0);
 
     // Short literal-only buffer.
@@ -424,8 +426,8 @@ fn lz4_block_roundtrip_and_malformed_rejection() {
     }
     comp.clear();
     dec.clear();
-    ocache::lz4_encode(&short, &mut comp);
-    assert(ocache::lz4_decode(&comp, short.len(), &mut dec), "short decodes");
+    lz4::compress_block_into(&short, &mut comp);
+    assert(lz4::decompress_block_into(&comp, short.len(), &mut dec).is_ok(), "short decodes");
     assert_eq(dec.len(), short.len());
     for i in 0..short.len() {
         assert_eq(dec[i], short[i]);
@@ -438,9 +440,9 @@ fn lz4_block_roundtrip_and_malformed_rejection() {
     }
     comp.clear();
     dec.clear();
-    ocache::lz4_encode(&rep, &mut comp);
+    lz4::compress_block_into(&rep, &mut comp);
     assert(comp.len() * 4 < rep.len(), "repetitive data compresses >4x");
-    assert(ocache::lz4_decode(&comp, rep.len(), &mut dec), "repetitive decodes");
+    assert(lz4::decompress_block_into(&comp, rep.len(), &mut dec).is_ok(), "repetitive decodes");
     assert_eq(dec.len(), rep.len());
     for i in 0..rep.len() {
         assert_eq(dec[i], rep[i]);
@@ -457,8 +459,8 @@ fn lz4_block_roundtrip_and_malformed_rejection() {
     }
     comp.clear();
     dec.clear();
-    ocache::lz4_encode(&rnd, &mut comp);
-    assert(ocache::lz4_decode(&comp, rnd.len(), &mut dec), "random decodes");
+    lz4::compress_block_into(&rnd, &mut comp);
+    assert(lz4::decompress_block_into(&comp, rnd.len(), &mut dec).is_ok(), "random decodes");
     assert_eq(dec.len(), rnd.len());
     for i in 0..rnd.len() {
         assert_eq(dec[i], rnd[i]);
@@ -468,11 +470,14 @@ fn lz4_block_roundtrip_and_malformed_rejection() {
     let mut bad = Vector::<u8>::new();
     bad.push(0x11u8); // 1 literal + match, truncated
     bad.push(b'a');
-    assert(!ocache::lz4_decode(&bad, 10, &mut dec), "truncated match rejected");
+    dec.truncate(0);
+    assert(lz4::decompress_block_into(&bad, 10, &mut dec).is_err(), "truncated match rejected");
     bad.push(0); // zero offset
     bad.push(0);
-    assert(!ocache::lz4_decode(&bad, 10, &mut dec), "zero offset rejected");
-    assert(!ocache::lz4_decode(&comp, rnd.len() + 1, &mut dec), "raw_len mismatch rejected");
+    dec.truncate(0);
+    assert(lz4::decompress_block_into(&bad, 10, &mut dec).is_err(), "zero offset rejected");
+    dec.truncate(0);
+    assert(lz4::decompress_block_into(&comp, rnd.len() + 1, &mut dec).is_err(), "raw_len mismatch rejected");
 }
 
 // Stamped cache source hashes: `tuc_id()`, `prover_id()`, `codegen_id()`, and `prelude_id()` are

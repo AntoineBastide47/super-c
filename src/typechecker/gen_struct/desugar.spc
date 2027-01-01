@@ -737,8 +737,9 @@ fn ensure_mod_calls(p: &loader::Package, m: ModuleId, mc: &mut ModDiscCache) {
 
 // Transitively instantiate all concrete generative struct types reachable through generic
 // calls, `call_info` method dispatches, struct fields, and `Free::free` impls.
-// Seeds from concrete `MonoUse` sites and newly interned `TYPE_INSTANCE` entries since `prev_tt_len`,
-// then runs a bounded BFS (`<= 131072` pops) substituting into `Package.tt` for `discover_new_gen_tys`.
+// Prunes to modules that can reach a generative type, seeds from concrete `MonoUse` sites and
+// newly interned `TYPE_INSTANCE` entries since `prev_tt_len`, then runs a bounded BFS
+// (`<= 131072` pops) substituting into `Package.tt` for `discover_new_gen_tys`.
 fn discover_transitive(
     p: &mut loader::Package,
     visited_mono: &mut Set<u64>,
@@ -748,14 +749,65 @@ fn discover_transitive(
 ) {
     let mut ty_cache = Vector::<u8>::new();
     let mut decl_cache = Map::<u64, u8>::new();
-    let mut mod_caches = Vector::<ModDiscCache>::with_capacity(p.modules.len());
-    for _ in 0..p.modules.len() {
+    let nmods = p.modules.len();
+    let mut mod_caches = Vector::<ModDiscCache>::with_capacity(nmods);
+    for _ in 0..nmods {
         mod_caches.push(ModDiscCache::new());
+    }
+    // Compute which modules directly mention a non-concrete generative type or can transitively
+    // call into one via `mono`/`call_info` edges so unrelated stdlib calls cannot crowd the BFS.
+    let mut mod_reaches_gen = Vector::<bool>::with_capacity(nmods);
+    for m in 0..nmods {
+        if p.modules[m].has_ast {
+            ensure_mod_gen_tys(p, m as ModuleId, mod_caches.index_mut(m), &mut ty_cache, &mut decl_cache);
+            mod_reaches_gen.push(mod_caches.at(m).gen_tys.len() != 0);
+        } else {
+            mod_reaches_gen.push(false);
+        }
+    }
+    for _pass in 0..nmods {
+        let mut changed = false;
+        for m in 0..nmods {
+            if mod_reaches_gen[m] || !p.modules[m].has_ast {
+                continue;
+            }
+            let a = p.modules[m].ast.get_ref();
+            let mut reaches = false;
+            for i in 0..a.mono.len() {
+                let u = *a.mono.at(i);
+                if u.n == 0 {
+                    continue;
+                }
+                let tgt = mono_target_def(a, u.node);
+                if tgt.node != NODE_NONE && tgt.module as usize < nmods && mod_reaches_gen[tgt.module as usize] {
+                    reaches = true;
+                    break;
+                }
+            }
+            if !reaches {
+                for ck in a.call_info.keys() {
+                    if let Some(vp) = a.call_info.get(ck) {
+                        let dm = (*vp >> 40) as usize;
+                        if dm < nmods && mod_reaches_gen[dm] {
+                            reaches = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if reaches {
+                mod_reaches_gen[m] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
     }
     let mut work_def = Vector::<DefId>::new();
     let mut work_mu = Vector::<MonoUse>::new();
     // Seed worklist from concrete `mono` and `call_info` sites in user (or newly modified) modules.
-    for m in 0..p.modules.len() {
+    for m in 0..nmods {
         if !is_user_mod(p, m as ModuleId) {
             continue;
         }
@@ -769,7 +821,7 @@ fn discover_transitive(
                 continue;
             }
             let tgt = mono_target_def(a, u.node);
-            if tgt.node == NODE_NONE || tgt.module as usize >= p.modules.len() || !p.modules[tgt.module as usize].has_ast {
+            if tgt.node == NODE_NONE || tgt.module as usize >= nmods || !mod_reaches_gen[tgt.module as usize] || !p.modules[tgt.module as usize].has_ast {
                 continue;
             }
             if p.modules[tgt.module as usize].ast.get_ref().at_const(tgt.node).kind != NodeKind::NODE_FUNCTION {
@@ -794,6 +846,10 @@ fn discover_transitive(
         for ck in a.call_info.keys() {
             if let Some(vp) = a.call_info.get(ck) {
                 let ci_v = *vp;
+                let dm = (ci_v >> 40) as usize;
+                if dm >= nmods || !mod_reaches_gen[dm] {
+                    continue;
+                }
                 let mut tgt = DefId { module: 0, node: NODE_NONE };
                 let mut u = MonoUse { node: NODE_NONE, args: [TYPE_NONE; 8], n: 0 };
                 if !call_info_mono_use(p, a, *ck, ci_v, &mut tgt, &mut u) {
@@ -910,7 +966,7 @@ fn discover_transitive(
         let tgt = *work_def.at(wi);
         let u = *work_mu.at(wi);
         wi += 1;
-        if tgt.module as usize >= p.modules.len() || !p.modules[tgt.module as usize].has_ast {
+        if tgt.module as usize >= nmods || !p.modules[tgt.module as usize].has_ast {
             continue;
         }
         let mut gp_nodes: [NodeId; 8] = [NODE_NONE; 8];
@@ -939,6 +995,9 @@ fn discover_transitive(
             for i in 0..nc {
                 let cidx = (*cidxs.at(i)) as usize;
                 let tgt2 = *mod_caches.at(tm).call_defs.at(cidx);
+                if tgt2.module as usize >= nmods || !mod_reaches_gen[tgt2.module as usize] {
+                    continue;
+                }
                 let u2 = *mod_caches.at(tm).call_mus.at(cidx);
                 let mut su = MonoUse { node: u2.node, args: [TYPE_NONE; 8], n: u2.n };
                 let mut concrete = true;

@@ -921,3 +921,124 @@ b2(v8: i64):
         assert_eq(uncond_b, 0u32);
     }
 }
+
+// 4-operand NEON intrinsics (`veor3q_u8` -> `eor3 vD.16b, vN.16b, vM.16b, vA.16b`) must lower
+// through the virtual-register fast path with zero vector `mov` copies and zero stack spills.
+@test
+fn test_neon_4op_eor3_virtual_register_fast_path() {
+    let src = M"(lir ptr 8
+sym @veor3q_u8 fn global
+sym @eor3_chain fn global
+fn @eor3_chain
+  sig (v16i8, v16i8, v16i8, v16i8) -> v16i8
+b0(v0: v16i8, v1: v16i8, v2: v16i8, v3: v16i8):
+  v4 = call.v16i8 @veor3q_u8(v1, v2, v3) : (v16i8, v16i8, v16i8) -> v16i8
+  v5 = call.v16i8 @veor3q_u8(v0, v4, v3) : (v16i8, v16i8, v16i8) -> v16i8
+  ret v5
+)";
+    let mut err = String::new();
+    let pk_opt = lparse::parse(src, &mut err);
+    assert(pk_opt.is_some(), err.as_str());
+    let mut pk = pk_opt.unwrap();
+    pk.tail = true;
+    pk.omit_fp = true;
+
+    let mut obj = ob::Obj::new();
+    let mut g = a64gen::Gen::new(&pk, &mut obj, true, false);
+    g.cr.cg_verify = true;
+    assert(g.func(pk.find_symbol("eor3_chain"), false), g.cr.err.as_str());
+
+    let bytes = obj.secs[ob::S_TEXT as usize].bytes.as_slice();
+    assert_eq(bytes.len(), 12usize);
+    let mut eor3_cnt: u32 = 0;
+    let mut vec_mov_cnt: u32 = 0;
+    for k in 0..bytes.len() / 4 {
+        let o = k * 4;
+        let w = bytes[o] as u32 | bytes[o + 1] as u32 << 8 | bytes[o + 2] as u32 << 16 | bytes[o + 3] as u32 << 24;
+        // EOR3 Vd.16B, Vn.16B, Vm.16B, Va.16B: 0xCE000000 with Rd/Rn/Ra/Rm fields.
+        if (w & 0xFFE08000) == 0xCE000000 {
+            eor3_cnt += 1;
+        }
+        // ORR Vd.16B, Vn.16B, Vm.16B (`mov vD.16b, vN.16b`): 0x4EA01C00.
+        if (w & 0xFFE0FC00) == 0x4EA01C00 {
+            vec_mov_cnt += 1;
+        }
+    }
+    assert_eq(eor3_cnt, 2u32);
+    assert_eq(vec_mov_cnt, 0u32);
+}
+
+// Hot loop back-edge phi-copy blocks (`lir_blk == NONE_BLK`) must stay inline with the loop
+// instead of being emitted as out-of-line trampolines after the cold exit/ret blocks.
+@test
+fn test_hot_loop_edge_copy_stays_inline() {
+    let src = M"(lir ptr 8
+sym @cold_sink fn global
+sym @hot_loop_phi fn global
+fn @hot_loop_phi
+  sig (ptr, i64, i64, i64) -> i64
+b0(v0: ptr, v1: i64, v2: i64, v3: i64):
+  jmp b1(v1, v2, v3)
+b1(v4: i64, v5: i64, v6: i64):
+  v7 = iconst.i64 0
+  v8 = icmp.eq v6, v7
+  br v8, b3(v4, v5), b2
+b2:
+  v9 = load.i64 v0 align 8
+  v10 = add.i64 v4, v9
+  v11 = iconst.i64 1
+  v12 = sub.i64 v6, v11
+  v13 = icmp.eq v9, v7
+  br v13, b1(v5, v10, v12), b4(v10, v5)
+b3(v14: i64, v15: i64):
+  v16 = call.i64 @cold_sink(v14, v15) : (i64, i64) -> i64
+  v17 = add.i64 v16, v14
+  v18 = call.i64 @cold_sink(v17, v15) : (i64, i64) -> i64
+  v19 = add.i64 v18, v15
+  ret v19
+b4(v20: i64, v21: i64):
+  v22 = call.i64 @cold_sink(v20, v21) : (i64, i64) -> i64
+  v23 = add.i64 v22, v20
+  ret v23
+)";
+    let mut err = String::new();
+    let pk_opt = lparse::parse(src, &mut err);
+    assert(pk_opt.is_some(), err.as_str());
+    let mut pk = pk_opt.unwrap();
+    pk.tail = true;
+    pk.omit_fp = true;
+
+    let mut obj = ob::Obj::new();
+    let mut g = a64gen::Gen::new(&pk, &mut obj, true, false);
+    g.cr.cg_verify = true;
+    assert(g.func(pk.find_symbol("hot_loop_phi"), false), g.cr.err.as_str());
+
+    let bytes = obj.secs[ob::S_TEXT as usize].bytes.as_slice();
+    let nw = bytes.len() / 4;
+    // The final instruction of the function must be `ret` (`0xD65F03C0`), proving no trailing
+    // phi-copy trampoline stub (`mov ...; b #-...`) was appended past the cold exit blocks.
+    let last_o = (nw - 1) * 4;
+    let last_w = bytes[last_o] as u32 | bytes[last_o + 1] as u32 << 8 | bytes[last_o + 2] as u32 << 16 | bytes[last_o + 3] as u32 << 24;
+    assert_eq(last_w, 0xD65F03C0u32);
+
+    // Every backward `b` (loop back-edge) must jump <= 64 bytes (inline, never jumping back over
+    // the cold exit calls).
+    let mut saw_back_edge = false;
+    for k in 0..nw {
+        let o = k * 4;
+        let w = bytes[o] as u32 | bytes[o + 1] as u32 << 8 | bytes[o + 2] as u32 << 16 | bytes[o + 3] as u32 << 24;
+        if (w & 0xFC000000) == 0x14000000 {
+            let imm26 = (w & 0x03FFFFFF) as i32;
+            let disp = if (imm26 & 0x02000000) != 0 {
+                (imm26 | -67108864i32) * 4
+            } else {
+                imm26 * 4
+            };
+            if disp < 0 {
+                saw_back_edge = true;
+                assert(disp >= -64, "hot loop back-edge jumped over cold exit blocks");
+            }
+        }
+    }
+    assert(saw_back_edge, "expected inline hot loop back-edge branch");
+}
