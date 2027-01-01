@@ -127,6 +127,9 @@ extend CEmit {
                     self.mg.field_ident(am, fid, &mut fnm);
                 }
                 let op = b.operand(opid);
+                if op.kind == ir::OP_CONST && b.constant(op.data).kind == ir::CK_UNDEF {
+                    continue;
+                }
                 let y = self.rty_y(b, op.ty);
                 let is_arr = (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && y.kind == TypeKind::TYPE_ARRAY;
                 if is_arr {
@@ -563,7 +566,7 @@ extend CEmit {
                 }
                 if !zero && b.operand(rv0.a).kind == ir::OP_CONST {
                     let c0 = b.constant(b.operand(rv0.a).data);
-                    zero = c0.kind == ir::CK_INT && c0.val == 0;
+                    zero = c0.kind == ir::CK_INT && c0.val == 0 || c0.kind == ir::CK_UNDEF;
                 }
                 if zero {
                     let mut zl = self.sget();
@@ -778,7 +781,12 @@ extend CEmit {
 
     const fn lit_has_holes(b: &ir::CoreBody, rv: &ir::Rvalue) bool {
         for i in 0..rv.b {
-            if b.oper_arg((rv.a + i) as usize) == ir::IR_NONE {
+            let opid = b.oper_arg((rv.a + i) as usize);
+            if opid == ir::IR_NONE {
+                return true;
+            }
+            let op = b.operand(opid);
+            if op.kind == ir::OP_CONST && b.constant(op.data).kind == ir::CK_UNDEF {
                 return true;
             }
         }
@@ -791,6 +799,10 @@ extend CEmit {
         for i in 0..rv.b {
             let op = b.oper_arg((rv.a + i) as usize);
             if op == ir::IR_NONE {
+                continue;
+            }
+            let opv = b.operand(op);
+            if opv.kind == ir::OP_CONST && b.constant(opv.data).kind == ir::CK_UNDEF {
                 continue;
             }
             if emitted != 0 {
@@ -832,6 +844,10 @@ extend CEmit {
             if opid == ir::IR_NONE {
                 continue;
             }
+            let opv = b.operand(opid);
+            if opv.kind == ir::OP_CONST && b.constant(opv.data).kind == ir::CK_UNDEF {
+                continue;
+            }
             let mut elem = self.sget();
             elem.push_string(&base);
             elem.push_str("[");
@@ -846,6 +862,9 @@ extend CEmit {
 
     fn emit_member_store(self: &mut Self, o: &mut String, b: &ir::CoreBody, dst: &String, opid: u32) bool {
         let op = b.operand(opid);
+        if op.kind == ir::OP_CONST && b.constant(op.data).kind == ir::CK_UNDEF {
+            return true;
+        }
         if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && self.rty_y(b, op.ty).kind == TypeKind::TYPE_ARRAY {
             return self.emit_array_copy(o, b, dst, op.data);
         }

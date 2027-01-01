@@ -607,7 +607,7 @@ fn main() i32 {
         "a user-keyed probe loop ticks",
     );
     assert(
-        p.gen_fn_has("__std/iter__inst.c", "for_each__VecIter__i32__ptr_i32__main__keep", "__sc_spc"),
+        p.gen_fn_has("__std/interfaces__inst.c", "VecIter__i32__for_each__main__keep", "__sc_spc"),
         "a std loop over a user function ticks",
     );
     // `==` on a type parameter dispatches to `eq` at emission: the instance binding a user type

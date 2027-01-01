@@ -1363,6 +1363,10 @@ extend Lower {
     }
 
     pub(module) fn len(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, pid: u32, ti: TyI) Value {
+        let mut ti_lv: u64 = 0;
+        if self.ti_len_place(b, pid, &mut ti_lv) {
+            return self.iconst(ti.mty, ti_lv);
+        }
         let pl = b.place(pid);
         let mut rm = b.module;
         let mut rt = TYPE_NONE;
@@ -1558,6 +1562,10 @@ extend Lower {
             let x = self.operand(c, b, b.oper_arg(rv.a as usize));
             if x == VNONE {
                 return VNONE;
+            }
+            if (x & (VPARAM | VFLAG)) == 0 && x as usize + 1 == self.b.insts.len() && self.b.insts[x as usize].op == O_SECRET {
+                self.b.insts[x as usize].op = O_PUBLIC;
+                return x;
             }
             return self.inst(O_PUBLIC, ti.mty, 0, x, VNONE, VNONE);
         }
@@ -2590,6 +2598,10 @@ extend Lower {
                 if opid == irc::IR_NONE {
                     continue;
                 }
+                let aop = b.operand(opid);
+                if aop.kind == irc::OP_CONST && b.constant(aop.data).kind == irc::CK_UNDEF {
+                    continue;
+                }
                 let ea = self.ptradd(base, VNONE, 0, i * ei.size);
                 if !self.operand_into(c, b, opid, ea, ei) {
                     return false;
@@ -2672,6 +2684,10 @@ extend Lower {
             let i = self.ls.ag_ord[k] as u32;
             let opid = b.oper_arg((rv.a + i) as usize);
             if opid == irc::IR_NONE {
+                continue;
+            }
+            let aop = b.operand(opid);
+            if aop.kind == irc::OP_CONST && b.constant(aop.data).kind == irc::CK_UNDEF {
                 continue;
             }
             let f = fl[i as usize];

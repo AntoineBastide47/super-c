@@ -2408,12 +2408,17 @@ extend Package {
         if !tgt::isa(self.arch).levels {
             return;
         }
+        let build = cf::close(self.features);
+        // Pinning features above the target baseline (e.g. `--target-cpu=x86-64-v3`) opts out of
+        // higher default runtime-dispatch tiers unless `--simd-dispatch` explicitly requests them.
+        if self.simd_dispatch.len() == 0 && !cf::contains(cf::close(tgt::baseline(target, self.arch)), build) {
+            return;
+        }
         let spec = if self.simd_dispatch.len() == 0 {
             "x86-64-v2,x86-64-v3,x86-64-v4+"
         } else {
             self.simd_dispatch.as_str()
         };
-        let build = cf::close(self.features);
         let mut at: usize = 0;
         while at <= spec.len() {
             let mut end = at;

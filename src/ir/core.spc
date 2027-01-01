@@ -147,6 +147,7 @@ pub(package) const CK_ITEM: u8 = 5; /// `item = DefId`, `val = targ_val(start, l
 pub(package) const CK_WIDE: u8 = 6; /// `val = wide-literal index` in module `Ast`
 pub(package) const CK_FBITS: u8 = 7; /// folded `const fn` IEEE-754 bits (`f32` in low 32 bits)
 pub(package) const CK_BYTES: u8 = 8; /// folded `const fn` `str`: `val = (start << 32) | len` in `CoreBody.bytes`
+pub(package) const CK_UNDEF: u8 = 9; /// uninitialized storage hole preserved through CTFE folding
 
 /// Compile-time literal or item constant (`CK_*` kind); fixed at 32 bytes for cache-dense pool indexing.
 @derive(Copy)

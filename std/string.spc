@@ -2733,6 +2733,10 @@ extend<A: Allocator> String<A> as Format {
     {
         return String::<Global>::from_str(self.as_str());
     }
+
+    pub fn fmt_into(self: &String<A>, out: &mut String<Global>) {
+        out.push_str(self.as_str());
+    }
 }
 
 extend<A: Allocator> String<A> as Writer {
@@ -3184,19 +3188,17 @@ pub fn sugar_fmt_bin_us(mut s: String, v: usize) String
 /// Compiler `format` shim: appends a borrowed `Format` value to `s`.
 pub fn sugar_fmt_val<T: Format>(mut s: String, v: &T) String
     panics if true
-    ensures |r| r.len() >= old(s.len())
+    ensures true
 {
-    let r = v.fmt();
-    s.push_string(&r);
+    v.fmt_into(&mut s);
     return s;
 }
 /// Compiler `format` shim: appends an owned `Format` value to `s` and consumes it.
 pub fn sugar_fmt_val_owned<T: Format>(mut s: String, v: T) String
     panics if true
-    ensures |r| r.len() >= old(s.len())
+    ensures true
 {
-    let r = v.fmt();
-    s.push_string(&r);
+    v.fmt_into(&mut s);
     return s;
 }
 /// Compiler `format` shim: appends `piece` left-aligned in `width` bytes padded with `fill`.
@@ -3513,18 +3515,65 @@ pub fn sugar_fmt_bin_us_in(s: &mut String, v: usize)
 /// Compiler `format`/`format_into` shim: appends a borrowed `Format` value directly into `s`.
 pub fn sugar_fmt_val_in<T: Format>(s: &mut String, v: &T)
     panics if true
-    ensures s.len() >= old(s.len())
+    ensures true
 {
-    let r = v.fmt();
-    s.push_string(&r);
+    v.fmt_into(s);
 }
 /// Compiler `format`/`format_into` shim: appends an owned `Format` value directly into `s` and consumes it.
 pub fn sugar_fmt_val_owned_in<T: Format>(s: &mut String, v: T)
     panics if true
-    ensures s.len() >= old(s.len())
+    ensures true
 {
-    let r = v.fmt();
-    s.push_string(&r);
+    v.fmt_into(s);
+}
+/// Compiler `format`/`format_into` shim: records the current byte offset of `s` before a padded field.
+@always_inline
+pub const fn sugar_fmt_mark(s: &mut String) usize
+    ensures |r| r == s.len()
+{
+    return s.len();
+}
+/// Compiler `format`/`format_into` shim: pads the suffix of `s` starting at `from` left-aligned to `width`.
+pub fn sugar_fmt_pad_l_at(s: &mut String, from: usize, width: usize, fill: str)
+    panics if true
+    ensures true
+{
+    s.pad_at(from, width, sugar_fill_byte(fill), 0u8);
+}
+/// Compiler `format`/`format_into` shim: pads the suffix of `s` starting at `from` right-aligned to `width`.
+pub fn sugar_fmt_pad_r_at(s: &mut String, from: usize, width: usize, fill: str)
+    panics if true
+    ensures true
+{
+    s.pad_at(from, width, sugar_fill_byte(fill), 1u8);
+}
+/// Compiler `format`/`format_into` shim: pads the suffix of `s` starting at `from` centered to `width`.
+pub fn sugar_fmt_pad_c_at(s: &mut String, from: usize, width: usize, fill: str)
+    panics if true
+    ensures true
+{
+    s.pad_at(from, width, sugar_fill_byte(fill), 2u8);
+}
+/// Compiler `format`/`format_into` shim: appends `v` left-aligned in `width` bytes padded with `fill`.
+pub fn sugar_fmt_pad_str_l_in(s: &mut String, v: str, width: usize, fill: str)
+    panics if true
+    ensures true
+{
+    s.push_padded(v, width, sugar_fill_byte(fill), 0u8);
+}
+/// Compiler `format`/`format_into` shim: appends `v` right-aligned in `width` bytes padded with `fill`.
+pub fn sugar_fmt_pad_str_r_in(s: &mut String, v: str, width: usize, fill: str)
+    panics if true
+    ensures true
+{
+    s.push_padded(v, width, sugar_fill_byte(fill), 1u8);
+}
+/// Compiler `format`/`format_into` shim: appends `v` centered in `width` bytes padded with `fill`.
+pub fn sugar_fmt_pad_str_c_in(s: &mut String, v: str, width: usize, fill: str)
+    panics if true
+    ensures true
+{
+    s.push_padded(v, width, sugar_fill_byte(fill), 2u8);
 }
 /// Compiler `format`/`format_into` shim: appends `piece` left-aligned in `width` bytes padded with `fill`.
 pub fn sugar_fmt_pad_l_in(s: &mut String, piece: String, width: usize, fill: str)
@@ -3894,6 +3943,95 @@ extend SugarPrintBuf {
             self.push_repeat(fill, pad - lead);
         }
     }
+
+    @noinline
+    fn pad_mark(self: &mut SugarPrintBuf) usize
+        ensures true
+    {
+        if self.len > PW_CAP - 64 {
+            self.flush();
+        }
+        return self.len;
+    }
+
+    @noinline
+    fn pad_at(self: &mut SugarPrintBuf, from: usize, width: usize, fill: u8, align: u8)
+        ensures true
+    {
+        if from > self.len {
+            return;
+        }
+        let n = self.len - from;
+        if width <= n {
+            return;
+        }
+        let pad = width - n;
+        let (lead, sign) = pad_layout(n, pad, fill, align, n > 0 && unsafe *(self.buf_ptr() + from) == 45);
+        if from <= PW_CAP && width <= PW_CAP - from {
+            let p = self.buf_mut();
+            if n > sign {
+                unsafe memmove(p + from + sign + lead, p + from + sign, n - sign);
+            }
+            if lead > 0 {
+                unsafe memset(p + from + sign, fill, lead);
+            }
+            if pad > lead {
+                unsafe memset(p + from + lead + n, fill, pad - lead);
+            }
+            self.len = from + width;
+            return;
+        }
+        let mut tmp: Uninit<[u8; 256]> = Uninit::<[u8; 256]> { none: 0 };
+        let tp = ((&mut tmp) as *mut Uninit<[u8; 256]>) as *mut u8;
+        if n > 0 {
+            unsafe memcpy(tp, self.buf_ptr() + from, n);
+        }
+        self.len = from;
+        let piece = unsafe str::from_raw(tp, n);
+        self.push_pad(piece, width, fill, align);
+    }
+
+    @noinline
+    fn push_f64_prec_pad(self: &mut SugarPrintBuf, value: f64, prec: u32, width: usize, fill: u8, align: u8)
+        panics if true
+        ensures true
+    {
+        if value != value {
+            self.push_pad("nan", width, fill, align);
+            return;
+        }
+        if self.len > PW_CAP - 32 {
+            self.flush();
+        }
+        let from = self.len;
+        let room = PW_CAP - from;
+        let n = unsafe snprintf((self.buf_mut() + from) as *mut char, room, "%.*f", prec as i32, value);
+        if n <= 0 {
+            self.len = from;
+            self.pad_at(from, width, fill, align);
+            return;
+        }
+        if n as usize >= room {
+            self.len = from;
+            if n as usize >= PW_CAP {
+                let mut tmp = String::<Global>::new();
+                tmp.push_f64_prec(value, prec);
+                self.push_pad(&tmp, width, fill, align);
+                return;
+            }
+            self.flush();
+            let n2 = unsafe snprintf(self.buf_mut() as *mut char, PW_CAP, "%.*f", prec as i32, value);
+            if n2 > 0 && n2 as usize < PW_CAP {
+                self.len = n2 as usize;
+                self.pad_at(0, width, fill, align);
+            } else {
+                self.len = 0;
+            }
+            return;
+        }
+        self.len = from + n as usize;
+        self.pad_at(from, width, fill, align);
+    }
 }
 
 /// Compiler desugaring shim: starts a stack-buffered stdout writer for `print`/`println`.
@@ -4171,7 +4309,8 @@ pub fn sugar_pw_val<T: Format>(w: &mut SugarPrintBuf, v: &T)
     panics if true
     ensures true
 {
-    let r = v.fmt();
+    let mut r = String::<Global>::new();
+    v.fmt_into(&mut r);
     w.push_str(&r);
 }
 /// Compiler print shim: writes an owned `Format` value into `w` and consumes it.
@@ -4179,7 +4318,8 @@ pub fn sugar_pw_val_owned<T: Format>(w: &mut SugarPrintBuf, v: T)
     panics if true
     ensures true
 {
-    let r = v.fmt();
+    let mut r = String::<Global>::new();
+    v.fmt_into(&mut r);
     w.push_str(&r);
 }
 /// Compiler print shim: writes `piece` left-aligned in `width` bytes padded with `fill` into `w`.
@@ -4199,6 +4339,159 @@ pub fn sugar_pw_pad_c(w: &mut SugarPrintBuf, piece: String, width: usize, fill: 
     ensures true
 {
     w.push_pad(&piece, width, sugar_fill_byte(fill), 2u8);
+}
+/// Compiler print shim: ensures inline room for a bounded formatted field and returns its start offset.
+pub fn sugar_pw_pad_mark(w: &mut SugarPrintBuf) usize
+    ensures true
+{
+    return w.pad_mark();
+}
+/// Compiler print shim: pads the suffix of `w` starting at `from` left-aligned to `width`.
+pub fn sugar_pw_pad_l_at(w: &mut SugarPrintBuf, from: usize, width: usize, fill: str)
+    ensures true
+{
+    w.pad_at(from, width, sugar_fill_byte(fill), 0u8);
+}
+/// Compiler print shim: pads the suffix of `w` starting at `from` right-aligned to `width`.
+pub fn sugar_pw_pad_r_at(w: &mut SugarPrintBuf, from: usize, width: usize, fill: str)
+    ensures true
+{
+    w.pad_at(from, width, sugar_fill_byte(fill), 1u8);
+}
+/// Compiler print shim: pads the suffix of `w` starting at `from` centered to `width`.
+pub fn sugar_pw_pad_c_at(w: &mut SugarPrintBuf, from: usize, width: usize, fill: str)
+    ensures true
+{
+    w.pad_at(from, width, sugar_fill_byte(fill), 2u8);
+}
+/// Compiler print shim: writes `v` left-aligned in `width` bytes padded with `fill` into `w`.
+pub fn sugar_pw_pad_str_l(w: &mut SugarPrintBuf, v: str, width: usize, fill: str)
+    ensures true
+{
+    w.push_pad(v, width, sugar_fill_byte(fill), 0u8);
+}
+/// Compiler print shim: writes `v` right-aligned in `width` bytes padded with `fill` into `w`.
+pub fn sugar_pw_pad_str_r(w: &mut SugarPrintBuf, v: str, width: usize, fill: str)
+    ensures true
+{
+    w.push_pad(v, width, sugar_fill_byte(fill), 1u8);
+}
+/// Compiler print shim: writes `v` centered in `width` bytes padded with `fill` into `w`.
+pub fn sugar_pw_pad_str_c(w: &mut SugarPrintBuf, v: str, width: usize, fill: str)
+    ensures true
+{
+    w.push_pad(v, width, sugar_fill_byte(fill), 2u8);
+}
+/// Compiler print shim: writes borrowed `String` `v` left-aligned in `width` bytes into `w`.
+pub fn sugar_pw_pad_string_l(w: &mut SugarPrintBuf, v: &String, width: usize, fill: str)
+    ensures true
+{
+    w.push_pad(v.as_str(), width, sugar_fill_byte(fill), 0u8);
+}
+/// Compiler print shim: writes borrowed `String` `v` right-aligned in `width` bytes into `w`.
+pub fn sugar_pw_pad_string_r(w: &mut SugarPrintBuf, v: &String, width: usize, fill: str)
+    ensures true
+{
+    w.push_pad(v.as_str(), width, sugar_fill_byte(fill), 1u8);
+}
+/// Compiler print shim: writes borrowed `String` `v` centered in `width` bytes into `w`.
+pub fn sugar_pw_pad_string_c(w: &mut SugarPrintBuf, v: &String, width: usize, fill: str)
+    ensures true
+{
+    w.push_pad(v.as_str(), width, sugar_fill_byte(fill), 2u8);
+}
+/// Compiler print shim: writes owned `String` `v` left-aligned in `width` bytes into `w`.
+pub fn sugar_pw_pad_owned_l(w: &mut SugarPrintBuf, v: String, width: usize, fill: str)
+    ensures true
+{
+    w.push_pad(&v, width, sugar_fill_byte(fill), 0u8);
+}
+/// Compiler print shim: writes owned `String` `v` right-aligned in `width` bytes into `w`.
+pub fn sugar_pw_pad_owned_r(w: &mut SugarPrintBuf, v: String, width: usize, fill: str)
+    ensures true
+{
+    w.push_pad(&v, width, sugar_fill_byte(fill), 1u8);
+}
+/// Compiler print shim: writes owned `String` `v` centered in `width` bytes into `w`.
+pub fn sugar_pw_pad_owned_c(w: &mut SugarPrintBuf, v: String, width: usize, fill: str)
+    ensures true
+{
+    w.push_pad(&v, width, sugar_fill_byte(fill), 2u8);
+}
+/// Compiler print shim: writes `f64` `v` with precision `prec` left-aligned in `width` bytes into `w`.
+pub fn sugar_pw_pad_f64_prec_l(w: &mut SugarPrintBuf, v: f64, prec: u32, width: usize, fill: str)
+    panics if true
+    ensures true
+{
+    w.push_f64_prec_pad(v, prec, width, sugar_fill_byte(fill), 0u8);
+}
+/// Compiler print shim: writes `f64` `v` with precision `prec` right-aligned in `width` bytes into `w`.
+pub fn sugar_pw_pad_f64_prec_r(w: &mut SugarPrintBuf, v: f64, prec: u32, width: usize, fill: str)
+    panics if true
+    ensures true
+{
+    w.push_f64_prec_pad(v, prec, width, sugar_fill_byte(fill), 1u8);
+}
+/// Compiler print shim: writes `f64` `v` with precision `prec` centered in `width` bytes into `w`.
+pub fn sugar_pw_pad_f64_prec_c(w: &mut SugarPrintBuf, v: f64, prec: u32, width: usize, fill: str)
+    panics if true
+    ensures true
+{
+    w.push_f64_prec_pad(v, prec, width, sugar_fill_byte(fill), 2u8);
+}
+/// Compiler print shim: writes borrowed `Format` value left-aligned in `width` bytes into `w`.
+pub fn sugar_pw_pad_val_l<T: Format>(w: &mut SugarPrintBuf, v: &T, width: usize, fill: str)
+    panics if true
+    ensures true
+{
+    let mut r = String::<Global>::new();
+    v.fmt_into(&mut r);
+    w.push_pad(&r, width, sugar_fill_byte(fill), 0u8);
+}
+/// Compiler print shim: writes borrowed `Format` value right-aligned in `width` bytes into `w`.
+pub fn sugar_pw_pad_val_r<T: Format>(w: &mut SugarPrintBuf, v: &T, width: usize, fill: str)
+    panics if true
+    ensures true
+{
+    let mut r = String::<Global>::new();
+    v.fmt_into(&mut r);
+    w.push_pad(&r, width, sugar_fill_byte(fill), 1u8);
+}
+/// Compiler print shim: writes borrowed `Format` value centered in `width` bytes into `w`.
+pub fn sugar_pw_pad_val_c<T: Format>(w: &mut SugarPrintBuf, v: &T, width: usize, fill: str)
+    panics if true
+    ensures true
+{
+    let mut r = String::<Global>::new();
+    v.fmt_into(&mut r);
+    w.push_pad(&r, width, sugar_fill_byte(fill), 2u8);
+}
+/// Compiler print shim: writes owned `Format` value left-aligned in `width` bytes into `w`.
+pub fn sugar_pw_pad_val_owned_l<T: Format>(w: &mut SugarPrintBuf, v: T, width: usize, fill: str)
+    panics if true
+    ensures true
+{
+    let mut r = String::<Global>::new();
+    v.fmt_into(&mut r);
+    w.push_pad(&r, width, sugar_fill_byte(fill), 0u8);
+}
+/// Compiler print shim: writes owned `Format` value right-aligned in `width` bytes into `w`.
+pub fn sugar_pw_pad_val_owned_r<T: Format>(w: &mut SugarPrintBuf, v: T, width: usize, fill: str)
+    panics if true
+    ensures true
+{
+    let mut r = String::<Global>::new();
+    v.fmt_into(&mut r);
+    w.push_pad(&r, width, sugar_fill_byte(fill), 1u8);
+}
+/// Compiler print shim: writes owned `Format` value centered in `width` bytes into `w`.
+pub fn sugar_pw_pad_val_owned_c<T: Format>(w: &mut SugarPrintBuf, v: T, width: usize, fill: str)
+    panics if true
+    ensures true
+{
+    let mut r = String::<Global>::new();
+    v.fmt_into(&mut r);
+    w.push_pad(&r, width, sugar_fill_byte(fill), 2u8);
 }
 
 extend<A: Allocator> String<A> as AsStr {

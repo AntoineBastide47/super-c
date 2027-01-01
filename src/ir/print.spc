@@ -68,6 +68,8 @@ fn p_operand(out: &mut String, b: &ir::CoreBody, op: ir::OperandId) {
             out.push_u64(c.val as u64);
         } else if c.kind == ir::CK_STR || c.kind == ir::CK_BYTES {
             out.push_str("const str");
+        } else if c.kind == ir::CK_UNDEF {
+            out.push_str("undef");
         } else if c.kind == ir::CK_FLOAT {
             out.push_str("const float");
         } else if c.kind == ir::CK_FBITS {

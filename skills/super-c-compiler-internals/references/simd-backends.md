@@ -28,10 +28,11 @@ Source of truth: `src/ir/cpu_features.spc`, `src/emit/simd_plan.spc`, `std/simd/
 - **Feature clones:** functions containing vectors (or looping into vector callees) with no
   explicit features are cloned on demand under a caller's wider feature set (`<sym>__fs<hex>`).
 - **Run-time dispatch (`--simd-dispatch`):** computes `Package.simd_levels` (off by default at
-  opt-level 0/1 and bare scripts) and loads `ffi/sc_cpu.spc` (`sc_cpu_words`). Vector functions
-  dispatch via `__sc_simd_lv` (initialized once at startup by `__sc_simd_init` from
-  `sc_cpu_words` and `SC_SIMD_LEVEL`). `lir::inline` strips redundant checks inside specialized
-  copies.
+  opt-level 0/1, on bare scripts, and when build features exceed the target baseline via
+  `--target-cpu`/`--target-feature` without an explicit `--simd-dispatch`) and loads
+  `ffi/sc_cpu.spc` (`sc_cpu_words`). Vector functions dispatch via `__sc_simd_lv` (initialized once
+  at startup by `__sc_simd_init` from `sc_cpu_words` and `SC_SIMD_LEVEL`). `lir::inline` strips
+  redundant checks inside specialized copies.
 - **x86-64 multi-tier portability contract (intentional feature, not a gap):** keeping separate
   x86-64 SIMD tier clones (`x86-64-v2`, `x86-64-v3`, `x86-64-v4`) behind runtime dispatch ensures
   a binary built on a higher-tier host (e.g. v4 / AVX-512) still runs the matching lower SIMD

@@ -2074,6 +2074,10 @@ extend Interp {
         if r.leaves.len() >= FOLD_LEAVES || depth > 16 {
             return false;
         }
+        if v.uninit != 0 && (v.kind == IV_INT || v.kind == IV_BOOL || v.kind == IV_FLOAT || v.kind == IV_STR) {
+            r.leaves.push(Leaf { kind: LF_UNINIT, v: 0 });
+            return true;
+        }
         if v.kind == IV_INT || v.kind == IV_BOOL {
             r.leaves.push(Leaf { kind: pick(v.kind == IV_INT, LF_INT, LF_BOOL), v: v.i });
             return true;
@@ -2715,6 +2719,94 @@ extend Interp {
         let r = self.capture(v, false);
         self.failed = false;
         return r;
+    }
+
+    /// Extract scalar and slice-length fields of `TypeInfo` for `(am, at)` without serializing static `.rodata`.
+    pub(package) fn eval_type_info_summary(self: &mut Self, m: ModuleId, am: ModuleId, at: TypeId, out: &mut TiSummary) bool {
+        if self.ev_depth != 0 || self.in_run != 0 || self.nframes != 0 {
+            return false;
+        }
+        let tih = self.p().prelude_lookup("TypeInfo", true);
+        if tih.node == NODE_NONE {
+            return false;
+        }
+        let a9 = unsafe &mut *self.p().module_ast_ptr(am);
+        let rty = a9.intern_type(Ty { kind: TYPE_STRUCT, module: tih.mid, as_data: TyAs { decl: tih.node } });
+        self.eval_reset(m);
+        self.ev_depth += 1;
+        let v = self.type_info_decl(m, tih.mid, tih.node, rty, am, at);
+        self.ev_depth -= 1;
+        if self.failed || v.kind != IV_OBJ {
+            self.failed = false;
+            return false;
+        }
+        let oid = v.i as u32;
+        let op = self.obj_ptr(oid);
+        if op == null {
+            self.failed = false;
+            return false;
+        }
+        let i_name = self.ti_findf(tih.mid, tih.node, "name");
+        let i_qname = self.ti_findf(tih.mid, tih.node, "qualified_name");
+        let i_kind = self.ti_findf(tih.mid, tih.node, "kind");
+        let i_elem = self.ti_findf(tih.mid, tih.node, "elem");
+        let i_size = self.ti_findf(tih.mid, tih.node, "size");
+        let i_align = self.ti_findf(tih.mid, tih.node, "align");
+        let i_len = self.ti_findf(tih.mid, tih.node, "len");
+        let i_fields = self.ti_findf(tih.mid, tih.node, "fields");
+        let i_vars = self.ti_findf(tih.mid, tih.node, "variants");
+        let i_meta = self.ti_findf(tih.mid, tih.node, "meta");
+        let i_meths = self.ti_findf(tih.mid, tih.node, "methods");
+        let i_attrs = self.ti_findf(tih.mid, tih.node, "attrs");
+        if i_name < 0 || i_qname < 0 || i_kind < 0 || i_elem < 0 || i_size < 0 || i_align < 0 || i_len < 0 || i_fields < 0 || i_vars < 0 {
+            self.failed = false;
+            return false;
+        }
+        let slots = unsafe &(*op).slots;
+        let mut bs = Vector::<u8>::new();
+        if !self.str_bytes(*slots.at(i_name as usize), &mut bs) {
+            self.failed = false;
+            return false;
+        }
+        out.name.clear();
+        for bi in 0..bs.len() {
+            out.name.push_byte(bs[bi]);
+        }
+        bs.truncate(0);
+        if !self.str_bytes(*slots.at(i_qname as usize), &mut bs) {
+            self.failed = false;
+            return false;
+        }
+        out.qname.clear();
+        for bi in 0..bs.len() {
+            out.qname.push_byte(bs[bi]);
+        }
+        out.kind = slots.at(i_kind as usize).i as u64;
+        out.elem = slots.at(i_elem as usize).i as u64;
+        out.size = slots.at(i_size as usize).i as u64;
+        out.align = slots.at(i_align as usize).i as u64;
+        out.len = slots.at(i_len as usize).i as u64;
+        let sl_len = |idx: i32| {
+            if idx < 0 || idx as usize >= slots.len() {
+                return 0u64;
+            }
+            let sv = *slots.at(idx as usize);
+            if sv.kind != IV_OBJ {
+                return 0u64;
+            }
+            let sp = self.obj_ptr(sv.i as u32);
+            if sp == null || unsafe (*sp).slots.len() < 2 {
+                return 0u64;
+            }
+            return (unsafe (*sp).slots.at(1).i) as u64;
+        };
+        out.nfields = sl_len(i_fields);
+        out.nvariants = sl_len(i_vars);
+        out.nmeta = sl_len(i_meta);
+        out.nmethods = sl_len(i_meths);
+        out.nattrs = sl_len(i_attrs);
+        self.failed = false;
+        return true;
     }
 
     /// Evaluate a custom-attribute reflection query (`mode`: 0 `Option<A>`, 1 `Slice<A>`, 2 `AnnotatedItem<A>`,

@@ -189,6 +189,7 @@ pub(module) const fn total_key(f: f64, tb: BuiltinType) u64 {
 /// `kind` selects scalar, aggregate `IObj` handle, pointer/reference provenance, or function handle (`i` payload).
 pub(package) struct IVal {
     pub(package) kind: u8,
+    pub(package) uninit: u8, // non-zero when materialized from `Uninit` without a subsequent write
     pub(package) tm: ModuleId,
     pub(package) ty: TypeId,
     pub(package) i: i64, // integer/bool/handle/packed `(obj << 32 | off)` payload
@@ -350,6 +351,22 @@ extend Interp {
 pub(package) struct StaticRes {
     pub(package) ok: bool,
     pub(package) root: u32,
+}
+
+/// Scalar/length summary of a compile-time `TypeInfo` used to fold pure projections without emitting `.rodata`.
+pub(package) struct TiSummary {
+    pub(package) name: String,
+    pub(package) qname: String,
+    pub(package) kind: u64,
+    pub(package) elem: u64,
+    pub(package) size: u64,
+    pub(package) align: u64,
+    pub(package) len: u64,
+    pub(package) nfields: u64,
+    pub(package) nvariants: u64,
+    pub(package) nmeta: u64,
+    pub(package) nmethods: u64,
+    pub(package) nattrs: u64,
 }
 
 const fn obj_meta(dst: &mut IObj, src: &IObj) {
@@ -759,6 +776,7 @@ pub(package) const LF_INT: u8 = 0;
 pub(package) const LF_BOOL: u8 = 1;
 pub(package) const LF_FLOAT: u8 = 2;
 pub(package) const LF_BYTES: u8 = 3;
+pub(package) const LF_UNINIT: u8 = 4;
 /// Maximum scalar leaves allowed in a folded `const fn` call value (`eval_leaves`).
 pub(package) const FOLD_LEAVES: usize = 256;
 

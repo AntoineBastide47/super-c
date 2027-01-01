@@ -79,6 +79,9 @@ extend Circle as Shape {
   empty `extend T as I {}`.
 - Prelude defaults (`Clone`, `Default`, `Eq`, `Ord`, `Format`, `Hash`) walk fields/variants
   (enums define `clone`/`default`; unions also `eq`/`cmp`; custom `eq` requires custom `hash_into`).
+  `Format` also provides a defaulted `fmt_into(self: &Self, out: &mut String)` streaming method
+  used by `format`/`format_into`/`println` to format directly into output buffers without
+  allocating temporary strings.
 
 ## Trait Objects (`dyn`)
 

@@ -823,10 +823,13 @@ extend Interp {
                     zat[gi as usize] = self.obj_ref(id).at[gi as usize];
                 }
                 let (zdm, zdn) = (self.obj_ref(id).dm, self.obj_ref(id).dn);
-                let z = self.zero_field(zdm, zdn, zn, &zam[0], &zat[0], base_slot as u32);
+                let mut z = self.zero_field(zdm, zdn, zn, &zam[0], &zat[0], base_slot as u32);
                 self.failed = false;
                 if z.kind == IV_NONE {
                     return self.fail();
+                }
+                if base_slot == 0 && self.p().is_prelude_item(DefId { module: zdm, node: zdn }, "Uninit") {
+                    z = self.mark_uninit(z, 0);
                 }
                 let op = self.obj_mut(id);
                 op.slots.set(base_slot as usize, z);
@@ -1059,6 +1062,13 @@ extend Interp {
                 bytes.push(b.bytes[((c.val >> 32) + k) as usize]);
             }
             return self.str_object(b.module, c.ty, &mut bytes);
+        }
+        if c.kind == ir::CK_UNDEF {
+            let z = self.zero_of(b.module, c.ty, 0);
+            if z.kind == IV_NONE {
+                return z;
+            }
+            return self.mark_uninit(z, 0);
         }
         if c.kind == ir::CK_STR {
             let sp = c.raw;
@@ -1975,6 +1985,28 @@ extend Interp {
             return t;
         }
         return g;
+    }
+
+    fn mark_uninit(self: &mut Self, mut v: IVal, depth: u32) IVal {
+        if depth > 16 || v.kind == IV_NONE || v.kind == IV_UNIT {
+            return v;
+        }
+        if v.kind != IV_OBJ {
+            v.uninit = 1;
+            return v;
+        }
+        let id = v.i as u32;
+        let op = self.obj_ptr(id);
+        if op == null {
+            return v;
+        }
+        let n = unsafe (*op).slots.len();
+        for k in 0..n {
+            let sv = *self.obj_ref(id).slots.at(k);
+            let mv = self.mark_uninit(sv, depth + 1);
+            self.obj_mut(id).slots.set(k, mv);
+        }
+        return v;
     }
 
     fn zero_field(

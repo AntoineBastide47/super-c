@@ -1599,6 +1599,7 @@ pub const fn store_masked<T: SimdElement, const N: usize>(s: []mut T, start: usi
 /// Gathers `s[idx[i]]` for active lanes in `m` and takes `fallback[i]` for inactive lanes.
 ///
 /// Panics: if any active index is out of bounds of `s`.
+@always_inline
 pub const fn gather<T: SimdElement, I: SimdInt, const N: usize>(
     s: []T,
     idx: Simd<I, N>,
@@ -1612,6 +1613,7 @@ pub const fn gather<T: SimdElement, I: SimdInt, const N: usize>(
 /// Unchecked form of [`gather`].
 ///
 /// Safety: every active index in `idx` must be `< s.len()`.
+@always_inline
 pub unsafe const fn gather_unchecked<T: SimdElement, I: SimdInt, const N: usize>(
     s: []T,
     idx: Simd<I, N>,
@@ -1633,6 +1635,7 @@ unsafe const fn gather_unchecked_lanes<T: SimdElement, I: SimdInt, const N: usiz
 /// Scatters active lanes of `v` into `s[idx[i]]` in lane order (highest lane wins on duplicate indices).
 ///
 /// Panics: before any write if any active index is out of bounds of `s`.
+@always_inline
 pub const fn scatter<T: SimdElement, I: SimdInt, const N: usize>(s: []mut T, idx: Simd<I, N>, m: Mask<N>, v: Simd<T, N>) {
     static_assert(sizeof(I) >= 4 && type_info::<I>().kind == type_info::<u8>().kind, "scatter: the indexes must be u32 or u64");
     scatter_lanes(s, idx, m, v);
@@ -1694,6 +1697,7 @@ pub unsafe const fn store_masked_ptr<T: SimdElement, const N: usize>(p: *mut T, 
 
 extend<const N: usize> Mask<N> {
     /// Broadcasts `b` into every lane of the mask.
+    @always_inline
     pub const fn splat(b: bool) Self
         ensures |r| !b ==> r as u64 == 0
         ensures |r| b ==> r as u64 == ~0u64 >> (64 - N) as u64

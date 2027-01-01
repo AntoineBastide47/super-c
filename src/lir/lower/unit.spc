@@ -4629,56 +4629,97 @@ extend Lower {
         return true;
     }
 
-    fn glue_i(self: &mut Self, c: &mut cbe::CEmit, rm: ModuleId, rt: TypeId, fb: str, fields: []NodeId) bool {
-        let tys: []u32 = [T_PTR as u32];
-        self.b.sig = self.b.signature(tys, 1, false, T_NONE);
-        let pt: []u8 = [T_PTR];
-        let b0 = self.b.add_block(pt);
-        self.b.begin(b0);
-        let me = self.b.param(b0, 0);
-        if fb.len() != 0 {
-            let k = self.sym(fb, SK_FUNC);
-            let sg = self.b.signature(tys, 1, false, T_NONE);
-            let ms: []Value = [me];
-            let at = self.b.pool_list(ms);
-            let _ = self.inst(O_CALL, T_NONE, 1, k, sg, at);
+    fn box_global_inner(
+        self: &Self,
+        c: &mut cbe::CEmit,
+        bm: ModuleId,
+        bt: TypeId,
+        out_m: &mut ModuleId,
+        out_t: &mut TypeId,
+    ) bool {
+        let by = *Lower::ast(c, bm).type_at(bt);
+        let boxd = Lower::p(c).prelude_lookup("Box", true);
+        if by.kind != TypeKind::TYPE_INSTANCE || boxd.node == NODE_NONE {
+            return false;
         }
-        let mut fl = Vector::<FieldAt>::new();
-        let y = *Lower::ast(c, rm).type_at(rt);
-        let decl = if y.kind == TypeKind::TYPE_ENUM {
-            y.as_data.decl
-        } else if y.kind == TypeKind::TYPE_INSTANCE {
-            Lower::ast(c, rm).instance(y.as_data.inst).decl
-        } else {
-            NODE_NONE
-        };
-        let dm = if y.kind == TypeKind::TYPE_INSTANCE {
-            Lower::ast(c, rm).instance(y.as_data.inst).module
-        } else {
-            y.module
-        };
-        let is_enum = decl != NODE_NONE && Lower::ast(c, dm).at_const(decl).kind == NodeKind::NODE_ENUM;
-        if is_enum && !Lower::ast(c, dm).enum_has_payload(decl) || y.kind != TypeKind::TYPE_FUNCTION && y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_ENUM && y.kind != TypeKind::TYPE_INSTANCE {
-            let _ = self.inst(O_RET, T_NONE, 0, VNONE, VNONE, VNONE);
-            return true;
+        let bit = *Lower::ast(c, bm).instance(by.as_data.inst);
+        if bit.module != boxd.mid || bit.decl != boxd.node || bit.n < 1 || bit.n > 2 {
+            return false;
         }
-        if !self.fields_of(c, rm, rt, &mut fl) {
-            return self.fail("glue-fields");
-        }
-        let mut el = EnumL { ok: false };
-        let mut tag = VNONE;
-        if is_enum {
-            if !self.enum_of(c, rm, rt, &mut el) {
-                return self.fail("glue-enum");
-            }
-            if el.niche.kind != lay::NK_NONE {
-                tag = self.niche_some(el.niche, me);
-            } else {
-                tag = self.load(el.tag, me, 0, false);
+        if bit.n == 2 {
+            let mut am = bm;
+            let mut at = TYPE_NONE;
+            if !c.mg.resolve(bm, bit.args[1], &mut am, &mut at) || !c.mg.is_global(am, at) {
+                return false;
             }
         }
+        return c.mg.resolve(bm, bit.args[0], out_m, out_t);
+    }
+
+    fn self_rec_kind(self: &mut Self, c: &mut cbe::CEmit, fm: ModuleId, ft: TypeId, self_m: str) u8 {
+        let mut im = fm;
+        let mut it = TYPE_NONE;
+        if self.box_global_inner(c, fm, ft, &mut im, &mut it) {
+            let mut ms = String::new();
+            if c.mg.type_m(im, it, &mut ms) && ms.as_str() == self_m {
+                return 1;
+            }
+            return 0;
+        }
+        if !Lower::is_enum(c, fm, ft) {
+            return 0;
+        }
+        let mut nel = EnumL { ok: false };
+        let pb = self.pkg.ptr_bytes;
+        if !self.enum_of(c, fm, ft, &mut nel) || !nel.ok || nel.niche.kind != lay::NK_BOX || nel.niche.off != 0 || nel.niche.none != 0 || nel.niche.bytes != pb || nel.payload_off != 0 || nel.size != pb || nel.some == NODE_NONE {
+            return 0;
+        }
+        let ny = *Lower::ast(c, fm).type_at(ft);
+        let (ndm, ndn) = if ny.kind == TypeKind::TYPE_INSTANCE {
+            let nit = *Lower::ast(c, fm).instance(ny.as_data.inst);
+            (nit.module, nit.decl)
+        } else {
+            (ny.module, ny.as_data.decl)
+        };
+        let optd = Lower::p(c).prelude_lookup("Option", true);
+        let is_std_opt = optd.node != NODE_NONE && ndm == optd.mid && ndn == optd.node;
+        let mut fext = NODE_NONE;
+        if ndn == NODE_NONE || !is_std_opt && c.mg.free_method(ndm, ndn, &mut fext) != NODE_NONE {
+            return 0;
+        }
+        let mut nfl = self.take_fields();
+        let ok = self.fields_of(c, fm, ft, &mut nfl) && nfl.len() == 1 && nfl[0].variant == nel.some && nfl[0].off == 0;
+        let mut bm = fm;
+        let mut bt = TYPE_NONE;
+        let resolved = ok && c.mg.resolve(nfl[0].m, nfl[0].t, &mut bm, &mut bt);
+        self.give_fields(nfl);
+        if !resolved || !self.box_global_inner(c, bm, bt, &mut im, &mut it) {
+            return 0;
+        }
+        let mut ms = String::new();
+        if c.mg.type_m(im, it, &mut ms) && ms.as_str() == self_m {
+            return 2;
+        }
+        return 0;
+    }
+
+    fn emit_glue_groups(
+        self: &mut Self,
+        c: &mut cbe::CEmit,
+        dm: ModuleId,
+        fl: &Vector<FieldAt>,
+        el: &EnumL,
+        is_enum: bool,
+        fb: str,
+        fields: []NodeId,
+        base_ptr: Value,
+        tag: Value,
+        rec_at: &Vector<usize>,
+        next_slot: Value,
+    ) bool {
         let mut fr = Vector::<(ModuleId, TypeId)>::new();
         let mut k: usize = 0;
+        let mut gi: usize = 0;
         for _ in 0..fl.len() {
             if k >= fl.len() {
                 break;
@@ -4699,6 +4740,11 @@ extend Lower {
                 any = any || r.1 != TYPE_NONE;
                 fr.push(r);
             }
+            let rj = if gi < rec_at.len() {
+                rec_at[gi]
+            } else {
+                usize::MAX
+            };
             if any {
                 let mut skip = NONE;
                 if is_enum && v != NODE_NONE {
@@ -4719,8 +4765,13 @@ extend Lower {
                 for j in k..end {
                     let (frm, frt) = fr[j - k];
                     if frt != TYPE_NONE {
-                        let at = self.ptradd(me, VNONE, 0, fl[j].off);
-                        let _ = self.drop_at(c, frm, frt, at, 0);
+                        let at = self.ptradd(base_ptr, VNONE, 0, fl[j].off);
+                        if j == rj {
+                            let np = self.load(T_PTR, at, 0, false);
+                            self.store(np, next_slot, 0, false);
+                        } else {
+                            let _ = self.drop_at(c, frm, frt, at, 0);
+                        }
                     }
                     if self.err.len() != 0 {
                         return false;
@@ -4732,6 +4783,185 @@ extend Lower {
                 }
             }
             k = end;
+            gi += 1;
+        }
+        return true;
+    }
+
+    fn glue_i(self: &mut Self, c: &mut cbe::CEmit, rm: ModuleId, rt: TypeId, fb: str, fields: []NodeId) bool {
+        let tys: []u32 = [T_PTR as u32];
+        self.b.sig = self.b.signature(tys, 1, false, T_NONE);
+        let pt: []u8 = [T_PTR];
+        let b0 = self.b.add_block(pt);
+        self.b.begin(b0);
+        let me = self.b.param(b0, 0);
+        let mut fl = Vector::<FieldAt>::new();
+        let y = *Lower::ast(c, rm).type_at(rt);
+        let decl = if y.kind == TypeKind::TYPE_ENUM {
+            y.as_data.decl
+        } else if y.kind == TypeKind::TYPE_INSTANCE {
+            Lower::ast(c, rm).instance(y.as_data.inst).decl
+        } else {
+            NODE_NONE
+        };
+        let dm = if y.kind == TypeKind::TYPE_INSTANCE {
+            Lower::ast(c, rm).instance(y.as_data.inst).module
+        } else {
+            y.module
+        };
+        let is_enum = decl != NODE_NONE && Lower::ast(c, dm).at_const(decl).kind == NodeKind::NODE_ENUM;
+        if is_enum && !Lower::ast(c, dm).enum_has_payload(decl) || y.kind != TypeKind::TYPE_FUNCTION && y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_ENUM && y.kind != TypeKind::TYPE_INSTANCE {
+            if fb.len() != 0 {
+                let k = self.sym(fb, SK_FUNC);
+                let sg = self.b.signature(tys, 1, false, T_NONE);
+                let ms: []Value = [me];
+                let at = self.b.pool_list(ms);
+                let _ = self.inst(O_CALL, T_NONE, 1, k, sg, at);
+            }
+            let _ = self.inst(O_RET, T_NONE, 0, VNONE, VNONE, VNONE);
+            return true;
+        }
+        if !self.fields_of(c, rm, rt, &mut fl) {
+            return self.fail("glue-fields");
+        }
+        let mut el = EnumL { ok: false };
+        if is_enum && !self.enum_of(c, rm, rt, &mut el) {
+            return self.fail("glue-enum");
+        }
+        let mut rec_at = Vector::<usize>::new();
+        let mut self_ti = TyI { cls: 0 };
+        let mut self_m = String::new();
+        let mut iter_ok = y.kind != TypeKind::TYPE_FUNCTION && (decl == NODE_NONE || !Lower::ast(c, dm).ext_agg(decl).is_union) && self.ty(
+            c,
+            rm,
+            rt,
+            &mut self_ti,
+        ) && self_ti.size != 0 && c.mg.type_m(rm, rt, &mut self_m);
+        let mut any_rec = false;
+        if iter_ok {
+            let mut k: usize = 0;
+            for _ in 0..fl.len() {
+                if k >= fl.len() {
+                    break;
+                }
+                let v = fl[k].variant;
+                let mut end = k + 1;
+                while end < fl.len() && fl[end].variant == v {
+                    end += 1;
+                }
+                let mut rj = usize::MAX;
+                for j in k..end {
+                    let (frm, frt) = if Lower::listed(fb, fields, fl[j].node) {
+                        self.freed(c, fl[j])
+                    } else {
+                        (fl[j].m, TYPE_NONE)
+                    };
+                    if frt == TYPE_NONE {
+                        continue;
+                    }
+                    if self.self_rec_kind(c, frm, frt, &self_m) != 0 {
+                        if rj != usize::MAX {
+                            iter_ok = false;
+                            break;
+                        }
+                        rj = j;
+                        any_rec = true;
+                    } else if rj != usize::MAX {
+                        iter_ok = false;
+                        break;
+                    }
+                }
+                if !iter_ok {
+                    break;
+                }
+                rec_at.push(rj);
+                k = end;
+            }
+        }
+        if iter_ok && any_rec {
+            let pb = self.pkg.ptr_bytes;
+            let pi = self.ptr_int();
+            let cur_slot = self.new_slot(TyI { cls: VC_SCALAR, mty: T_PTR, size: pb, align: pb });
+            let free_slot = self.new_slot(TyI { cls: VC_SCALAR, mty: T_I8, size: 1, align: 1 });
+            let next_slot = self.new_slot(TyI { cls: VC_SCALAR, mty: T_PTR, size: pb, align: pb });
+            self.store(me, cur_slot, 0, false);
+            self.store(self.iconst(T_I8, 0), free_slot, 0, false);
+            let head = self.block();
+            self.jmp(head);
+            self.b.begin(head);
+            let cur = self.load(T_PTR, cur_slot, 0, false);
+            self.store(self.zero(T_PTR), next_slot, 0, false);
+            if fb.len() != 0 {
+                let k = self.sym(fb, SK_FUNC);
+                let sg = self.b.signature(tys, 1, false, T_NONE);
+                let ms: []Value = [cur];
+                let at = self.b.pool_list(ms);
+                let _ = self.inst(O_CALL, T_NONE, 1, k, sg, at);
+            }
+            let tag = if is_enum {
+                if el.niche.kind != lay::NK_NONE {
+                    self.niche_some(el.niche, cur)
+                } else {
+                    self.load(el.tag, cur, 0, false)
+                }
+            } else {
+                VNONE
+            };
+            if !self.emit_glue_groups(c, dm, &fl, &el, is_enum, fb, fields, cur, tag, &rec_at, next_slot) {
+                return false;
+            }
+            let do_free = self.block();
+            let after_free = self.block();
+            let fc = self.load(T_I8, free_slot, 0, false);
+            let is_heap = self.icmp(C_NE, fc, self.iconst(T_I8, 0));
+            self.br(is_heap, do_free, after_free);
+            self.b.begin(do_free);
+            if self_ti.align > 2 * pb {
+                let dt: []u32 = [T_PTR as u32];
+                let args: []Value = [cur];
+                let _ = self.call_sym("sc_lk_aligned_free", args, dt, T_NONE);
+                self.mark_ext("sc_lk_aligned_free");
+            } else {
+                let sz = self.iconst(pi, self_ti.size);
+                let dt: []u32 = [T_PTR as u32, pi as u32];
+                let args: []Value = [cur, sz];
+                let _ = self.call_sym("sc_lk_free_sized", args, dt, T_NONE);
+                self.mark_ext("sc_lk_free_sized");
+            }
+            self.jmp(after_free);
+            self.b.begin(after_free);
+            let nx = self.load(T_PTR, next_slot, 0, false);
+            let more = self.icmp(C_NE, nx, self.zero(T_PTR));
+            let cont = self.block();
+            let done = self.block();
+            self.br(more, cont, done);
+            self.b.begin(cont);
+            self.store(nx, cur_slot, 0, false);
+            self.store(self.iconst(T_I8, 1), free_slot, 0, false);
+            self.jmp(head);
+            self.b.begin(done);
+            let _ = self.inst(O_RET, T_NONE, 0, VNONE, VNONE, VNONE);
+            return true;
+        }
+        if fb.len() != 0 {
+            let k = self.sym(fb, SK_FUNC);
+            let sg = self.b.signature(tys, 1, false, T_NONE);
+            let ms: []Value = [me];
+            let at = self.b.pool_list(ms);
+            let _ = self.inst(O_CALL, T_NONE, 1, k, sg, at);
+        }
+        let tag = if is_enum {
+            if el.niche.kind != lay::NK_NONE {
+                self.niche_some(el.niche, me)
+            } else {
+                self.load(el.tag, me, 0, false)
+            }
+        } else {
+            VNONE
+        };
+        rec_at.truncate(0);
+        if !self.emit_glue_groups(c, dm, &fl, &el, is_enum, fb, fields, me, tag, &rec_at, VNONE) {
+            return false;
         }
         let _ = self.inst(O_RET, T_NONE, 0, VNONE, VNONE, VNONE);
         return true;

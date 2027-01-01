@@ -602,6 +602,9 @@ extend Lowerer {
             }
             let l = leaves[*k];
             *k += 1;
+            if l.kind == iri::LF_UNINIT {
+                return self.kop(ir::CK_UNDEF, ty, 0, sp);
+            }
             if y.kind == TypeKind::TYPE_STRUCT {
                 return if l.kind == iri::LF_BYTES {
                     self.kop(ir::CK_BYTES, ty, l.v + (at as i64 << 32), sp)
@@ -651,7 +654,19 @@ extend Lowerer {
         }
         let mut op = ir::IR_NONE;
         if !argv.contains(&ir::IR_NONE) {
-            op = self.finish_aggregate(agg, item, &argv, ty, sp, ir::IR_NONE);
+            let mut all_undef = argv.len() != 0;
+            for i in 0..argv.len() {
+                let ao = self.t.operands.at(argv[i] as usize);
+                if ao.kind != ir::OP_CONST || self.t.constants.at(ao.data as usize).kind != ir::CK_UNDEF {
+                    all_undef = false;
+                    break;
+                }
+            }
+            if all_undef {
+                op = self.kop(ir::CK_UNDEF, ty, 0, sp);
+            } else {
+                op = self.finish_aggregate(agg, item, &argv, ty, sp, ir::IR_NONE);
+            }
         }
         self.avput(argv);
         return op;

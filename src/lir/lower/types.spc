@@ -8,6 +8,7 @@ import ast::ast as *;
 import emit::cemit as cbe;
 import emit::mangle as mbe;
 import ir::core as irc;
+import ir::interp as iri;
 import ir::layout as lay;
 import module::loader as loader;
 import target::table as tgt;
@@ -209,6 +210,10 @@ pub(package) struct Lower {
     pub(module) hint: TyI,
     pub(module) upack: Map<u32, u64>,
     pub(module) uoffs: Vector<u32>,
+    pub(module) ti_pure: Vector<u32>,
+    pub(module) ti_ref: Vector<u32>,
+    pub(module) ti_sums: Vector<iri::TiSummary>,
+    pub(module) ti_fidx: [u32; 12],
     pub(module) ls: LScratch,
     pub(module) lent: bool,
     pub(module) rep_fn: String,

@@ -468,11 +468,19 @@ extend<I: DoubleEndedIterator<T>, T> RevIter<I, T> as Iterator<T> {
     pub fn size_hint(self: &RevIter<I, T>) (usize, Option<usize>) {
         return self.it.size_hint();
     }
+
+    pub fn advance_by(self: &mut RevIter<I, T>, n: usize) bool {
+        return self.it.advance_back_by(n);
+    }
 }
 
 extend<I: DoubleEndedIterator<T>, T> RevIter<I, T> as DoubleEndedIterator<T> {
     pub fn next_back(self: &mut RevIter<I, T>) Option<T> {
         return self.it.next();
+    }
+
+    pub fn advance_back_by(self: &mut RevIter<I, T>, n: usize) bool {
+        return self.it.advance_by(n);
     }
 }
 
@@ -1040,18 +1048,7 @@ extend<'a, I: DoubleEndedIterator<&'a T>, T: Clone> ClonedIter<I, T> as DoubleEn
 /// Reduces all items of `it` left-to-right into a single accumulator starting from `init`.
 pub fn fold<I: Iterator<T>, T, A, F: fn(A, T) A>(it: I, init: A, f: F) A {
     let mut i = it;
-    let mut acc = init;
-    loop {
-        switch i.next() {
-            Some(x) => {
-                acc = f(acc, x);
-            },
-            _ => {
-                break;
-            },
-        }
-    }
-    return acc;
+    return i.fold(init, f);
 }
 
 /// Reduces `it` left-to-right using the first item as the initial accumulator, or returns `None` if empty.
@@ -1078,16 +1075,7 @@ pub fn reduce<I: Iterator<T>, T, F: fn(T, T) T>(it: I, f: F) Option<T> {
 /// Drains `it` and calls `f` on every item in order.
 pub fn for_each<I: Iterator<T>, T, F: fn(T) void>(it: I, f: F) {
     let mut i = it;
-    loop {
-        switch i.next() {
-            Some(x) => {
-                f(x);
-            },
-            _ => {
-                break;
-            },
-        }
-    }
+    i.for_each(f);
 }
 
 /// Drains `it` and returns the number of items yielded.
@@ -1572,14 +1560,7 @@ fn exact_len<I: Iterator<T>, T>(it: &I, msg: str) usize {
 }
 
 fn advance_back<I: DoubleEndedIterator<T>, T>(it: &mut I, n: usize) bool {
-    let mut k: usize = 0;
-    while k < n {
-        if it.next_back().is_none() {
-            return false;
-        }
-        k = k + 1;
-    }
-    return true;
+    return it.advance_back_by(n);
 }
 
 fn hint_unless<I: Iterator<T>, T>(it: &I, done: bool) (usize, Option<usize>) {

@@ -729,6 +729,12 @@ pub interface Format {
     fn fmt(self: &Self) String {
         return reflect_any_string(self);
     }
+
+    /// Append the formatted representation of `self` directly into `out`.
+    fn fmt_into(self: &Self, out: &mut String) {
+        let r = self.fmt();
+        out.push_str(&r);
+    }
 }
 
 /// Byte sink (files, buffers, sockets); returns `Ok(n)` for a transfer of `n >= 1` bytes, retrying EINTR internally.
@@ -764,12 +770,54 @@ pub interface Iterator<T> {
         }
         return true;
     }
+
+    /// Reduce all remaining elements left-to-right into a single accumulator starting from `init`.
+    fn fold<A, F: fn(A, T) A>(self: &mut Self, init: A, f: F) A {
+        let mut acc = init;
+        loop {
+            switch self.next() {
+                Some(x) => {
+                    acc = f(acc, x);
+                },
+                None => {
+                    break;
+                },
+            }
+        }
+        return acc;
+    }
+
+    /// Call `f` on every remaining element in order.
+    fn for_each<F: fn(T) void>(self: &mut Self, f: F) {
+        loop {
+            switch self.next() {
+                Some(x) => {
+                    f(x);
+                },
+                None => {
+                    break;
+                },
+            }
+        }
+    }
 }
 
 /// Iterator that can also yield elements from the back until both ends meet.
 pub interface DoubleEndedIterator<T>: Iterator<T> {
     /// Advance from the back and return the last remaining element, or [`None`] when exhausted.
     fn next_back(self: &mut Self) Option<T>;
+
+    /// Skip the last `n` elements from the back, returning true if all `n` were skipped or false if exhausted early.
+    fn advance_back_by(self: &mut Self, n: usize) bool {
+        let mut k: usize = 0;
+        while k < n {
+            if self.next_back().is_none() {
+                return false;
+            }
+            k = k + 1;
+        }
+        return true;
+    }
 }
 
 /// Fallible conversion from `T` into `Self`; automatically supplies the mirror [`TryInto`].

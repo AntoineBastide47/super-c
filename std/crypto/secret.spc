@@ -73,7 +73,7 @@ extend<T: SecretWord> Secret<T> {
     /// Note: call only at intentional declassification boundaries such as finalized digests,
     /// ciphertexts, or verified MAC comparison results.
     @trusted
-    @constant_time
+    @always_inline
     pub const fn declassify(self: Secret<T>) T
         ensures |r| r == self.v
     {

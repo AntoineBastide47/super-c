@@ -1893,108 +1893,147 @@ extend TypeChecker {
             }
         }
         if width_e > width_s {
-            let pshim = if pw {
-                if align == b'<' {
-                    "sugar_pw_pad_l"
-                } else if align == b'^' {
-                    "sugar_pw_pad_c"
-                } else if align == b'>' {
-                    "sugar_pw_pad_r"
-                } else if self.is_numeric(at) {
-                    "sugar_pw_pad_r"
-                } else {
-                    "sugar_pw_pad_l"
-                }
-            } else if align == b'<' {
-                "sugar_fmt_pad_l_in"
+            let aidx: u8 = if align == b'<' {
+                0
             } else if align == b'^' {
-                "sugar_fmt_pad_c_in"
-            } else if align == b'>' {
-                "sugar_fmt_pad_r_in"
-            } else if self.is_numeric(at) {
-                "sugar_fmt_pad_r_in"
+                2
+            } else if align == b'>' || self.is_numeric(at) {
+                1
             } else {
-                "sugar_fmt_pad_l_in"
+                0
             };
-            let plet = self.fmt_open(kw, true);
-            self.tc_fmt_push(plet, kw, shim, varg, extra, false);
-            let mut pa = Nodes8 {};
-            pa[0] = if pw {
-                self.tc_ref_of(self.tc_local_use(kw, letf), true)
+            let wlit = self.tc_lit(width_s, width_e, TokenType::IntegerLiteral, false);
+            let flit = self.tc_lit(fill_s, fill_e, TokenType::RawStringLiteral, true);
+            if pw {
+                let mut dshim: str = "";
+                if shim == "sugar_fmt_str_in" {
+                    dshim = if aidx == 0 {
+                        "sugar_pw_pad_str_l"
+                    } else if aidx == 2 {
+                        "sugar_pw_pad_str_c"
+                    } else {
+                        "sugar_pw_pad_str_r"
+                    };
+                } else if shim == "sugar_fmt_string_in" {
+                    dshim = if aidx == 0 {
+                        "sugar_pw_pad_string_l"
+                    } else if aidx == 2 {
+                        "sugar_pw_pad_string_c"
+                    } else {
+                        "sugar_pw_pad_string_r"
+                    };
+                } else if shim == "sugar_fmt_owned_in" {
+                    dshim = if aidx == 0 {
+                        "sugar_pw_pad_owned_l"
+                    } else if aidx == 2 {
+                        "sugar_pw_pad_owned_c"
+                    } else {
+                        "sugar_pw_pad_owned_r"
+                    };
+                } else if shim == "sugar_fmt_val_in" {
+                    dshim = if aidx == 0 {
+                        "sugar_pw_pad_val_l"
+                    } else if aidx == 2 {
+                        "sugar_pw_pad_val_c"
+                    } else {
+                        "sugar_pw_pad_val_r"
+                    };
+                } else if shim == "sugar_fmt_val_owned_in" {
+                    dshim = if aidx == 0 {
+                        "sugar_pw_pad_val_owned_l"
+                    } else if aidx == 2 {
+                        "sugar_pw_pad_val_owned_c"
+                    } else {
+                        "sugar_pw_pad_val_owned_r"
+                    };
+                }
+                if dshim.len() != 0 {
+                    let mut pa = Nodes8 {};
+                    pa[0] = self.tc_ref_of(self.tc_local_use(kw, letf), true);
+                    pa[1] = varg;
+                    pa[2] = wlit;
+                    pa[3] = flit;
+                    let pc = self.tc_shim_call(dshim, kw, &pa[0], 4);
+                    let stmt = self.tc_expr_stmt(pc, kw);
+                    self.ast_mut().push(stmt);
+                } else if shim == "sugar_fmt_f64_prec_in" {
+                    let pshim = if aidx == 0 {
+                        "sugar_pw_pad_f64_prec_l"
+                    } else if aidx == 2 {
+                        "sugar_pw_pad_f64_prec_c"
+                    } else {
+                        "sugar_pw_pad_f64_prec_r"
+                    };
+                    let mut pa = Nodes8 {};
+                    pa[0] = self.tc_ref_of(self.tc_local_use(kw, letf), true);
+                    pa[1] = varg;
+                    pa[2] = extra;
+                    pa[3] = wlit;
+                    pa[4] = flit;
+                    let pc = self.tc_shim_call(pshim, kw, &pa[0], 5);
+                    let stmt = self.tc_expr_stmt(pc, kw);
+                    self.ast_mut().push(stmt);
+                } else {
+                    let mref = self.tc_ref_of(self.tc_local_use(kw, letf), true);
+                    let mlet = self.tc_fmt_let(
+                        kw,
+                        self.tc_fmt_call("sugar_pw_pad_mark", kw, mref, NODE_NONE, NODE_NONE),
+                    );
+                    self.tc_pw_push(letf, kw, Self::tc_pw_shim_name(shim), varg, extra);
+                    let pshim = if aidx == 0 {
+                        "sugar_pw_pad_l_at"
+                    } else if aidx == 2 {
+                        "sugar_pw_pad_c_at"
+                    } else {
+                        "sugar_pw_pad_r_at"
+                    };
+                    let mut pa = Nodes8 {};
+                    pa[0] = self.tc_ref_of(self.tc_local_use(kw, letf), true);
+                    pa[1] = self.tc_local_use(kw, mlet);
+                    pa[2] = wlit;
+                    pa[3] = flit;
+                    let pc = self.tc_shim_call(pshim, kw, &pa[0], 4);
+                    let stmt = self.tc_expr_stmt(pc, kw);
+                    self.ast_mut().push(stmt);
+                }
+            } else if shim == "sugar_fmt_str_in" {
+                let pshim = if aidx == 0 {
+                    "sugar_fmt_pad_str_l_in"
+                } else if aidx == 2 {
+                    "sugar_fmt_pad_str_c_in"
+                } else {
+                    "sugar_fmt_pad_str_r_in"
+                };
+                let mut pa = Nodes8 {};
+                pa[0] = self.tc_fmt_dst(letf, kw, direct_ref);
+                pa[1] = varg;
+                pa[2] = wlit;
+                pa[3] = flit;
+                let pc = self.tc_shim_call(pshim, kw, &pa[0], 4);
+                let stmt = self.tc_expr_stmt(pc, kw);
+                self.ast_mut().push(stmt);
             } else {
-                self.tc_fmt_dst(letf, kw, direct_ref)
-            };
-            pa[1] = self.tc_local_use(kw, plet);
-            pa[2] = self.tc_lit(width_s, width_e, TokenType::IntegerLiteral, false);
-            pa[3] = self.tc_lit(fill_s, fill_e, TokenType::RawStringLiteral, true);
-            let pc = self.tc_shim_call(pshim, kw, &pa[0], 4);
-            let stmt = self.tc_expr_stmt(pc, kw);
-            self.ast_mut().push(stmt);
+                let mref = self.tc_fmt_dst(letf, kw, direct_ref);
+                let mlet = self.tc_fmt_let(kw, self.tc_fmt_call("sugar_fmt_mark", kw, mref, NODE_NONE, NODE_NONE));
+                self.tc_fmt_push(letf, kw, shim, varg, extra, direct_ref);
+                let pshim = if aidx == 0 {
+                    "sugar_fmt_pad_l_at"
+                } else if aidx == 2 {
+                    "sugar_fmt_pad_c_at"
+                } else {
+                    "sugar_fmt_pad_r_at"
+                };
+                let mut pa = Nodes8 {};
+                pa[0] = self.tc_fmt_dst(letf, kw, direct_ref);
+                pa[1] = self.tc_local_use(kw, mlet);
+                pa[2] = wlit;
+                pa[3] = flit;
+                let pc = self.tc_shim_call(pshim, kw, &pa[0], 4);
+                let stmt = self.tc_expr_stmt(pc, kw);
+                self.ast_mut().push(stmt);
+            }
         } else if pw {
-            let pw_shim = if shim == "sugar_fmt_str_in" {
-                "sugar_pw_str"
-            } else if shim == "sugar_fmt_string_in" {
-                "sugar_pw_string"
-            } else if shim == "sugar_fmt_owned_in" {
-                "sugar_pw_owned"
-            } else if shim == "sugar_fmt_i64_in" {
-                "sugar_pw_i64"
-            } else if shim == "sugar_fmt_u64_in" {
-                "sugar_pw_u64"
-            } else if shim == "sugar_fmt_isize_in" {
-                "sugar_pw_isize"
-            } else if shim == "sugar_fmt_usize_in" {
-                "sugar_pw_usize"
-            } else if shim == "sugar_fmt_f64_in" {
-                "sugar_pw_f64"
-            } else if shim == "sugar_fmt_f64_prec_in" {
-                "sugar_pw_f64_prec"
-            } else if shim == "sugar_fmt_bool_in" {
-                "sugar_pw_bool"
-            } else if shim == "sugar_fmt_char_in" {
-                "sugar_pw_char"
-            } else if shim == "sugar_fmt_hex_i_in" {
-                "sugar_pw_hex_i"
-            } else if shim == "sugar_fmt_hex_i_up_in" {
-                "sugar_pw_hex_i_up"
-            } else if shim == "sugar_fmt_hex_u_in" {
-                "sugar_pw_hex_u"
-            } else if shim == "sugar_fmt_hex_u_up_in" {
-                "sugar_pw_hex_u_up"
-            } else if shim == "sugar_fmt_hex_c_in" {
-                "sugar_pw_hex_c"
-            } else if shim == "sugar_fmt_hex_c_up_in" {
-                "sugar_pw_hex_c_up"
-            } else if shim == "sugar_fmt_hex_is_in" {
-                "sugar_pw_hex_is"
-            } else if shim == "sugar_fmt_hex_is_up_in" {
-                "sugar_pw_hex_is_up"
-            } else if shim == "sugar_fmt_hex_us_in" {
-                "sugar_pw_hex_us"
-            } else if shim == "sugar_fmt_hex_us_up_in" {
-                "sugar_pw_hex_us_up"
-            } else if shim == "sugar_fmt_bin8_in" {
-                "sugar_pw_bin8"
-            } else if shim == "sugar_fmt_bin16_in" {
-                "sugar_pw_bin16"
-            } else if shim == "sugar_fmt_bin32_in" {
-                "sugar_pw_bin32"
-            } else if shim == "sugar_fmt_bin64i_in" {
-                "sugar_pw_bin64i"
-            } else if shim == "sugar_fmt_bin64u_in" {
-                "sugar_pw_bin64u"
-            } else if shim == "sugar_fmt_bin_c_in" {
-                "sugar_pw_bin_c"
-            } else if shim == "sugar_fmt_bin_is_in" {
-                "sugar_pw_bin_is"
-            } else if shim == "sugar_fmt_bin_us_in" {
-                "sugar_pw_bin_us"
-            } else if shim == "sugar_fmt_val_owned_in" {
-                "sugar_pw_val_owned"
-            } else {
-                "sugar_pw_val"
-            };
-            self.tc_pw_push(letf, kw, pw_shim, varg, extra);
+            self.tc_pw_push(letf, kw, Self::tc_pw_shim_name(shim), varg, extra);
         } else if mt && (shim == "sugar_fmt_str_in" || shim == "sugar_fmt_char_in" || shim == "sugar_fmt_string_in" || shim == "sugar_fmt_owned_in" || shim == "sugar_fmt_val_in" || shim == "sugar_fmt_val_owned_in") {
             let plet = self.fmt_open(kw, true);
             self.tc_fmt_push(plet, kw, shim, varg, extra, false);
@@ -2008,6 +2047,114 @@ extend TypeChecker {
             self.tc_fmt_push(letf, kw, shim, varg, extra, direct_ref);
         }
         return true;
+    }
+
+    const fn tc_pw_shim_name(shim: str) str {
+        if shim == "sugar_fmt_str_in" {
+            return "sugar_pw_str";
+        }
+        if shim == "sugar_fmt_string_in" {
+            return "sugar_pw_string";
+        }
+        if shim == "sugar_fmt_owned_in" {
+            return "sugar_pw_owned";
+        }
+        if shim == "sugar_fmt_i64_in" {
+            return "sugar_pw_i64";
+        }
+        if shim == "sugar_fmt_u64_in" {
+            return "sugar_pw_u64";
+        }
+        if shim == "sugar_fmt_isize_in" {
+            return "sugar_pw_isize";
+        }
+        if shim == "sugar_fmt_usize_in" {
+            return "sugar_pw_usize";
+        }
+        if shim == "sugar_fmt_f64_in" {
+            return "sugar_pw_f64";
+        }
+        if shim == "sugar_fmt_f64_prec_in" {
+            return "sugar_pw_f64_prec";
+        }
+        if shim == "sugar_fmt_bool_in" {
+            return "sugar_pw_bool";
+        }
+        if shim == "sugar_fmt_char_in" {
+            return "sugar_pw_char";
+        }
+        if shim == "sugar_fmt_hex_i_in" {
+            return "sugar_pw_hex_i";
+        }
+        if shim == "sugar_fmt_hex_i_up_in" {
+            return "sugar_pw_hex_i_up";
+        }
+        if shim == "sugar_fmt_hex_u_in" {
+            return "sugar_pw_hex_u";
+        }
+        if shim == "sugar_fmt_hex_u_up_in" {
+            return "sugar_pw_hex_u_up";
+        }
+        if shim == "sugar_fmt_hex_c_in" {
+            return "sugar_pw_hex_c";
+        }
+        if shim == "sugar_fmt_hex_c_up_in" {
+            return "sugar_pw_hex_c_up";
+        }
+        if shim == "sugar_fmt_hex_is_in" {
+            return "sugar_pw_hex_is";
+        }
+        if shim == "sugar_fmt_hex_is_up_in" {
+            return "sugar_pw_hex_is_up";
+        }
+        if shim == "sugar_fmt_hex_us_in" {
+            return "sugar_pw_hex_us";
+        }
+        if shim == "sugar_fmt_hex_us_up_in" {
+            return "sugar_pw_hex_us_up";
+        }
+        if shim == "sugar_fmt_bin8_in" {
+            return "sugar_pw_bin8";
+        }
+        if shim == "sugar_fmt_bin16_in" {
+            return "sugar_pw_bin16";
+        }
+        if shim == "sugar_fmt_bin32_in" {
+            return "sugar_pw_bin32";
+        }
+        if shim == "sugar_fmt_bin64i_in" {
+            return "sugar_pw_bin64i";
+        }
+        if shim == "sugar_fmt_bin64u_in" {
+            return "sugar_pw_bin64u";
+        }
+        if shim == "sugar_fmt_bin_c_in" {
+            return "sugar_pw_bin_c";
+        }
+        if shim == "sugar_fmt_bin_is_in" {
+            return "sugar_pw_bin_is";
+        }
+        if shim == "sugar_fmt_bin_us_in" {
+            return "sugar_pw_bin_us";
+        }
+        if shim == "sugar_fmt_val_owned_in" {
+            return "sugar_pw_val_owned";
+        }
+        return "sugar_pw_val";
+    }
+
+    fn tc_fmt_let(self: &mut Self, kw: tok::Span, val: NodeId) NodeId {
+        let l = self.tc_add_node(
+            Node {
+                kind: NODE_LET,
+                span: kw,
+                as_data: NodeAs {
+                    let_stmt: LetData { name: self.tc_ident(kw), ty: NODE_NONE, value: val, is_mutable: false },
+                },
+            },
+        );
+        self.ast_mut().push(l);
+        return l;
     }
 
     fn tc_fmt_unformattable(self: &mut Self, asp: tok::Span) bool {

@@ -50,6 +50,10 @@ extend Lower {
         if s.kind != irc::ST_ASSIGN {
             return true;
         }
+        let dbase = b.place(s.place).base as usize;
+        if dbase < self.ti_pure.len() && (self.ti_pure[dbase] != NONE || self.ti_ref[dbase] != NONE) {
+            return true;
+        }
         let rv = b.rvalue(s.rvalue);
         if rv.kind == irc::RV_INTRINSIC {
             if rv.c == irc::IN_SAFEPOINT {
@@ -1060,6 +1064,19 @@ extend Lower {
             self.after_call(c, t);
             return true;
         }
+        let mut ti_len_v: u64 = 0;
+        if self.ti_call_len(c, b, t, &mut ti_len_v) {
+            let mut p = PlaceRef { kind: 0 };
+            if !self.place(c, b, b.dest_arg(t.dests_start as usize), &mut p) || !self.write(
+                c,
+                p,
+                self.iconst(self.ptr_int(), ti_len_v),
+            ) {
+                return false;
+            }
+            self.after_call(c, t);
+            return true;
+        }
         if t.proved == irc::CP_BOUNDS && t.callee.node != NODE_NONE {
             let r = self.proved_bounds_call(c, b, t);
             if r == 1 {
@@ -1437,7 +1454,8 @@ extend Lower {
         } else if t.dests_len == 1 && ti.cls == VC_MEM && r != dst {
             if self.word_result(c, b.module, dty, ti, fv != VNONE || ext) {
                 let hfa_ty = self.hfa_elem_ty(c, b.module, dty, ti);
-                self.result_words(ti, dplace.addr, r, hfa_ty);
+                let lay = self.layout_of(c, b.module, dty, ti) as usize;
+                self.result_words(ti, dplace.addr, r, hfa_ty, lay);
             } else {
                 self.memcpy(dplace.addr, r, ti.size);
             }
@@ -1518,8 +1536,20 @@ extend Lower {
         return T_NONE;
     }
 
+    const fn word_field_ty(self: &Self, lay: usize, off: u32, n: u32) u8 {
+        let nl = self.b.pool[lay + 2] as usize;
+        for q in 0..nl {
+            let fo = self.b.pool[lay + 3 + 2 * q];
+            let ft = self.b.pool[lay + 4 + 2 * q] as u8;
+            if fo == off && is_float(ft) && type_bytes(ft, self.pkg.ptr_bytes) == n {
+                return ft;
+            }
+        }
+        return int_type(n);
+    }
+
     // Loads must immediately follow the call so `codegen::place::result_loads` reads them from return registers.
-    fn result_words(self: &mut Self, ti: TyI, dst: Value, src: Value, hfa_ty: u8) {
+    fn result_words(self: &mut Self, ti: TyI, dst: Value, src: Value, hfa_ty: u8, lay: usize) {
         let mut ws = [VNONE, VNONE, VNONE, VNONE];
         if hfa_ty == T_F32 {
             let nw = ti.size / 4;
@@ -1532,13 +1562,14 @@ extend Lower {
             return;
         }
         for w in 0..(ti.size + 7) / 8 {
-            let n = (ti.size - 8 * w).min(8);
+            let off = 8 * w;
+            let n = (ti.size - off).min(8);
             let ty = if hfa_ty == T_F64 {
                 T_F64
             } else {
-                int_type(n)
+                self.word_field_ty(lay, off, n)
             };
-            ws[w as usize] = self.load(ty, src, 8 * w, ti.align < n);
+            ws[w as usize] = self.load(ty, src, off, ti.align < n);
         }
         for w in 0..(ti.size + 7) / 8 {
             let n = (ti.size - 8 * w).min(8);

@@ -489,7 +489,9 @@ fn fn_asm_prefix<'a>(out: str<'a>, prefix: str) str<'a> {
         format("\n{}__", prefix)
     };
     let pos = out.find(&needle);
-    assert(pos >= 0, needle.as_str());
+    if pos < 0 {
+        return fn_asm_exact(out, prefix);
+    }
     let start = pos as usize + 1;
     let mut i = start + needle.len();
     while i < out.len() && out[i] != '\n' as u8 {

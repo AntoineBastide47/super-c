@@ -794,6 +794,29 @@ extend CEmit {
 
     fn emit_const(self: &mut Self, b: &ir::CoreBody, cid: u32, dst: &mut String) bool {
         let c = b.constant(cid);
+        if c.kind == ir::CK_UNDEF {
+            if c.ty != TYPE_NONE {
+                let kz = self.rty_y(b, c.ty).kind;
+                if kz == TypeKind::TYPE_ARRAY {
+                    if self.erased(b, c.ty) {
+                        return self.fail("zst-zero");
+                    }
+                    dst.push_str("{0}");
+                    return true;
+                }
+                if kz == TypeKind::TYPE_STRUCT || kz == TypeKind::TYPE_INSTANCE {
+                    if self.erased(b, c.ty) {
+                        return self.fail("zst-zero");
+                    }
+                    dst.push_str("(");
+                    let okz = self.ty_c(b.module, c.ty, "", dst);
+                    dst.push_str("){0}");
+                    return okz;
+                }
+            }
+            dst.push_str("0");
+            return true;
+        }
         if c.kind == ir::CK_INT || c.kind == ir::CK_BOOL {
             if c.kind == ir::CK_INT && c.ty != TYPE_NONE {
                 let kz = self.rty_y(b, c.ty).kind;
@@ -2204,6 +2227,9 @@ extend CEmit {
             }
             let by_ref = ((cf.mut_caps | cf.ref_caps) >> i as u64 & 1u64) != 0;
             let op = b.operand(opid9);
+            if !by_ref && op.kind == ir::OP_CONST && b.constant(op.data).kind == ir::CK_UNDEF {
+                continue;
+            }
             if !by_ref && lhs.len() != 0 && (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && self.rty_y(b, aty9).kind == TypeKind::TYPE_ARRAY {
                 let mut mem = self.sget();
                 mem.push_string(lhs);
@@ -2367,8 +2393,12 @@ extend CEmit {
             if opid == ir::IR_NONE {
                 continue;
             }
-            let aty = b.operand(opid).ty;
+            let op_i = b.operand(opid);
+            let aty = op_i.ty;
             if aty != TYPE_NONE && self.erased(b, aty) {
+                continue;
+            }
+            if op_i.kind == ir::OP_CONST && b.constant(op_i.data).kind == ir::CK_UNDEF {
                 continue;
             }
             if ne != 0 {

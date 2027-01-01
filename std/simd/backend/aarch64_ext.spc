@@ -107,17 +107,19 @@ fn v_u64(r: uint64x2_t) u64x2 {
 @arch(aarch64)
 @simd_impl(simd::Op::Swizzle2OrZero, [cpu::Feature::Neon])
 fn swizzle2_or_zero_i8x16(a: i8x16, b: i8x16, idx: u8x16) i8x16 {
-    let pair = [a, b];
-    let t = unsafe vld1q_u8_x2(((&pair) as *const [i8x16; 2]) as *const u8);
-    return v_s8(vreinterpretq_s8_u8(vqtbl2q_u8(t, q_u8(idx))));
+    let i = q_u8(idx);
+    let r0 = vqtbl1q_u8(vreinterpretq_u8_s8(q_s8(a)), i);
+    let i1 = vsubq_u8(i, vdupq_n_u8(16));
+    return v_s8(vreinterpretq_s8_u8(vqtbx1q_u8(r0, vreinterpretq_u8_s8(q_s8(b)), i1)));
 }
 
 @arch(aarch64)
 @simd_impl(simd::Op::Swizzle2OrZero, [cpu::Feature::Neon])
 fn swizzle2_or_zero_u8x16(a: u8x16, b: u8x16, idx: u8x16) u8x16 {
-    let pair = [a, b];
-    let t = unsafe vld1q_u8_x2(((&pair) as *const [u8x16; 2]) as *const u8);
-    return v_u8(vqtbl2q_u8(t, q_u8(idx)));
+    let i = q_u8(idx);
+    let r0 = vqtbl1q_u8(q_u8(a), i);
+    let i1 = vsubq_u8(i, vdupq_n_u8(16));
+    return v_u8(vqtbx1q_u8(r0, q_u8(b), i1));
 }
 
 @arch(aarch64)

@@ -147,6 +147,9 @@ extend Lower {
         self.opt = false;
         self.upack.clear_keeping(KEEP_SLOTS);
         self.uoffs.truncate(0);
+        self.ti_pure.truncate(0);
+        self.ti_ref.truncate(0);
+        self.ti_sums.truncate(0);
     }
 
     fn body_i(
@@ -208,10 +211,13 @@ extend Lower {
             self.ls.bi_mem = mem;
             return false;
         }
+        self.scan_pure_ti(c, b);
         for l in 0..n {
             let d = b.local(l as u32);
             let mut info = LInfo { kind: LK_MEM, byref: false, ti: TyI { cls: VC_ZST }, var: NONE, addr: VNONE };
-            if d.storage == irc::LS_STATIC_REF {
+            if l < self.ti_pure.len() && (self.ti_pure[l] != NONE || self.ti_ref[l] != NONE) {
+                info.kind = LK_ZST;
+            } else if d.storage == irc::LS_STATIC_REF {
                 info.kind = LK_STATIC;
                 if !self.ty(c, b.module, d.ty, &mut info.ti) {
                     self.ls.bi_mem = mem;
@@ -2925,6 +2931,16 @@ extend Lower {
             }
             return self.constant(c, b, op.data, ti);
         }
+        let mut tv: u64 = 0;
+        if self.ti_read_scalar(b, op.data, &mut tv) {
+            let mut ti = self.hint;
+            let pt = b.place(op.data).ty;
+            let t0 = ast::pick(pt != TYPE_NONE, pt, op.ty);
+            if t0 != TYPE_NONE && !self.ty(c, b.module, t0, &mut ti) {
+                return VNONE;
+            }
+            return self.iconst(ti.mty, tv);
+        }
         let mut p = PlaceRef { kind: 0 };
         if !self.place(c, b, op.data, &mut p) {
             return VNONE;
@@ -2938,6 +2954,13 @@ extend Lower {
     pub(module) fn operand_addr(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, opid: u32, ti: TyI) Value {
         let op = b.operand(opid);
         if op.kind != irc::OP_CONST {
+            let mut si: u32 = NONE;
+            let mut is_q = false;
+            if self.ti_read_str(b, op.data, &mut si, &mut is_q) {
+                let t = self.new_slot(ti);
+                self.ti_store_str(si, is_q, t);
+                return t;
+            }
             let mut p = PlaceRef { kind: 0 };
             if !self.place(c, b, op.data, &mut p) {
                 return VNONE;
@@ -2959,6 +2982,17 @@ extend Lower {
             return true;
         }
         let op = b.operand(opid);
+        if op.kind == irc::OP_CONST && b.constant(op.data).kind == irc::CK_UNDEF {
+            return true;
+        }
+        if op.kind != irc::OP_CONST {
+            let mut si: u32 = NONE;
+            let mut is_q = false;
+            if self.ti_read_str(b, op.data, &mut si, &mut is_q) {
+                self.ti_store_str(si, is_q, dst);
+                return true;
+            }
+        }
         self.hint = ti;
         if ti.cls == VC_SCALAR {
             let v = self.operand(c, b, opid);
@@ -3154,6 +3188,12 @@ extend Lower {
         if k.kind == irc::CK_STR || k.kind == irc::CK_BYTES {
             return self.str_data(c, b, &k);
         }
+        if k.kind == irc::CK_UNDEF {
+            if is_float(mt) {
+                return self.fconst(mt, 0);
+            }
+            return self.iconst(mt, 0);
+        }
         if k.kind == irc::CK_ITEM {
             let ia = Lower::ast(c, k.item.module);
             if k.targ_len() != 0 && ia.at_const(k.item.node).kind == NodeKind::NODE_CONST {
@@ -3245,9 +3285,595 @@ extend Lower {
         return s;
     }
 
+    const fn ti_slot_of(self: &Self, fi: u32) u32 {
+        for k in 0..12 {
+            if self.ti_fidx[k] == fi {
+                return k as u32;
+            }
+        }
+        return NONE;
+    }
+
+    fn ti_is_len_callee(c: &cbe::CEmit, callee: DefId) bool {
+        if callee.node == NODE_NONE {
+            return false;
+        }
+        let a = Lower::ast(c, callee.module);
+        let n = a.at_const(callee.node);
+        if n.kind != NodeKind::NODE_FUNCTION {
+            return false;
+        }
+        let sp = a.at_const(a.ext(callee.node).function.name).as_data.name.text;
+        let src = Lower::p(c).modules.at(callee.module as usize).source.as_str();
+        if src.slice(sp.start as usize, sp.end as usize) != "len" {
+            return false;
+        }
+        let par = a.container_of(callee.node);
+        if par == NODE_NONE || a.at_const(par).kind != NodeKind::NODE_EXTEND {
+            return false;
+        }
+        let td = a.type_of(a.ext(par).extend_def.target_type);
+        if td == TYPE_NONE {
+            return false;
+        }
+        let ty = *a.type_at(td);
+        if ty.kind == TypeKind::TYPE_STRUCT {
+            return Lower::p(c).is_prelude_item(DefId { module: ty.module, node: ty.as_data.decl }, "str");
+        }
+        if ty.kind == TypeKind::TYPE_INSTANCE {
+            let it = *a.instance(ty.as_data.inst);
+            return Lower::p(c).is_prelude_item(DefId { module: it.module, node: it.decl }, "Slice");
+        }
+        return false;
+    }
+
+    // Classify a Core IR place read on a pure-`TypeInfo` local/alias/ref.
+    // Returns `(summary_idx, kind)` where `kind`: 0..11 = direct field, 12..18 = `.len` of str/slice field (`0,1,7..11`), or `NONE` if invalid.
+    const fn ti_classify_place(self: &Self, b: &irc::CoreBody, pid: u32, map_val: &Vector<u32>, map_ref: &Vector<u32>) (
+        u32,
+        u32
+    ) {
+        let pl = b.place(pid);
+        let base = pl.base as usize;
+        if base >= map_val.len() {
+            return NONE, NONE;
+        }
+        let mut si = map_val[base];
+        let mut start: u32 = 0;
+        let mut fixed_f: u32 = NONE;
+        if si == NONE {
+            let rf = map_ref[base];
+            if rf == NONE || pl.proj_len == 0 || b.proj(pl.proj_start).kind != irc::PJ_DEREF {
+                return NONE, NONE;
+            }
+            si = rf >> 8;
+            let tag = rf & 0xFF;
+            start = 1;
+            if tag != 0xFF {
+                fixed_f = tag;
+            }
+        }
+        let rem = pl.proj_len - start;
+        if fixed_f != NONE {
+            if rem == 1 {
+                let p0 = b.proj(pl.proj_start + start);
+                if p0.kind == irc::PJ_FIELD && p0.data == 1 {
+                    return si, 12 + fixed_f;
+                }
+            }
+            return NONE, NONE;
+        }
+        if rem == 1 {
+            let p0 = b.proj(pl.proj_start + start);
+            if p0.kind == irc::PJ_FIELD {
+                let slot = self.ti_slot_of(p0.data);
+                if slot <= 6 {
+                    return si, slot;
+                }
+            }
+            return NONE, NONE;
+        }
+        if rem == 2 {
+            let p0 = b.proj(pl.proj_start + start);
+            let p1 = b.proj(pl.proj_start + start + 1);
+            if p0.kind == irc::PJ_FIELD && p1.kind == irc::PJ_FIELD && p1.data == 1 {
+                let slot = self.ti_slot_of(p0.data);
+                if slot == 0 || slot == 1 || slot >= 7 && slot <= 11 {
+                    return si, 12 + slot;
+                }
+            }
+        }
+        return NONE, NONE;
+    }
+
+    const fn ti_classify_len_target(
+        self: &Self,
+        b: &irc::CoreBody,
+        pid: u32,
+        map_val: &Vector<u32>,
+        map_ref: &Vector<u32>,
+    ) (u32, u32) {
+        let pl = b.place(pid);
+        let base = pl.base as usize;
+        if base >= map_val.len() {
+            return NONE, NONE;
+        }
+        let mut si = map_val[base];
+        let mut start: u32 = 0;
+        let mut fixed_f: u32 = NONE;
+        if si == NONE {
+            let rf = map_ref[base];
+            if rf == NONE || pl.proj_len == 0 || b.proj(pl.proj_start).kind != irc::PJ_DEREF {
+                return NONE, NONE;
+            }
+            si = rf >> 8;
+            let tag = rf & 0xFF;
+            start = 1;
+            if tag != 0xFF {
+                fixed_f = tag;
+            }
+        }
+        let rem = pl.proj_len - start;
+        if fixed_f != NONE {
+            return if rem == 0 {
+                (si, fixed_f)
+            } else {
+                (NONE, NONE)
+            };
+        }
+        if rem == 1 {
+            let p0 = b.proj(pl.proj_start + start);
+            if p0.kind == irc::PJ_FIELD {
+                let slot = self.ti_slot_of(p0.data);
+                if slot == 0 || slot == 1 || slot >= 7 && slot <= 11 {
+                    return si, slot;
+                }
+            }
+        }
+        return NONE, NONE;
+    }
+
+    const fn ti_field_value(self: &Self, si: u32, kind: u32) u64 {
+        let s = &self.ti_sums[si as usize];
+        return switch kind {
+            2 => s.kind,
+            3 => s.elem,
+            4 => s.size,
+            5 => s.align,
+            6 => s.len,
+            12 => s.name.len() as u64,
+            13 => s.qname.len() as u64,
+            19 => s.nfields,
+            20 => s.nvariants,
+            21 => s.nmeta,
+            22 => s.nmethods,
+            23 => s.nattrs,
+            _ => 0,
+        };
+    }
+
+    pub(module) const fn ti_read_scalar(self: &Self, b: &irc::CoreBody, pid: u32, out: &mut u64) bool {
+        if self.ti_sums.len() == 0 {
+            return false;
+        }
+        let (si, kind) = self.ti_classify_place(b, pid, &self.ti_pure, &self.ti_ref);
+        if si == NONE || kind <= 1 {
+            return false;
+        }
+        *out = self.ti_field_value(si, kind);
+        return true;
+    }
+
+    pub(module) const fn ti_read_str(self: &Self, b: &irc::CoreBody, pid: u32, si_out: &mut u32, is_q: &mut bool) bool {
+        if self.ti_sums.len() == 0 {
+            return false;
+        }
+        let (si, kind) = self.ti_classify_place(b, pid, &self.ti_pure, &self.ti_ref);
+        if si == NONE || kind > 1 {
+            return false;
+        }
+        *si_out = si;
+        *is_q = kind == 1;
+        return true;
+    }
+
+    pub(module) fn ti_store_str(self: &mut Self, si: u32, is_q: bool, dst: Value) {
+        let s = if is_q {
+            self.ti_sums[si as usize].qname.clone()
+        } else {
+            self.ti_sums[si as usize].name.clone()
+        };
+        let p = self.cstr(&s);
+        let n = self.iconst(self.ptr_int(), s.len() as u64);
+        self.store(p, dst, 0, false);
+        self.store(n, dst, self.pkg.ptr_bytes, false);
+    }
+
+    pub(module) const fn ti_len_place(self: &Self, b: &irc::CoreBody, pid: u32, out: &mut u64) bool {
+        if self.ti_sums.len() == 0 {
+            return false;
+        }
+        let (si, slot) = self.ti_classify_len_target(b, pid, &self.ti_pure, &self.ti_ref);
+        if si == NONE {
+            return false;
+        }
+        *out = self.ti_field_value(si, 12 + slot);
+        return true;
+    }
+
+    pub(module) fn ti_call_len(self: &Self, c: &cbe::CEmit, b: &irc::CoreBody, t: irc::Terminator, out: &mut u64) bool {
+        if self.ti_sums.len() == 0 || t.callee.node == NODE_NONE || t.args_len != 1 || t.dests_len != 1 {
+            return false;
+        }
+        if !Lower::ti_is_len_callee(c, t.callee) {
+            return false;
+        }
+        let op = b.operand(b.oper_arg(t.args_start as usize));
+        if op.kind == irc::OP_CONST {
+            return false;
+        }
+        let pl = b.place(op.data);
+        if pl.proj_len != 0 || pl.base as usize >= self.ti_ref.len() {
+            return false;
+        }
+        let rf = self.ti_ref[pl.base as usize];
+        if rf == NONE || (rf & 0xFF) == 0xFF {
+            return false;
+        }
+        *out = self.ti_field_value(rf >> 8, 12 + (rf & 0xFF));
+        return true;
+    }
+
+    // Detect `Reflect::type_info::<T>()` locals whose every use in `b` is a pure constant field or
+    // slice-length projection, so lowering folds them directly without calling `ti_need` or emitting `.rodata`.
+    fn scan_pure_ti(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody) {
+        let mut has_ti = false;
+        for ri in 0..b.rvalues_len() {
+            let rv = b.rvalue(ri as u32);
+            if rv.kind == irc::RV_INTRINSIC && rv.c == irc::IN_TYPE_INFO && rv.b != TYPE_NONE {
+                has_ti = true;
+                break;
+            }
+        }
+        if !has_ti {
+            return;
+        }
+        let pk = Lower::p(c);
+        if pk.cir == null {
+            return;
+        }
+        let tih = pk.prelude_lookup("TypeInfo", true);
+        if tih.node == NODE_NONE {
+            return;
+        }
+        for k in 0..12 {
+            self.ti_fidx[k] = NONE;
+        }
+        let tia = Lower::ast(c, tih.mid);
+        let tsrc = pk.modules.at(tih.mid as usize).source.as_str();
+        let ms = tia.ext(tih.node).aggregate.members;
+        let mut fpos: u32 = 0;
+        for i in 0..ms.len {
+            let fid = tia.list(ms)[i as usize];
+            if tia.at_const(fid).kind != NodeKind::NODE_FIELD {
+                continue;
+            }
+            let sp = tia.at_const(tia.at_const(fid).as_data.field.name).as_data.name.text;
+            let fnm = tsrc.slice(sp.start as usize, sp.end as usize);
+            if fnm == "name" {
+                self.ti_fidx[0] = fpos;
+            } else if fnm == "qualified_name" {
+                self.ti_fidx[1] = fpos;
+            } else if fnm == "kind" {
+                self.ti_fidx[2] = fpos;
+            } else if fnm == "elem" {
+                self.ti_fidx[3] = fpos;
+            } else if fnm == "size" {
+                self.ti_fidx[4] = fpos;
+            } else if fnm == "align" {
+                self.ti_fidx[5] = fpos;
+            } else if fnm == "len" {
+                self.ti_fidx[6] = fpos;
+            } else if fnm == "fields" {
+                self.ti_fidx[7] = fpos;
+            } else if fnm == "variants" {
+                self.ti_fidx[8] = fpos;
+            } else if fnm == "meta" {
+                self.ti_fidx[9] = fpos;
+            } else if fnm == "methods" {
+                self.ti_fidx[10] = fpos;
+            } else if fnm == "attrs" {
+                self.ti_fidx[11] = fpos;
+            }
+            fpos += 1;
+        }
+        let nl = b.locals_len();
+        let mut writes = Vector::<u32>::new();
+        writes.resize_default(nl);
+        let mut cand_ty = Vector::<TypeId>::new();
+        fill(&mut cand_ty, nl, TYPE_NONE);
+        let mut map_val = Vector::<u32>::new();
+        fill(&mut map_val, nl, NONE);
+        let mut map_ref = Vector::<u32>::new();
+        fill(&mut map_ref, nl, NONE);
+        let min_local = b.returns + b.args;
+        for bk in 0..b.blocks_len() {
+            let bl = b.block(bk as u32);
+            for si in bl.stmt_start..bl.stmt_start + bl.stmt_len {
+                let st = b.stmt(si);
+                if st.kind == irc::ST_ASSIGN {
+                    let dp = b.place(st.place);
+                    if dp.base as usize < nl {
+                        writes[dp.base as usize] += 1;
+                    }
+                    let rv = b.rvalue(st.rvalue);
+                    if dp.proj_len == 0 && dp.base >= min_local && rv.kind == irc::RV_INTRINSIC && rv.c == irc::IN_TYPE_INFO && rv.b != TYPE_NONE {
+                        cand_ty[dp.base as usize] = rv.b;
+                    }
+                }
+            }
+            let tm = bl.term;
+            if tm.kind == irc::TM_CALL {
+                for di in 0..tm.dests_len {
+                    let dp = b.place(b.dest_arg((tm.dests_start + di) as usize));
+                    if dp.base as usize < nl {
+                        writes[dp.base as usize] += 1;
+                    }
+                }
+            }
+        }
+        let mut ncand: u32 = 0;
+        for l in 0..nl {
+            if cand_ty[l] != TYPE_NONE {
+                if writes[l] == 1 {
+                    map_val[l] = l as u32;
+                    ncand += 1;
+                } else {
+                    cand_ty[l] = TYPE_NONE;
+                }
+            }
+        }
+        if ncand == 0 {
+            return;
+        }
+        // Propagate single-assigned value copies and immutable borrows of candidate locals.
+        for _ in 0..2 {
+            for bk in 0..b.blocks_len() {
+                let bl = b.block(bk as u32);
+                for si in bl.stmt_start..bl.stmt_start + bl.stmt_len {
+                    let st = b.stmt(si);
+                    if st.kind != irc::ST_ASSIGN {
+                        continue;
+                    }
+                    let dp = b.place(st.place);
+                    if dp.proj_len != 0 || dp.base < min_local || writes[dp.base as usize] != 1 {
+                        continue;
+                    }
+                    if map_val[dp.base as usize] != NONE || map_ref[dp.base as usize] != NONE {
+                        continue;
+                    }
+                    let rv = b.rvalue(st.rvalue);
+                    if rv.kind == irc::RV_USE {
+                        let op = b.operand(rv.a);
+                        if op.kind != irc::OP_CONST {
+                            let sp = b.place(op.data);
+                            if sp.proj_len == 0 && sp.base as usize < nl && map_val[sp.base as usize] != NONE {
+                                map_val[dp.base as usize] = map_val[sp.base as usize];
+                            }
+                        }
+                    } else if rv.kind == irc::RV_REF && rv.b == 0 {
+                        let sp = b.place(rv.a);
+                        if sp.base as usize < nl && map_val[sp.base as usize] != NONE {
+                            let root = map_val[sp.base as usize];
+                            if sp.proj_len == 0 {
+                                map_ref[dp.base as usize] = root << 8 | 0xFF;
+                            } else if sp.proj_len == 1 {
+                                let p0 = b.proj(sp.proj_start);
+                                if p0.kind == irc::PJ_FIELD {
+                                    let slot = self.ti_slot_of(p0.data);
+                                    if slot == 0 || slot == 1 || slot >= 7 && slot <= 11 {
+                                        map_ref[dp.base as usize] = root << 8 | slot;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut ok = Vector::<bool>::new();
+        fill(&mut ok, nl, true);
+        let root_of = |l: u32, mv: &Vector<u32>, mr: &Vector<u32>| {
+            if l as usize >= mv.len() {
+                return NONE;
+            }
+            if mv[l as usize] != NONE {
+                return mv[l as usize];
+            }
+            if mr[l as usize] != NONE {
+                return mr[l as usize] >> 8;
+            }
+            return NONE;
+        };
+        let check_op = |lo: &Self, opid: u32, mv: &Vector<u32>, mr: &Vector<u32>, okv: &mut Vector<bool>| {
+            if opid == irc::IR_NONE {
+                return;
+            }
+            let op = b.operand(opid);
+            if op.kind == irc::OP_CONST {
+                return;
+            }
+            let pl = b.place(op.data);
+            for pi in 0..pl.proj_len {
+                let pj = b.proj(pl.proj_start + pi);
+                if pj.kind == irc::PJ_INDEX_OP && pj.data != irc::IR_NONE {
+                    let io = b.operand(pj.data);
+                    if io.kind != irc::OP_CONST {
+                        let ir = root_of(b.place(io.data).base, mv, mr);
+                        if ir != NONE {
+                            let (si, _) = lo.ti_classify_place(b, io.data, mv, mr);
+                            if si == NONE {
+                                okv[ir as usize] = false;
+                            }
+                        }
+                    }
+                }
+            }
+            let r = root_of(pl.base, mv, mr);
+            if r != NONE {
+                let (si, _) = lo.ti_classify_place(b, op.data, mv, mr);
+                if si == NONE {
+                    okv[r as usize] = false;
+                }
+            }
+        };
+        for bk in 0..b.blocks_len() {
+            let bl = b.block(bk as u32);
+            for si in bl.stmt_start..bl.stmt_start + bl.stmt_len {
+                let st = b.stmt(si);
+                if st.kind != irc::ST_ASSIGN {
+                    continue;
+                }
+                let dp = b.place(st.place);
+                let dr = root_of(dp.base, &map_val, &map_ref);
+                if dr != NONE {
+                    if dp.proj_len == 0 {
+                        // Own single-assignment definition of root, alias, or ref.
+                        continue;
+                    }
+                    ok[dr as usize] = false;
+                }
+                for pi in 0..dp.proj_len {
+                    let pj = b.proj(dp.proj_start + pi);
+                    if pj.kind == irc::PJ_INDEX_OP {
+                        check_op(self, pj.data, &map_val, &map_ref, &mut ok);
+                    }
+                }
+                let rv = b.rvalue(st.rvalue);
+                if rv.kind == irc::RV_LEN {
+                    let lp = b.place(rv.a);
+                    let lr = root_of(lp.base, &map_val, &map_ref);
+                    if lr != NONE {
+                        let (ti_r, _) = self.ti_classify_len_target(b, rv.a, &map_val, &map_ref);
+                        if ti_r == NONE {
+                            ok[lr as usize] = false;
+                        }
+                    }
+                } else if rv.kind == irc::RV_REF || rv.kind == irc::RV_ADDR || rv.kind == irc::RV_DISCRIMINANT || rv.kind == irc::RV_SLICE {
+                    let rp = b.place(rv.a);
+                    let rr = root_of(rp.base, &map_val, &map_ref);
+                    if rr != NONE {
+                        ok[rr as usize] = false;
+                    }
+                    if rv.kind == irc::RV_SLICE {
+                        check_op(self, rv.b, &map_val, &map_ref, &mut ok);
+                        check_op(self, rv.item.node, &map_val, &map_ref, &mut ok);
+                    }
+                } else if irc::has_op_range(&rv) {
+                    for oi in 0..rv.b {
+                        check_op(self, b.oper_arg((rv.a + oi) as usize), &map_val, &map_ref, &mut ok);
+                    }
+                } else if rv.kind == irc::RV_USE || rv.kind == irc::RV_UNARY || rv.kind == irc::RV_CAST || rv.kind == irc::RV_REPEAT {
+                    check_op(self, rv.a, &map_val, &map_ref, &mut ok);
+                } else if rv.kind == irc::RV_BINARY {
+                    check_op(self, rv.a, &map_val, &map_ref, &mut ok);
+                    check_op(self, rv.b, &map_val, &map_ref, &mut ok);
+                }
+            }
+            let tm = bl.term;
+            if tm.kind == irc::TM_DROP {
+                let rr = root_of(b.place(tm.a).base, &map_val, &map_ref);
+                if rr != NONE {
+                    ok[rr as usize] = false;
+                }
+            } else if tm.kind == irc::TM_SWITCH || tm.kind == irc::TM_ASSERT {
+                check_op(self, tm.a, &map_val, &map_ref, &mut ok);
+            } else if tm.kind == irc::TM_CALL {
+                let mut is_ti_len = false;
+                if tm.callee.node != NODE_NONE && tm.args_len == 1 && tm.dests_len == 1 && Lower::ti_is_len_callee(
+                    c,
+                    tm.callee,
+                ) {
+                    let op0 = b.operand(b.oper_arg(tm.args_start as usize));
+                    if op0.kind != irc::OP_CONST {
+                        let p0 = b.place(op0.data);
+                        if p0.proj_len == 0 && p0.base as usize < nl && map_ref[p0.base as usize] != NONE && (map_ref[p0.base as usize] & 0xFF) != 0xFF {
+                            is_ti_len = true;
+                        }
+                    }
+                }
+                if !is_ti_len {
+                    if tm.callee.node == NODE_NONE {
+                        check_op(self, tm.a, &map_val, &map_ref, &mut ok);
+                    }
+                    for ai in 0..tm.args_len {
+                        check_op(self, b.oper_arg((tm.args_start + ai) as usize), &map_val, &map_ref, &mut ok);
+                    }
+                }
+                for di in 0..tm.dests_len {
+                    let dp = b.place(b.dest_arg((tm.dests_start + di) as usize));
+                    let dr = root_of(dp.base, &map_val, &map_ref);
+                    if dr != NONE {
+                        ok[dr as usize] = false;
+                    }
+                }
+            }
+        }
+        let mut root_sum = Vector::<u32>::new();
+        fill(&mut root_sum, nl, NONE);
+        let it = pk.cir as *mut iri::Interp;
+        for l in 0..nl {
+            if cand_ty[l] == TYPE_NONE || !ok[l] {
+                continue;
+            }
+            let mut rm = b.module;
+            let mut rt = TYPE_NONE;
+            let _ = Lower::resolved(c, b.module, cand_ty[l], &mut rm, &mut rt);
+            let mut sum = iri::TiSummary {
+                name: String::new(),
+                qname: String::new(),
+                kind: 0,
+                elem: 0,
+                size: 0,
+                align: 0,
+                len: 0,
+                nfields: 0,
+                nvariants: 0,
+                nmeta: 0,
+                nmethods: 0,
+                nattrs: 0,
+            };
+            // Safety: `pk.cir` is non-null (checked above) and accessed sequentially within this lowering pass.
+            if unsafe (*it).eval_type_info_summary(b.module, rm, rt, &mut sum) {
+                let idx = self.ti_sums.len() as u32;
+                self.ti_sums.push(sum);
+                root_sum[l] = idx;
+            }
+        }
+        if self.ti_sums.len() == 0 {
+            return;
+        }
+        fill(&mut self.ti_pure, nl, NONE);
+        fill(&mut self.ti_ref, nl, NONE);
+        for l in 0..nl {
+            if map_val[l] != NONE {
+                let si = root_sum[map_val[l] as usize];
+                if si != NONE {
+                    self.ti_pure[l] = si;
+                }
+            } else if map_ref[l] != NONE {
+                let r = map_ref[l] >> 8;
+                let si = root_sum[r as usize];
+                if si != NONE {
+                    self.ti_ref[l] = si << 8 | map_ref[l] & 0xFF;
+                }
+            }
+        }
+    }
+
     fn const_into(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, cid: u32, dst: Value, ti: TyI) bool {
         let k = b.constant(cid);
-        if ti.cls == VC_ZST || k.kind == irc::CK_UNIT {
+        if ti.cls == VC_ZST || k.kind == irc::CK_UNIT || k.kind == irc::CK_UNDEF {
             return true;
         }
         if ti.cls == VC_SCALAR {
