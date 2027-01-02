@@ -2202,7 +2202,7 @@ pub(package) fn find_dead_own_internal(pk: &Package, finals: &Vector<Option<Box<
         }
         if y.kind == SK_FUNC {
             let nm = pk.spell(y.name);
-            let prunable = y.own && y.def < held && y.internal && !y.used && y.sect == NONE && !y.ext && nm != "main" && nm != "__sc_user_main" && (pk.unit_closed(
+            let prunable = y.own && y.def < held && y.internal && (!y.used || y.no_retain && y.synth) && y.sect == NONE && !y.ext && nm != "main" && nm != "__sc_user_main" && (pk.unit_closed(
                 y.unit,
             ) || y.synth);
             if !prunable {
@@ -2288,7 +2288,7 @@ pub(package) fn find_dead_own_internal(pk: &Package, finals: &Vector<Option<Box<
     fill(&mut dead, ns, false);
     for s in 0..ns {
         let y = pk.syms[s];
-        if y.kind != SK_FUNC || y.def == NONE || y.def >= held || !y.own || !y.internal || y.used || y.sect != NONE || y.ext || !(pk.unit_closed(
+        if y.kind != SK_FUNC || y.def == NONE || y.def >= held || !y.own || !y.internal || y.used && !(y.no_retain && y.synth) || y.sect != NONE || y.ext || !(pk.unit_closed(
             y.unit,
         ) || y.synth) {
             continue;

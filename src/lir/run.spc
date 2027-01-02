@@ -2226,8 +2226,8 @@ extend Run {
                 cy.synth = true;
                 cy.unit = orig.unit;
                 cy.pkg_internal = orig.pkg_internal;
-                cy.used = false;
-                cy.no_retain = false;
+                cy.used = orig.used;
+                cy.no_retain = orig.no_retain || orig.used;
                 cy.cold = orig.cold || orig.rare_callee || base_nm.as_str().ends_with("__grow_for") || base_nm.as_str().ends_with(
                     "__rehash_to",
                 );

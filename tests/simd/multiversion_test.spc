@@ -961,22 +961,23 @@ fn vec_codegen_differs_covers_aligned_vector_ops() {
 }
 
 @test
-fn used_function_tier_clones_clear_used_and_prune_when_deduped() {
-    // 1. Materializing a tier clone for a `@used` function must leave `cy.used == false`.
+fn used_function_tier_clones_keep_cabi_and_prune_when_deduped() {
+    // 1. Materializing a tier clone for an exported/`@used` function must preserve C-ABI (`used no_retain`)
+    //    so raw tail-jump dispatch on Win64 keeps matching argument registers (`(%rcx)` / `(%rdx)`).
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
-        "@used\n@noinline\nfn used_add(dst: []mut f32, a: []f32, b: []f32) {\n    let n = dst.len().min(a.len()).min(b.len());\n    for i in 0..n {\n        dst[i] = a[i] + b[i];\n    }\n}\nfn main() i32 {\n    return 0;\n}\n",
+        "@used\n@noinline\n@export(\"used_add\")\nfn used_add(dst: []mut f32, a: []f32, b: []f32) {\n    let n = dst.len().min(a.len()).min(b.len());\n    for i in 0..n {\n        dst[i] = a[i] + b[i];\n    }\n}\nfn main() i32 {\n    return 0;\n}\n",
     );
-    let r = cli::superc_in(p.dir(), "inspect main.spc -O3 --target=linux --arch=x86_64 --opt-lir --fn=used_add");
+    let ra = cli::superc_in(p.dir(), "inspect main.spc -O3 --target=windows --arch=x86_64 --asm --fn=used_add.__vl2");
     assert(
-        r.ok() && r.out_has("@used_add.__vl2") && !r.out_has("@used_add.__vl2 fn local used"),
-        "used_add tier clone is not marked used",
+        ra.ok() && ra.out_has("8(%rcx)") && ra.out_has("8(%rdx)") && ra.out_has("8(%r8)"),
+        "Win64 tier clone of exported fn reads slice params by pointer under Win64 C ABI",
     );
 
-    // 2. Directly verify `dedup_dispatch` + `prune_own_internal` drops an unreferenced synth clone
-    //    when `used == false` while keeping the `@used` original alive.
-    let src = "lir ptr 8\nsym @__sc_simd_lv data global ext\nsym @orig fn local used\nsym @orig.__vl1 fn local\nfn @orig\n  sig (i32) -> i32\nb0(v0: i32):\n  v1 = symaddr @__sc_simd_lv\n  v2 = aload.i8 v1 relaxed\n  v3 = iconst.i8 1\n  v4 = icmp.uge v2, v3\n  br v4, b1, b2\nb1:\n  v5 = call.i32 @orig.__vl1(v0) : (i32) -> i32\n  ret v5\nb2:\n  v6 = iconst.i32 1\n  v7 = add.i32 v0, v6\n  ret v7\nfn @orig.__vl1\n  sig (i32) -> i32\nb0(v0: i32):\n  v1 = iconst.i32 1\n  v2 = add.i32 v0, v1\n  ret v2\n";
+    // 2. Directly verify `dedup_dispatch` + `prune_own_internal` drops an unreferenced `used no_retain`
+    //    synth clone while keeping the `@used` original alive.
+    let src = "lir ptr 8\nsym @__sc_simd_lv data global ext\nsym @orig fn local used\nsym @orig.__vl1 fn local used no_retain\nfn @orig\n  sig (i32) -> i32\nb0(v0: i32):\n  v1 = symaddr @__sc_simd_lv\n  v2 = aload.i8 v1 relaxed\n  v3 = iconst.i8 1\n  v4 = icmp.uge v2, v3\n  br v4, b1, b2\nb1:\n  v5 = call.i32 @orig.__vl1(v0) : (i32) -> i32\n  ret v5\nb2:\n  v6 = iconst.i32 1\n  v7 = add.i32 v0, v6\n  ret v7\nfn @orig.__vl1\n  sig (i32) -> i32\nb0(v0: i32):\n  v1 = iconst.i32 1\n  v2 = add.i32 v0, v1\n  ret v2\n";
     let mut err = String::new();
     let mut pk = lparse::parse(src, &mut err).unwrap();
     let orig_s = pk.symbol("orig", lir_ir::SK_FUNC);
