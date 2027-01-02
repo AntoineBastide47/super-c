@@ -2599,10 +2599,22 @@ extend<A: Allocator + Default> String<A> {
     }
 }
 
+extend<A: Allocator> String<A> {
+    @cold
+    @noinline
+    fn free_large(self: &mut String<A>)
+        requires self.is_large()
+    {
+        unsafe self.alloc.dealloc(self.repr.large.ptr, self.capacity(), 1);
+        self.repr.small.len = 0;
+    }
+}
+
 extend<A: Allocator> String<A> as Free {
     pub fn free(self: &mut String<A>) {
         if self.is_large() {
-            unsafe self.alloc.dealloc(self.repr.large.ptr, self.capacity(), 1);
+            self.free_large();
+            return;
         }
         self.repr.small.len = 0;
     }

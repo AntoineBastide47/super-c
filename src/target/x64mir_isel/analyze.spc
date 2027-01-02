@@ -582,7 +582,12 @@ extend Isel {
             let bk = b.blocks[k as usize];
             for c in bk.start..bk.start + bk.len {
                 let ct = b.insts[c as usize];
-                if ct.op != O_ICMP || self.fold_cmp[c as usize] != NONE || self.use_cnt[c as usize] < 2 || self.use_cnt[c as usize] > 4 {
+                let min_uses: u32 = if ct.op == O_ACAS {
+                    1u32
+                } else {
+                    2u32
+                };
+                if ct.op != O_ICMP && ct.op != O_ACAS || self.fold_cmp[c as usize] != NONE || self.use_cnt[c as usize] < min_uses || self.use_cnt[c as usize] > 4 {
                     continue;
                 }
                 let need = self.use_cnt[c as usize];

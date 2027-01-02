@@ -3891,7 +3891,7 @@ pub(package) fn merge_funcs_jobs_with_owners(
         let y = pk.syms[s];
         let b = &pk.bodies[y.def as usize];
         let ilen = b.insts.len();
-        if ilen < 18 || ilen > 256 || b.sig == NONE || b.ct {
+        if ilen < 18 || ilen > 512 || b.sig == NONE || b.ct {
             continue;
         }
         let sig_np = b.pool[b.sig as usize];

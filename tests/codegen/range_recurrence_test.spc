@@ -916,5 +916,8 @@ fn opt_lir_regressions() {
         !sso_read_ir.contains("sc_lk_free_sized") && !sso_read_ir.contains("load.i8"),
         "sso_from_read folds across read-only call",
     );
-    assert(heap_write_ir.contains("sc_lk_free_sized"), "dynamic heap String preserves heap free");
+    assert(
+        heap_write_ir.contains("sc_lk_free_sized") || heap_write_ir.contains("free_large"),
+        "dynamic heap String preserves heap free",
+    );
 }

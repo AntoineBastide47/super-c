@@ -237,7 +237,7 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, dead: &V
                 sy.no_retain,
                 HELD_NO_RETAIN,
                 0u16,
-            ),
+            ) | ast::pick(sy.no_pm, HELD_NO_PM, 0u16) | ast::pick(sy.inline_hint, HELD_INLINE_HINT, 0u16),
             pre_insts: r.pre_insts_of(k),
             sect: if sy.sect == NONE {
                 NONE
@@ -719,6 +719,8 @@ pub(package) fn add(pk: &mut Package, unit: u32, rec: &Rec) {
         y.rare_callee = (f.flags & HELD_RARE_CALLEE) != 0;
         y.hot = (f.flags & HELD_HOT) != 0;
         y.no_retain = (f.flags & HELD_NO_RETAIN) != 0;
+        y.no_pm = (f.flags & HELD_NO_PM) != 0;
+        y.inline_hint = (f.flags & HELD_INLINE_HINT) != 0;
         pk.held.syms.push(s);
         pk.held.flags.push(f.flags);
         pk.held.pre_insts.push(f.pre_insts);

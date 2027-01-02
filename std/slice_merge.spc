@@ -2818,6 +2818,7 @@ fn stable_merge_slice_right<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b
     );
 }
 
+@noinline
 pub(package) fn stable_merge_slice<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b: usize, buf: []mut T, less: L)
     requires a <= m && m <= b && b <= v.len() && (m - a).min(b - m) <= buf.len() && sizeof(T) > 0
     ensures v.view().len() == old(v.view()).len() && buf.view().len() == old(buf.view()).len()

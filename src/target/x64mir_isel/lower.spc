@@ -4022,11 +4022,16 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 cas.disp = mem.disp;
                 cas.fl |= m::MIF_VOLATILE | m::MIF_WFLAGS;
                 cx.emit(cas);
-                let mut set = m::minit(m::MI_SETCC, 1);
-                set.sub = x::CC_E as u8;
-                set.dst = cx.inst_vreg[i as usize];
-                set.fl |= m::MIF_RFLAGS;
-                cx.emit(set);
+                if cx.fold_cmp_multi[i as usize] {
+                    cx.live_cmp = i;
+                    cx.live_cmp_cc = x::CC_E;
+                } else {
+                    let mut set = m::minit(m::MI_SETCC, 1);
+                    set.sub = x::CC_E as u8;
+                    set.dst = cx.inst_vreg[i as usize];
+                    set.fl |= m::MIF_RFLAGS;
+                    cx.emit(set);
+                }
                 continue;
             }
             // Integer/float comparisons, conditional selects, and calls.

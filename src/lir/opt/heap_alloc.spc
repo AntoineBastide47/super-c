@@ -1112,6 +1112,13 @@ extend Opt {
     /// Eliminates unused heap allocations, promotes bounded non-escaping allocations to stack slots
     /// (heap-to-stack, including bounded `realloc` chains), and delegates read-only `memcpy`-fed
     /// allocations to `heap_fwd`. Disabled for `b.naked` and constant-time `b.ct` bodies on the
+    const fn is_free_call(self: &Self, pk: &Package, b: &Body, t: Inst) bool {
+        if t.op != O_CALL {
+            return false;
+        }
+        return named_alloc(pk, b, t) == ALLOC_FREE || t.a as usize < self.has_csum.len() && self.has_csum[t.a as usize] && (self.csums[t.a as usize].ret_flags & RET_FREE_P0) != 0;
+    }
+
     /// heap-to-stack and forwarding paths; verifies every path frees once and no pointer escapes.
     pub(package) fn dead_allocs(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if (self.kept & KB_INSTS) != 0 && (self.body_ext & BX_DCALL) == 0 {
@@ -1168,7 +1175,11 @@ extend Opt {
                             b,
                             t.a,
                         ) == Some(0u64) || int_bits(b, t.b) == Some(0u64));
-                        let free = t.op == O_CALL && t.aux >= 1 && b.pool[t.c as usize] == v && named_alloc(pk, b, t) == ALLOC_FREE && self.fresh_free[f] == NONE;
+                        let free = t.op == O_CALL && t.aux >= 1 && b.pool[t.c as usize] == v && self.is_free_call(
+                            pk,
+                            b,
+                            t,
+                        ) && self.fresh_free[f] == NONE;
                         if free {
                             self.fresh_free[f] = k as u32;
                         }
@@ -1193,11 +1204,11 @@ extend Opt {
                 let t = b.insts[i];
                 if t.op == O_ICMP && (t.a == v || t.b == v) {
                     b.insts[i] = iconst(t.ty, (t.aux == C_NE) as u64);
-                } else if t.op == O_STORE && t.a == v || t.op == O_CALL && t.aux >= 1 && b.pool[t.c as usize] == v && named_alloc(
+                } else if t.op == O_STORE && t.a == v || t.op == O_CALL && t.aux >= 1 && b.pool[t.c as usize] == v && self.is_free_call(
                     pk,
                     b,
                     t,
-                ) == ALLOC_FREE {
+                ) {
                     b.insts[i] = iconst(T_I8, 0);
                 }
             }
@@ -1524,11 +1535,11 @@ extend Opt {
                             }
                         }
                         let mut free = false;
-                        if !ok && is_base_ptr && t.op == O_CALL && t.ty == T_NONE && t.aux >= 1 && b.pool[t.c as usize] == v && (t.aux < 2 || b.pool[t.c as usize + 1] != v) && named_alloc(
+                        if !ok && is_base_ptr && t.op == O_CALL && t.ty == T_NONE && t.aux >= 1 && b.pool[t.c as usize] == v && (t.aux < 2 || b.pool[t.c as usize + 1] != v) && self.is_free_call(
                             pk,
                             b,
                             t,
-                        ) == ALLOC_FREE {
+                        ) {
                             let nf = h2s_nfree[f] as usize;
                             let mut dup_blk = false;
                             for fi in 0..nf {
@@ -1759,11 +1770,11 @@ extend Opt {
                             continue;
                         }
                     }
-                    if v == base && t.op == O_CALL && t.ty == T_NONE && t.aux >= 1 && b.pool[t.c as usize] == v && (t.aux < 2 || b.pool[t.c as usize + 1] != v) && named_alloc(
+                    if v == base && t.op == O_CALL && t.ty == T_NONE && t.aux >= 1 && b.pool[t.c as usize] == v && (t.aux < 2 || b.pool[t.c as usize + 1] != v) && self.is_free_call(
                         pk,
                         b,
                         t,
-                    ) == ALLOC_FREE && free_i[f] == NONE {
+                    ) && free_i[f] == NONE {
                         free_i[f] = i;
                         free_blk[f] = k;
                         continue;

@@ -693,7 +693,7 @@ extend Isel {
         return (a64_fcond(t.aux), 0u8);
     }
 
-    const fn set_live_cmp(self: &mut Self, mf: &m::MirFn, cond_v: u32, cc: u32) {
+    pub(module) const fn set_live_cmp(self: &mut Self, mf: &m::MirFn, cond_v: u32, cc: u32) {
         self.live_cmp = cond_v;
         self.live_cmp_cc = cc;
         self.live_cmp_at = mf.insts.len() as u32;
@@ -732,6 +732,35 @@ extend Isel {
         t: Inst,
     ) {
         let dst = self.ensure_vreg(mf, i, T_I8);
+        // Unsigned MSB test `(x >= 1<<(cb-1))` or `(x > (1<<(cb-1))-1)` -> single `lsr dst, x, #(cb-1)`.
+        if t.aux == C_UGE || t.aux == C_UGT {
+            let cty = cr.vt(t.a);
+            let cb = type_bits(cty, 8);
+            let mut kv: u64 = 0;
+            if (cb == 8 || cb == 16 || cb == 32 || cb == 64) && cr.const_of(t.b, &mut kv) {
+                let msb = 1u64 << (cb - 1) as u64;
+                let want = if t.aux == C_UGE {
+                    msb
+                } else {
+                    msb - 1
+                };
+                if (kv & mask_of(cb)) == want && (cb >= 32 || self.clean[self.vx(t.a) as usize] || cr.is_clean_z(
+                    t.a,
+                    false,
+                ) || cr.arrived_ext(t.a, false)) {
+                    let rn = self.val_reg(cr, cfg, mf, t.a);
+                    let sf = cb == 64;
+                    let fl64: u16 = if sf {
+                        m::AIF_64
+                    } else {
+                        0u16
+                    };
+                    self.emit_raw1(mf, a::lsr_imm(sf, 0, 0, cb - 1), dst, rn, fl64);
+                    self.clean[i as usize] = true;
+                    return;
+                }
+            }
+        }
         let cc = self.emit_icmp_flags(cr, cfg, mf, t);
         self.emit_raw(mf, a::cset(false, 0, cc), m::RAW_RD, dst, m::NO_REG, m::NO_REG, m::NO_REG, m::AIF_RFLAGS);
         self.clean[i as usize] = true;
@@ -1784,11 +1813,43 @@ extend Isel {
                     self.push_ins(mf, br);
                     emitted = true;
                 }
+            } else if ct.op == O_ICMP && (ct.aux == C_ULT || ct.aux == C_UGE || ct.aux == C_ULE || ct.aux == C_UGT) {
+                // Unsigned MSB compare (`x < 0x80` / `x >= 0x80` / `x <= 0x7F` / `x > 0x7F` on clean `u8`,
+                // and equivalents for `u16`/`u32`/`u64`) lowers directly to `tbz`/`tbnz` on bit `cb - 1`.
+                let cty = cr.vt(ct.a);
+                let cb = type_bits(cty, 8);
+                let mut kv: u64 = 0;
+                if (cb == 8 || cb == 16 || cb == 32 || cb == 64) && cr.const_of(ct.b, &mut kv) {
+                    let msb = 1u64 << (cb - 1) as u64;
+                    let want = if ct.aux == C_ULT || ct.aux == C_UGE {
+                        msb
+                    } else {
+                        msb - 1
+                    };
+                    if (kv & mask_of(cb)) == want && (cb >= 32 || self.clean[self.vx(ct.a) as usize] || cr.is_clean_z(
+                        ct.a,
+                        false,
+                    ) || cr.arrived_ext(ct.a, false)) {
+                        let is_clear = (ct.aux == C_ULT || ct.aux == C_ULE) != invert;
+                        let r = self.val_reg(cr, cfg, mf, ct.a);
+                        let mut br = m::minit(m::AI_TBZ, 8);
+                        br.src0 = r;
+                        br.sub = (cb - 1) as u8;
+                        br.imm_idx = if is_clear {
+                            0u32
+                        } else {
+                            1u32
+                        };
+                        br.disp = t_tgt as i32;
+                        self.push_ins(mf, br);
+                        emitted = true;
+                    }
+                }
             }
         }
         if !emitted {
             let live_ok = self.live_cmp_valid(mf, t.a);
-            let is_folded_cmp = (t.a & (VPARAM | VFLAG)) == 0 && (live_ok || self.folded[t.a as usize] || cr.lv.conj[t.a as usize] != 0) && (b.insts[t.a as usize].op == O_ICMP || b.insts[t.a as usize].op == O_FCMP || cr.lv.conj[t.a as usize] != 0 || cr.lv.carry[t.a as usize] == lv::CARRY_JOIN);
+            let is_folded_cmp = (t.a & (VPARAM | VFLAG)) == 0 && (live_ok || self.folded[t.a as usize] || cr.lv.conj[t.a as usize] != 0) && (b.insts[t.a as usize].op == O_ICMP || b.insts[t.a as usize].op == O_FCMP || b.insts[t.a as usize].op == O_ACAS || cr.lv.conj[t.a as usize] != 0 || cr.lv.carry[t.a as usize] == lv::CARRY_JOIN);
             if !is_folded_cmp {
                 let cbits = if (t.a & VFLAG) != 0 {
                     8u32
@@ -2358,7 +2419,12 @@ extend Isel {
 
     fn make_panic_thunk(self: &Self, cr: &mut place::Core, cfg: &m::MirCfg, text: str) u32 {
         let os = cr.cstr(text);
-        let nm = format("__sc_pk.{}", os);
+        let weak_comdat = (cr.p().split & ob::SPLIT_FUNCS) != 0;
+        let nm = if weak_comdat {
+            place::panic_thunk_name("__sc_pk.", text)
+        } else {
+            format("__sc_pk.{}", os)
+        };
         let cold = self.cold_text_name(cfg);
         let k = cr.obj().sym(&nm);
         if cr.obj().syms[k as usize].sec != ob::NOSEC {
@@ -2366,7 +2432,12 @@ extend Isel {
         }
         let sec = cr.cold_sec(cold);
         let o = cr.obj();
-        let at = o.define(k, sec, 2, 12, ob::SF_FUNC);
+        let sflags = if weak_comdat {
+            ob::SF_FUNC | ob::SF_GLOBAL | ob::SF_HIDDEN | ob::SF_WEAK
+        } else {
+            ob::SF_FUNC
+        };
+        let at = o.define(k, sec, 2, 12, sflags);
         let ps = o.sym("__sc_panic");
         let ws: [u32; 3] = [a::adr(true, 0, 0), a::add_imm(true, 0, 0, 0), a::b(0)];
         o.put_words(sec, ws);

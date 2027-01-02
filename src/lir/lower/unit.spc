@@ -148,6 +148,9 @@ extend Lower {
         if a.attr_of(n, AttrKind::ATTR_ALWAYS_INLINE) != null {
             self.pkg.syms.index_mut(s as usize).always = true;
         }
+        if a.attr_of(n, AttrKind::ATTR_INLINE) != null {
+            self.pkg.syms.index_mut(s as usize).inline_hint = true;
+        }
         if a.attr_of(n, AttrKind::ATTR_COLD) != null && (a.unsafe_claims(n) & UNSAFE_NAKED) == 0 {
             self.pkg.syms.index_mut(s as usize).cold = true;
         }
@@ -4717,6 +4720,16 @@ extend Lower {
         rec_at: &Vector<usize>,
         next_slot: Value,
     ) bool {
+        let mut total_drops: usize = 0;
+        for j in 0..fl.len() {
+            if Lower::listed(fb, fields, fl[j].node) && self.freed(c, fl[j]).1 != TYPE_NONE {
+                total_drops += 1;
+            }
+        }
+        let saved_dni = self.drop_noinline;
+        if total_drops >= 2 {
+            self.drop_noinline = true;
+        }
         let mut fr = Vector::<(ModuleId, TypeId)>::new();
         let mut k: usize = 0;
         let mut gi: usize = 0;
@@ -4752,6 +4765,7 @@ extend Lower {
                     if el.niche.kind == lay::NK_NONE {
                         let mut d: i64 = 0;
                         if !self.variant_value(c, dm, v, &mut d) {
+                            self.drop_noinline = saved_dni;
                             return false;
                         }
                         let dv = self.iconst(el.tag, d as u64);
@@ -4774,6 +4788,7 @@ extend Lower {
                         }
                     }
                     if self.err.len() != 0 {
+                        self.drop_noinline = saved_dni;
                         return false;
                     }
                 }
@@ -4785,6 +4800,7 @@ extend Lower {
             k = end;
             gi += 1;
         }
+        self.drop_noinline = saved_dni;
         return true;
     }
 

@@ -675,6 +675,8 @@ pub(package) struct ReachCtx {
     pub(package) req: NodeId,
     pub(package) tsh: NodeId,
     pub(package) task_mid: i32,
+    pub(package) bind_cur: NodeId,
+    pub(package) tg_spawn: NodeId,
 }
 
 /// Per-module coroutine and cancellation call-site summary produced in parallel by `co_scan` and

@@ -746,20 +746,39 @@ extend<T: Copy, A: Allocator> Vector<T, A> {
     }
 }
 
+extend<T, A: Allocator> Vector<T, A> {
+    @cold
+    @noinline
+    fn free_raw(ptr: *mut T, alloc: &mut A, len: usize, cap: usize)
+        requires ptr != null && len <= cap && cap as int <= Vector::<T, A>::max_len()
+        requires sizeof(T) == 0 || A::owns(ptr, Vector::<T, A>::bytes(cap), alignof(T))
+    {
+        for i in 0..len {
+            unsafe ptr[i].free();
+        }
+        if sizeof(T) != 0 {
+            unsafe alloc.dealloc(ptr, Vector::<T, A>::bytes(cap), alignof(T));
+        }
+    }
+}
+
 extend<T, A: Allocator> Vector<T, A> as Free {
     pub fn free(self: &mut Vector<T, A>) {
-        if self.ptr == null {
+        let p = self.ptr;
+        if p == null {
             return;
         }
-        self.clear();
-        if sizeof(T) == 0 {
-            self.ptr = null;
-            self.cap = 0;
-            return;
-        }
-        unsafe self.alloc.dealloc(self.ptr, Vector::<T, A>::bytes(self.cap), alignof(T));
+        let n = self.len;
+        let cap = self.cap;
         self.ptr = null;
+        self.len = 0;
         self.cap = 0;
+        if sizeof(A) == 0 {
+            let mut a = self.alloc;
+            Vector::<T, A>::free_raw(p, &mut a, n, cap);
+        } else {
+            Vector::<T, A>::free_raw(p, &mut self.alloc, n, cap);
+        }
     }
 }
 

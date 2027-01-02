@@ -131,6 +131,22 @@ pub(package) const fn bounded_pgo(b: &Body, bu: Budget) bool {
     return bu.all >= X64_SPEED.all && b.insts.len() as u32 <= (bu.all * 2).min(384u32);
 }
 
+pub(package) const fn bounded_hint(b: &Body, bu: Budget) bool {
+    return bu.all >= X64_SPEED.all && b.insts.len() as u32 <= 512u32;
+}
+
+const fn count_slot_args(c: &Body, t: Inst) u32 {
+    let n = t.aux.min(64) as u32;
+    let mut cnt: u32 = 0;
+    for q in 0..n {
+        let v = c.pool[(t.c + q) as usize];
+        if v != VNONE && (v & (VPARAM | VFLAG)) == 0 && c.insts[v as usize].op == O_SLOTADDR {
+            cnt += 1;
+        }
+    }
+    return cnt;
+}
+
 const fn has_fold_arg(c: &Body, t: Inst) bool {
     let n = t.aux.min(64) as u32;
     for q in 0..n {
@@ -1322,6 +1338,7 @@ pub(package) struct Inliner {
     der: Vector<u32>,
     us: Vector<Value>,
     in_loop: Vector<bool>, // true for caller blocks inside a non-trivial CFG SCC
+    tight_loop: Vector<bool>, // true for caller blocks inside a compact loop (<= 32 blocks, <= 320 insts)
     scc_idx: Vector<u32>, // Tarjan discovery indices
     scc_low: Vector<u32>, // Tarjan low-link values
     scc_on: Vector<bool>, // Tarjan on-stack flags
@@ -1330,6 +1347,10 @@ pub(package) struct Inliner {
     dfs_ei: Vector<u32>,
     succ_at: Vector<u32>,
     succ_to: Vector<u32>,
+    pred_at: Vector<u32>,
+    pred_to: Vector<u32>,
+    inner_seen: Vector<u32>,
+    inner_gen: u32,
     pub(package) only: Vector<bool>, // optional per-inst whitelist of call sites
     pub(package) trace: bool,
     pub(package) pgo_hot: u64, // hot block-count threshold (0 -> default 64)
@@ -1639,6 +1660,7 @@ extend Inliner {
     fn mark_loops(self: &mut Self, c: &Body) {
         let nb = c.blocks.len();
         fill(&mut self.in_loop, nb, false);
+        fill(&mut self.tight_loop, nb, false);
         if nb == 0 || (c.blocks[0].flags & BLOCK_RARE) != 0 {
             return;
         }
@@ -1675,6 +1697,7 @@ extend Inliner {
         self.scc_idx[0] = 0;
         self.scc_low[0] = 0;
         let mut next_idx: u32 = 1;
+        let mut has_big_scc = false;
         self.scc_stk.push(0);
         self.scc_on[0] = true;
         self.dfs_blk.push(0);
@@ -1692,6 +1715,9 @@ extend Inliner {
                 let w = self.succ_to[ei as usize];
                 if w == v {
                     self.in_loop[v as usize] = true;
+                    if c.blocks[v as usize].len <= 320 {
+                        self.tight_loop[v as usize] = true;
+                    }
                 }
                 if self.scc_idx[w as usize] == NONE {
                     self.scc_idx[w as usize] = next_idx;
@@ -1719,14 +1745,104 @@ extend Inliner {
                         let _ = self.scc_stk.pop();
                         self.scc_on[v as usize] = false;
                     } else {
+                        self.work.truncate(0);
+                        let mut scc_insts: u32 = 0;
                         for _ in 0..nb {
                             let w = self.scc_stk.pop().unwrap();
                             self.scc_on[w as usize] = false;
                             self.in_loop[w as usize] = true;
+                            scc_insts += c.blocks[w as usize].len;
+                            self.work.push(w);
                             if w == v {
                                 break;
                             }
                         }
+                        if self.work.len() <= 32 && scc_insts <= 320 {
+                            for qi in 0..self.work.len() {
+                                self.tight_loop[self.work[qi] as usize] = true;
+                            }
+                        } else {
+                            has_big_scc = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !has_big_scc {
+            return;
+        }
+        // Detect compact inner loops nested inside large outer dispatcher SCCs.
+        fill(&mut self.pred_at, nb + 1, 0u32);
+        for e in 0..self.succ_to.len() {
+            let s = self.succ_to[e] as usize;
+            self.pred_at[s + 1] += 1;
+        }
+        for k in 0..nb {
+            self.pred_at[k + 1] += self.pred_at[k];
+        }
+        let ne = self.succ_to.len();
+        fill(&mut self.pred_to, ne, 0u32);
+        fill(&mut self.work, nb, 0u32);
+        for u in 0..nb {
+            for e in self.succ_at[u]..self.succ_at[u + 1] {
+                let s = self.succ_to[e as usize] as usize;
+                let pos = self.pred_at[s] + self.work[s];
+                self.work[s] += 1;
+                self.pred_to[pos as usize] = u as u32;
+            }
+        }
+        if self.inner_seen.len() < nb || self.inner_gen == 0xFFFFFFFFu32 {
+            fill(&mut self.inner_seen, nb, 0u32);
+            self.inner_gen = 0;
+        }
+        for u in 0..nb {
+            if !self.in_loop[u] || self.tight_loop[u] {
+                continue;
+            }
+            let u_idx = self.scc_idx[u];
+            for e in self.succ_at[u]..self.succ_at[u + 1] {
+                let h = self.succ_to[e as usize] as usize;
+                if h == u || !self.in_loop[h] || self.scc_idx[h] == NONE || self.scc_idx[h] > u_idx {
+                    continue;
+                }
+                if self.inner_gen == 0xFFFFFFFFu32 {
+                    fill(&mut self.inner_seen, nb, 0u32);
+                    self.inner_gen = 0;
+                }
+                self.inner_gen += 1;
+                let g = self.inner_gen;
+                self.work.truncate(0);
+                self.inner_seen[h] = g;
+                self.inner_seen[u] = g;
+                self.work.push(u as u32);
+                let mut sum = c.blocks[h].len + c.blocks[u].len;
+                let mut ok = sum <= 320;
+                let mut qi: usize = 0;
+                while ok && qi < self.work.len() {
+                    let cur = self.work[qi] as usize;
+                    qi += 1;
+                    for pe in self.pred_at[cur]..self.pred_at[cur + 1] {
+                        let p = self.pred_to[pe as usize] as usize;
+                        if self.inner_seen[p] == g {
+                            continue;
+                        }
+                        if p == 0 && h != 0 {
+                            ok = false;
+                            break;
+                        }
+                        sum += c.blocks[p].len;
+                        if self.work.len() >= 31 || sum > 320 {
+                            ok = false;
+                            break;
+                        }
+                        self.inner_seen[p] = g;
+                        self.work.push(p as u32);
+                    }
+                }
+                if ok {
+                    self.tight_loop[h] = true;
+                    for wi in 0..self.work.len() {
+                        self.tight_loop[self.work[wi] as usize] = true;
                     }
                 }
             }
@@ -1822,6 +1938,7 @@ extend Inliner {
                         self.mark_loops(c);
                     } else {
                         fill(&mut self.in_loop, c.blocks.len(), false);
+                        fill(&mut self.tight_loop, c.blocks.len(), false);
                     }
                     loops_done = true;
                 }
@@ -1862,7 +1979,8 @@ extend Inliner {
                 } else {
                     0u32
                 };
-                let tiny = e.blocks.len() == 1 && (e.insts.len() <= 3 || e.insts.len() <= 16 && e_leaf) || (f & IL_CHEAP) != 0 && rare_cost <= SHRINK.warm || always && e.insts.len() <= 512 || bu.warm >= X64_FAST.warm && (bk.flags & BLOCK_RARE) == 0 && (sole_n <= 64 && warm_count(
+                let in_tight = self.tight_loop[k];
+                let tiny = e.blocks.len() == 1 && (e.insts.len() <= 3 || e.insts.len() <= 16 && e_leaf) || (f & IL_CHEAP) != 0 && rare_cost <= SHRINK.warm || always && e.insts.len() <= 512 || in_tight && bu.warm >= X64_FAST.warm && (bk.flags & BLOCK_RARE) == 0 && (sole_n <= 64 && warm_count(
                     e,
                     32,
                 ) + rare_cost <= 32 && !e_has_loop && e_leaf || size < 14000 && (sole_n <= 120 && warm_count(e, 60) + rare_cost <= 60 && !e_has_loop && e_leaf || (f & IL_SOLE) != 0 && sole_n <= 180 && low_frame && !c_multi_always && site_of(
@@ -1882,17 +2000,13 @@ extend Inliner {
                     }
                     sole_vis_cap = c_pub && (sym_pub(csym) || sole_n > (bu.all * 2).min(480u32));
                 }
-                let loop_bloat = e_has_loop && (self.in_loop[k] && (sole_n > 4000 || sole_n > 1500 && size + sole_n > 6500 || size + sole_n > 15000) || !self.in_loop[k] && (sole_n > 2800 && size + sole_n > 9500 || sole_n > 1000 && size + sole_n > 15000) || sole_n > 480 && !e_leaf);
-                let sole_loop = !loop_bloat && !sole_loop_cap && !sole_vis_cap && self.in_loop[k] && bu.all >= X64_SPEED.all && (!c_small || ci_sole) && (sole_n <= ast::pick(
+                let loop_bloat = e_has_loop && (in_tight && (sole_n > 4000 || sole_n > 1500 && size + sole_n > 6500 || size + sole_n > 15000) || !in_tight && (sole_n > 1200 || sole_n > 600 && size + sole_n > 4000) || sole_n > 480 && !e_leaf);
+                let sole_loop = !loop_bloat && !sole_loop_cap && !sole_vis_cap && self.in_loop[k] && bu.all >= X64_SPEED.all && (!c_small || ci_sole) && (in_tight && (sole_n <= ast::pick(
                     sole_fast,
                     800u32,
                     600u32,
-                ) && size + sole_n <= 3000 || sole_n <= ast::pick(sole_fast, 400u32, 300u32) && size + sole_n <= 6000 || sole_fast && low_frame && (sole_n <= 4000 && size + sole_n <= 6500 || sole_n <= 1800 && size + sole_n <= 9500 || sole_n <= 1000 && size + sole_n <= 15000));
-                let sole_gen = !loop_bloat && !sole_loop_cap && !sole_vis_cap && (!c_small || c_fwd || ci_sole) && (sole_n <= bu.all && size + sole_n <= 2800 || sole_fast && low_frame && (sole_n <= ast::pick(
-                    bu.all >= FAST.all,
-                    3000u32,
-                    1500u32,
-                ) && size + sole_n <= ast::pick(bu.all >= FAST.all, 9500u32, 4800u32) || bu.all >= FAST.all && sole_n <= 1200 && size + sole_n <= 15000));
+                ) && size + sole_n <= 3000 || sole_n <= ast::pick(sole_fast, 400u32, 300u32) && size + sole_n <= 6000 || sole_fast && low_frame && (sole_n <= 4000 && size + sole_n <= 6500 || sole_n <= 1800 && size + sole_n <= 9500 || sole_n <= 1000 && size + sole_n <= 15000)) || !in_tight && sole_n <= 240 && size + sole_n <= 2400);
+                let sole_gen = !loop_bloat && !sole_loop_cap && !sole_vis_cap && (!c_small || c_fwd || ci_sole) && (sole_n <= bu.all && size + sole_n <= 2400 || sole_fast && low_frame && sole_n <= 400u32 && size + sole_n <= 2400);
                 let sole_slot = !sole_loop_cap && !sole_vis_cap && sole_n <= bu.all * 2 && size + sole_n <= 3000 && slot_params(
                     e,
                     c,
@@ -1913,7 +2027,7 @@ extend Inliner {
                 } else {
                     64u64
                 };
-                let super_hot = self.in_loop[k] || pgo_cnt >= hot_thresh.saturating_mul(8);
+                let super_hot = in_tight || pgo_cnt >= hot_thresh.saturating_mul(8);
                 let hot_all = if super_hot {
                     (bu.all * 2).min(384u32)
                 } else {
@@ -1928,7 +2042,7 @@ extend Inliner {
                     e,
                     hot_warm,
                 ) + rare_cost <= hot_warm;
-                let slow_site = c_small && !c_fwd && k != 0 && !self.in_loop[k] && (bk.flags & BLOCK_RARE) == 0 && !always && !pgo_hot && (f & IL_SHRINK) == 0 && (calls_alloc_or_cold(
+                let slow_site = c_small && !c_fwd && k != 0 && !in_tight && (bk.flags & BLOCK_RARE) == 0 && !always && !pgo_hot && (f & IL_SHRINK) == 0 && (calls_alloc_or_cold(
                     pk,
                     e,
                 ) || !e_leaf && e.insts.len() as u32 > SPEED.warm && size + e.insts.len() as u32 > bu.warm) && bypassable(
@@ -1945,43 +2059,65 @@ extend Inliner {
                 ) == 0 && (sole_slot || bu.all >= X64_SPEED.all && (sole_gen || sole_loop));
                 let (cb, cf, cap_large) = if (bk.flags & BLOCK_RARE) != 0 || pgo_cold || slow_site {
                     (SHRINK, IL_SHRINK, false)
-                } else if k != 0 && !self.in_loop[k] && size > 200 && bu.warm > SPEED.warm && !super_hot {
-                    (ast::pick(bu.all < FAST.all, X64_SPEED, SPEED), 0u8, true)
+                } else if !in_tight && !super_hot && bu.warm >= X64_SPEED.warm {
+                    if self.in_loop[k] {
+                        if size > 400 {
+                            (SIZE, 0u8, true)
+                        } else {
+                            (Budget { warm: 20, all: 80 }, 0u8, true)
+                        }
+                    } else if size > 320 {
+                        (SIZE, 0u8, true)
+                    } else if k != 0 && size > 160 {
+                        (Budget { warm: 16, all: 64 }, 0u8, true)
+                    } else if k == 0 && size > 240 {
+                        (Budget { warm: 24, all: 96 }, 0u8, true)
+                    } else {
+                        (bu, IL_SMALL, false)
+                    }
                 } else {
                     (bu, IL_SMALL, false)
                 };
                 let lwarm = bu.warm + bu.warm / 2;
-                let lall = bu.warm + bu.warm / 2;
                 let loop_all = bu.all + bu.all / 4;
                 let nl_all = ast::pick(bu.all >= FAST.all, 140u32, 100u32);
                 let nl_warm = ast::pick(bu.all >= FAST.all, 80u32, 56u32);
-                let leaf_ok = !pgo_cold && !slow_site && (bk.flags & BLOCK_RARE) == 0 && bu.all >= X64_SPEED.all && (e_leaf && (self.in_loop[k] && size <= 5000 && e.insts.len() as u32 <= loop_all && warm_count(
+                let leaf_ok = !pgo_cold && !slow_site && (bk.flags & BLOCK_RARE) == 0 && bu.all >= X64_SPEED.all && (e_leaf && (in_tight && size <= 2500 && e.insts.len() as u32 <= loop_all && warm_count(
                     e,
                     lwarm,
-                ) + rare_cost <= lwarm || e.insts.len() as u32 <= lall && (bu.warm >= FAST.warm && (e.insts.len() as u32 <= 64 && warm_ops(
+                ) + rare_cost <= lwarm || !in_tight && ((k == 0 || size <= 160) && e.insts.len() as u32 <= 32 && warm_ops(
                     e,
-                ) + rare_cost <= SPEED.warm || (k == 0 || size <= 700) && e.insts.len() as u32 <= 80 && warm_ops(e) + rare_cost <= bu.warm) || bu.warm >= X64_FAST.warm && (e.insts.len() as u32 <= 48 && warm_ops(
+                ) + rare_cost <= 20 || e.blocks.len() == 1 && !e_has_loop && (bu.warm >= FAST.warm && e.insts.len() as u32 <= 64 && warm_ops(
                     e,
-                ) + rare_cost <= SPEED.warm || (k == 0 || size <= 300) && e.insts.len() as u32 <= 56 && warm_ops(e) + rare_cost <= 28))) || self.in_loop[k] && bu.all >= SPEED.all && size <= 5000 && !calls_alloc_or_cold(
+                ) + rare_cost <= SPEED.warm || bu.warm >= X64_FAST.warm && e.insts.len() as u32 <= 48 && warm_ops(e) + rare_cost <= SPEED.warm))) || in_tight && bu.all >= SPEED.all && size <= 2500 && !calls_alloc_or_cold(
                     pk,
                     e,
                 ) && e.insts.len() as u32 <= nl_all && warm_count(e, nl_warm) + rare_cost <= nl_warm);
-                let multi_loop_bloat = !pgo_hot && !always && (f & IL_SOLE) == 0 && e_has_loop && e.insts.len() as u32 > 160 && size > 3000 && !self.in_loop[k] && !e_leaf;
-                let hint_in_loop = self.in_loop[k] && e_leaf;
-                let hint_all = if hint_in_loop {
+                let multi_loop_bloat = !pgo_hot && !always && (f & IL_SOLE) == 0 && e_has_loop && e.insts.len() as u32 > 160 && size > 3000 && !in_tight && !e_leaf;
+                let hint_all = if in_tight && size <= 1500 {
+                    512u32
+                } else if in_tight && e_leaf {
                     (cb.all * 5 / 2).min(420u32)
-                } else {
+                } else if in_tight {
                     (cb.all * 7 / 4).min(380u32)
-                };
-                let hint_warm = if hint_in_loop {
-                    (cb.warm * 3).min(140u32)
                 } else {
+                    (cb.all * 3 / 2).min(192u32)
+                };
+                let hint_warm = if in_tight && size <= 1500 {
+                    260u32
+                } else if in_tight && e_leaf {
+                    (cb.warm * 3).min(140u32)
+                } else if in_tight {
                     (cb.warm * 7 / 4).min(96u32)
+                } else {
+                    (cb.warm * 3 / 2).min(48u32)
                 };
                 let hint_allow = hint && !cold && !pgo_cold && !slow_site && !multi_loop_bloat && (bk.flags & BLOCK_RARE) == 0 && bu.all >= X64_SPEED.all;
                 let hint_ok = hint_allow && e.insts.len() as u32 <= hint_all && warm_count(e, hint_warm) + rare_cost <= hint_warm;
                 let fold_bu = if hint_allow {
                     Budget { all: hint_all, warm: hint_warm }
+                } else if cap_large && size <= 1000 && count_slot_args(c, t) >= 2 {
+                    Budget { all: bu.all.min(128u32), warm: bu.warm.min(32u32) }
                 } else {
                     cb
                 };

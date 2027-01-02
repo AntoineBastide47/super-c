@@ -1448,6 +1448,7 @@ pub(package) const RET_FLOAT_NONNAN: u16 = 32;
 pub(package) const RET_FLOAT_FINITE: u16 = 64;
 pub(package) const RET_FLOAT_NONNEG: u16 = 128;
 pub(package) const RET_FLOAT_NONEG0: u16 = 256;
+pub(package) const RET_FREE_P0: u16 = 512;
 pub(package) const RET_ALL: u16 = RET_NONNULL | RET_BOOL | RET_RANGE | RET_REL | RET_REL2 | RET_FLOAT_NONNAN | RET_FLOAT_FINITE | RET_FLOAT_NONNEG | RET_FLOAT_NONEG0;
 
 pub(package) const PF_TOTAL: u8 = 1;
@@ -2519,6 +2520,8 @@ pub(package) const HELD_RARE_CALLEE: u16 = 512;
 pub(package) const HELD_HOT: u16 = 1024;
 pub(package) const HELD_NO_RETAIN: u16 = 2048;
 pub(package) const HELD_OC_BODY: u16 = 4096;
+pub(package) const HELD_NO_PM: u16 = 8192;
+pub(package) const HELD_INLINE_HINT: u16 = 16384;
 
 extend Held {
     pub(package) const fn new() Held {

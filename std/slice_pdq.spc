@@ -682,6 +682,8 @@ pub(package) fn sort_choose_pivot<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: 
     return (b, swaps);
 }
 
+@cold
+@noinline
 pub(package) const fn sort_break_patterns<T>(v: []mut T, lo: usize, hi: usize)
     requires lo <= hi && hi <= v.len()
     ensures v.view().len() == old(v.view()).len()
@@ -733,6 +735,8 @@ pub(package) const fn sort_break_patterns<T>(v: []mut T, lo: usize, hi: usize)
     }
 }
 
+@cold
+@noinline
 pub(package) fn sort_partial_insertion<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: L) bool
     requires lo <= hi && hi <= v.len()
     ensures v.view().len() == old(v.view()).len()
@@ -1578,6 +1582,8 @@ lemma pdq_heap_pop_step<T, L: SortLess<T>>(less: L, sb: Seq<T>, s: Seq<T>, lo: i
     pdq_heap_pop_range::<T, L>(less, sb, s, lo, end, hi);
 }
 
+@cold
+@noinline
 pub(package) fn pdq_heapsort<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: L)
     requires lo <= hi && hi <= v.len()
     ensures v.view().len() == old(v.view()).len()
@@ -2077,6 +2083,7 @@ pub(package) lemma elem_le_sub_cf<T, L: SortLess<T>>(s: Seq<T>, pred: int, lo: i
     ensures cell_free::<T>() && L::ordered() ==> elem_le_range::<T, L>(s, pred, lo, mid)
 {}
 
+@cold
 @noinline
 fn pdq_fallback<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: L)
     requires lo <= hi && hi <= v.len()

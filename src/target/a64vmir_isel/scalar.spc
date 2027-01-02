@@ -4248,9 +4248,12 @@ extend Isel {
             ins.dst = self.ensure_vreg(mf, i, T_I8);
             ins.src0 = self.val_reg(cr, cfg, mf, t.b);
             ins.src1 = self.val_reg(cr, cfg, mf, t.c);
-            ins.fl |= m::AIF_EARLY_CLOB;
+            ins.fl |= m::AIF_EARLY_CLOB | m::AIF_WFLAGS;
             self.clean[i as usize] = true;
         }
         self.push_ins(mf, ins);
+        if op == O_ACAS {
+            self.set_live_cmp(mf, i, a::EQ);
+        }
     }
 }

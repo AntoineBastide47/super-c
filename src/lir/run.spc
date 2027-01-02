@@ -41,6 +41,7 @@ pub(package) struct Run {
     shape: Vector<bool>,
     pre_insts: Vector<u32>,
     always: Vector<bool>,
+    hint: Vector<bool>,
     sole: Vector<bool>,
     has_caller: Vector<bool>,
     unit: Vector<u32>,
@@ -241,6 +242,8 @@ extend Run {
         shape.resize_default(n);
         let mut always = Vector::<bool>::with_capacity(n);
         always.resize_default(n);
+        let mut hint = Vector::<bool>::with_capacity(n);
+        hint.resize_default(n);
         let mut ok = Vector::<u8>::with_capacity(n);
         ok.resize_default(n);
         let mut unit = Vector::<u32>::with_capacity(n);
@@ -270,6 +273,7 @@ extend Run {
             if sy.kind == SK_FUNC && sy.def != NONE {
                 bunit[sy.def as usize] = sy.unit;
                 always[sy.def as usize] = sy.always;
+                hint[sy.def as usize] = sy.inline_hint;
                 if sy.unit < sealed.len() as u32 && sealed[sy.unit as usize] {
                     unit[sy.def as usize] = sy.unit;
                 }
@@ -458,6 +462,7 @@ extend Run {
             pre_insts: pre_insts,
             unit: unit,
             always: always,
+            hint: hint,
             sole: sole,
             has_caller: has_caller,
             bunit: bunit,
@@ -787,7 +792,10 @@ extend Run {
         let can_snap = r.can_snap(p, j);
         let vec = p.cpu_of(b).vector;
         let mut wpre = Option::<Body>::None;
-        let can_inline_size = il::bounded(b, r.cf.inline) || r.pgo_hot != 0 && il::bounded_pgo(b, r.cf.inline);
+        let can_inline_size = il::bounded(b, r.cf.inline) || r.pgo_hot != 0 && il::bounded_pgo(b, r.cf.inline) || r.hint[j as usize] && il::bounded_hint(
+            b,
+            r.cf.inline,
+        );
         if vec != 0 && r.inline && r.shape[j as usize] && can_snap && !b.naked && (can_inline_size || r.always[j as usize]) && sc.o.has_wide(
             b,
             vec,
@@ -823,7 +831,10 @@ extend Run {
         }
         // Phase 3: loop normalization, iterative loop optimization/vectorization rounds, rotation, and SLP vectorization.
         let snap = r.inline && r.shape[j as usize] && can_snap && bu.vector != 0 && !packed(b);
-        let want = snap && (il::bounded(b, r.cf.inline) || r.pgo_hot != 0 && il::bounded_pgo(b, r.cf.inline) || r.always[j as usize]);
+        let want = snap && (il::bounded(b, r.cf.inline) || r.pgo_hot != 0 && il::bounded_pgo(b, r.cf.inline) || r.hint[j as usize] && il::bounded_hint(
+            b,
+            r.cf.inline,
+        ) || r.always[j as usize]);
         let straight = want && sc.o.straight(p, b);
         let mut pre = if want && !straight {
             let mut s = replace(&mut sc.o.snap, Body::empty());
@@ -1106,7 +1117,8 @@ extend Run {
             None => &*b,
         };
         let pgo_fit = r.pgo_hot != 0 && il::bounded_pgo(check_b, r.cf.inline);
-        let facts = if fits && il::blocks_contiguous(check_b) && (il::bounded(check_b, r.cf.inline) || pgo_fit || r.always[j as usize] || r.sole[j as usize]) {
+        let hint_fit = r.hint[j as usize] && il::bounded_hint(check_b, r.cf.inline);
+        let facts = if fits && il::blocks_contiguous(check_b) && (il::bounded(check_b, r.cf.inline) || pgo_fit || hint_fit || r.always[j as usize] || r.sole[j as usize]) {
             il::facts(check_b, r.cf.inline) | r.sole[j as usize] as u8 * il::IL_SOLE
         } else {
             0u8
@@ -1202,7 +1214,7 @@ extend Run {
             self.shape[j as usize] as u64 | self.always[j as usize] as u64 << 1 | self.sole[j as usize] as u64 << 2 | self.can_snap(
                 p,
                 j,
-            ) as u64 << 3,
+            ) as u64 << 3 | self.hint[j as usize] as u64 << 4,
         );
         ch::body_hash(&mut h, p, b, false, self.lines, ins);
         return h.key();
@@ -2665,8 +2677,28 @@ fn rare_scan_chunk(raw: *mut void, c: usize) {
     }
 }
 
+const fn body_is_noreturn(b: &Body) bool {
+    if b.blocks.len() == 0 || b.tail_call {
+        return false;
+    }
+    for i in 0..b.insts.len() {
+        if b.insts[i].op == O_RET {
+            return false;
+        }
+    }
+    return true;
+}
+
 fn mark_rare_callees(pk: &mut Package, held: u32, jobs: u32) {
     let ns = pk.syms.len();
+    for s in 0..ns {
+        let y = pk.syms[s];
+        if y.kind == SK_FUNC && y.def != NONE && y.def < held && !y.no_pm && body_is_noreturn(
+            &pk.bodies[y.def as usize],
+        ) {
+            pk.syms.index_mut(s).no_pm = true;
+        }
+    }
     let mut seen_call = Vector::<bool>::new();
     let mut bad = Vector::<bool>::new();
     let mut pinned = Vector::<bool>::new();

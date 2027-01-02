@@ -140,6 +140,7 @@ pub(package) struct Lower {
     pub(module) err: str<'static>,
     pub(module) dump: String,
     pub(module) dbg: bool,
+    pub(module) drop_noinline: bool,
     pub(module) ctr: u32,
     pub(module) m: ModuleId,
     pub(module) file: u32,

@@ -190,7 +190,8 @@ Convention modules (`src/target/sysv.spc`, `win64.spc`, `aapcs64.spc`, `wasmabi.
     functions tail-calling an internal callee whose aggregate return ABI differs align that
     callee to C-ABI via `w64::align_cabi_tail_callees` (`ret_abi_differs`).
 - On arm64 and x86-64 (SysV and Win64), non-C-reachable `place::cold_abi` functions without
-  `Sym.no_pm` (set by `outline_cold` on noreturn/immediate-return regions) use `preserve_most`
+  `Sym.no_pm` (set by `outline_cold` on noreturn/immediate-return regions and by `mark_rare_callees`
+  on package-defined `noreturn` functions, persisted via `HELD_NO_PM`) use `preserve_most`
   (`place::preserve_most`): the callee saves extra scratch registers (`x2..x15`/`q8..q29` on arm64;
   `rcx`/`rsi`/`rdi`/`r8..r11` + `xmm2..xmm15` on SysV x64; `rcx`/`r8..r11` + `xmm2..xmm5` on
   Win64), avoiding caller spill stubs around cold calls, and is excluded from 17 to 32 byte

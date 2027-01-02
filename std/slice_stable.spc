@@ -647,6 +647,7 @@ lemma symmerge_join_cf<T, L: SortLess<T>>(
 // Zero-allocation divide-and-conquer stable merge (SymMerge) of `v[a..m]` and `v[m..b]`.
 // Splits at the median via binary search, rotates the middle block, and recurses; switches to
 // buffered merge whenever the smaller run fits inside `buf`.
+@noinline
 fn stable_symmerge<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b: usize, less: L, buf: []mut T)
     requires a < m && m < b && b <= v.len() && b <= isize::MAX as usize && (buf.len() == 0 || sizeof(T) > 0)
     ensures v.view().len() == old(v.view()).len() && buf.view().len() == old(buf.view()).len()
@@ -839,6 +840,7 @@ const fn powersort_power(n: usize, s1: usize, e1: usize, e2: usize) u32
 
 // Identify the next natural run starting at `v[start..hi]`: reverses a strictly descending run
 // in place (preserving stability by requiring strict `<`), then extends short runs via insertion sort.
+@noinline
 fn stable_next_run<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, start: usize, less: L) usize
     requires lo <= start && start < hi && hi <= v.len()
     ensures |r| start < r && r <= hi && v.view().len() == old(v.view()).len()
@@ -954,6 +956,7 @@ fn stable_next_run<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, start: u
     return end;
 }
 
+@noinline
 fn stable_merge_runs<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b: usize, less: L, buf: []mut T)
     requires a < m && m < b && b <= v.len() && b <= isize::MAX as usize && (buf.len() == 0 || sizeof(T) > 0)
     ensures v.view().len() == old(v.view()).len() && buf.view().len() == old(buf.view()).len()
@@ -1200,7 +1203,6 @@ lemma powersort_keep_stack_cf<T, L: SortLess<T>>(
     }
 }
 
-@always_inline
 fn stable_powersort_flush<T, L: SortLess<T>>(
     v: []mut T,
     lo: usize,
@@ -1815,6 +1817,7 @@ lemma rot_trinity_mid_r<T>(s0: Seq<T>, s: Seq<T>, lo: int, hi: int, left: int, a
 
 // In-place Trinity rotation (`v[lo..hi]` rotated left by `left`) when `left < right`:
 // interleaves 4-pointer bridge swaps with a final reversal of the remaining suffix.
+@noinline
 const fn stable_rotate_trinity_l<T>(v: []mut T, lo: usize, hi: usize, left: usize)
     requires lo <= hi && hi <= v.len() && left <= hi - lo && left < hi - lo - left
     ensures v.view().len() == old(v.view()).len()
@@ -1918,6 +1921,7 @@ const fn stable_rotate_trinity_l<T>(v: []mut T, lo: usize, hi: usize, left: usiz
 
 // In-place Trinity rotation (`v[lo..hi]` rotated left by `left`) when `right <= left`:
 // symmetric 4-pointer bridge swaps favoring the shorter right segment, followed by a prefix reversal.
+@noinline
 const fn stable_rotate_trinity_r<T>(v: []mut T, lo: usize, hi: usize, left: usize)
     requires lo <= hi && hi <= v.len() && left <= hi - lo && hi - lo - left <= left
     ensures v.view().len() == old(v.view()).len()
@@ -2019,6 +2023,7 @@ const fn stable_rotate_trinity_r<T>(v: []mut T, lo: usize, hi: usize, left: usiz
     rot_trinity_after_rev(s0, sb, v.view(), lo as int, hi as int, left as int, a as int, d as int);
 }
 
+@noinline
 const fn stable_rotate_bridge_r<T>(v: []mut T, lo: usize, hi: usize, left: usize, buf: []mut T)
     requires lo <= hi && hi <= v.len() && left <= hi - lo
     requires left < hi - lo - left && hi - lo - left - left <= buf.len() && sizeof(T) > 0
@@ -2063,6 +2068,7 @@ const fn stable_rotate_bridge_r<T>(v: []mut T, lo: usize, hi: usize, left: usize
     rot_bridge_r_join(s0, b0, v1, v.view(), lo as int, hi as int, left as int);
 }
 
+@noinline
 const fn stable_rotate_bridge_l<T>(v: []mut T, lo: usize, hi: usize, left: usize, buf: []mut T)
     requires lo <= hi && hi <= v.len() && left <= hi - lo
     requires hi - lo - left < left && left - (hi - lo - left) <= buf.len() && sizeof(T) > 0

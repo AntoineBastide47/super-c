@@ -32,7 +32,12 @@ fn emit_panic_thunk(cr: &mut place::Core, cfg: &m::MirCfg, msg_idx: u32, prefix:
     }
     let text = String::from_str(cr.p().spell(cr.p().msgs[cr.b().msgs[msg_idx as usize] as usize]));
     let os = cr.cstr(&text);
-    let nm = format("{}{}", prefix, os);
+    let weak_comdat = (cr.p().split & ob::SPLIT_FUNCS) != 0;
+    let nm = if weak_comdat {
+        place::panic_thunk_name(prefix, &text)
+    } else {
+        format("{}{}", prefix, os)
+    };
     let k = cr.obj().sym(&nm);
     if cr.obj().syms[k as usize].sec != ob::NOSEC {
         return k;
@@ -44,7 +49,12 @@ fn emit_panic_thunk(cr: &mut place::Core, cfg: &m::MirCfg, msg_idx: u32, prefix:
     };
     let sec = cr.cold_sec(cold);
     let o = cr.obj();
-    let at = o.define(k, sec, 4, 12, ob::SF_FUNC);
+    let sflags = if weak_comdat {
+        ob::SF_FUNC | ob::SF_GLOBAL | ob::SF_HIDDEN | ob::SF_WEAK
+    } else {
+        ob::SF_FUNC
+    };
+    let at = o.define(k, sec, 4, 12, sflags);
     let ps = o.sym(target);
     let bs: [u8; 12] = [0x48 | (r >> 3 & 1) << 2, 0x8D, (r & 7) << 3 | 5, 0, 0, 0, 0, 0xE9, 0, 0, 0, 0];
     o.put(sec, bs);

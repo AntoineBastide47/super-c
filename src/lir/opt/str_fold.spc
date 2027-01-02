@@ -44,6 +44,7 @@ pub(module) struct StringSyms {
     pub(module) from_global: u32,
     pub(module) from_str: u32,
     pub(module) free_sized: u32,
+    pub(module) free_large: u32,
 }
 
 extend StringSyms {
@@ -73,6 +74,7 @@ extend StringSyms {
             from_global: NONE,
             from_str: NONE,
             free_sized: NONE,
+            free_large: NONE,
         };
     }
 
@@ -132,13 +134,15 @@ extend StringSyms {
                 ss.from_str = s;
             } else if nm == "sc_lk_free_sized" {
                 ss.free_sized = s;
+            } else if nm == "String__free_large__Global" || nm == "String__free_large" {
+                ss.free_large = s;
             }
         }
         return ss;
     }
 
     const fn any_push(self: &Self) bool {
-        return self.push_bytes != NONE || self.push_str != NONE || self.push_byte != NONE || self.push_i64 != NONE || self.push_u64 != NONE || self.push_f64 != NONE || self.push_f64_prec != NONE || self.push_hex != NONE || self.push_hex_i64 != NONE || self.push_bin != NONE || self.fmt_byte_in != NONE || self.fmt_lit_in != NONE || self.fmt_str_in != NONE || self.fmt_i64_in != NONE || self.fmt_u64_in != NONE || self.fmt_isize_in != NONE || self.fmt_usize_in != NONE || self.fmt_f64_in != NONE || self.fmt_f64_prec_in != NONE || self.fmt_bool_in != NONE || self.fmt_char_in != NONE || self.from_global != NONE || self.from_str != NONE || self.free_sized != NONE;
+        return self.push_bytes != NONE || self.push_str != NONE || self.push_byte != NONE || self.push_i64 != NONE || self.push_u64 != NONE || self.push_f64 != NONE || self.push_f64_prec != NONE || self.push_hex != NONE || self.push_hex_i64 != NONE || self.push_bin != NONE || self.fmt_byte_in != NONE || self.fmt_lit_in != NONE || self.fmt_str_in != NONE || self.fmt_i64_in != NONE || self.fmt_u64_in != NONE || self.fmt_isize_in != NONE || self.fmt_usize_in != NONE || self.fmt_f64_in != NONE || self.fmt_f64_prec_in != NONE || self.fmt_bool_in != NONE || self.fmt_char_in != NONE || self.from_global != NONE || self.from_str != NONE || self.free_sized != NONE || self.free_large != NONE;
     }
 
     const fn is_from(self: &Self, sym: u32) bool {
@@ -522,6 +526,7 @@ const fn sb_check_free_blk(
     ptr: u32,
     ptr_ty: u8,
     free_sized: u32,
+    free_large: u32,
     o: &Opt,
     pred_blk: u32,
     tag_off: i64,
@@ -575,6 +580,12 @@ const fn sb_check_free_blk(
                 continue;
             }
             return false;
+        }
+        if t.op == O_CALL && free_large != NONE && b.syms[t.a as usize] == free_large && t.aux == 1 {
+            if !sb_is_slot(b, b.pool[t.c as usize], s) {
+                return false;
+            }
+            continue;
         }
         if t.op == O_CALL && free_sized != NONE && b.syms[t.a as usize] == free_sized && t.aux == 2 {
             let a0 = b.pool[t.c as usize];
@@ -630,7 +641,7 @@ const fn sb_scan_range(
             if chk_from && t.aux == 2 && t.ty == T_NONE && ss.is_from(sym) {
                 mask |= 1;
             }
-            if has_sz && (ss.is_push(sym) || ss.is_from(sym) || sym == ss.free_sized) {
+            if has_sz && (ss.is_push(sym) || ss.is_from(sym) || sym == ss.free_sized || sym == ss.free_large) {
                 mask |= 2;
             }
             if mask == 3 || mask == 1 && !has_sz {
@@ -1700,6 +1711,7 @@ fn sb_round_chunk(raw: *mut void, _wid: usize) {
                                 ptr,
                                 ptr_ty,
                                 ss.free_sized,
+                                ss.free_large,
                                 &o,
                                 k,
                                 tag_off,

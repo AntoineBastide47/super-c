@@ -2674,7 +2674,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     /// Inserts `key -> value`, replacing the value if `key` is already present.
     ///
     /// Ownership: takes ownership of `key` and `value`; on overwrite the existing key is kept and the duplicate key and old value are freed.
-    @always_inline
+    @inline
     pub const fn insert(self: &mut Map<K, V, A, S>, key: K, value: V)
         panics if self.grow_fails()
         ensures self.view() == old(self.view()).insert(key, value)
@@ -2770,7 +2770,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     }
 
     /// Borrows the value associated with `key`, or returns `None` if absent.
-    @always_inline
+    @inline
     pub const fn get(self: &Map<K, V, A, S>, key: &K) Option<&V>
         ensures |r| r.is_some() == self.view().has(*key)
     {
@@ -2793,7 +2793,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     }
 
     /// Mutably borrows the value associated with `key`, or returns `None` if absent.
-    @always_inline
+    @inline
     pub const fn get_mut(self: &mut Map<K, V, A, S>, key: &K) Option<&mut V>
         ensures |r| r.is_some() == old(self.view()).has(*key)
     {
@@ -2805,7 +2805,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     }
 
     /// Returns `true` if `key` is present in the map.
-    @always_inline
+    @inline
     pub const fn contains_key(self: &Map<K, V, A, S>, key: &K) bool
         ensures |r| r == self.view().has(*key)
     {
@@ -2827,7 +2827,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     }
 
     /// Borrows the value matching borrowed key `key` (`Q: Hash + Equivalent<K>`), or returns `None`.
-    @always_inline
+    @inline
     pub const fn get_by<Q: Hash + Equivalent<K>>(self: &Map<K, V, A, S>, key: &Q) Option<&V> {
         let (found, i) = self.find_by(key);
         if !found {
@@ -2846,7 +2846,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     }
 
     /// Mutably borrows the value matching borrowed key `key`, or returns `None`.
-    @always_inline
+    @inline
     pub const fn get_mut_by<Q: Hash + Equivalent<K>>(self: &mut Map<K, V, A, S>, key: &Q) Option<&mut V> {
         let (found, i) = self.find_by(key);
         if !found {
@@ -2856,7 +2856,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     }
 
     /// Returns `true` if an entry matches borrowed key `key`.
-    @always_inline
+    @inline
     pub const fn contains_key_by<Q: Hash + Equivalent<K>>(self: &Map<K, V, A, S>, key: &Q) bool {
         let (found, _) = self.find_by(key);
         return found;
@@ -3156,7 +3156,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     /// Returns an [`Entry`] handle for `key` to inspect, update, or insert in a single lookup.
     ///
     /// May grow the table when `key` is absent; frees the passed `key` when already occupied.
-    @always_inline
+    @inline
     pub fn entry(self: &mut Map<K, V, A, S>, key: K) Entry<K, V, A, S>
         panics if self.grow_fails()
     {
@@ -3193,7 +3193,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     }
 
     /// Returns a mutable reference to `key`'s value, inserting `value` on a single probe if absent.
-    @always_inline
+    @inline
     pub fn get_or_insert(self: &mut Map<K, V, A, S>, key: K, value: V) &mut V
         panics if self.grow_fails()
     {
@@ -3201,7 +3201,7 @@ extend<K: Hash + Eq, V, A: Allocator, S: BuildHasher> Map<K, V, A, S> {
     }
 
     /// Returns a mutable reference to `key`'s value, inserting `make()` on a single probe if absent.
-    @always_inline
+    @inline
     pub fn get_or_insert_with<F: fn move() V>(self: &mut Map<K, V, A, S>, key: K, make: F) &mut V
         panics if self.grow_fails()
     {

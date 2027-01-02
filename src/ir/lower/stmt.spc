@@ -1197,21 +1197,16 @@ extend Lowerer {
         let it = Ast::builtin(BuiltinType::BT_I32);
         let pl = self.rv_temp(ir::rv(ir::RV_INTRINSIC, 0, 0, ir::IN_SAFEPOINT_C, it), sp);
         let cond = self.copy_op(pl);
-        if self.sp_ladder_b != 0xFFFFFFFFu32 && self.sp_ladder_locals.eq(&self.scope_locals) && self.sp_ladder_defers.eq(
-            &self.defers,
-        ) && self.sp_ladder_pending.eq(&self.pending_lets) {
+        let (exact_b, best_body, best_len) = self.find_cancel_ladder();
+        if exact_b != 0xFFFFFFFFu32 {
             let cont0 = self.open_block();
-            self.branch_on(cond, self.sp_ladder_b, cont0, cont0, sp);
+            self.branch_on(cond, exact_b, cont0, cont0, sp);
             return;
         }
         let ladder_b = self.open_block();
         let cont_b = self.open_block();
         self.branch_bool(cond, ladder_b, cont_b, sp);
-        self.cancel_ladder(cont_b, sp);
-        self.sp_ladder_b = ladder_b;
-        self.sp_ladder_locals = self.scope_locals.clone();
-        self.sp_ladder_defers = self.defers.clone();
-        self.sp_ladder_pending = self.pending_lets.clone();
+        self.cancel_ladder_chained(ladder_b, cont_b, best_body, best_len, sp);
     }
 
     fn lower_while(self: &mut Self, id: NodeId) {

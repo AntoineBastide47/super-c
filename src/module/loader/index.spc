@@ -865,6 +865,8 @@ extend Package {
             req: NODE_NONE,
             tsh: NODE_NONE,
             task_mid: -1,
+            bind_cur: NODE_NONE,
+            tg_spawn: NODE_NONE,
         };
         let rt = self.find("std::parallel::runtime");
         if rt < 0 {
@@ -877,6 +879,11 @@ extend Package {
         cx.req = self.glob_lookup(rt as ModuleId, "request_cancel", false).node;
         cx.tsh = self.glob_lookup(rt as ModuleId, "try_shutdown", false).node;
         cx.task_mid = self.find("std::parallel::task");
+        if cx.task_mid >= 0 {
+            let tmid = cx.task_mid as ModuleId;
+            cx.bind_cur = self.co_ext_method(tmid, "CancelToken", "bind_current");
+            cx.tg_spawn = self.co_ext_method(tmid, "TaskGroup", "spawn");
+        }
         return cx;
     }
 
@@ -1026,7 +1033,9 @@ extend Package {
                 let cd = n.as_data.call;
                 let mut t = pin_callee(a, ni, cd.callee);
                 if cancel && t.node != NODE_NONE {
-                    if !s.c_used && !pth.starts_with("std::") && (cx.task_mid >= 0 && t.module == cx.task_mid as ModuleId || t.module == cx.acc.module && (t.node == cx.req || t.node == cx.tsh)) {
+                    let binds_task = cx.task_mid >= 0 && t.module == cx.task_mid as ModuleId && (t.node == cx.bind_cur || t.node == cx.tg_spawn);
+                    let triggers_rt = t.module == cx.acc.module && (t.node == cx.req || t.node == cx.tsh);
+                    if !s.c_used && !in_std && (binds_task || triggers_rt) {
                         s.c_used = true;
                     }
                     if t.module == cx.acc.module && t.node == cx.acc.node || self.decl_kind(m, t) == NodeKind::NODE_FUNCTION {
@@ -1121,6 +1130,13 @@ extend Package {
                 if r.node != NODE_NONE && self.decl_kind(m, r) == NodeKind::NODE_FUNCTION && !(r.module == m as ModuleId && a.ext_name(
                     r.node,
                 ) == ni) {
+                    if cancel && !s.c_used && !in_std {
+                        let binds_task = cx.task_mid >= 0 && r.module == cx.task_mid as ModuleId && (r.node == cx.bind_cur || r.node == cx.tg_spawn);
+                        let triggers_rt = r.module == cx.acc.module && (r.node == cx.req || r.node == cx.tsh);
+                        if binds_task || triggers_rt {
+                            s.c_used = true;
+                        }
+                    }
                     t = r;
                     s.esc.push(def_key(r));
                 }
@@ -1896,6 +1912,35 @@ extend Package {
                 }
             }
         }
+    }
+
+    fn co_ext_method(self: &Self, mid: ModuleId, ty_name: str, method_name: str) NodeId {
+        let ty = self.glob_lookup(mid, ty_name, true);
+        if ty.node == NODE_NONE || ty.mid != mid {
+            return NODE_NONE;
+        }
+        let a = self.module_ast_const(mid);
+        let src = self.source_of(mid as usize);
+        let items = a.at_const(a.root).as_data.program.items;
+        for i in 0..items.len {
+            let it = a.list(items)[i as usize];
+            let n = a.at_const(it);
+            if n.kind != NodeKind::NODE_EXTEND || a.ext(it).extend_def.interface_type != NODE_NONE {
+                continue;
+            }
+            let tr = a.resolution_def(a.ext(it).extend_def.target_type);
+            if tr.node != ty.node || tr.module != mid {
+                continue;
+            }
+            let ms = a.ext(it).extend_def.items;
+            for j in 0..ms.len {
+                let f = a.list(ms)[j as usize];
+                if a.at_const(f).kind == NodeKind::NODE_FUNCTION && fn_name(a, src, f) == method_name {
+                    return f;
+                }
+            }
+        }
+        return NODE_NONE;
     }
 
     fn co_entries(self: &Self, out: &mut Vector<u64>, par: &mut Vector<u32>) {

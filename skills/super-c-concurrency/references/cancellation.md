@@ -69,6 +69,13 @@ never carries an edge. That function is how a primitive's wait cleanup accepts t
 it reports through its result so the primitive finishes removing its registrations and hands
 back the value it waited with, and the edge fires after the primitive, at its caller. A probe
 placed right after it unwound the primitive mid-cleanup and leaked a channel's unsent payload.
+Masked waits (`Mutex::lock`, `Condvar::wait_masked`, `WaitGroup::wait_masked`,
+`Semaphore::acquire_masked`) never call `cancel_after_wait` (cancellable wrappers call it on
+a cancelled slow-path return), so non-cancellable waits do not taint callers in `cancel_marks`.
+Loop safepoint cancellation (`Package.cancel_used`) activates only when non-std code calls or
+references `CancelToken::bind_current`, `TaskGroup::spawn`, `runtime::request_cancel`, or
+`runtime::try_shutdown`; cleanup ladders prefix-chain enclosing scope drops and share one
+`cancel_ladder_end` exit block per function.
 Whether a body is task-reachable comes from the whole-package analysis above; targets differ
 here, so a probe that is absent on one target may be present on another. Constant evaluation runs the same bodies: no task exists at compile time, so the evaluator folds the probe to 0
 (no cancellation), as it folds the combined safepoint.

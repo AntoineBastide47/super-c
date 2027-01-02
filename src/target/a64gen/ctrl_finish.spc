@@ -1275,7 +1275,12 @@ extend Gen {
 
     fn panic_thunk(self: &mut Self, text: str) u32 {
         let os = self.cr.cstr(text);
-        let nm = format("__sc_pk.{}", os);
+        let weak_comdat = (self.cr.p().split & ob::SPLIT_FUNCS) != 0;
+        let nm = if weak_comdat {
+            place::panic_thunk_name("__sc_pk.", text)
+        } else {
+            format("__sc_pk.{}", os)
+        };
         let cold = self.cold_text();
         let k = self.cr.obj().sym(&nm);
         if self.cr.obj().syms[k as usize].sec != ob::NOSEC {
@@ -1283,7 +1288,12 @@ extend Gen {
         }
         let sec = self.cr.cold_sec(cold);
         let o = self.cr.obj();
-        let at = o.define(k, sec, 2, 12, ob::SF_FUNC);
+        let sflags = if weak_comdat {
+            ob::SF_FUNC | ob::SF_GLOBAL | ob::SF_HIDDEN | ob::SF_WEAK
+        } else {
+            ob::SF_FUNC
+        };
+        let at = o.define(k, sec, 2, 12, sflags);
         let ps = o.sym("__sc_panic");
         let ws: [u32; 3] = [a::adr(true, 0, 0), a::add_imm(true, 0, 0, 0), a::b(0)];
         o.put_words(sec, ws);

@@ -397,7 +397,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
     /// Insert `(key, value)`, replacing and dropping any existing value for an equal key.
     ///
     /// Panics: slab capacity overflows when spilling or growing.
-    @always_inline
+    @inline
     pub fn insert(self: &mut SmallMap<K, V, N, A, S>, key: K, value: V) {
         let hash = self.hasher.hash_one(&key);
         let tag = small_tag(hash);
@@ -436,7 +436,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
     }
 
     /// Return a reference to the value stored for `key`, or `None` if absent.
-    @always_inline
+    @inline
     pub fn get(self: &SmallMap<K, V, N, A, S>, key: &K) Option<&V> {
         let hash = self.hasher.hash_one(key);
         let tag = small_tag(hash);
@@ -457,7 +457,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
     }
 
     /// Return references to the stored `(key, value)` pair matching `key`, or `None` if absent.
-    @always_inline
+    @inline
     pub fn get_key_value(self: &SmallMap<K, V, N, A, S>, key: &K) Option<(&K, &V)> {
         let hash = self.hasher.hash_one(key);
         let tag = small_tag(hash);
@@ -478,7 +478,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
     }
 
     /// Return a mutable reference to the value stored for `key`, or `None` if absent.
-    @always_inline
+    @inline
     pub fn get_mut(self: &mut SmallMap<K, V, N, A, S>, key: &K) Option<&mut V> {
         let hash = self.hasher.hash_one(key);
         let tag = small_tag(hash);
@@ -499,7 +499,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
     }
 
     /// Return `true` if `key` is present in the map.
-    @always_inline
+    @inline
     pub fn contains_key(self: &SmallMap<K, V, N, A, S>, key: &K) bool {
         return self.get(key).is_some();
     }

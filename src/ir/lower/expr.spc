@@ -1721,7 +1721,8 @@ extend Lowerer {
                 let lend = pk.sugar_item(loader::SugarItem::SI_CANCEL_LEND);
                 if probe.node != NODE_NONE && lbegin.node != NODE_NONE && lend.node != NODE_NONE {
                     let osp = pk.module_ast_const(ow.module).at_const(ow.node).span;
-                    if pk.co_on(ow.module, osp) && pk.modules.at(ow.module as usize).path.as_str() != "std::parallel::runtime" {
+                    let opth = pk.modules.at(ow.module as usize).path.as_str();
+                    if pk.co_on(ow.module, osp) && opth != "std::parallel::runtime" && opth != "__std::parallel::runtime" {
                         self.chk_on = 2;
                         let rt = pk.find("std::parallel::runtime");
                         if rt >= 0 {
@@ -1838,21 +1839,6 @@ extend Lowerer {
         } else {
             ir::IR_NONE
         };
-        let ladder_b = self.open_block();
-        let cont_b = self.open_block();
-        let mut t = ir::term0(ir::TM_SWITCH, sp);
-        t.a = cond;
-        t.sw_start = self.t.switch_pool.len() as u32;
-        self.t.switch_pool.push(1u64 << 32 | ast::pick(poison, poison_b, ladder_b) as u64);
-        t.sw_len = 1;
-        t.t0 = cont_b;
-        if poison {
-            self.seal(t, poison_b);
-            self.poison_take(res, sp);
-            self.seal(ir::goto_term(ladder_b, sp), ladder_b);
-        } else {
-            self.seal(t, ladder_b);
-        }
         let mut rl = ir::IR_NONE;
         if res != ir::IR_NONE {
             rl = self.t.places.at(res as usize).base;
@@ -1873,7 +1859,47 @@ extend Lowerer {
             self.t.locals.set(l as usize, ld);
             self.scope_locals.push(l);
         }
-        self.cancel_ladder(cont_b, sp);
+        let trivial_poison = self.defers.len() == 0 && !self.active_cancel_has_drop();
+        let (exact_b, best_body, best_len) = if trivial_poison {
+            (0xFFFFFFFFu32, 0xFFFFFFFFu32, 0usize)
+        } else {
+            self.find_cancel_ladder()
+        };
+        let ladder_b = if exact_b != 0xFFFFFFFFu32 {
+            exact_b
+        } else {
+            self.open_block()
+        };
+        let cont_b = self.open_block();
+        let mut t = ir::term0(ir::TM_SWITCH, sp);
+        t.a = cond;
+        t.sw_start = self.t.switch_pool.len() as u32;
+        self.t.switch_pool.push(1u64 << 32 | ast::pick(poison, poison_b, ladder_b) as u64);
+        t.sw_len = 1;
+        t.t0 = cont_b;
+        if poison {
+            self.seal(t, poison_b);
+            self.poison_take(res, sp);
+            if exact_b != 0xFFFFFFFFu32 {
+                self.seal(ir::goto_term(ladder_b, sp), cont_b);
+            } else {
+                self.seal(ir::goto_term(ladder_b, sp), ladder_b);
+                if trivial_poison {
+                    self.emit_trivial_poison_ret(cont_b, sp);
+                } else {
+                    self.cancel_ladder_chained(ladder_b, cont_b, best_body, best_len, sp);
+                }
+            }
+        } else if exact_b != 0xFFFFFFFFu32 {
+            self.seal(t, cont_b);
+        } else {
+            self.seal(t, ladder_b);
+            if trivial_poison {
+                self.emit_trivial_poison_ret(cont_b, sp);
+            } else {
+                self.cancel_ladder_chained(ladder_b, cont_b, best_body, best_len, sp);
+            }
+        }
         self.scope_locals.truncate(mark);
     }
 
@@ -1902,7 +1928,12 @@ extend Lowerer {
         } else {
             ir::IR_NONE
         };
-        let ladder_b = self.open_block();
+        let (exact_b, best_body, best_len) = self.find_cancel_ladder();
+        let ladder_b = if exact_b != 0xFFFFFFFFu32 {
+            exact_b
+        } else {
+            self.open_block()
+        };
         let cont_b = self.open_block();
         let mut t = ir::term0(ir::TM_SWITCH, sp);
         t.a = cond;
@@ -1930,8 +1961,12 @@ extend Lowerer {
             self.seal(ir::goto_term(ladder_b, sp), poison_b);
             self.poison_take(res, sp);
         }
-        self.seal(ir::goto_term(ladder_b, sp), ladder_b);
-        self.cancel_ladder(cont_b, sp);
+        if exact_b != 0xFFFFFFFFu32 {
+            self.seal(ir::goto_term(ladder_b, sp), cont_b);
+        } else {
+            self.seal(ir::goto_term(ladder_b, sp), ladder_b);
+            self.cancel_ladder_chained(ladder_b, cont_b, best_body, best_len, sp);
+        }
     }
 
     pub(module) fn chk_open(self: &mut Self, root: NodeId, stmt: bool) usize {
@@ -2064,7 +2099,91 @@ extend Lowerer {
         }
     }
 
-    pub(module) fn cancel_ladder(self: &mut Self, next: ir::BlockId, sp: tok::Span) {
+    fn active_cancel_has_drop(self: &Self) bool {
+        for i in 0..self.scope_locals.len() {
+            let l = self.scope_locals[i];
+            if self.pending_lets.contains(&l) {
+                continue;
+            }
+            let ty = self.t.locals.at(l as usize).ty;
+            if ty == TYPE_NONE {
+                continue;
+            }
+            let k = self.f.ty(ty).kind;
+            if k != TypeKind::TYPE_BUILTIN && k != TypeKind::TYPE_POINTER && k != TypeKind::TYPE_REFERENCE {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // When `cancel_probe() == 1` (`(*co).unwound` is already 1) and no defers or destructible
+    // locals are live, `cancel_ladder_begin()` + `cancel_ladder_end()` is a pure no-op.
+    fn emit_trivial_poison_ret(self: &mut Self, next: ir::BlockId, sp: tok::Span) {
+        let mut i = self.scope_locals.len();
+        while i > 0 {
+            i -= 1;
+            let l = self.scope_locals[i];
+            if self.pending_lets.contains(&l) {
+                continue;
+            }
+            let lsp = self.t.locals.at(l as usize).span;
+            self.stmt(
+                ir::Statement { kind: ir::ST_STORAGE_DEAD, place: ir::IR_NONE, rvalue: ir::IR_NONE, a: l, span: lsp },
+            );
+        }
+        let mut rt = ir::term0(ir::TM_RETURN, sp);
+        rt.args_len = ir::RET_CANCEL;
+        self.seal(rt, next);
+    }
+
+    fn active_cancel_locals(self: &Self) Vector<ir::LocalId> {
+        let mut out = Vector::<ir::LocalId>::with_capacity(self.scope_locals.len());
+        for i in 0..self.scope_locals.len() {
+            let l = self.scope_locals[i];
+            if !self.pending_lets.contains(&l) {
+                out.push(l);
+            }
+        }
+        return out;
+    }
+
+    pub(module) fn find_cancel_ladder(self: &Self) (ir::BlockId, ir::BlockId, usize) {
+        let active = self.active_cancel_locals();
+        let mut best_body: u32 = 0xFFFFFFFFu32;
+        let mut best_len: usize = 0;
+        for i in 0..self.cancel_ladders.len() {
+            let e = self.cancel_ladders.at(i);
+            if e.locals.eq(&active) && e.defers.eq(&self.defers) {
+                return (e.entry_b, e.body_b, active.len());
+            }
+            let el = e.locals.len();
+            if el <= active.len() && (best_body == 0xFFFFFFFFu32 || el > best_len) {
+                let mut pref = true;
+                for j in 0..el {
+                    if e.locals[j] != active[j] {
+                        pref = false;
+                        break;
+                    }
+                }
+                if pref {
+                    best_body = e.body_b;
+                    best_len = el;
+                }
+            }
+        }
+        return (0xFFFFFFFFu32, best_body, best_len);
+    }
+
+    pub(module) fn cancel_ladder_chained(
+        self: &mut Self,
+        entry_b: ir::BlockId,
+        next: ir::BlockId,
+        best_body: ir::BlockId,
+        best_len: usize,
+        sp: tok::Span,
+    ) {
+        let active = self.active_cancel_locals();
         let pk = self.p();
         let ut = Ast::builtin(BuiltinType::BT_VOID);
         let b0 = self.t.oper_pool.len() as u32;
@@ -2081,34 +2200,52 @@ extend Lowerer {
             sp,
         );
         self.emit_defers_mode(0, 2);
-        let mut i = self.scope_locals.len();
-        while i > 0 {
+        if best_body != 0xFFFFFFFFu32 && best_len == active.len() {
+            self.seal(ir::goto_term(best_body, sp), next);
+            self.cancel_ladders.push(
+                CancelLadder { entry_b: entry_b, body_b: best_body, locals: active, defers: self.defers.clone() },
+            );
+            return;
+        }
+        let body_b = self.open_block();
+        self.seal(ir::goto_term(body_b, sp), body_b);
+        let mut i = active.len();
+        while i > best_len {
             i -= 1;
-            let l = self.scope_locals[i];
-            if self.pending_lets.contains(&l) {
-                continue;
-            }
+            let l = active[i];
             let lsp = self.t.locals.at(l as usize).span;
             self.stmt(
                 ir::Statement { kind: ir::ST_STORAGE_DEAD, place: ir::IR_NONE, rvalue: ir::IR_NONE, a: l, span: lsp },
             );
         }
-        let e0 = self.t.oper_pool.len() as u32;
-        let _ = self.emit_call(
-            pk.sugar_item(loader::SugarItem::SI_CANCEL_LEND),
-            ir::IR_NONE,
-            e0,
-            0,
-            0,
-            0,
-            TYPE_NONE,
-            TYPE_NONE,
-            ut,
-            sp,
+        if best_body != 0xFFFFFFFFu32 {
+            self.seal(ir::goto_term(best_body, sp), next);
+        } else if self.cancel_end_b != 0xFFFFFFFFu32 {
+            self.seal(ir::goto_term(self.cancel_end_b, sp), next);
+        } else {
+            let end_b = self.open_block();
+            self.cancel_end_b = end_b;
+            self.seal(ir::goto_term(end_b, sp), end_b);
+            let e0 = self.t.oper_pool.len() as u32;
+            let _ = self.emit_call(
+                pk.sugar_item(loader::SugarItem::SI_CANCEL_LEND),
+                ir::IR_NONE,
+                e0,
+                0,
+                0,
+                0,
+                TYPE_NONE,
+                TYPE_NONE,
+                ut,
+                sp,
+            );
+            let mut rt = ir::term0(ir::TM_RETURN, sp);
+            rt.args_len = ir::RET_CANCEL;
+            self.seal(rt, next);
+        }
+        self.cancel_ladders.push(
+            CancelLadder { entry_b: entry_b, body_b: body_b, locals: active, defers: self.defers.clone() },
         );
-        let mut rt = ir::term0(ir::TM_RETURN, sp);
-        rt.args_len = ir::RET_CANCEL;
-        self.seal(rt, next);
     }
 
     fn intrinsic_value(self: &mut Self, ik: u8, bv: TypeId, ty: TypeId, sp: tok::Span, dest: ir::PlaceId) ir::OperandId {

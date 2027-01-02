@@ -1674,12 +1674,12 @@ fn wg_done_slow(inner: &WaitGroupInner, prev: i64)
 
 @noinline
 @cold
-fn wg_wait_slow(inner: &WaitGroupInner, cancellable: bool) {
+fn wg_wait_slow(inner: &WaitGroupInner, cancellable: bool) bool {
     if runtime::current() == null {
         let mut spins: i32 = 0;
         while spins < WG_OS_SPINS {
             if inner.count.load(atomics::MemoryOrder::Acquire) <= 0 {
-                return;
+                return true;
             }
             sc_runtime::sc_rt_cpu_relax();
             spins = spins + 1;
@@ -1693,10 +1693,10 @@ fn wg_wait_slow(inner: &WaitGroupInner, cancellable: bool) {
     while inner.count.load(atomics::MemoryOrder::Acquire) > 0 {
         let r = unsafe inner.cv.wait_raw(g.lock_handle(), 0, cancellable, runtime::WK_WAIT_GROUP);
         if cancellable && (r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN) {
-            let _ = runtime::cancel_after_wait(true);
-            return;
+            return false;
         }
     }
+    return true;
 }
 
 @noinline
@@ -1770,7 +1770,7 @@ extend WaitGroup {
         if likely(inner.count.load(atomics::MemoryOrder::Acquire) <= 0) {
             return;
         }
-        wg_wait_slow(inner, false);
+        let _ = wg_wait_slow(inner, false);
     }
     /// Waits until the count reaches zero, returning early with the count unchanged if cancelled.
     pub fn wait(self: &WaitGroup) {
@@ -1778,7 +1778,9 @@ extend WaitGroup {
         if likely(inner.count.load(atomics::MemoryOrder::Acquire) <= 0) {
             return;
         }
-        wg_wait_slow(inner, true);
+        if !wg_wait_slow(inner, true) {
+            let _ = runtime::cancel_after_wait(true);
+        }
     }
     /// Waits up to `d` for the count to reach zero, returning `false` on timeout or cancellation.
     pub fn wait_timeout(self: &WaitGroup, d: time::Duration) bool {
@@ -1924,7 +1926,7 @@ fn sem_try_take(inner: &SemaphoreInner) bool {
 
 @noinline
 @cold
-fn sem_acquire_slow(inner: &SemaphoreInner, cancellable: bool)
+fn sem_acquire_slow(inner: &SemaphoreInner, cancellable: bool) bool
     panics if true
 {
     let _ = inner.waiters.fetch_add(1, atomics::MemoryOrder::SeqCst);
@@ -1935,10 +1937,10 @@ fn sem_acquire_slow(inner: &SemaphoreInner, cancellable: bool)
     while !sem_try_take(inner) {
         let r = unsafe inner.cv.wait_raw(g.lock_handle(), 0, cancellable, runtime::WK_SEMAPHORE);
         if cancellable && (r == runtime::WR_CANCEL || r == runtime::WR_SHUTDOWN) {
-            let _ = runtime::cancel_after_wait(true);
-            return;
+            return false;
         }
     }
+    return true;
 }
 
 @noinline
@@ -2015,7 +2017,7 @@ extend Semaphore {
         if likely(sem_try_take(inner)) {
             return;
         }
-        sem_acquire_slow(inner, false);
+        let _ = sem_acquire_slow(inner, false);
     }
     /// Acquires one permit, parking until available; returns without a permit if cancelled.
     pub fn acquire(self: &Semaphore)
@@ -2025,7 +2027,9 @@ extend Semaphore {
         if likely(sem_try_take(inner)) {
             return;
         }
-        sem_acquire_slow(inner, true);
+        if !sem_acquire_slow(inner, true) {
+            let _ = runtime::cancel_after_wait(true);
+        }
     }
     /// Attempts to acquire one permit within `d`, returning `false` on timeout or cancellation.
     pub fn acquire_timeout(self: &Semaphore, d: time::Duration) bool

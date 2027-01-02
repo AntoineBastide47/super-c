@@ -1044,7 +1044,11 @@ extend Lower {
         };
         let args: []Value = [a];
         let tys: []u32 = [T_PTR as u32];
-        let _ = self.call_sym(&fs, args, tys, T_NONE);
+        let ci = self.call_sym(&fs, args, tys, T_NONE);
+        if self.drop_noinline && ci != VNONE {
+            let sg = self.b.insts[ci as usize].b;
+            self.b.pool[sg as usize + 1] |= SIG_NOINLINE;
+        }
         return true;
     }
 }

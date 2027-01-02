@@ -124,6 +124,13 @@ pub(module) const fn member_data(sub: NodeId, index: u32) u32 {
 
 /// Reusable AST-to-Core-IR lowering driver holding the in-progress `CoreTables`, scope/defer stacks,
 /// and optional borrowck replay tape; pool capacities persist across `retarget`/`relower_const` calls.
+pub(module) struct CancelLadder {
+    pub(module) entry_b: u32,
+    pub(module) body_b: u32,
+    pub(module) locals: Vector<ir::LocalId>,
+    pub(module) defers: Vector<NodeId>,
+}
+
 pub(package) struct Lowerer {
     pub(package) f: facts::TypedFacts,
     pub(package) pkg: *const loader::Package,
@@ -173,10 +180,8 @@ pub(package) struct Lowerer {
     pub(module) chk_on: u8,
     pub(module) chk_caw_m: ModuleId,
     pub(module) chk_caw_n: NodeId,
-    pub(module) sp_ladder_b: u32,
-    pub(module) sp_ladder_locals: Vector<ir::LocalId>,
-    pub(module) sp_ladder_defers: Vector<NodeId>,
-    pub(module) sp_ladder_pending: Vector<ir::LocalId>,
+    pub(module) cancel_end_b: u32,
+    pub(module) cancel_ladders: Vector<CancelLadder>,
     pub(module) u32_pool: Vector<Vector<u32>>,
     pub(module) views: ViewDecls,
     pub(module) lay: lay::Svc,
@@ -372,7 +377,7 @@ extend Lowerer {
             ext: ext_none(),
             contract_fn: NODE_NONE,
             chk_caw_n: NODE_NONE,
-            sp_ladder_b: 0xFFFFFFFFu32,
+            cancel_end_b: 0xFFFFFFFFu32,
             lay: lay::Svc::new(pkg),
             views: ViewDecls {
                 ok: false,
@@ -479,10 +484,8 @@ extend Lowerer {
         self.pending_lets.truncate(0);
         self.forget_known(0);
         self.chk_on = 0;
-        self.sp_ladder_b = 0xFFFFFFFFu32;
-        self.sp_ladder_locals.truncate(0);
-        self.sp_ladder_defers.truncate(0);
-        self.sp_ladder_pending.truncate(0);
+        self.cancel_end_b = 0xFFFFFFFFu32;
+        self.cancel_ladders.truncate(0);
         self.cur = 0;
         self.run_start = 0;
     }

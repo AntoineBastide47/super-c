@@ -2398,6 +2398,24 @@ pub(package) const fn float_bits(lt: u8, k: u32) u64 {
     return fl::f64_bits(k as f64);
 }
 
+pub(package) fn panic_thunk_name(prefix: str, text: str) String {
+    let mut h: u64 = 0xCBF29CE484222325;
+    for i in 0..text.len() {
+        h = (h ^ text.byte_at(i) as u64).wrapping_mul(0x100000001B3);
+    }
+    let hex: [u8; 16] = [b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f'];
+    let mut out = String::with_capacity(prefix.len() + 24);
+    out.push_str(prefix);
+    let mut sh: i32 = 60;
+    while sh >= 0 {
+        out.push_byte(hex[(h >> sh as u64 & 15) as usize]);
+        sh -= 4;
+    }
+    out.push_byte(b'.');
+    out.push_u64(text.len() as u64);
+    return out;
+}
+
 /// Return true when `y` uses the cold/preserve-most path: `@cold`, inferred rare-only callee, or
 /// internal `std` growth/rehash slow paths (which avoid `@cold` so warm `Vector::new(); push()` stays warm).
 pub(package) const fn cold_abi(y: Sym, nm: str) bool {

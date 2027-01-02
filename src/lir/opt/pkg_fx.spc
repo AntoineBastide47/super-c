@@ -2197,6 +2197,9 @@ extend Opt {
                 ret_hi = b.seed_ret_hi;
             }
         }
+        if is_pure_free_p0(p, b, &self.csums, &self.has_csum) {
+            ret_flags |= RET_FREE_P0;
+        }
         return BodySum {
             fx: f,
             ret_flags: ret_flags,
@@ -2209,6 +2212,48 @@ extend Opt {
             rel1: rel1,
         };
     }
+}
+
+const fn is_pure_free_p0(p: &Package, b: &Body, csums: &Vector<BodySum>, has_csum: &Vector<bool>) bool {
+    if b.blocks.len() != 1 || b.sig == NONE || b.pool[b.sig as usize + 2] != T_NONE {
+        return false;
+    }
+    let bk = b.blocks[0];
+    if bk.param_len == 0 || b.params[bk.param_start as usize] != T_PTR {
+        return false;
+    }
+    let p0 = VPARAM | bk.param_start;
+    let mut frees: u32 = 0;
+    for i in bk.start..bk.start + bk.len {
+        let t = b.insts[i as usize];
+        let op = t.op;
+        if op == O_RET {
+            continue;
+        }
+        if op == O_CALL {
+            if frees != 0 || t.ty != T_NONE || t.aux == 0 || b.pool[t.c as usize] != p0 {
+                return false;
+            }
+            for q in 1..t.aux as u32 {
+                if b.pool[(t.c + q) as usize] == p0 {
+                    return false;
+                }
+            }
+            let is_f = named_alloc(p, b, t) == ALLOC_FREE || t.a as usize < has_csum.len() && has_csum[t.a as usize] && (csums[t.a as usize].ret_flags & RET_FREE_P0) != 0;
+            if !is_f {
+                return false;
+            }
+            frees += 1;
+            continue;
+        }
+        if op == O_CALLIND || op == O_LOAD || op == O_STORE || op == O_MEMCPY || op == O_MEMSET || op == O_PANIC || op == O_UNREACHABLE || op == O_ASM || op == O_SYS || op >= O_ALOAD && op <= O_FENCE || op >= O_VASTART && op <= O_VAEND || op == O_VOP {
+            return false;
+        }
+        if t.a == p0 || t.b == p0 || t.c == p0 {
+            return false;
+        }
+    }
+    return frees == 1;
 }
 
 /// Stamp `SIG_NONNULL` / `SIG_BOOL` onto `b`'s return signature when proven by `ret_flags`.
