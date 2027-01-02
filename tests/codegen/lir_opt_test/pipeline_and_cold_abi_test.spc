@@ -2909,3 +2909,79 @@ b3:
     assert(!body.contains("none"), body.as_str());
     let _ = sb;
 }
+
+// `Run::reuse` counts the original non-duplicate optimization jobs (`0..old_held`); `materialize_tiers`
+// must keep `Run.held` at `old_held` so appending tier clones does not index past `Run.dup` or inflate `nj`.
+@test
+fn reuse_counts_original_jobs_after_materializing_tier_clones() {
+    let text = M"(lir ptr 8
+sym @add8 fn global noinline
+fn @add8
+  sig (ptr, ptr, ptr) -> void
+  ref p0 32 noalias
+  ref p1 32 readonly
+  ref p2 32 readonly
+b0(v0: ptr, v1: ptr, v2: ptr):
+  v3 = load.i32 v1 align 2
+  v4 = load.i32 v2 align 2
+  v5 = add.i32 v3, v4
+  store v5, v0 align 2
+  v6 = load.i32 v1+4 align 2
+  v7 = load.i32 v2+4 align 2
+  v8 = add.i32 v6, v7
+  store v8, v0+4 align 2
+  v9 = load.i32 v1+8 align 2
+  v10 = load.i32 v2+8 align 2
+  v11 = add.i32 v9, v10
+  store v11, v0+8 align 2
+  v12 = load.i32 v1+12 align 2
+  v13 = load.i32 v2+12 align 2
+  v14 = add.i32 v12, v13
+  store v14, v0+12 align 2
+  v15 = load.i32 v1+16 align 2
+  v16 = load.i32 v2+16 align 2
+  v17 = add.i32 v15, v16
+  store v17, v0+16 align 2
+  v18 = load.i32 v1+20 align 2
+  v19 = load.i32 v2+20 align 2
+  v20 = add.i32 v18, v19
+  store v20, v0+20 align 2
+  v21 = load.i32 v1+24 align 2
+  v22 = load.i32 v2+24 align 2
+  v23 = add.i32 v21, v22
+  store v23, v0+24 align 2
+  v24 = load.i32 v1+28 align 2
+  v25 = load.i32 v2+28 align 2
+  v26 = add.i32 v24, v25
+  store v26, v0+28 align 2
+  ret
+)";
+    let mut err = String::new();
+    let mut pk = lparse::parse(text, &mut err).unwrap();
+    pk.vops = VOPS_ALL;
+    let mut hi_cpu = pk.cpu;
+    hi_cpu.vector = 32;
+    hi_cpu.own = true;
+    pk.simd_tiers.push(SimdTier { cpu: hi_cpu, cmp_eq: false });
+    let none = Vector::<bool>::new();
+    let bu = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 32,
+        interleave: 2,
+        fin: 0,
+    };
+    let mut r = lrun::Run::new(&mut pk, &none, lopt::Config { inline: il::SPEED, loops: bu, jobs: 1 });
+    for k in 0..r.order.len() {
+        r.job(r.order[k]);
+    }
+    r.finish(&mut pk);
+    assert(pk.bodies.len() > 1, "tier clone materialized");
+    let (nj, nr) = r.reuse();
+    assert_eq(nj, 1u32);
+    assert_eq(nr, 0u32);
+}

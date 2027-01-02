@@ -1358,6 +1358,145 @@ fn scratch_writers_and_hot_warm_cold_text_ordering() {
     }
 }
 
+fn short_coff_import(sym: str, dll: str) Vector<u8> {
+    let mut imp = Vector::<u8>::new();
+    let names_len = sym.len() + 1 + dll.len() + 1;
+    for v in [0u16, 0xFFFF, 0, 0x8664] {
+        ob::w16(&mut imp, v);
+    }
+    ob::w32(&mut imp, 0);
+    ob::w32(&mut imp, names_len as u32);
+    ob::w16(&mut imp, 0);
+    ob::w16(&mut imp, 0x4);
+    for c in sym.bytes() {
+        imp.push(c);
+    }
+    imp.push(0);
+    for c in dll.bytes() {
+        imp.push(c);
+    }
+    imp.push(0);
+    return imp;
+}
+
+// COFF splitting (`SPLIT_FUNCS`) splits `.text$h` and `.text$u` into per-symbol COMDAT sections so
+// weak panic thunks (`SF_WEAK`) in `.text$u` receive `IMAGE_COMDAT_SELECT_ANY` (2) and deduplicate
+// across objects during PE linking even when preceded by other cold symbols in `.text$u`.
+@test
+fn coff_splits_hot_cold_text_and_pe_deduplicates_weak_comdats() {
+    let mut o1 = ob::Obj::new();
+    let s1_hot = o1.named(".text$h", true);
+    let s1_cold = o1.named(".text$u", true);
+    let k1_hot_a = o1.sym("hot_a");
+    let k1_hot_b = o1.sym("hot_b");
+    let k1_cold = o1.sym("cold_a");
+    let k1_weak = o1.sym("__sc_pk.shared_msg");
+    let k1_fn = o1.sym("fn_a");
+    o1.define(k1_hot_a, s1_hot, 4, 1, ob::SF_GLOBAL | ob::SF_FUNC);
+    o1.put(s1_hot, [0xC3u8]);
+    o1.define(k1_hot_b, s1_hot, 4, 1, ob::SF_GLOBAL | ob::SF_FUNC);
+    o1.put(s1_hot, [0xC3u8]);
+    o1.define(k1_cold, s1_cold, 4, 1, ob::SF_GLOBAL | ob::SF_FUNC);
+    o1.put(s1_cold, [0xC3u8]);
+    o1.define(k1_weak, s1_cold, 4, 1, ob::SF_FUNC | ob::SF_GLOBAL | ob::SF_HIDDEN | ob::SF_WEAK);
+    o1.put(s1_cold, [0xC3u8]);
+    o1.define(k1_fn, ob::S_TEXT, 4, 5, ob::SF_GLOBAL | ob::SF_FUNC);
+    o1.put(ob::S_TEXT, [0xE9u8, 0, 0, 0, 0]);
+    o1.reloc(ob::S_TEXT, 2, 1, k1_weak, -4); // R_PLT32
+
+    let mut obj1 = Vector::<u8>::new();
+    coff::write(&o1, ob::SPLIT_FUNCS, &mut obj1);
+    let b1 = obj1.as_slice();
+    let nsec = lu::r16(b1, 2) as usize;
+    let symoff = lu::r32(b1, 8) as usize;
+    let nsym = lu::r32(b1, 12) as usize;
+    let stroff = symoff + 18 * nsym;
+    assert_eq(nsec, 5usize);
+    for s in 0..nsec {
+        let fl = lu::r32(b1, 20 + 40 * s + 36);
+        assert((fl & coff::SCN_LNK_COMDAT) != 0, "split .text$h/.text$u section is COMDAT");
+    }
+    let mut weak_sel: u8 = 0;
+    let mut cold_sel: u8 = 0;
+    let mut i: usize = 0;
+    while i < nsym {
+        let e = symoff + 18 * i;
+        let cls = b1[e + 16];
+        let sec = lu::r16(b1, e + 12) as usize;
+        let naux = b1[e + 17] as usize;
+        if cls == 2 && sec > 0 {
+            let nm = if lu::r32(b1, e) == 0 {
+                lu::cstr(b1, stroff + lu::r32(b1, e + 4) as usize)
+            } else {
+                lu::cstr(b1[e..e + 8], 0)
+            };
+            let sec_sym = symoff + 18 * 2 * (sec - 1);
+            let sel = b1[sec_sym + 18 + 14];
+            if nm == "__sc_pk.shared_msg" {
+                weak_sel = sel;
+            } else if nm == "cold_a" {
+                cold_sel = sel;
+            }
+        }
+        i += 1 + naux;
+    }
+    assert_eq(weak_sel, 2u8);
+    assert_eq(cold_sel, 1u8);
+
+    let mut o2 = ob::Obj::new();
+    let s2_cold = o2.named(".text$u", true);
+    let k2_weak = o2.sym("__sc_pk.shared_msg");
+    let k2_cold = o2.sym("cold_b");
+    let k2_fn = o2.sym("fn_b");
+    o2.define(k2_weak, s2_cold, 4, 1, ob::SF_FUNC | ob::SF_GLOBAL | ob::SF_HIDDEN | ob::SF_WEAK);
+    o2.put(s2_cold, [0xC3u8]);
+    o2.define(k2_cold, s2_cold, 4, 1, ob::SF_GLOBAL | ob::SF_FUNC);
+    o2.put(s2_cold, [0xC3u8]);
+    o2.define(k2_fn, ob::S_TEXT, 4, 5, ob::SF_GLOBAL | ob::SF_FUNC);
+    o2.put(ob::S_TEXT, [0xE9u8, 0, 0, 0, 0]);
+    o2.reloc(ob::S_TEXT, 2, 1, k2_weak, -4);
+    let mut obj2 = Vector::<u8>::new();
+    coff::write(&o2, ob::SPLIT_FUNCS, &mut obj2);
+
+    let p = cli::proj_new();
+    let dir = p.dir();
+    let p1 = format("{}/a.o", dir);
+    let p2 = format("{}/b.o", dir);
+    assert(fs::publish(&p1, &obj1).is_ok(), "write a.o");
+    assert(fs::publish(&p2, &obj2).is_ok(), "write b.o");
+    let k32 = ar_of([("k32.o", short_coff_import("ExitProcess", "kernel32.dll"))]);
+    let ucrt = ar_of(
+        [
+            ("u0.o", short_coff_import("_initialize_onexit_table", "ucrtbase.dll")),
+            ("u1.o", short_coff_import("_register_onexit_function", "ucrtbase.dll")),
+            ("u2.o", short_coff_import("_execute_onexit_table", "ucrtbase.dll")),
+        ],
+    );
+    assert(fs::publish(format("{}/libkernel32.a", dir).as_str(), &k32).is_ok(), "stub kernel32");
+    assert(fs::publish(format("{}/libucrtbase.a", dir).as_str(), &ucrt).is_ok(), "stub ucrtbase");
+    let mut objs = Vector::<String>::new();
+    objs.push(p1);
+    objs.push(p2);
+    let mut dirs = Vector::<String>::new();
+    dirs.push(String::from_str(dir));
+    let out = format("{}/out.dll", dir);
+    let opts = pe::Opts {
+        out: out.clone(),
+        shared: true,
+        objs: objs,
+        libs: Vector::<String>::new(),
+        dirs: dirs,
+        strip: false,
+        stack: 0,
+        gc: true,
+        fold: true,
+        exports: None,
+        jobs: 1,
+    };
+    let mut err = String::new();
+    assert(pe::link(&opts, &mut err), err.as_str());
+}
+
 // Post-link Wasm bytecode peephole: folds constants, turns `local.set X; local.get X` into
 // `local.tee X`, inverts `i32.lt_s; i32.eqz` into `i32.ge_s`, drops dead code after `return`,
 // strips redundant trailing `return`, and prunes unused locals.

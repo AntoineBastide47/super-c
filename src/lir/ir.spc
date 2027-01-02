@@ -579,6 +579,22 @@ pub(package) const fn zero_vec(b: &Body, v: Value) bool
     return true;
 }
 
+/// Whether `t` is a predicated `O_VOP` (`VOP_PRED` or a masked, compress, or expand SIMD op).
+pub(package) const fn vop_is_pred(t: Inst) bool {
+    if t.op != O_VOP {
+        return false;
+    }
+    if (t.aux & VOP_PRED) != 0 {
+        return true;
+    }
+    let code = (t.aux & VOP_CODE) as u32;
+    if code < core::OP_SIMD || code >= core::OP_CMP_LANES {
+        return false;
+    }
+    let c = (code - core::OP_SIMD) as u8;
+    return c == core::SIMD_LOAD_MASKED_PTR || c == core::SIMD_STORE_MASKED_PTR || c == core::SIMD_LOAD_MASKED || c == core::SIMD_STORE_MASKED || c == core::SIMD_COMPRESS || c == core::SIMD_COMPRESS_STORE || c == core::SIMD_EXPAND;
+}
+
 pub(package) const fn pred_mask_max(b: &Body, t: Inst, max_bytes: u32) (u16, Value, Value) {
     let code = (t.aux & VOP_CODE) as u32;
     let ld = code == core::OP_SIMD + core::SIMD_LOAD_MASKED_PTR as u32;

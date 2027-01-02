@@ -3537,7 +3537,7 @@ const fn ctor_section(p: &loader::Package) str<'static> {
     };
 }
 
-pub(module) fn native_registry(p: &loader::Package, zst: &Vector<u64>, roots: str, has_ct: bool, out: &mut Vector<u8>) bool {
+pub(package) fn native_registry_lir(p: &loader::Package, zst: &Vector<u64>, roots: str, has_ct: bool) String {
     let ptr = lay::target_for(p.arch).ptr as u32;
     let int = pick(ptr == 4, "i32", "i64");
     let al: u32 = if ptr == 4 {
@@ -3609,6 +3609,11 @@ pub(module) fn native_registry(p: &loader::Package, zst: &Vector<u64>, roots: st
     if cbe::sve_byte(p) {
         emit_hwcap_byte(&mut t, ctor_section(p), &mut auxv, "__sc_sve", tgt::SVE_HWCAP_BIT as i64, ptr, al);
     }
+    return t;
+}
+
+pub(module) fn native_registry(p: &loader::Package, zst: &Vector<u64>, roots: str, has_ct: bool, out: &mut Vector<u8>) bool {
+    let t = native_registry_lir(p, zst, roots, has_ct);
     return compile_lir_obj(p, &t, "the registry", out);
 }
 

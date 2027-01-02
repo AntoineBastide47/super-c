@@ -390,7 +390,7 @@ const fn splits(o: &Obj, k: u8, split: u8) bool {
     }
     if k >= S_COUNT && o.secs[k as usize].code {
         let nm = o.secs[k as usize].name.as_str();
-        return (split & SPLIT_FUNCS) != 0 && (nm == ".text.hot" || nm == ".text.unlikely");
+        return (split & SPLIT_FUNCS) != 0 && (nm == ".text.hot" || nm == ".text.unlikely" || nm == ".text$h" || nm == ".text$u");
     }
     return (split & SPLIT_DATA) != 0 && k != S_CSTR && k < S_COUNT;
 }
