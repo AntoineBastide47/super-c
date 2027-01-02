@@ -4,7 +4,6 @@
 // and extracts COFF import library symbols (`read_coff_imports`).
 
 import link::util as lu;
-import std::platform::batch_fs as bfs;
 import target::native as nat;
 import utils::names as nm;
 import codegen::obj as ob;
@@ -13,25 +12,22 @@ import ast::ast as ast;
 /// Write a deterministic static archive of `objs` (object format `fmt`, `target::native::OBJ_*`)
 /// to `out`. Returns false with the failure reason in `err`.
 pub(package) fn archive(fmt: u8, out: str, objs: &Vector<String>, err: &mut String) bool {
-    let mut data = Vector::<Vector<u8>>::new();
+    let mut data = lu::Inputs::new();
     let mut syms = Vector::<(String, u32)>::new();
     for i in 0..objs.len() {
-        let d = lu::read_err(&objs[i], err);
-        if d.is_none() {
+        let idx = data.open_err(&objs[i], err);
+        if idx.is_none() {
             return false;
         }
-        let bytes = d.unwrap();
-        {
-            let mut names = Vector::<str>::new();
-            if !defined(fmt, &bytes, &mut names) {
-                err.format_into("'{}' is not an object of the target's format", objs[i].as_str());
-                return false;
-            }
-            for k in 0..names.len() {
-                syms.push((String::from_str(names[k]), i as u32));
-            }
+        let bytes = data.slice(idx.unwrap() as usize);
+        let mut names = Vector::<str>::new();
+        if !defined(fmt, bytes, &mut names) {
+            err.format_into("'{}' is not an object of the target's format", objs[i].as_str());
+            return false;
         }
-        data.push(bytes);
+        for k in 0..names.len() {
+            syms.push((String::from_str(names[k]), i as u32));
+        }
     }
     let mut a = Vector::<u8>::new();
     a.extend_from_slice([0x21u8, 0x3C, 0x61, 0x72, 0x63, 0x68, 0x3E, 0x0A]);
@@ -159,7 +155,8 @@ pub(package) fn read<'a>(
 /// `defs[name_id]` stores `(archive << 32 | member) + 1`, or `0` when absent.
 pub(package) struct Archives {
     pub(package) paths: Vector<String>,
-    pub(package) data: Vector<Vector<u8>>,
+    pub(package) data: Vector<lu::Input>,
+    pub(package) ranges: Vector<(usize, usize)>,
     pub(package) members: Vector<Vector<Member>>,
     pub(package) taken: Vector<Vector<bool>>,
     pub(package) names: nm::Names,
@@ -170,7 +167,8 @@ extend Archives {
     pub(package) fn new() Archives {
         return Archives {
             paths: Vector::<String>::new(),
-            data: Vector::<Vector<u8>>::new(),
+            data: Vector::<lu::Input>::new(),
+            ranges: Vector::<(usize, usize)>::new(),
             members: Vector::<Vector<Member>>::new(),
             taken: Vector::<Vector<bool>>::new(),
             names: nm::Names::with_capacity(1 << 16, 1 << 10),
@@ -179,21 +177,30 @@ extend Archives {
     }
 
     pub(package) fn add(self: &mut Self, fmt: u8, path: str, err: &mut String) bool {
-        let d = lu::read_err(path, err);
+        let d = lu::Input::open_err(path, err);
         if d.is_none() {
             return false;
         }
-        let mut bytes = d.unwrap();
-        if fmt == nat::OBJ_MACHO && !arm64_slice(&mut bytes) {
-            err.format_into("'{}': a universal file without an arm64 slice", path);
-            return false;
+        let inp = d.unwrap();
+        let raw = inp.as_slice();
+        let mut off: usize = 0;
+        let mut size = raw.len();
+        if fmt == nat::OBJ_MACHO {
+            let (ok, s_off, s_size) = lu::fat_arm64(raw);
+            if !ok {
+                err.format_into("'{}': a universal file without an arm64 slice", path);
+                return false;
+            }
+            off = s_off;
+            size = s_size;
         }
+        let bytes = raw[off..off + size];
         let mut ms = Vector::<Member>::new();
         {
             let mut syms = Vector::<(str, u32)>::new();
             let mut why = String::new();
             let mut imports = false;
-            if !read(fmt, &bytes, &mut ms, &mut syms, &mut imports, &mut why) {
+            if !read(fmt, bytes, &mut ms, &mut syms, &mut imports, &mut why) {
                 err.format_into("'{}': {}", path, why.as_str());
                 return false;
             }
@@ -211,7 +218,8 @@ extend Archives {
         let mut t = Vector::<bool>::new();
         t.resize_default(ms.len());
         self.paths.push(String::from_str(path));
-        self.data.push(bytes);
+        self.data.push(inp);
+        self.ranges.push((off, size));
         self.members.push(ms);
         self.taken.push(t);
         return true;
@@ -234,9 +242,11 @@ extend Archives {
         self.taken.index_mut((am >> 32) as usize).set((am & 0xFFFFFFFF) as usize, true);
     }
 
-    pub(package) fn bytes(self: &Self, am: u64) []u8 {
-        let m = &self.members[(am >> 32) as usize][(am & 0xFFFFFFFF) as usize];
-        return self.data[(am >> 32) as usize].index_range(m.at..m.at + m.size);
+    pub(package) const fn bytes(self: &Self, am: u64) []u8 {
+        let ai = (am >> 32) as usize;
+        let m = &self.members[ai][(am & 0xFFFFFFFF) as usize];
+        let (base, _) = self.ranges[ai];
+        return self.data[ai].as_slice()[base + m.at..base + m.at + m.size];
     }
 
     pub(package) fn name(self: &Self, am: u64) String {
@@ -246,6 +256,15 @@ extend Archives {
             self.members[(am >> 32) as usize][(am & 0xFFFFFFFF) as usize].name.as_str(),
         );
     }
+
+    pub(package) fn clear_free(self: &mut Self) {
+        self.defs.free();
+        self.taken.free();
+        self.members.free();
+        self.ranges.free();
+        self.data.free();
+        self.paths.free();
+    }
 }
 
 /// Linker callback interface driven by `load_inputs` and `take_members`.
@@ -253,89 +272,46 @@ pub(package) interface Members {
     fn globals(self: &Self) usize;
     fn wanted(self: &Self, g: usize) bool;
     fn global_name(self: &Self, g: usize) str;
-    fn enter_member(self: &mut Self, name: str, at: usize, blob: &mut Vector<u8>) bool;
+    fn enter_member(self: &mut Self, name: str, file_idx: u32, inputs: &lu::Inputs) bool;
     fn err_mut(self: &mut Self) &mut String;
 }
 
 /// Load positional inputs `objs`: archives register into `ars`, while objects load from `mem` (when
-/// non-null), batched file I/O, or disk into `blob` and are parsed via `parse`.
+/// non-null) or read-only `mmap` into `inputs` and are parsed via `parse`.
 pub(package) fn load_inputs<M: Members>(
     l: &mut M,
     ars: &mut Archives,
     fmt: u8,
     objs: &Vector<String>,
     mem: *mut lu::Mem,
-    blob: &mut Vector<u8>,
-    parse: fn(&mut M, str, usize, &Vector<u8>) bool,
+    inputs: &mut lu::Inputs,
+    parse: fn(&mut M, str, u32, &lu::Inputs) bool,
 ) bool {
-    if mem != null {
-        let mut est: usize = 0;
-        // Safety: caller guarantees non-null `mem` points to a valid `lu::Mem` for this link.
-        let m = unsafe &*mem;
-        for i in 0..objs.len() {
-            if let Some(v) = m.objs.get(&objs[i]) {
-                est += v.len();
-            }
-        }
-        if est != 0 {
-            blob.reserve(est);
-        }
-    }
-    let mut b_slot = Vector::<usize>::new();
-    let mut b_ok = Vector::<bool>::new();
-    let mut b_data = Vector::<Vector<u8>>::new();
-    if objs.len() >= 32 && bfs::active() {
-        let mut need_paths = Vector::<String>::new();
-        b_slot.resize_default(objs.len());
-        for i in 0..objs.len() {
-            let p = objs[i].as_str();
-            // Safety: `mem` is non-null and valid for the duration of `load_inputs`.
-            let in_mem = mem != null && unsafe (*mem).objs.contains_key(&objs[i]);
-            if !in_mem && !is_archive(p) {
-                need_paths.push(objs[i].clone());
-                b_slot.set(i, need_paths.len());
-            }
-        }
-        if need_paths.len() >= 32 && bfs::read_files(&need_paths, &mut b_ok, &mut b_data) {
-            let mut extra: usize = 0;
-            for k in 0..b_data.len() {
-                if b_ok[k] {
-                    extra += b_data.at(k).len();
-                }
-            }
-            if extra != 0 {
-                blob.reserve(extra);
-            }
-        } else {
-            b_slot.clear();
-        }
-    }
     for i in 0..objs.len() {
         let p = objs[i].as_str();
-        let at = blob.len();
-        let mut held = lu::take_held(mem, p, blob);
-        if !held && b_slot.len() != 0 && b_slot[i] != 0 {
-            let bi = b_slot[i] - 1;
-            if b_ok[bi] {
-                blob.extend_from_slice(b_data.at(bi).as_slice());
-                b_data.index_mut(bi).clear();
-                held = true;
+        if let Some(idx) = inputs.take_held(mem, p) {
+            if !parse(l, p, idx, inputs) {
+                return false;
             }
+            continue;
         }
-        if !held && is_archive(p) {
+        if is_archive(p) {
             if !ars.add(fmt, p, l.err_mut()) {
                 return false;
             }
-        } else if !held && !lu::read_input(p, blob, l.err_mut()) || !parse(l, p, at, blob) {
+            continue;
+        }
+        let idx = inputs.open_err(p, l.err_mut());
+        if idx.is_none() || !parse(l, p, idx.unwrap(), inputs) {
             return false;
         }
     }
     return true;
 }
 
-/// Iteratively pull archive members from `ars` into `l` (appending bytes to `blob`) until no
+/// Iteratively pull archive members from `ars` into `l` (referencing slices in `ars`) until no
 /// remaining wanted undefined global is defined by any untaken archive member.
-pub(package) fn take_members<L: Members>(l: &mut L, ars: &mut Archives, blob: &mut Vector<u8>) bool {
+pub(package) fn take_members<L: Members>(l: &mut L, ars: &mut Archives, inputs: &mut lu::Inputs) bool {
     let mut more = ars.paths.len() != 0;
     let mut miss = Vector::<bool>::new();
     while more {
@@ -354,9 +330,8 @@ pub(package) fn take_members<L: Members>(l: &mut L, ars: &mut Archives, blob: &m
             }
             let m = am.unwrap();
             ars.take(m);
-            let at = blob.len();
-            blob.extend_from_slice(ars.bytes(m));
-            if !l.enter_member(ars.name(m).as_str(), at, blob) {
+            let idx = inputs.add_slice(ars.bytes(m));
+            if !l.enter_member(ars.name(m).as_str(), idx, inputs) {
                 return false;
             }
             more = true;
@@ -373,19 +348,6 @@ const fn dec_digits(b: []u8) usize {
         }
     }
     return n;
-}
-
-fn arm64_slice(b: &mut Vector<u8>) bool {
-    let (ok, off, size) = lu::fat_arm64(b.as_slice());
-    if !ok {
-        return false;
-    }
-    if off != 0 || size != b.len() {
-        let mut s = Vector::<u8>::with_capacity(size);
-        s.extend_from_slice(b.as_slice()[off..off + size]);
-        *b = s;
-    }
-    return true;
 }
 
 pub(package) const fn is_archive(path: str) bool {
@@ -425,7 +387,7 @@ pub(package) const fn base<'a>(p: str<'a>) str<'a> {
     return p.slice(i, p.len());
 }
 
-fn sysv(objs: &Vector<String>, data: &Vector<Vector<u8>>, syms: &Vector<(String, u32)>, a: &mut Vector<u8>) {
+fn sysv(objs: &Vector<String>, data: &lu::Inputs, syms: &Vector<(String, u32)>, a: &mut Vector<u8>) {
     let mut longs = Vector::<u8>::new();
     let mut names = Vector::<String>::new();
     for i in 0..objs.len() {
@@ -452,7 +414,7 @@ fn sysv(objs: &Vector<String>, data: &Vector<Vector<u8>>, syms: &Vector<(String,
     let mut offs = Vector::<u32>::new();
     for i in 0..data.len() {
         offs.push(at as u32);
-        at += 60 + lu::align_up(data.at(i).len() as u64, 2);
+        at += 60 + lu::align_up(data.slice(i).len() as u64, 2);
     }
     header(a, "/", idx);
     ob::w32be(a, syms.len() as u32);
@@ -469,8 +431,9 @@ fn sysv(objs: &Vector<String>, data: &Vector<Vector<u8>>, syms: &Vector<(String,
         pad2(a);
     }
     for i in 0..data.len() {
-        header(a, &names[i], data.at(i).len() as u64);
-        a.extend_from_slice(data.at(i).as_slice());
+        let d = data.slice(i);
+        header(a, &names[i], d.len() as u64);
+        a.extend_from_slice(d);
         pad2(a);
     }
 }
@@ -479,7 +442,7 @@ const fn bsd_name_len(at: u64, name: str) u64 {
     return lu::align_up(at + 60 + name.len() as u64 + 1, 8) - at - 60;
 }
 
-fn bsd(objs: &Vector<String>, data: &Vector<Vector<u8>>, syms: &mut Vector<(String, u32)>, a: &mut Vector<u8>) {
+fn bsd(objs: &Vector<String>, data: &lu::Inputs, syms: &mut Vector<(String, u32)>, a: &mut Vector<u8>) {
     syms.sort();
     let mut strs = Vector::<u8>::new();
     let mut strx = Vector::<u32>::new();
@@ -497,7 +460,7 @@ fn bsd(objs: &Vector<String>, data: &Vector<Vector<u8>>, syms: &mut Vector<(Stri
         let nl = bsd_name_len(at, base(&objs[i]));
         offs.push(at as u32);
         nls.push(nl);
-        at += 60 + nl + lu::align_up(data.at(i).len() as u64, 8);
+        at += 60 + nl + lu::align_up(data.slice(i).len() as u64, 8);
     }
     header(a, format("#1/{}", nl0).as_str(), nl0 + sym_body);
     ob::put_padded(a, symdef, nl0 as usize);
@@ -508,10 +471,11 @@ fn bsd(objs: &Vector<String>, data: &Vector<Vector<u8>>, syms: &mut Vector<(Stri
     ob::w32(a, strs.len() as u32);
     a.extend_from_slice(&strs);
     for i in 0..data.len() {
-        let len = lu::align_up(data.at(i).len() as u64, 8);
+        let d = data.slice(i);
+        let len = lu::align_up(d.len() as u64, 8);
         header(a, format("#1/{}", nls[i]).as_str(), nls[i] + len);
         ob::put_padded(a, base(&objs[i]), nls[i] as usize);
-        a.extend_from_slice(data.at(i).as_slice());
+        a.extend_from_slice(d);
         while a.len() % 8 != 0 {
             a.push(b'\n');
         }

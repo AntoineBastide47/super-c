@@ -1384,6 +1384,28 @@ extend Inliner {
         return Inliner { spare: Body::empty() };
     }
 
+    /// Release inflated per-body buffers after a large function while keeping the package-level `owner` cache.
+    pub(package) fn shrink_if_large(self: &mut Self) {
+        if self.spare.insts.capacity() <= 16384 && self.cmap.capacity() <= 16384 && self.csym.capacity() <= 16384 && self.edges.capacity() <= 16384 && self.scc_idx.capacity() <= 4096 {
+            return;
+        }
+        let owner = replace(&mut self.owner, Vector::<u32>::new());
+        let owner_s0 = self.owner_s0;
+        let owner_syms = self.owner_syms;
+        let owner_bodies = self.owner_bodies;
+        let pgo_hot = self.pgo_hot;
+        let shape_why = self.shape_why;
+        let skip_wait = self.skip_wait;
+        *self = Inliner::new();
+        self.owner = owner;
+        self.owner_s0 = owner_s0;
+        self.owner_syms = owner_syms;
+        self.owner_bodies = owner_bodies;
+        self.pgo_hot = pgo_hot;
+        self.shape_why = shape_why;
+        self.skip_wait = skip_wait;
+    }
+
     fn caller_sym(self: &mut Self, pk: &Package, ci: u32) u32 {
         let s0 = if pk.syms.len() != 0 {
             pk.syms[0].name

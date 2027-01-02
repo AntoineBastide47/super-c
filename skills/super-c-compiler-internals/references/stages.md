@@ -77,7 +77,9 @@ by emission. Per function (`bc_fn`):
 4. `bc_elaborate` + `bc_tail_calls`: inserts `TM_DROP` / flag temps (`src/ir/drops.spc`), records
    `CoreBody.inline_size_ok`, converts eligible self tail calls (`src/ir/tailcall.spc`;
    `@tail_recurse` enforces conversion), and verifies `@tail_call` bodies.
-5. Stores `KeptBody` (body + closures) in `irl::Keep`. Body syntax stays live until `cemit_package`.
+5. Stores `KeptBody` (raw POD packed bytes via `src/ir/pack.spc`, spilling concrete bodies
+   `>= 4 KiB` to a POSIX `SpillFile` unless `SC_IR_SPILL=0`, plus closures) in `irl::Keep`. Body
+   syntax stays live until `cemit_package`.
 
 ## 6. Verification Gates (env-gated; no-ops otherwise)
 

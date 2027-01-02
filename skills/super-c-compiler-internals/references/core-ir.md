@@ -122,8 +122,9 @@ operands (`RV_REF`, `OP_MOVE`).
   aggregate fields in source order, match scrutinee once then arms/guards, `defer` LIFO on every
   scope exit, multi-return destinations in declaration order.
 - `never`-typed calls continue in an unreachable block (`TM_UNREACHABLE`).
-- **One lowering per body:** `irl::Keep` caches `KeptBody` (body + closures); borrowck fills it,
-  InstGraph walks it. Bodies with `has_reflect`/`has_zst_cond`/`has_lists` re-lower per instance.
+- **One lowering per body:** `irl::Keep` caches `KeptBody` (closures plus raw POD packed bytes via
+  `src/ir/pack.spc`, spilling concrete bodies `>= 4 KiB` to an unlinked POSIX `SpillFile` unless
+  `SC_IR_SPILL=0`); borrowck fills it, InstGraph walks it. Bodies with `has_reflect`/`has_zst_cond`/`has_lists` re-lower per instance.
 - **Deterministic:** identical serial vectors and integer borrowck facts in Core IR order.
 
 ## Consumers

@@ -562,9 +562,12 @@ pub(package) fn check_kept(
                     return;
                 }
                 let mut s = Summarizer::new(rep);
+                let mut scratch_raw = Vector::<u8>::new();
+                let mut scratch_body = ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
                 for i in lo..hi {
                     if gr.members[i].cyclic {
-                        s.add(pk, &kp.kept.at(gr.members[i].fi as usize).body);
+                        let b = kp.body_or_unpack(gr.members[i].fi as usize, &mut scratch_raw, &mut scratch_body);
+                        s.add(pk, b);
                     }
                 }
                 unsafe *(ptr::from_addr_mut::<Sums>(sa) + m) = s.take();
@@ -572,11 +575,14 @@ pub(package) fn check_kept(
         );
     } else {
         let mut s = Summarizer::new(reported);
+        let mut scratch_raw = Vector::<u8>::new();
+        let mut scratch_body = ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
         let mut f: usize = 0;
         for m in 0..nmods {
             while f < g.members.len() && g.members[f].module == m as u32 {
                 if g.members[f].cyclic && reported[m] {
-                    s.add(p, &keep.kept.at(g.members[f].fi as usize).body);
+                    let b = keep.body_or_unpack(g.members[f].fi as usize, &mut scratch_raw, &mut scratch_body);
+                    s.add(p, b);
                 }
                 f += 1;
             }
@@ -744,9 +750,11 @@ extend Recur {
                     edges_w.reserve((hi - lo) * 2);
                     let mut edge_seen = Vector::<u32>::new();
                     edge_seen.resize_default(nm);
+                    let mut scratch_raw = Vector::<u8>::new();
+                    let mut scratch_body = ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
                     for f in lo..hi {
                         let e0 = edges_w.len();
-                        let b = &kp.kept.at(rc.members[f].fi as usize).body;
+                        let b = kp.body_or_unpack(rc.members[f].fi as usize, &mut scratch_raw, &mut scratch_body);
                         let cyc = Recur::collect_body_edges(rc, gr, b, f, (f - lo + 1) as u32, &mut edge_seen, edges_w);
                         unsafe ecnt_p[f] = (edges_w.len() - e0) as u32;
                         unsafe cyc_p[f] = cyc;
@@ -775,9 +783,11 @@ extend Recur {
         self.edges.reserve(nm * 2);
         let mut edge_seen = Vector::<u32>::new();
         edge_seen.resize_default(nm);
+        let mut scratch_raw = Vector::<u8>::new();
+        let mut scratch_body = ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
         for f in 0..nm {
             self.members[f].edge_start = self.edges.len() as u32;
-            let b = &keep.kept.at(self.members[f].fi as usize).body;
+            let b = keep.body_or_unpack(self.members[f].fi as usize, &mut scratch_raw, &mut scratch_body);
             let mut edges_tmp = replace(&mut self.edges, Vector::<u32>::new());
             let cyc = Recur::collect_body_edges(self, graph, b, f, (f + 1) as u32, &mut edge_seen, &mut edges_tmp);
             self.edges = edges_tmp;

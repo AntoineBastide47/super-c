@@ -168,6 +168,7 @@ pub(module) fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             p.ok = false;
         }
         let mut prof = replace(&mut l.deref_mut().prof, Map::<u64, Vector<u64>>::new());
+        l.deref_mut().release_scratch();
         let pkg = &mut l.deref_mut().pkg;
         pkg.unit_open = unit_open;
         for m in 0..held.len() {
@@ -207,15 +208,18 @@ pub(module) fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             if tuc.on {
                 r.use_cache(&tuc.opt, ch::splitmix(nat_base(p) ^ tuc_id()));
             }
-            let mut g = sch::Jobs::from_edges(r.order.len(), &r.edges, replace(&mut r.order, Vector::<u32>::new()));
-            g.level.reserve(g.n);
-            for j in 0..g.n {
-                g.cost.set(j, r.cost(j as u32));
-                g.level.push(r.level[j]);
+            {
+                let mut g = sch::Jobs::from_edges(r.order.len(), &r.edges, replace(&mut r.order, Vector::<u32>::new()));
+                r.drop_edges();
+                g.level.reserve(g.n);
+                for j in 0..g.n {
+                    g.cost.set(j, r.cost(j as u32));
+                    g.level.push(r.level[j]);
+                }
+                g.sort_cost = true;
+                g.pause_rank = &r.fin_waiters;
+                sch::run_jobs_workers(&mut g, p.jobs, lrun::job_w, &mut r, null);
             }
-            g.sort_cost = true;
-            g.pause_rank = &r.fin_waiters;
-            sch::run_jobs_workers(&mut g, p.jobs, lrun::job_w, &mut r, null);
             r.finish(pkg);
             if whole_exe {
                 dead_own = lopt::find_dead_own_internal(pkg, r.finals_ref(), cbe::lir_requested(p));
@@ -362,6 +366,8 @@ pub(module) fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             lopt::merge_funcs_jobs_with_owners(pkg, &held_ref, cbe::lir_requested(p), p.jobs, &owner);
         }
         held_ref = Vector::<bool>::new();
+        owner = Vector::<u32>::new();
+        lrun::compact_bodies(pkg, p.jobs);
         o.lir = Some(l);
     } else if o.lir.is_some() {
         let mut l = replace(&mut o.lir, Option::<Box<lw::Lower>>::None).unwrap();
@@ -1743,6 +1749,8 @@ pub(module) struct NatObj {
     pub(package) piece: u32,
     pub(package) bytes: Vector<u8>,
     pub(package) old: bool, // true when reused unchanged from on-disk object cache
+    pub(package) written: bool, // true when already published to disk by `nat_task`
+    pub(package) pub_rc: i32, // `publish_bytes` return code when `written` is true
     pub(package) key: u128,
     pub(package) chash: u64,
 }
@@ -2147,6 +2155,7 @@ const fn nat_root(up: &mut Vector<u32>, i: u32) u32 {
 // IPRA register-mask storage, and SCC/partition IDs for parallel ISA lowering.
 struct NatTask {
     pub(package) pk: *const lir_ir::Package,
+    pub(package) pk_mut: *mut lir_ir::Package,
     pub(package) os: i32,
     pub(package) isa: i32,
     pub(package) fs: *const Vector<u32>,
@@ -2162,6 +2171,9 @@ struct NatTask {
     pub(package) path: *const String,
     pub(package) chash: *mut u64,
     pub(package) reuse: *mut u8,
+    pub(package) written: *mut bool,
+    pub(package) pub_rc: *mut i32,
+    pub(package) stream_write: bool,
     pub(package) obj_dir: *const String,
     pub(package) share_obj: bool,
     pub(package) ipra_ptr: *mut u64,
@@ -2354,9 +2366,71 @@ const fn nat_cg_base(p: &loader::Package, pk: &lir_ir::Package, use_ipra: bool) 
 
 unsafe extend NatTask as Send {}
 
-// Per-worker `ObjScratch` pool allowing parallel native object emitters to reuse symbol/reloc buffers.
+// Per-worker `ObjScratch` and reusable `.o` output-buffer pool for parallel native object emitters.
 struct NatSyms {
     pub(package) slots: UnsafeCell<Vector<Option<nat::ObjScratch>>>,
+    pub(package) out_bufs: UnsafeCell<Vector<Vector<u8>>>,
+}
+
+fn nat_task_emit(t: NatTask, syms: &NatSyms, wid: usize, key: u128, out: &mut Vector<u8>) {
+    let pk = unsafe &*t.pk;
+    let fs = unsafe &*t.fs;
+    let ds = unsafe &*t.ds;
+    let text = unsafe (*t.text).as_str();
+    let chash = unsafe &mut *t.chash;
+    let ok = unsafe &mut *t.ok;
+    let odir = if t.share_obj && t.obj_dir != null {
+        unsafe (*t.obj_dir).as_str()
+    } else {
+        ""
+    };
+    let cgid = codegen_id();
+    let spath = if key != 0 && cgid != 0 && odir.len() != 0 {
+        nat_shared_obj_path(odir, cgid, key)
+    } else {
+        String::new()
+    };
+    if spath.len() != 0 && nat_shared_obj_read(&spath, fs, t.ipra_ptr, t.ipra_len, out, chash) {
+        unsafe *t.reuse = 2;
+        *ok = true;
+        if t.stream_write && out.len() != 0 {
+            unsafe *t.pub_rc = publish_bytes(unsafe (*t.path).as_str(), out[0..out.len()]);
+            unsafe *t.written = true;
+        }
+        nat_evict_piece(t.pk_mut, fs);
+        return;
+    }
+    let slot = unsafe &mut *((*syms.slots.get()).as_mut_ptr() + wid);
+    let mut sc = replace(slot, Option::<nat::ObjScratch>::None).unwrap_or(nat::ObjScratch::new());
+    *ok = nat::object_with_scratch(
+        pk,
+        t.os,
+        t.isa,
+        fs[0..fs.len()],
+        ds[0..ds.len()],
+        text,
+        out,
+        unsafe &mut *t.why,
+        &mut sc,
+        t.ipra_ptr,
+        t.ipra_len,
+        t.piece,
+        t.my_scc,
+    );
+    sc.shrink_if_large();
+    *slot = Some(sc);
+    let ch = nat_bytes_hash(out);
+    *chash = ch;
+    if *ok {
+        if spath.len() != 0 && out.len() != 0 {
+            nat_shared_obj_write(&spath, wid, fs, t.ipra_ptr, t.ipra_len, out, ch);
+        }
+        if t.stream_write && out.len() != 0 {
+            unsafe *t.pub_rc = publish_bytes(unsafe (*t.path).as_str(), out[0..out.len()]);
+            unsafe *t.written = true;
+        }
+        nat_evict_piece(t.pk_mut, fs);
+    }
 }
 
 fn nat_task(t: NatTask, syms: &NatSyms, wid: usize) {
@@ -2373,56 +2447,52 @@ fn nat_task(t: NatTask, syms: &NatSyms, wid: usize) {
     if key != 0 && key == t.want {
         if let Some(b) = lku::read(unsafe (*t.path).as_str()) {
             if nat_bytes_hash(&b) == t.want_h {
-                *bytes = b;
+                if !t.stream_write {
+                    *bytes = b;
+                }
                 *chash = t.want_h;
                 unsafe *t.reuse = 1;
                 *ok = true;
+                nat_evict_piece(t.pk_mut, fs);
                 prt::preempt_mask_exit();
                 return;
             }
         }
     }
-    let odir = if t.share_obj && t.obj_dir != null {
-        unsafe (*t.obj_dir).as_str()
+    if t.stream_write {
+        let has_buf = wid < unsafe (*syms.out_bufs.get()).len();
+        let mut tmp_buf = if has_buf {
+            let bslot = unsafe &mut *((*syms.out_bufs.get()).as_mut_ptr() + wid);
+            let mut b = replace(bslot, Vector::<u8>::new());
+            b.truncate(0);
+            b
+        } else {
+            Vector::<u8>::new()
+        };
+        nat_task_emit(t, syms, wid, key, &mut tmp_buf);
+        if has_buf {
+            if tmp_buf.capacity() > 2 * 1024 * 1024 {
+                tmp_buf = Vector::<u8>::new();
+            }
+            unsafe *((*syms.out_bufs.get()).as_mut_ptr() + wid) = tmp_buf;
+        }
     } else {
-        ""
-    };
-    let cgid = codegen_id();
-    let spath = if key != 0 && cgid != 0 && odir.len() != 0 {
-        nat_shared_obj_path(odir, cgid, key)
-    } else {
-        String::new()
-    };
-    if spath.len() != 0 && nat_shared_obj_read(&spath, fs, t.ipra_ptr, t.ipra_len, bytes, chash) {
-        unsafe *t.reuse = 2;
-        *ok = true;
-        prt::preempt_mask_exit();
-        return;
-    }
-    let slot = unsafe &mut *((*syms.slots.get()).as_mut_ptr() + wid);
-    let mut sc = replace(slot, Option::<nat::ObjScratch>::None).unwrap_or(nat::ObjScratch::new());
-    *ok = nat::object_with_scratch(
-        pk,
-        t.os,
-        t.isa,
-        fs[0..fs.len()],
-        ds[0..ds.len()],
-        text,
-        bytes,
-        unsafe &mut *t.why,
-        &mut sc,
-        t.ipra_ptr,
-        t.ipra_len,
-        t.piece,
-        t.my_scc,
-    );
-    *slot = Some(sc);
-    let ch = nat_bytes_hash(bytes);
-    *chash = ch;
-    if *ok && spath.len() != 0 && bytes.len() != 0 {
-        nat_shared_obj_write(&spath, wid, fs, t.ipra_ptr, t.ipra_len, bytes, ch);
+        nat_task_emit(t, syms, wid, key, bytes);
     }
     prt::preempt_mask_exit();
+}
+
+fn nat_evict_piece(pk_mut: *mut lir_ir::Package, fs: &Vector<u32>) {
+    if pk_mut == null {
+        return;
+    }
+    let pkm = unsafe &mut *pk_mut;
+    for i in 0..fs.len() {
+        let sy = pkm.syms[fs[i] as usize];
+        if sy.def != lir_ir::NONE && sy.unit != lir_ir::NONE {
+            pkm.bodies.index_mut(sy.def as usize).release_code();
+        }
+    }
 }
 
 const fn nat_bytes_hash(b: &Vector<u8>) u64 {
@@ -2964,6 +3034,11 @@ pub(module) fn native_plan(
     pkeys.resize_default(np);
     let mut reuse = Vector::<u8>::new();
     reuse.resize_default(np);
+    let mut pwritten = Vector::<bool>::new();
+    pwritten.resize_default(np);
+    let mut ppub_rc = Vector::<i32>::new();
+    ppub_rc.resize_default(np);
+    let stream_write = root.len() != 0;
     let mut want = Vector::<u128>::with_capacity(np);
     let mut want_h = Vector::<u64>::with_capacity(np);
     let mut paths = Vector::<String>::with_capacity(np);
@@ -3191,6 +3266,11 @@ pub(module) fn native_plan(
         let (gp_pool, fp_pool, min_free_gp) = nat::ipra_avoid_pool(p.build_target, p.arch);
         rgraph::compute(&mut l.pkg, gp_pool, fp_pool, min_free_gp, &std_piece, p.jobs);
     }
+    let pk_mut: *mut lir_ir::Package = if nat::wasm32(p.build_target, p.arch) {
+        null
+    } else {
+        &mut l.pkg
+    };
     let pk = (&l.pkg) as *const lir_ir::Package;
     let ipra_ptr: *mut u64 = if use_ipra {
         l.pkg.ipra_clob.as_mut_ptr()
@@ -3200,10 +3280,18 @@ pub(module) fn native_plan(
     let ipra_len = l.pkg.ipra_clob.len();
     let nw_nat = p.jobs.max(1) as usize;
     let mut nat_slots = Vector::<Option<nat::ObjScratch>>::with_capacity(nw_nat);
+    let mut nat_bufs = Vector::<Vector<u8>>::with_capacity(nw_nat);
     for _ in 0..nw_nat {
         nat_slots.push(Option::<nat::ObjScratch>::None);
+        nat_bufs.push(Vector::<u8>::new());
     }
-    let syms = NatSyms { slots: UnsafeCell::<Vector<Option<nat::ObjScratch>>>::new(nat_slots) };
+    let mut syms = NatSyms {
+        slots: UnsafeCell::<Vector<Option<nat::ObjScratch>>>::new(nat_slots),
+        out_bufs: UnsafeCell::<Vector<Vector<u8>>>::new(nat_bufs),
+    };
+    if stream_write && np != 0 {
+        let _ = fs::unlink(build_out_path(root, NAT_KEYS, "").as_str());
+    }
     let mut pcost = Vector::<u64>::with_capacity(np);
     for q in 0..np {
         let fs = pfs.at(q);
@@ -3228,6 +3316,7 @@ pub(module) fn native_plan(
             tasks.push(
                 NatTask {
                     pk: pk,
+                    pk_mut: pk_mut,
                     os: p.build_target,
                     isa: p.arch,
                     fs: pfs.at(q),
@@ -3243,6 +3332,9 @@ pub(module) fn native_plan(
                     path: paths.at(q),
                     chash: chash.index_mut(q),
                     reuse: reuse.index_mut(q),
+                    written: pwritten.index_mut(q),
+                    pub_rc: ppub_rc.index_mut(q),
+                    stream_write: stream_write,
                     obj_dir: &shared_odir,
                     share_obj: shared_odir.len() != 0,
                     ipra_ptr: ipra_ptr,
@@ -3320,10 +3412,20 @@ pub(module) fn native_plan(
         g.sort_cost = true;
         let mut ctx = NatJobCtx { tasks: tasks.as_ptr(), syms: &syms };
         sch::run_jobs_workers(&mut g, p.jobs, nat_job_w, &mut ctx, null);
+        *syms.slots.get_mut() = Vector::<Option<nat::ObjScratch>>::new();
+        *syms.out_bufs.get_mut() = Vector::<Vector<u8>>::new();
         if tuc_on {
             nat_ipra_write(&ipra_path, &ipra_prev, &l.pkg, &p.modules);
         }
     } else if np != 0 {
+        let mut part_cnt = Vector::<u32>::new();
+        part_cnt.resize_default(2 * n);
+        for q in 0..np {
+            let pt = ppart[q] as usize;
+            if pt < part_cnt.len() {
+                part_cnt.set(pt, part_cnt[pt] + 1);
+            }
+        }
         let mut tasks = Vector::<NatTask>::with_capacity(np);
         for q in 0..np {
             let text: *const String = if pnum[q] == 0 {
@@ -3331,9 +3433,16 @@ pub(module) fn native_plan(
             } else {
                 &none
             };
+            let pt = ppart[q] as usize;
+            let task_pk_mut: *mut lir_ir::Package = if pt < part_cnt.len() && part_cnt[pt] == 1 {
+                pk_mut
+            } else {
+                null
+            };
             tasks.push(
                 NatTask {
                     pk: pk,
+                    pk_mut: task_pk_mut,
                     os: p.build_target,
                     isa: p.arch,
                     fs: pfs.at(q),
@@ -3349,6 +3458,9 @@ pub(module) fn native_plan(
                     path: paths.at(q),
                     chash: chash.index_mut(q),
                     reuse: reuse.index_mut(q),
+                    written: pwritten.index_mut(q),
+                    pub_rc: ppub_rc.index_mut(q),
+                    stream_write: stream_write,
                     obj_dir: &shared_odir,
                     share_obj: shared_odir.len() != 0,
                     ipra_ptr: null,
@@ -3366,6 +3478,8 @@ pub(module) fn native_plan(
         g.sort_cost = true;
         let mut ctx = NatJobCtx { tasks: tasks.as_ptr(), syms: &syms };
         sch::run_jobs_workers(&mut g, p.jobs, nat_job_w, &mut ctx, null);
+        *syms.slots.get_mut() = Vector::<Option<nat::ObjScratch>>::new();
+        *syms.out_bufs.get_mut() = Vector::<Vector<u8>>::new();
     }
     ipra_prev = Map::<String, (u64, String)>::new();
     Global::trim();
@@ -3412,6 +3526,8 @@ pub(module) fn native_plan(
                         piece: k,
                         bytes: Vector::<u8>::new(),
                         old: true,
+                        written: false,
+                        pub_rc: 0,
                         key: key,
                         chash: ch,
                     },
@@ -3433,11 +3549,13 @@ pub(module) fn native_plan(
                                 piece: pnum[q],
                                 bytes: b,
                                 old: reuse[q] == 1,
+                                written: pwritten[q],
+                                pub_rc: ppub_rc[q],
                                 key: pkeys[q],
                                 chash: chash[q],
                             },
                         );
-                    } else if bytes.at(q).len() != 0 {
+                    } else if pwritten[q] || bytes.at(q).len() != 0 {
                         let b = replace(bytes.index_mut(q), Vector::<u8>::new());
                         objs.push(
                             NatObj {
@@ -3446,6 +3564,8 @@ pub(module) fn native_plan(
                                 piece: pnum[q],
                                 bytes: b,
                                 old: false,
+                                written: pwritten[q],
+                                pub_rc: ppub_rc[q],
                                 key: pkeys[q],
                                 chash: chash[q],
                             },

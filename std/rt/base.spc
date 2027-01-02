@@ -2249,14 +2249,19 @@ fn slab_med_alloc_slow(mut heap: *mut ScHeap, n: usize, align: usize) *mut void 
         heap = slab_heap_init();
     }
     if heap != null {
+        slab_trim_check(heap);
+        slab_lock(unsafe &mut (*heap).cache_lock);
         let e = unsafe (*heap).empty_head;
         if e != null {
             unsafe (*heap).empty_head = unsafe (*e).next;
             unsafe (*heap).empty_n -= 1;
+            slab_unlock(unsafe &mut (*heap).cache_lock);
+            slab_arena_cache_add(heap, (unsafe (*(*e).arena).base) as usize);
             let p = e as *mut void;
             unsafe *(p as *mut usize + 1) = 0;
             return p;
         }
+        slab_unlock(unsafe &mut (*heap).cache_lock);
     }
     let s = slab_arena_acquire(heap, true);
     if s == null {
@@ -2279,13 +2284,16 @@ fn slab_med_alloc_slow(mut heap: *mut ScHeap, n: usize, align: usize) *mut void 
 fn slab_med_alloc(n: usize, align: usize) *mut void {
     let heap = slab_heap_get();
     if likely(heap != null) {
+        slab_lock(unsafe &mut (*heap).cache_lock);
         let p = unsafe (*heap).med_head;
         if likely(p != null) {
             unsafe (*heap).med_head = unsafe *(p as *mut *mut void);
             unsafe (*heap).med_n -= 1;
+            slab_unlock(unsafe &mut (*heap).cache_lock);
             unsafe *(p as *mut usize + 1) = 0;
             return p;
         }
+        slab_unlock(unsafe &mut (*heap).cache_lock);
     }
     return slab_med_alloc_slow(heap, n, align);
 }
@@ -2313,11 +2321,13 @@ fn slab_med_free(p: *mut void, heap: *mut ScHeap) {
         unsafe SLAB_HEAP
     };
     if likely(h != null) {
+        slab_lock(unsafe &mut (*h).cache_lock);
         unsafe *(p as *mut *mut void) = unsafe (*h).med_head;
         unsafe (*h).med_head = p;
         let mn = unsafe (*h).med_n + 1;
         if likely(mn <= HEAP_MED_MAX) {
             unsafe (*h).med_n = mn;
+            slab_unlock(unsafe &mut (*h).cache_lock);
             return;
         }
         let mut batch: *mut void = null;
@@ -2333,6 +2343,7 @@ fn slab_med_free(p: *mut void, heap: *mut ScHeap) {
         }
         unsafe (*h).med_head = head;
         unsafe (*h).med_n = mn - SLAB_TRANSFER_BATCH;
+        slab_unlock(unsafe &mut (*h).cache_lock);
         slab_med_release_batch(batch, true);
         return;
     }
@@ -2344,9 +2355,10 @@ fn slab_med_free(p: *mut void, heap: *mut ScHeap) {
 fn slab_med_free_or_c(p: *mut void, aligned: bool) {
     let heap = slab_heap_get();
     if likely(
-        (p as usize & SLAB_MASK) == 0 && (heap != null && (p as usize).wrapping_sub(unsafe (*heap).arena_bases[0]) < ARENA_SIZE || slab_is_ours(
-            p,
-        )),
+        (p as usize & SLAB_MASK) == 0 && (heap != null && (p as usize).wrapping_sub(unsafe (*heap).arena_bases[0]) < ARENA_SIZE && unsafe (*heap).arena_gen == unsafe atomic_load_usize(
+            &SLAB_UNMAP_GEN.val,
+            ACQUIRE,
+        ) || slab_is_ours(p)),
     ) {
         slab_med_free(p, heap);
         return;
@@ -2402,6 +2414,7 @@ fn slab_alloc_class_slow(k: usize, n: usize, align: usize) *mut void {
             };
         }
     }
+    slab_trim_check(heap);
     if unsafe atomic_load_usize(&(*heap).delayed_free, RELAXED) != 0 {
         slab_drain_delayed(heap);
     }
@@ -2433,14 +2446,17 @@ fn slab_alloc_class_slow(k: usize, n: usize, align: usize) *mut void {
             }
         }
     }
+    slab_lock(unsafe &mut (*heap).cache_lock);
     let mut s = unsafe (*heap).empty_head;
     if s != null {
         unsafe (*heap).empty_head = unsafe (*s).next;
         unsafe (*heap).empty_n -= 1;
+        slab_unlock(unsafe &mut (*heap).cache_lock);
         slab_init_class(s, heap, k);
         slab_active_push(heap, k, s);
         return slab_take_from(s);
     }
+    slab_unlock(unsafe &mut (*heap).cache_lock);
     slab_lock(unsafe &mut SLAB_ABANDONED_LOCK);
     let mut ab = unsafe SLAB_ABANDONED_LIST[k];
     while ab != null {
@@ -2604,7 +2620,12 @@ fn slab_alloc_aligned_fast(n: usize, align: usize) *mut void {
 @always_inline
 fn slab_is_ours_fast(p: *const void) bool {
     let heap = slab_heap_get();
-    if likely(heap != null && (p as usize).wrapping_sub(unsafe (*heap).arena_bases[0]) < ARENA_SIZE) {
+    if likely(
+        heap != null && (p as usize).wrapping_sub(unsafe (*heap).arena_bases[0]) < ARENA_SIZE && unsafe (*heap).arena_gen == unsafe atomic_load_usize(
+            &SLAB_UNMAP_GEN.val,
+            ACQUIRE,
+        ),
+    ) {
         return true;
     }
     return slab_is_ours(p);
@@ -2625,27 +2646,32 @@ fn slab_free_or_c_slow(p: *mut void, mut heap: *mut ScHeap, aligned: bool) {
     }
     let mut ours = false;
     if heap != null {
-        let pa = p as usize;
-        if pa.wrapping_sub(unsafe (*heap).arena_bases[0]) < ARENA_SIZE {
-            ours = true;
-        } else if pa.wrapping_sub(unsafe (*heap).arena_bases[1]) < ARENA_SIZE {
-            let b = unsafe (*heap).arena_bases[1];
-            unsafe (*heap).arena_bases[1] = unsafe (*heap).arena_bases[0];
-            unsafe (*heap).arena_bases[0] = b;
-            ours = true;
-        } else if pa.wrapping_sub(unsafe (*heap).arena_bases[2]) < ARENA_SIZE {
-            let b = unsafe (*heap).arena_bases[2];
-            unsafe (*heap).arena_bases[2] = unsafe (*heap).arena_bases[1];
-            unsafe (*heap).arena_bases[1] = unsafe (*heap).arena_bases[0];
-            unsafe (*heap).arena_bases[0] = b;
-            ours = true;
-        } else if pa.wrapping_sub(unsafe (*heap).arena_bases[3]) < ARENA_SIZE {
-            let b = unsafe (*heap).arena_bases[3];
-            unsafe (*heap).arena_bases[3] = unsafe (*heap).arena_bases[2];
-            unsafe (*heap).arena_bases[2] = unsafe (*heap).arena_bases[1];
-            unsafe (*heap).arena_bases[1] = unsafe (*heap).arena_bases[0];
-            unsafe (*heap).arena_bases[0] = b;
-            ours = true;
+        let g = unsafe atomic_load_usize(&SLAB_UNMAP_GEN.val, ACQUIRE);
+        if unlikely(unsafe (*heap).arena_gen != g) {
+            slab_arena_cache_invalidate(heap, g);
+        } else {
+            let pa = p as usize;
+            if pa.wrapping_sub(unsafe (*heap).arena_bases[0]) < ARENA_SIZE {
+                ours = true;
+            } else if pa.wrapping_sub(unsafe (*heap).arena_bases[1]) < ARENA_SIZE {
+                let b = unsafe (*heap).arena_bases[1];
+                unsafe (*heap).arena_bases[1] = unsafe (*heap).arena_bases[0];
+                unsafe (*heap).arena_bases[0] = b;
+                ours = true;
+            } else if pa.wrapping_sub(unsafe (*heap).arena_bases[2]) < ARENA_SIZE {
+                let b = unsafe (*heap).arena_bases[2];
+                unsafe (*heap).arena_bases[2] = unsafe (*heap).arena_bases[1];
+                unsafe (*heap).arena_bases[1] = unsafe (*heap).arena_bases[0];
+                unsafe (*heap).arena_bases[0] = b;
+                ours = true;
+            } else if pa.wrapping_sub(unsafe (*heap).arena_bases[3]) < ARENA_SIZE {
+                let b = unsafe (*heap).arena_bases[3];
+                unsafe (*heap).arena_bases[3] = unsafe (*heap).arena_bases[2];
+                unsafe (*heap).arena_bases[2] = unsafe (*heap).arena_bases[1];
+                unsafe (*heap).arena_bases[1] = unsafe (*heap).arena_bases[0];
+                unsafe (*heap).arena_bases[0] = b;
+                ours = true;
+            }
         }
     }
     if !ours && !slab_is_ours(p) {
@@ -2688,7 +2714,12 @@ fn slab_free_or_c_slow(p: *mut void, mut heap: *mut ScHeap, aligned: bool) {
 @always_inline
 fn slab_free_small_fast(p: *mut void) {
     let heap = slab_heap_get();
-    if likely(heap != null && (p as usize).wrapping_sub(unsafe (*heap).arena_bases[0]) < ARENA_SIZE) {
+    if likely(
+        heap != null && (p as usize).wrapping_sub(unsafe (*heap).arena_bases[0]) < ARENA_SIZE && unsafe (*heap).arena_gen == unsafe atomic_load_usize(
+            &SLAB_UNMAP_GEN.val,
+            ACQUIRE,
+        ),
+    ) {
         let s = addr_mut::<ScSlab>(p as usize & ~SLAB_MASK);
         let mark = p as usize ^ LK_CACHE_MARK;
         if unlikely(unsafe *(p as *mut usize + 1) == mark) {
@@ -2723,7 +2754,10 @@ fn slab_free_small_fast(p: *mut void) {
 fn slab_free_fast_or_c(p: *mut void, aligned: bool) {
     let heap = slab_heap_get();
     if likely(
-        heap != null && (p as usize & SLAB_MASK) != 0 && (p as usize).wrapping_sub(unsafe (*heap).arena_bases[0]) < ARENA_SIZE,
+        heap != null && (p as usize & SLAB_MASK) != 0 && (p as usize).wrapping_sub(unsafe (*heap).arena_bases[0]) < ARENA_SIZE && unsafe (*heap).arena_gen == unsafe atomic_load_usize(
+            &SLAB_UNMAP_GEN.val,
+            ACQUIRE,
+        ),
     ) {
         let s = addr_mut::<ScSlab>(p as usize & ~SLAB_MASK);
         let mark = p as usize ^ LK_CACHE_MARK;
@@ -2842,43 +2876,102 @@ fn slab_realloc(p: *mut void, n: usize) *mut void {
 }
 
 @platform(macos | ios | linux | android | windows)
-fn slab_trim() {
-    slab_drain_retired();
-    let heap = unsafe SLAB_HEAP;
-    if heap != null {
-        slab_remote_flush(heap);
-        slab_drain_delayed(heap);
-        for k in 0..SLAB_CLASSES {
-            let mut s = unsafe (*heap).active[k];
-            while s != null {
-                let next = unsafe (*s).next;
-                if (unsafe atomic_load_usize(&(*s).remote_free, RELAXED) & ~RS_MASK) != 0 {
-                    let _ = slab_drain_remote(s);
-                    if unsafe (*s).used == 0 {
-                        heap_slab_dec(heap);
-                        slab_active_remove(heap, k, s);
-                        unsafe atomic_store_usize(&mut (*s).owner_raw, 0, RELEASE);
-                        slab_decommit_now(s);
-                    }
-                }
-                s = next;
+fn slab_trim_heap_caches(h: *mut ScHeap, flush_remote: bool) {
+    slab_lock(unsafe &mut (*h).cache_lock);
+    let mut rs: *mut ScSlab = null;
+    let mut rh: *mut void = null;
+    let mut rt: *mut void = null;
+    let mut rc: u32 = 0;
+    if flush_remote {
+        rs = unsafe (*h).remote_slab;
+        rh = unsafe (*h).remote_head;
+        rt = unsafe (*h).remote_tail;
+        rc = unsafe (*h).remote_cnt;
+        if rs != null {
+            unsafe {
+                (*h).remote_slab = null;
+                (*h).remote_head = null;
+                (*h).remote_tail = null;
+                (*h).remote_cnt = 0;
             }
         }
-        let m = unsafe (*heap).med_head;
-        unsafe (*heap).med_head = null;
-        unsafe (*heap).med_n = 0;
-        if m != null {
-            slab_med_release_batch(m, false);
+    }
+    let m = unsafe (*h).med_head;
+    unsafe (*h).med_head = null;
+    unsafe (*h).med_n = 0;
+    let mut e = unsafe (*h).empty_head;
+    unsafe (*h).empty_head = null;
+    unsafe (*h).empty_n = 0;
+    slab_unlock(unsafe &mut (*h).cache_lock);
+    if rs != null {
+        slab_remote_free_batch(rs, rh, rt, rc);
+    }
+    if m != null {
+        slab_med_release_batch(m, false);
+    }
+    while e != null {
+        let next = unsafe (*e).next;
+        slab_decommit_now(e);
+        e = next;
+    }
+}
+
+@platform(macos | ios | linux | android | windows)
+@noinline
+fn slab_trim_local(heap: *mut ScHeap) {
+    slab_remote_flush(heap);
+    slab_drain_delayed(heap);
+    for k in 0..SLAB_CLASSES {
+        let mut s = unsafe (*heap).active[k];
+        while s != null {
+            let next = unsafe (*s).next;
+            if (unsafe atomic_load_usize(&(*s).remote_free, RELAXED) & ~RS_MASK) != 0 {
+                let _ = slab_drain_remote(s);
+                if unsafe (*s).used == 0 {
+                    heap_slab_dec(heap);
+                    slab_active_remove(heap, k, s);
+                    unsafe atomic_store_usize(&mut (*s).owner_raw, 0, RELEASE);
+                    slab_decommit_now(s);
+                }
+            }
+            s = next;
         }
-        let mut e = unsafe (*heap).empty_head;
-        unsafe (*heap).empty_head = null;
-        unsafe (*heap).empty_n = 0;
-        unsafe (*heap).peak_slabs = unsafe (*heap).live_slabs;
-        while e != null {
-            let next = unsafe (*e).next;
-            slab_decommit_now(e);
-            e = next;
+    }
+    unsafe (*heap).peak_slabs = unsafe (*heap).live_slabs;
+    slab_trim_heap_caches(heap, false);
+}
+
+@platform(macos | ios | linux | android | windows)
+fn slab_trim_check(heap: *mut ScHeap) {
+    let te = unsafe atomic_load_usize(&SLAB_TRIM_EPOCH, ACQUIRE);
+    if unlikely(unsafe (*heap).trim_epoch != te) {
+        unsafe (*heap).trim_epoch = te;
+        slab_trim_local(heap);
+    }
+}
+
+@platform(macos | ios | linux | android | windows)
+fn slab_trim() {
+    let mut te = unsafe atomic_load_usize(&SLAB_TRIM_EPOCH, RELAXED);
+    loop {
+        if unsafe atomic_cas_usize(&mut SLAB_TRIM_EPOCH, te, te.wrapping_add(1), false, ACQ_REL, RELAXED) {
+            te = te.wrapping_add(1);
+            break;
         }
+        te = unsafe atomic_load_usize(&SLAB_TRIM_EPOCH, RELAXED);
+    }
+    let self_heap = unsafe SLAB_HEAP;
+    let mut h = addr_mut::<ScHeap>(unsafe atomic_load_usize(&SLAB_ALL_HEAPS, ACQUIRE));
+    while h != null {
+        if h != self_heap {
+            slab_trim_heap_caches(h, true);
+        }
+        h = unsafe (*h).next_all;
+    }
+    slab_drain_retired();
+    if self_heap != null {
+        unsafe (*self_heap).trim_epoch = te;
+        slab_trim_local(self_heap);
     }
     slab_lock(unsafe &mut SLAB_ARENA_LOCK);
     let mut w = unsafe SLAB_WARM_HEAD;
@@ -3019,7 +3112,10 @@ fn large_os_free(p: *mut void, _map_len: usize) {
 
 @platform(macos | ios)
 fn large_os_decommit_range(p: *mut void, len: usize) {
-    unsafe madvise(p, len, MADV_FREE_REUSABLE);
+    let r = unsafe mmap(p, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    if r as isize == -1 {
+        unsafe madvise(p, len, MADV_FREE_REUSABLE);
+    }
 }
 
 @platform(linux | android)

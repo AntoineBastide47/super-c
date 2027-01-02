@@ -107,9 +107,10 @@ fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vect
     let mut fn_keys = Vector::<u64>::new();
     let mut impure_q = Vector::<usize>::new();
     // Phase 1: collect candidate `const fn` / spec kept bodies and index their DefId keys.
+    let mut scratch_raw = Vector::<u8>::new();
+    let mut scratch_body = ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
     for k in 0..n {
-        let b = &keep.kept.at(k).body;
-        let d = b.owner;
+        let d = keep.kept.at(k).owner;
         if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || !p.modules.at(d.module as usize).has_ast {
             continue;
         }
@@ -121,6 +122,7 @@ fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vect
         let idx = fns.len();
         fns.push(k);
         fn_keys.push(key);
+        let b = keep.body_or_unpack(k, &mut scratch_raw, &mut scratch_body);
         if reads_static_mut(p, b) {
             out.insert(key, true);
             impure_q.push(idx);
@@ -156,8 +158,10 @@ fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vect
                 let dp = ptr::from_addr_mut::<Vector<usize>>(da);
                 let mut seen = Vector::<u32>::new();
                 seen.resize_default(nf);
+                let mut w_raw = Vector::<u8>::new();
+                let mut w_body = ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
                 for j in lo..hi {
-                    let b = &kp.kept.at(unsafe fp[j]).body;
+                    let b = kp.body_or_unpack(unsafe fp[j], &mut w_raw, &mut w_body);
                     let v = unsafe &mut *(dp + j);
                     let mark = (j - lo + 1) as u32;
                     for bi in 0..b.blocks_len() {
@@ -240,7 +244,7 @@ fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vect
         let mut seen = Vector::<u32>::new();
         seen.resize_default(nf);
         for j in 0..nf {
-            let b = &keep.kept.at(fns[j]).body;
+            let b = keep.body_or_unpack(fns[j], &mut scratch_raw, &mut scratch_body);
             let v = direct.index_mut(j);
             let mark = (j + 1) as u32;
             for bi in 0..b.blocks_len() {
@@ -1764,14 +1768,21 @@ extend Prover {
     // before resetting solver/term arenas.
     fn prove_kept(self: &mut Self, k: usize) {
         // Phase 1: resolve interface/refines target and run primary body verification (unless modeled/exhaustive).
-        let kb = self.keep_ref().kept.at(k);
+        let ow = self.keep_ref().kept.at(k).owner;
+        if ow.module == self.wreq.mid && ow.node == self.wreq.node || ow.module == self.wrcmp.mid && ow.node == self.wrcmp.node || ow.module == self.wrhash.mid && ow.node == self.wrhash.node || ow.module == self.wrclone.mid && ow.node == self.wrclone.node {
+            return;
+        }
+        if (unsafe &*self.kept_cache.get()).len() > 512 {
+            (unsafe &mut *self.kept_cache.get()).clear();
+        }
+        let b = self.kept_idx(k);
         self.me = k as u32;
         self.costs.clear_copy();
-        let mut im = self.iface_member(kb.body.owner);
+        let mut im = self.iface_member(ow);
         let mut from_attr = false;
         let mut ref_spec = DefId { module: 0, node: NODE_NONE };
         if im.node == NODE_NONE {
-            let rt = self.refines_target(kb.body.owner);
+            let rt = self.refines_target(ow);
             if rt.node != NODE_NONE {
                 self.note_read(rt);
                 im = rt;
@@ -1781,32 +1792,28 @@ extend Prover {
                 }
             }
         }
-        let inherits = im.node != NODE_NONE && !self.contracted(kb.body.owner) && (self.contracted(im) || ref_spec.node != NODE_NONE);
-        let oa = self.ast_of(kb.body.owner.module);
-        let oc = oa.container_of(kb.body.owner.node);
-        self.own_iface = if (kb.body.owner.node & NODE_BODY) == 0 && oc != NODE_NONE && oa.at_const(oc).kind == NodeKind::NODE_INTERFACE {
-            kb.body.owner.module as u64 << 32 | oc as u64
+        let inherits = im.node != NODE_NONE && !self.contracted(ow) && (self.contracted(im) || ref_spec.node != NODE_NONE);
+        let oa = self.ast_of(ow.module);
+        let oc = oa.container_of(ow.node);
+        self.own_iface = if (ow.node & NODE_BODY) == 0 && oc != NODE_NONE && oa.at_const(oc).kind == NodeKind::NODE_INTERFACE {
+            ow.module as u64 << 32 | oc as u64
         } else {
             u64::MAX
         };
-        let ow = kb.body.owner;
-        if ow.module == self.wreq.mid && ow.node == self.wreq.node || ow.module == self.wrcmp.mid && ow.node == self.wrcmp.node || ow.module == self.wrhash.mid && ow.node == self.wrhash.node || ow.module == self.wrclone.mid && ow.node == self.wrclone.node {
-            return;
+        if !self.exhaustive(ow) && !inherits && !self.wide_law(ow) {
+            self.prove_body_cf(b, false);
         }
-        if !self.exhaustive(kb.body.owner) && !inherits && !self.wide_law(kb.body.owner) {
-            self.prove_body_cf(&kb.body, false);
-        }
-        self.cmp_foot(kb.body.owner, im);
-        let sk = self.soft_kind(kb.body.owner);
+        self.cmp_foot(ow, im);
+        let sk = self.soft_kind(ow);
         if sk != 0 {
-            self.prove_soft_equiv(&kb.body, sk);
+            self.prove_soft_equiv(b, sk);
         }
         // Phase 2: check interface/`@refines` behavioral refinement (`refining = true`) and emit cost warnings.
-        let modeled = self.wide_kind(kb.body.owner) != 0 || sk != 0 || self.wide_law(kb.body.owner);
+        let modeled = self.wide_kind(ow) != 0 || sk != 0 || self.wide_law(ow);
         if im.node != NODE_NONE && !modeled && (ref_spec.node != NODE_NONE || self.has_clause(im, CT_REQUIRES) || self.has_clause(
             im,
             CT_ENSURES,
-        ) || self.has_clause(kb.body.owner, CT_REQUIRES) || self.has_clause(kb.body.owner, CT_PANICS)) {
+        ) || self.has_clause(ow, CT_REQUIRES) || self.has_clause(ow, CT_PANICS)) {
             self.refine_from_attr = from_attr;
             self.refine_spec = ref_spec;
             self.refine = (switch self.contract_body(im) {
@@ -1817,30 +1824,23 @@ extend Prover {
             if self.refine != null {
                 let ib = self.refine_ref();
                 for k in 0..ib.args {
-                    if k < kb.body.args {
+                    if k < b.args {
                         self.unify(
                             ib.module,
                             ib.local(ib.returns + k).ty,
-                            kb.body.module,
-                            kb.body.local(kb.body.returns + k).ty,
+                            b.module,
+                            b.local(b.returns + k).ty,
                             &mut self.refine_subst,
                             0,
                         );
                     }
                 }
-                if ib.returns == 1 && kb.body.returns == 1 {
-                    self.unify(
-                        ib.module,
-                        ib.local(0).ty,
-                        kb.body.module,
-                        kb.body.local(0).ty,
-                        &mut self.refine_subst,
-                        0,
-                    );
+                if ib.returns == 1 && b.returns == 1 {
+                    self.unify(ib.module, ib.local(0).ty, b.module, b.local(0).ty, &mut self.refine_subst, 0);
                 }
                 let mut extra = self.take_u64();
-                let ea = self.ast_of(kb.body.owner.module);
-                let ec = ea.container_of(kb.body.owner.node);
+                let ea = self.ast_of(ow.module);
+                let ec = ea.container_of(ow.node);
                 if ec != NODE_NONE && ea.at_const(ec).kind == NodeKind::NODE_EXTEND {
                     let itn = ea.ext(ec).extend_def.interface_type;
                     let ttn = ea.ext(ec).extend_def.target_type;
@@ -1849,7 +1849,7 @@ extend Prover {
                         let ttt = ea.type_of(ttn);
                         if idef.node != NODE_NONE && ttt != TYPE_NONE {
                             extra.push(idef.module as u64 << 32 | idef.node as u64);
-                            extra.push(kb.body.owner.module as u64 << 32 | ttt as u64);
+                            extra.push(ow.module as u64 << 32 | ttt as u64);
                             let ity = ea.type_of(itn);
                             if ity != TYPE_NONE {
                                 let iy = *ea.type_at(ity);
@@ -1861,7 +1861,7 @@ extend Prover {
                                         for g in 0..igs.len {
                                             if g < inst.n {
                                                 let gn = ia.list(igs)[g as usize];
-                                                let (rm, rt) = self.resolve(kb.body.owner.module, inst.args[g as usize]);
+                                                let (rm, rt) = self.resolve(ow.module, inst.args[g as usize]);
                                                 extra.push(idef.module as u64 << 32 | gn as u64);
                                                 extra.push(rm as u64 << 32 | rt as u64);
                                             }
@@ -1893,18 +1893,18 @@ extend Prover {
                 }
                 self.put_u64(extra);
             }
-            self.refine_all = inherits && !self.exhaustive(kb.body.owner);
-            let ct = self.clone_target(kb.body.owner);
+            self.refine_all = inherits && !self.exhaustive(ow);
+            let ct = self.clone_target(ow);
             if ct != TYPE_NONE {
-                self.clone_self = self.type_key(kb.body.owner.module, ct, 0);
+                self.clone_self = self.type_key(ow.module, ct, 0);
             }
-            self.prove_body_cf(&kb.body, true);
+            self.prove_body_cf(b, true);
             self.refine_all = false;
-            let ps = self.clone_eq_params(kb.body.owner);
+            let ps = self.clone_eq_params(ow);
             if ps.len() != 0 && self.refine != null {
-                self.cf_assumed = self.clone_params(kb.body.owner);
+                self.cf_assumed = self.clone_params(ow);
                 self.eq_assumed = ps;
-                self.prove_body(&kb.body, true);
+                self.prove_body(b, true);
                 self.eq_assumed.clear_copy();
                 self.cf_assumed.clear_copy();
             }
@@ -1914,7 +1914,7 @@ extend Prover {
             self.refine_spec = DefId { module: 0, node: NODE_NONE };
         }
         if self.cost_on {
-            self.cost_warnings(&kb.body);
+            self.cost_warnings(b);
             let mut j: usize = 2;
             while j < self.costs.len() {
                 self.spent += self.costs[j];
@@ -2324,7 +2324,10 @@ extend Prover {
     }
 
     fn exhaustive_job(self: &mut Self, k: usize) Option<PJob> {
-        let b = &self.keep_ref().kept.at(k).body;
+        if (unsafe &*self.kept_cache.get()).len() > 512 {
+            (unsafe &mut *self.kept_cache.get()).clear();
+        }
+        let b = self.kept_idx(k);
         self.m = b.module;
         self.b = b;
         self.me = k as u32;
@@ -2544,8 +2547,7 @@ extend Prover {
     }
 
     fn report_part(self: &mut Self, job: &PJob, r: &PRes) {
-        let b = &self.keep_ref().kept.at(job.k).body;
-        self.m = b.module;
+        self.m = self.keep_ref().kept.at(job.k).module;
         let key = OB_EVAL << 56 | job.k as u64 << 8 | 4;
         if !r.cut {
             self.report2(key, dc::CANNOT_PROVE_CONTRACT, r.sp, r.msg.clone(), r.note.clone(), r.note2.clone());
@@ -2742,7 +2744,9 @@ fn run_inputs(
     e: &mut iri::Interp,
     args: &mut Vector<iri::IVal>,
 ) {
-    let b = &keep.kept.at(job.k).body;
+    let mut raw_buf = Vector::<u8>::new();
+    let mut b_buf = ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
+    let b = keep.body_or_unpack(job.k, &mut raw_buf, &mut b_buf);
     e.keep_view = ptr::cast_mut(keep);
     e.reads = &mut r.reads;
     args.clear();
@@ -2871,11 +2875,11 @@ fn prove_exhaustive(
     let mut jobs = Vector::<PJob>::new();
     for k in 0..keep.kept.len() {
         let kb = keep.kept.at(k);
-        if !out[k] && pv.exhaustive(kb.body.owner) {
+        if !out[k] && pv.exhaustive(kb.owner) {
             let job = pv.exhaustive_job(k);
             let rd = pv.take_reads();
             if reads.len() != 0 {
-                reads.index_mut(kb.body.module as usize).extend_copy(&rd);
+                reads.index_mut(kb.module as usize).extend_copy(&rd);
             }
             if track_bodies {
                 let br = body_reads.index_mut(k);
@@ -2963,7 +2967,7 @@ fn prove_exhaustive(
         while c < parts.len() && parts[c].job as usize == j {
             let jk = jobs[j].k;
             if reads.len() != 0 {
-                let rm = reads.index_mut(keep.kept.at(jk).body.module as usize);
+                let rm = reads.index_mut(keep.kept.at(jk).module as usize);
                 for i in 0..parts[c].reads.len() {
                     rm.push(parts[c].reads[i] & 0xFFFFFFFFFFFF);
                 }
@@ -3025,7 +3029,7 @@ pub(package) fn check_module(
         omi: null,
         caps: caps_ptr,
         iface_extends: null,
-        bits_pool: BitsPool::new((p.jobs as usize / 2).min(10).max(2), (p.jobs as usize * 2 / 3).max(1)),
+        bits_pool: BitsPool::new((p.jobs as usize / 4).min(3).max(2), (p.jobs as usize * 3 / 8).min(6).max(2)),
     };
     let mut pv = Prover::new(p, keep, p.prelude_lookup("Slice", true));
     pv.lower_shells(&mut sh, mods);
@@ -3037,7 +3041,7 @@ pub(package) fn check_module(
     while *next < keep.kept.len() {
         let k = *next;
         let kb = keep.kept.at(k);
-        if kb.body.blocks_len() != 0 && kb.body.module as usize == m {
+        if kb.nblocks != 0 && kb.module as usize == m {
             if stop(sctx, true) {
                 errs.append(pv.errs.index_mut(m));
                 return false;
@@ -3056,7 +3060,7 @@ pub(package) fn check_module(
     let mut out = Vector::<bool>::with_capacity(keep.kept.len());
     for k in 0..keep.kept.len() {
         let kb = keep.kept.at(k);
-        out.push(kb.body.blocks_len() == 0 || kb.body.module as usize != m);
+        out.push(kb.nblocks == 0 || kb.module as usize != m);
     }
     let mut none = Vector::<Vector<u64>>::new();
     let mut no_br = Vector::<Vector<u64>>::new();
@@ -3084,7 +3088,7 @@ fn move_hints(dst: &mut Vector<loader::ProofHint>, src: &mut Vector<loader::Proo
 
 fn any_inv_kept(p: &loader::Package, keep: &irl::Keep) bool {
     for j in 0..keep.kept.len() {
-        let d = keep.kept.at(j).body.owner;
+        let d = keep.kept.at(j).owner;
         if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || d.module as usize >= p.modules.len() || !p.modules.at(
             d.module as usize,
         ).has_ast {
@@ -3182,9 +3186,9 @@ pub(package) fn check_kept(
     let mut nq_total: usize = 0;
     for k in 0..n {
         let kb = keep.kept.at(k);
-        let mut o = kb.body.blocks_len() == 0 || skip[kb.body.module as usize] || skip_body.len() != 0 && skip_body[k];
+        let mut o = kb.nblocks == 0 || skip[kb.module as usize] || skip_body.len() != 0 && skip_body[k];
         if !o && p.proof_only.len() != 0 {
-            let d = kb.body.owner;
+            let d = kb.owner;
             o = true;
             if (d.node & NODE_BODY) == 0 {
                 let sp = p.module_ast_const(d.module).at_const(d.node).span;
@@ -3251,7 +3255,7 @@ pub(package) fn check_kept(
         omi: omi_ptr,
         caps: caps_ptr,
         iface_extends: null,
-        bits_pool: BitsPool::new((p.jobs as usize / 2).min(10).max(2), (p.jobs as usize * 2 / 3).max(1)),
+        bits_pool: BitsPool::new((p.jobs as usize / 4).min(3).max(2), (p.jobs as usize * 3 / 8).min(6).max(2)),
     };
     let mut need_shells = false;
     for m in 0..p.modules.len() {
@@ -3275,16 +3279,18 @@ pub(package) fn check_kept(
         }
     }
     if !need_shells {
+        let mut s_raw = Vector::<u8>::new();
+        let mut s_body = ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
         for k in 0..n {
             if out[k] {
                 continue;
             }
-            let b = &keep.kept.at(k).body;
-            if b.is_generic {
+            let kb = keep.kept.at(k);
+            if kb.is_generic() {
                 need_shells = true;
                 break;
             }
-            let d = b.owner;
+            let d = kb.owner;
             if (d.node & NODE_BODY) == 0 && d.module as usize < p.modules.len() && p.modules.at(d.module as usize).has_ast {
                 let a = p.module_ast_const(d.module);
                 if a.valid(d.node) {
@@ -3301,6 +3307,7 @@ pub(package) fn check_kept(
                     }
                 }
             }
+            let b = keep.body_or_unpack(k, &mut s_raw, &mut s_body);
             for bi in 0..b.blocks_len() {
                 let t = b.block_ref(bi as u32).term;
                 if t.kind == ir::TM_DROP {
@@ -3372,7 +3379,7 @@ pub(package) fn check_kept(
         let mut last_m: usize = usize::MAX;
         for k in 0..n {
             if !out[k] {
-                let m = keep.kept.at(k).body.module as usize;
+                let m = keep.kept.at(k).module as usize;
                 if track_bodies {
                     let e0 = pv.errs.at(m).errors.len();
                     pv.prove_kept(k);
@@ -3400,25 +3407,29 @@ pub(package) fn check_kept(
             sh.iface_extends = pv.ensure_iface_extends();
         }
         let mut inv_types = Map::<u64, u64>::new();
+        let mut sc_raw = Vector::<u8>::new();
+        let mut sc_body = ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
         for k in 0..n {
-            let kb = &keep.kept.at(k).body;
-            if kb.args == 1 && kb.returns == 1 && pv.is_inv_method(kb.owner) {
-                let lt = kb.local(kb.returns).ty;
-                if lt != TYPE_NONE {
-                    let a = pv.ast_of(kb.module);
-                    let y0 = *a.type_at(lt);
-                    let ty = pick(y0.kind == TypeKind::TYPE_REFERENCE, y0.as_data.elem, lt);
-                    if ty != TYPE_NONE {
-                        let y = *a.type_at(ty);
-                        if y.kind == TypeKind::TYPE_STRUCT {
-                            let sk = y.module as u64 << 32 | y.as_data.decl as u64;
-                            let w = 2u64 + kb.quants.len() as u64 * 4;
-                            let cur = switch inv_types.get(&sk) {
-                                Some(v) => *v,
-                                None => 0u64,
-                            };
-                            if w > cur {
-                                inv_types.insert(sk, w);
+            if pv.is_inv_method(keep.kept.at(k).owner) {
+                let kb = keep.body_or_unpack(k, &mut sc_raw, &mut sc_body);
+                if kb.args == 1 && kb.returns == 1 {
+                    let lt = kb.local(kb.returns).ty;
+                    if lt != TYPE_NONE {
+                        let a = pv.ast_of(kb.module);
+                        let y0 = *a.type_at(lt);
+                        let ty = pick(y0.kind == TypeKind::TYPE_REFERENCE, y0.as_data.elem, lt);
+                        if ty != TYPE_NONE {
+                            let y = *a.type_at(ty);
+                            if y.kind == TypeKind::TYPE_STRUCT {
+                                let sk = y.module as u64 << 32 | y.as_data.decl as u64;
+                                let w = 2u64 + kb.quants.len() as u64 * 4;
+                                let cur = switch inv_types.get(&sk) {
+                                    Some(v) => *v,
+                                    None => 0u64,
+                                };
+                                if w > cur {
+                                    inv_types.insert(sk, w);
+                                }
                             }
                         }
                     }
@@ -3428,7 +3439,7 @@ pub(package) fn check_kept(
         let mut order = Vector::<u64>::with_capacity(nq_total);
         for k in 0..n {
             if !out[k] {
-                let kb = &keep.kept.at(k).body;
+                let kb = keep.body_or_unpack(k, &mut sc_raw, &mut sc_body);
                 let cost = pv.sched_cost(kb, &mut inv_types);
                 let bucket = if cost > 256 {
                     0xFFFE0000u64 - cost.min(0xFFFE0000u64)
@@ -3518,7 +3529,7 @@ pub(package) fn check_kept(
                         let q = q_cur;
                         q_cur += 1;
                         let k = (od[q] & 0xFFFFFFFFu64) as usize;
-                        let m = kp.kept.at(k).body.module as usize;
+                        let m = kp.kept.at(k).module as usize;
                         if bra == 0 && last_m != usize::MAX && last_m != m {
                             w.take_reads_into(wr_c.index_mut(last_m));
                         }
@@ -3571,7 +3582,7 @@ pub(package) fn check_kept(
             let k = (e >> 32) as usize;
             let c = (e >> 16 & 0xFFFFu64) as usize;
             let j = (e & 0xFFFFu64) as usize;
-            let m = keep.kept.at(k).body.module as usize;
+            let m = keep.kept.at(k).module as usize;
             let er = &mut werrs.index_mut(c).index_mut(j).1;
             if track_bodies && er.errors.len() != 0 {
                 body_held.set(k, false);
@@ -3606,7 +3617,7 @@ pub(package) fn check_kept(
             for k in 0..n {
                 let br = body_reads.at(k);
                 if br.len() != 0 {
-                    let m = keep.kept.at(k).body.module as usize;
+                    let m = keep.kept.at(k).module as usize;
                     reads.index_mut(m).extend_copy(br);
                 }
             }

@@ -234,6 +234,22 @@ extend Obj {
         self.code_fill = 0;
     }
 
+    /// Release bloated section/relocation/symbol buffers after an outlier large piece.
+    pub(package) fn shrink_if_large(self: &mut Self) {
+        let mut big = self.syms.capacity() > 8192 || self.rels.capacity() > 16384 || self.lines.capacity() > 16384 || self.cfi.capacity() > 262144;
+        if !big {
+            for k in 0..self.secs.len() {
+                if self.secs[k].bytes.capacity() > 524288 {
+                    big = true;
+                    break;
+                }
+            }
+        }
+        if big {
+            *self = Obj::new();
+        }
+    }
+
     /// Return the index of named section `spec`, creating it if absent, or `NOSEC` when `S_MAX - S_OWN` is full.
     pub(package) fn named(self: &mut Self, spec: str, code: bool) u8 {
         return self.named_in(spec, code, S_MAX - S_OWN);

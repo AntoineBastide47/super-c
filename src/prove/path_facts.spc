@@ -209,6 +209,63 @@ extend PathFacts {
         self.pending_b.clear_copy();
     }
 
+    pub(package) const fn cap_over(self: &Self) bool {
+        return self.uf_par.capacity() > 16384 || self.diff_to.capacity() > 16384;
+    }
+
+    /// Shrinks per-worker `PathFacts` union-find and difference-logic arrays back to `16 KiB` (`VA_CAP = 64 KiB`).
+    pub(package) fn shrink(self: &mut Self) {
+        const KEEP: usize = 16384;
+        const VA_CAP: usize = 65536;
+        vec_decommit_keep(&mut self.pc, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.marks, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.uf_par, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.uf_sz, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.c_next, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.uf_log, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.reg_flag, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.reg_log, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.use_head, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.use_term, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.use_next, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.use_log, KEEP, VA_CAP);
+        if self.sig_tbl.slots.len() != 0 {
+            self.sig_tbl.clear_keeping(4096);
+        }
+        vec_decommit_keep(&mut self.sig_log_k, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.sig_log_v, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.lin_def, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.lin_log_t, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.lin_log_v, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.has_lo, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.has_hi, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.lo, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.hi, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.bnd_log, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_head, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_to, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_w, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_next, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.diff_log, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.bval, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.bool_log_t, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.bool_log_v, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.neq_a, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.neq_b, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.pending_a, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.pending_b, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.lin_buf, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.lin_st, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.ops_a, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.ops_b, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.bfs_node, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.bfs_dist, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.bfs_depth, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.bfs_vis, KEEP, VA_CAP);
+        vec_decommit_keep(&mut self.vis_atoms, KEEP, VA_CAP);
+        self.reset();
+    }
+
     pub(package) fn ensure_cap(self: &mut Self, tm: &Terms) {
         let nt = tm.ts.len();
         let cur = self.uf_par.len();

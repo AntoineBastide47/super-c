@@ -494,6 +494,10 @@ extend LoopOpt {
             epi_rem_max: u64::MAX,
         };
     }
+
+    pub(package) const fn is_large(self: &Self) bool {
+        return self.imap.capacity() > 4096 || self.owner.capacity() > 1024;
+    }
 }
 
 pub(module) const fn nest_add_wrap(v: u32, wraps: &mut [u32; 8], nwrap: &mut usize) bool {

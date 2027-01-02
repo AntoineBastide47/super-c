@@ -144,6 +144,10 @@ extend Promoter {
         return Promoter { ptr: 8 };
     }
 
+    pub(package) const fn is_large(self: &Self) bool {
+        return self.iblk.capacity() > 4096 || self.muse.capacity() > 4096;
+    }
+
     /// Merge eligible slot copies and promote private stack slots of `b` into SSA values in `out`,
     /// using precomputed CFG/dominator/operand tables and register-passing limit `argreg`.
     /// Returns false without modifying `out` when nothing promotes or merges.

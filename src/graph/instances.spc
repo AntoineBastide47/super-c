@@ -7,6 +7,7 @@
 import ast::ast as *;
 import module::loader as loader;
 import ir::core as ir;
+import ir::pack as irp;
 import ir::lower as irl;
 import ir::layout as lay;
 import lexer::token as tok;
@@ -212,6 +213,9 @@ pub(package) struct InstGraph {
     dyn_pair_seen: Set<u64>,
     low: irl::Lowerer,
     clow: irl::Lowerer,
+    spill: Option<Box<irp::SpillFile>>,
+    walk_raw: Vector<u8>,
+    walk_scratch: ir::CoreBody,
 }
 
 const U_REC: u64 = 0;
@@ -249,6 +253,9 @@ extend InstGraph {
             pkg: pkg,
             low: irl::Lowerer::new(pkg, 0, NODE_NONE),
             clow: irl::Lowerer::new(pkg, 0, NODE_NONE),
+            spill: None,
+            walk_raw: Vector::<u8>::new(),
+            walk_scratch: ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0),
             budget: 64000000,
             cur_rec: IG_NONE,
             chk_decl: DefId { module: 0, node: NODE_NONE },
@@ -1123,7 +1130,12 @@ extend InstGraph {
             f.inst = r.def;
             let org = self.origin[self.cur_rec as usize];
             if (org & ORG_BODY) != 0 {
-                let b = unsafe &(*self.kept_at((org & 0xFFFFFFFFu64) as i64)).body;
+                let ki_f = (org & 0xFFFFFFFFu64) as usize;
+                let sp = self.spill_ptr();
+                let mut tmp_raw = Vector::<u8>::new();
+                let mut tmp_body = ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
+                let kb_ptr = self.kept_at(ki_f as i64);
+                let b = (unsafe &*kb_ptr).body_or_unpack(sp, &mut tmp_raw, &mut tmp_body);
                 f.site_module = b.module;
                 f.site = self.demand_site(b, &r);
             } else if (org & ORG_MEMBER) != 0 {
@@ -3184,6 +3196,16 @@ extend InstGraph {
         };
     }
 
+    pub(package) const fn spill_ptr(self: &Self) *const irp::SpillFile {
+        if let Some(s) = &self.spill {
+            return s.get();
+        }
+        if self.keep != null {
+            return (unsafe &*self.keep).spill_ptr();
+        }
+        return null;
+    }
+
     pub(package) fn try_claim_kept(self: &Self, ki: usize) bool {
         let v = unsafe &mut *self.kept_taken.get();
         if ki >= v.len() {
@@ -3236,9 +3258,16 @@ extend InstGraph {
     }
 
     fn walk_kept(self: &mut Self, ki: i64, a: &Ast, frame: &Vector<Subst>) {
-        let bp = self.kept_at(ki);
+        let sp = self.spill_ptr();
+        let b_ptr: *const ir::CoreBody = if (unsafe &*self.kept_at(ki)).is_generic() {
+            let kb_ptr: *mut irl::KeptBody = self.kept_mut(ki as usize);
+            (unsafe &mut *kb_ptr).ensure_unpacked(sp, &mut self.walk_raw);
+            (unsafe &*kb_ptr).unpacked_ref()
+        } else {
+            (unsafe &*self.kept_at(ki)).body_or_unpack(sp, &mut self.walk_raw, &mut self.walk_scratch)
+        };
         if !self.wcache.at(ki as usize).built {
-            let b = unsafe &(*bp).body;
+            let b = unsafe &*b_ptr;
             let stamp = ki as u32 + 1;
             self.wt_dyns.truncate(0);
             self.wt_casts.truncate(0);
@@ -3310,7 +3339,7 @@ extend InstGraph {
             self.wcache.set(ki as usize, w);
         }
         self.bodies += 1;
-        let b = unsafe &(*bp).body;
+        let b = unsafe &*b_ptr;
         let w = *self.wcache.at(ki as usize);
         let org0 = self.cur_org;
         self.cur_org = ORG_BODY | ki as u64;
@@ -4039,6 +4068,9 @@ extend InstGraph {
         }
         // Close worklist to fixpoint and size `kept_taken` for parallel emission handoff.
         self.run();
+        if self.keep != null && self.spill.is_none() {
+            self.spill = replace(&mut (unsafe &mut *self.keep).spill, Option::<Box<irp::SpillFile>>::None);
+        }
         let nk_tot = self.wcache.len();
         let kt = self.kept_taken.get_mut();
         kt.clear();
@@ -4056,7 +4088,7 @@ extend InstGraph {
         self.wcache.reserve(nk);
         self.kept_ix.reserve(nk);
         for i in 0..nk {
-            let d = keep.kept.at(i).body.owner;
+            let d = keep.kept.at(i).owner;
             if d.node == NODE_NONE {
                 continue;
             }
@@ -4069,6 +4101,9 @@ extend InstGraph {
             self.kept.push(moved);
             self.wcache.push(WalkCache { built: false });
             self.kept_ix.insert(key, slot);
+        }
+        if self.spill.is_none() {
+            self.spill = replace(&mut keep.spill, Option::<Box<irp::SpillFile>>::None);
         }
         keep.clear();
         let kt = self.kept_taken.get_mut();

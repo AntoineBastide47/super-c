@@ -35,8 +35,8 @@ Validate objects with system tools (`objdump`, `otool`) and `tests/codegen/debug
 
 Models: `src/link/macho.spc`, `src/link/elf.spc`, `src/link/pe.spc`, `src/link/wasm.spc`, plus
 `ar.spc` (deterministic BSD/System V archiver and LLD-style member extraction), `tbd.spc`
-(Apple text stubs), and `util.spc` (`read_input`, `Missing`, in-memory `Mem` objects, ICF
-`fold`). `link::link::link_args` parses C-driver link syntax (`-o`, `-l`, `-L`, `-framework`,
+(Apple text stubs), and `util.spc` (`Input`/`Inputs` read-only `vm::Mapping` / `mmap` loader with
+owned-vector fallback, `Missing`, in-memory `Mem` objects, ICF `fold`). `link::link::link_args` parses C-driver link syntax (`-o`, `-l`, `-L`, `-framework`,
 `-shared`, `--sysroot=`, `-Wl,`) and returns `NOT_SERVED` on unknown flags/inputs.
 
 Every linker:

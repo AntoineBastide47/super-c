@@ -942,8 +942,8 @@ extend Solver {
         return unsafe (*sl).lit_stamp == self.lit_now && (unsafe (*sl).lit_bits & 1u8 << (lit & 7) as u8) != 0;
     }
 
-    /// Resets transient solver state between functions/queries and decommits oversized scratch buffers
-    /// above `VA_CAP` (8 MiB) while retaining small warm capacities (`KEEP`) to avoid repeated heap churn.
+    /// Resets transient solver state between functions/queries and drops oversized scratch buffers
+    /// above `VA_CAP` (`64 KiB`) while retaining warm capacities up to `KEEP` (`16 KiB`).
     pub(package) fn forget(self: &mut Self) {
         if !self.dirty {
             return;
@@ -952,7 +952,7 @@ extend Solver {
         // Phase 1: reset incremental SAT, failure caches, and linear/LP working arrays.
         self.sat.inc_reset();
         const KEEP: usize = 16384;
-        const VA_CAP: usize = 8 * 1024 * 1024;
+        const VA_CAP: usize = 65536;
         self.cc_valid = false;
         self.fails.clear_keeping(4096);
         vec_decommit_keep(&mut self.fatom, KEEP, VA_CAP);
@@ -1095,7 +1095,7 @@ extend Solver {
         self.sel_views.clear_keeping(32768);
         self.kuf.ix.clear_keeping(8192);
         self.s_min_at.clear_keeping(8192);
-        const VA_SM: usize = 8 * 1024 * 1024;
+        const VA_SM: usize = 65536;
         vec_decommit_keep(&mut self.ag_val, KEEP, VA_SM);
         vec_decommit_keep(&mut self.ag_has, KEEP, VA_SM);
         vec_decommit_keep(&mut self.ag_held, KEEP, VA_SM);

@@ -118,23 +118,23 @@ struct IFile {
 
 // Input Mach-O section (or subsection part when split by symbols) owned by `L.secs`.
 struct ISec {
+    pub(package) addr: u64, // original object-local VM address
+    pub(package) size: u64,
+    pub(package) off: usize, // raw payload offset within input file `file`
+    pub(package) reloff: usize, // relocation array offset (in input file, or `L.split_rels` if `split_rel`)
+    pub(package) at: u64, // byte offset inside output section `out`
     pub(package) file: u32,
     pub(package) seg: u32, // interned segment name in `L.sn`
     pub(package) sect: u32, // interned section name in `L.sn`
     pub(package) flags: u32,
-    pub(package) align: u8, // log2 alignment
-    pub(package) addr: u64, // original object-local VM address
-    pub(package) size: u64,
-    pub(package) off: usize, // raw payload offset in the shared input blob
-    pub(package) reloff: usize, // relocation array offset (in input blob, or `L.split_rels` if `split_rel`)
     pub(package) nreloc: u32,
     pub(package) out: u32, // output section index in `L.osecs`, or `lu::NONE` if discarded
-    pub(package) at: u64, // byte offset inside output section `out`
     pub(package) p0: u32, // first subsection part index in `L.secs` when split (`pn > 0`)
     pub(package) pn: u32, // number of subsection parts (0 if unsplit or itself a part)
+    pub(package) fold: u32, // canonical ICF target part index, or `lu::NONE`
+    pub(package) align: u8, // log2 alignment
     pub(package) live: bool,
     pub(package) split_rel: bool, // true when relocations were rebased into `L.split_rels`
-    pub(package) fold: u32, // canonical ICF target part index, or `lu::NONE`
 }
 
 // Raw Mach-O 64-bit `nlist_64` symbol table entry owned by `L.syms`.
@@ -303,17 +303,17 @@ pub(package) fn link(o: &Opts, err: &mut String) bool {
         o_unwind: lu::NONE,
         o_common: lu::NONE,
     };
-    let mut blob = Vector::<u8>::new();
-    let ok = run(&mut l, o, &mut blob);
+    let ok = run(&mut l, o);
     if !ok {
         err.push_string(&l.err);
     }
     return ok;
 }
 
-fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
+fn run(l: &mut L, o: &Opts) bool {
     let mut ars = ar::Archives::new();
-    if !ar::load_inputs(l, &mut ars, nat::OBJ_MACHO, &o.objs, o.mem, blob, parse_object) {
+    let mut inputs = lu::Inputs::new();
+    if !ar::load_inputs(l, &mut ars, nat::OBJ_MACHO, &o.objs, o.mem, &mut inputs, parse_object) {
         return false;
     }
     let mut kinds = Vector::<u8>::with_capacity(o.libs.len());
@@ -330,29 +330,35 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
     if o.kind == K_EXE {
         let _ = l.st.intern("__mh_execute_header");
     }
-    if !resolve_objects(l, 0) || !ar::take_members(l, &mut ars, blob) {
+    if !resolve_objects(l, 0) || !ar::take_members(l, &mut ars, &mut inputs) {
         return false;
     }
     if o.dead_strip {
-        split_sections(l, blob.as_slice());
+        split_sections(l, &inputs);
     }
-    let b = blob.as_slice();
     if !load_libraries(l, o, &kinds, &found) || !finish_symbols(l) {
         return false;
     }
     if o.dead_strip {
-        mark_live(l, b, &o.exports, o.fold, o.jobs);
+        mark_live(l, &inputs, &o.exports, o.fold, o.jobs);
     }
-    if !scan_relocations(l, b) || !layout(l, b) {
+    if !scan_relocations(l, &inputs) || !layout(l, &inputs) {
         return false;
     }
     let le_off = l.segs[l.segs.len() - 1].off as usize;
     let mut img = Vector::<u8>::with_capacity(le_off + le_off / 4 + 65536);
     img.resize_default(le_off);
-    if !apply_relocations(l, b, &mut img, o.jobs) || !write_synthetic(l, &mut img) {
+    if !apply_relocations(l, &inputs, &mut img, o.jobs) || !write_synthetic(l, &mut img) {
         return false;
     }
-    finish(l, o, b, &mut img);
+    l.unw.free();
+    l.unw_enc.free();
+    if o.strip {
+        inputs.clear_free();
+        ars.clear_free();
+        l.split_rels.free();
+    }
+    finish(l, o, &mut inputs, &mut ars, &mut img);
     return lu::write_out(&o.out, &img, &mut l.err);
 }
 
@@ -369,9 +375,9 @@ extend L as ar::Members {
         return self.st.spell(self.st.gs[g].name);
     }
 
-    fn enter_member(self: &mut Self, name: str, at: usize, blob: &mut Vector<u8>) bool {
+    fn enter_member(self: &mut Self, name: str, file_idx: u32, inputs: &lu::Inputs) bool {
         let s0 = self.syms.len();
-        return parse_object(self, name, at, blob) && resolve_objects(self, s0);
+        return parse_object(self, name, file_idx, inputs) && resolve_objects(self, s0);
     }
 
     fn err_mut(self: &mut Self) &mut String {
@@ -379,14 +385,15 @@ extend L as ar::Members {
     }
 }
 
-fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
-    let b = blob.as_slice();
-    let n = b.len() - at;
-    if n < 32 || lu::r32(b, at) != MH_MAGIC_64 || lu::r32(b, at + 4) != CPU_ARM64 || lu::r32(b, at + 12) != MH_OBJECT {
+fn parse_object(l: &mut L, path: str, file_idx: u32, inputs: &lu::Inputs) bool {
+    let b = inputs.slice(file_idx as usize);
+    let n = b.len();
+    if n < 32 || lu::r32(b, 0) != MH_MAGIC_64 || lu::r32(b, 4) != CPU_ARM64 || lu::r32(b, 12) != MH_OBJECT {
         l.err.format_into("'{}' is not an arm64 Mach-O object", path);
         return false;
     }
     let fi = l.files.len() as u32;
+    assert(fi == file_idx, "macho: input index mismatch");
     l.paths.push(String::from_str(path));
     let mut f = IFile {
         path: (l.paths.len() - 1) as u32,
@@ -395,12 +402,12 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
         sym0: l.syms.len() as u32,
         nsym: 0,
         debug: false,
-        subs: (lu::r32(b, at + 24) & MH_SUBSECTIONS_VIA_SYMBOLS) != 0,
+        subs: (lu::r32(b, 24) & MH_SUBSECTIONS_VIA_SYMBOLS) != 0,
     };
-    let ncmds = lu::r32(b, at + 16);
-    let mut c = at + 32;
+    let ncmds = lu::r32(b, 16);
+    let mut c: usize = 32;
     for _ in 0..ncmds {
-        if c + 8 > at + n {
+        if c + 8 > n {
             l.err.format_into("'{}': truncated load commands", path);
             return false;
         }
@@ -418,32 +425,32 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                 }
                 l.secs.push(
                     ISec {
+                        addr: lu::r64(b, s + 32),
+                        size: lu::r64(b, s + 40),
+                        off: lu::r32(b, s + 48) as usize,
+                        reloff: lu::r32(b, s + 56) as usize,
+                        at: 0,
                         file: fi,
                         seg: seg,
                         sect: sect,
                         flags: flags,
-                        align: lu::r32(b, s + 52) as u8,
-                        addr: lu::r64(b, s + 32),
-                        size: lu::r64(b, s + 40),
-                        off: at + lu::r32(b, s + 48) as usize,
-                        reloff: at + lu::r32(b, s + 56) as usize,
                         nreloc: lu::r32(b, s + 60),
                         out: lu::NONE,
-                        at: 0,
                         p0: lu::NONE,
                         pn: 0,
+                        fold: lu::NONE,
+                        align: lu::r32(b, s + 52) as u8,
                         live: true,
                         split_rel: false,
-                        fold: lu::NONE,
                     },
                 );
                 f.nsec += 1;
             }
         } else if cmd == LC_SYMTAB {
-            let symoff = at + lu::r32(b, c + 8) as usize;
+            let symoff = lu::r32(b, c + 8) as usize;
             let nsyms = lu::r32(b, c + 12);
-            let stroff = at + lu::r32(b, c + 16) as usize;
-            let strs = b[stroff..at + n];
+            let stroff = lu::r32(b, c + 16) as usize;
+            let strs = b[stroff..n];
             for k in 0..nsyms as usize {
                 let e = symoff + 16 * k;
                 l.syms.push(
@@ -585,7 +592,7 @@ pub(package) fn find_lib(o: &Opts, name: str, path: &mut String) u8 {
 }
 
 fn load_file(l: &mut L, o: &Opts, path: str) bool {
-    let data = lu::read_err(path, &mut l.err);
+    let data = lu::Input::open_err(path, &mut l.err);
     if data.is_none() {
         return false;
     }
@@ -669,7 +676,7 @@ fn bind_export(l: &mut L, s: str, ord: u32) {
 fn reexport_file(l: &mut L, o: &Opts, install: str, ord: u32, todo: &mut Vector<String>) bool {
     let stem = ast::pick(install.ends_with(".dylib"), install.slice(0, install.len().saturating_sub(6)), install);
     let path = format("{}{}.tbd", o.sdk.as_str(), stem);
-    let data = lu::read(&path);
+    let data = lu::Input::open(&path);
     if data.is_none() {
         l.err.format_into("cannot find the stub of re-exported library '{}'", install);
         return false;
@@ -771,12 +778,12 @@ fn load_dylib(l: &mut L, o: &Opts, d: []u8, path: str, ord0: u32) bool {
     for i in 0..reexp.len() {
         let r = reexp[i].as_str();
         let p = format("{}{}", o.sdk.as_str(), r);
-        let rd = lu::read(&p);
+        let rd = lu::Input::open(&p);
         if rd.is_none() {
             continue;
         }
         let rb = rd.unwrap();
-        if !load_dylib(l, o, &rb, &p, ord) {
+        if !load_dylib(l, o, rb.as_slice(), &p, ord) {
             return false;
         }
     }
@@ -824,13 +831,14 @@ fn need_got(l: &mut L, g: u32) {
     }
 }
 
-fn scan_relocations(l: &mut L, b: []u8) bool {
+fn scan_relocations(l: &mut L, inputs: &lu::Inputs) bool {
     for s in 0..l.secs.len() {
         let sc = l.secs[s];
         if dropped(l, sc) || !sc.live {
             continue;
         }
         let f = l.files[sc.file as usize];
+        let b = inputs.slice(sc.file as usize);
         for r in 0..sc.nreloc as usize {
             let w1 = rel_r32(l, b, sc, sc.reloff + 8 * r + 4);
             let ty = w1 >> 28;
@@ -888,7 +896,7 @@ const fn splittable(l: &L, sc: ISec) bool {
     );
 }
 
-fn split_sections(l: &mut L, b: []u8) {
+fn split_sections(l: &mut L, inputs: &lu::Inputs) {
     let mut est_rels: usize = 0;
     for fi in 0..l.files.len() {
         let f = l.files[fi];
@@ -905,6 +913,9 @@ fn split_sections(l: &mut L, b: []u8) {
     if est_rels != 0 {
         l.split_rels.reserve_exact(8 * est_rels);
     }
+    if l.syms.len() > 256 {
+        l.secs.reserve(l.syms.len() * 3 / 4);
+    }
     let mut cuts = Vector::<u64>::new();
     let mut pidx = Vector::<u32>::new();
     let mut at = Vector::<u32>::new();
@@ -915,6 +926,7 @@ fn split_sections(l: &mut L, b: []u8) {
         if !f.subs {
             continue;
         }
+        let b = inputs.slice(fi);
         while starts.len() < f.nsec as usize {
             starts.push(Vector::<u64>::new());
         }
@@ -1032,9 +1044,10 @@ fn reach_part(l: &L, s: u32, gc: &mut lu::Gc) {
 }
 
 extend L as lu::GcHost {
-    fn gc_visit(self: &mut Self, b: []u8, s: u32, gc: &mut lu::Gc) {
+    fn gc_visit(self: &mut Self, inputs: &lu::Inputs, s: u32, gc: &mut lu::Gc) {
         let sc = self.secs[s as usize];
         let f = self.files[sc.file as usize];
+        let b = inputs.slice(sc.file as usize);
         for r in 0..sc.nreloc as usize {
             let w0 = rel_r32(self, b, sc, sc.reloff + 8 * r);
             let w1 = rel_r32(self, b, sc, sc.reloff + 8 * r + 4);
@@ -1066,12 +1079,12 @@ extend L as lu::GcHost {
         }
     }
 
-    fn gc_extra(self: &mut Self, _b: []u8, _gc: &mut lu::Gc) bool {
+    fn gc_extra(self: &mut Self, _inputs: &lu::Inputs, _gc: &mut lu::Gc) bool {
         return false;
     }
 }
 
-fn mark_live(l: &mut L, b: []u8, exports: &Option<Set<String>>, fold: bool, jobs: u32) {
+fn mark_live(l: &mut L, inputs: &lu::Inputs, exports: &Option<Set<String>>, fold: bool, jobs: u32) {
     let mut gc = lu::Gc::new(l.secs.len(), ast::pick(fold, l.secs.len(), 0usize));
     for s in 0..l.secs.len() {
         let sc = l.secs[s];
@@ -1106,7 +1119,7 @@ fn mark_live(l: &mut L, b: []u8, exports: &Option<Set<String>>, fold: bool, jobs
             gc.take(t);
         }
     }
-    lu::run_gc(l, b, &mut gc);
+    lu::run_gc(l, inputs, &mut gc);
     for s in 0..l.secs.len() {
         let sc = l.secs[s];
         if !dropped(l, sc) && sc.pn == 0 {
@@ -1114,7 +1127,7 @@ fn mark_live(l: &mut L, b: []u8, exports: &Option<Set<String>>, fold: bool, jobs
         }
     }
     if fold {
-        fold_code(l, b, jobs, &gc.taken);
+        fold_code(l, inputs, jobs, &gc.taken);
     }
 }
 
@@ -1126,9 +1139,10 @@ struct MachoFold<'a> {
 }
 
 extend<'a> MachoFold<'a> as lu::FoldHost {
-    fn fold_rels(self: &mut Self, b: []u8, s: u32, ci: &Vector<u32>, rs: &mut Vector<lu::FoldRel>) {
+    fn fold_rels(self: &mut Self, inputs: &lu::Inputs, s: u32, ci: &Vector<u32>, rs: &mut Vector<lu::FoldRel>) {
         let sc = self.l.secs[s as usize];
         let f = self.l.files[sc.file as usize];
+        let b = inputs.slice(sc.file as usize);
         for r in 0..sc.nreloc as usize {
             let w0 = rel_r32(self.l, b, sc, sc.reloff + 8 * r);
             let w1 = rel_r32(self.l, b, sc, sc.reloff + 8 * r + 4);
@@ -1165,7 +1179,7 @@ extend<'a> MachoFold<'a> as lu::FoldHost {
     }
 }
 
-fn fold_code(l: &mut L, b: []u8, jobs: u32, taken: &Vector<u8>) {
+fn fold_code(l: &mut L, inputs: &lu::Inputs, jobs: u32, taken: &Vector<u8>) {
     let ns = l.secs.len();
     let mut cand = Vector::<bool>::new();
     cand.resize_default(ns);
@@ -1194,6 +1208,7 @@ fn fold_code(l: &mut L, b: []u8, jobs: u32, taken: &Vector<u8>) {
             continue;
         }
         let f = l.files[sc.file as usize];
+        let b = inputs.slice(sc.file as usize);
         for r in 0..sc.nreloc as usize {
             let w0 = rel_r32(l, b, sc, sc.reloff + 8 * r);
             let w1 = rel_r32(l, b, sc, sc.reloff + 8 * r + 4);
@@ -1211,6 +1226,7 @@ fn fold_code(l: &mut L, b: []u8, jobs: u32, taken: &Vector<u8>) {
         }
     }
     let mut all = Vector::<lu::FoldPart>::new();
+    let mut pfiles = Vector::<u32>::new();
     for s in 0..ns {
         if !cand[s] {
             continue;
@@ -1227,9 +1243,10 @@ fn fold_code(l: &mut L, b: []u8, jobs: u32, taken: &Vector<u8>) {
                 rn: 0,
             },
         );
+        pfiles.push(sc.file);
     }
     let mut mf = MachoFold { l: l, rp: &mut rp, rv: &mut rv };
-    lu::run_fold(&mut mf, &mut all, b, ns, jobs);
+    lu::run_fold_inputs(&mut mf, &mut all, &pfiles, inputs, ns, jobs);
 }
 
 const fn fold_target(l: &L, f: IFile, w1: u32, v: u64, rp: &mut Vector<u32>, rv: &mut Vector<u64>) (u32, u64) {
@@ -1362,7 +1379,7 @@ fn seg_new(name: str, first: u32, n: u32, vmsize: u64, prot: u32, flags: u32) OS
 // Assign live Mach-O sections/parts, COMMON globals, `__stubs`, `__got`, and `__unwind_info` to
 // output segments (`__PAGEZERO`, `__TEXT`, `__DATA_CONST`, `__DATA`, `__LINKEDIT`), propagate
 // max TLS alignment per `dyld` TLV rules, lay out 16 KiB-aligned VM/file bounds, and alias ICF parts.
-fn layout(l: &mut L, b: []u8) bool {
+fn layout(l: &mut L, inputs: &lu::Inputs) bool {
     // Allocate synthetic `__stubs`/`__got` sections, place live sections in Ext-TSP order, and collect unwind info.
     if l.stubs.len() != 0 {
         l.o_stubs = out_section(
@@ -1378,7 +1395,7 @@ fn layout(l: &mut L, b: []u8) bool {
     let data = l.sn.intern("__DATA");
     let dconst = l.sn.intern("__DATA_CONST");
     let cnst = l.sn.intern("__const");
-    l.seq = code_order(l, b);
+    l.seq = code_order(l, inputs);
     for i in 0..l.seq.len() {
         let s = l.seq[i] as usize;
         let sc = l.secs[s];
@@ -1414,7 +1431,7 @@ fn layout(l: &mut L, b: []u8) bool {
     if l.got.len() != 0 {
         let _ = grow(l, l.o_got, 8 * l.got.len() as u64, 3);
     }
-    if !collect_unwind(l, b) {
+    if !collect_unwind(l, inputs) {
         return false;
     }
     l.o_unwind = out_section(l, "__TEXT", "__unwind_info", S_REGULAR);
@@ -1493,7 +1510,7 @@ fn layout(l: &mut L, b: []u8) bool {
             at = lu::align_up(at, 1u64 << l.osecs[q].align as u64);
             let addr = l.base + seg_va + at;
             let size = if (l.osecs[q].flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0 {
-                keep_code(l, b, q as u32, addr)
+                keep_code(l, inputs, q as u32, addr)
             } else {
                 l.osecs[q].size
             };
@@ -1557,7 +1574,7 @@ const fn canon_part(l: &L, mut sec: u32) u32 {
     return sec;
 }
 
-fn code_order(l: &L, b: []u8) Vector<u32> {
+fn code_order(l: &L, inputs: &lu::Inputs) Vector<u32> {
     let ns = l.secs.len();
     let dwarf = l.sn.find("__DWARF");
     let calls = l.sn.find(ob::CALLS_MACHO);
@@ -1627,7 +1644,7 @@ fn code_order(l: &L, b: []u8) Vector<u32> {
         if sc.seg as i64 == dwarf && sc.sect as i64 == calls && sc.size >= 12 {
             has_calls[sc.file as usize] = true;
             cb.read_records(
-                b,
+                inputs.slice(sc.file as usize),
                 sc.off,
                 sc.size,
                 l.files[sc.file as usize].sym0,
@@ -1654,6 +1671,7 @@ fn code_order(l: &L, b: []u8) Vector<u32> {
             continue;
         }
         let f = l.files[sc.file as usize];
+        let b = inputs.slice(sc.file as usize);
         for r in 0..sc.nreloc as usize {
             let w1 = rel_r32(l, b, sc, sc.reloff + 8 * r + 4);
             let ty = w1 >> 28;
@@ -1668,7 +1686,7 @@ fn code_order(l: &L, b: []u8) Vector<u32> {
     return cb.seq(&text);
 }
 
-fn keep_code(l: &mut L, b: []u8, q: u32, addr: u64) u64 {
+fn keep_code(l: &mut L, inputs: &lu::Inputs, q: u32, addr: u64) u64 {
     let mut size = l.osecs[q as usize].size;
     let mut moved: u64 = 0;
     for i in 0..l.seq.len() {
@@ -1678,7 +1696,17 @@ fn keep_code(l: &mut L, b: []u8, q: u32, addr: u64) u64 {
             continue;
         }
         let is_code = code(sc) && (sc.flags & S_TYPE) == S_REGULAR;
-        let at = lu::keep_pad_step(b, sc.off, sc.size, addr, 1u64 << sc.align as u64, 0, is_code, sc.at, &mut moved);
+        let at = lu::keep_pad_step(
+            inputs.slice(sc.file as usize),
+            sc.off,
+            sc.size,
+            addr,
+            1u64 << sc.align as u64,
+            0,
+            is_code,
+            sc.at,
+            &mut moved,
+        );
         l.secs.index_mut(s).at = at;
         size = at + sc.size;
     }
@@ -1757,10 +1785,10 @@ const fn reloc_weight(l: &L, s: usize) u64 {
     return l.secs[s].nreloc as u64 + 1;
 }
 
-fn apply_relocations(l: &mut L, b: []u8, img: &mut Vector<u8>, jobs: u32) bool {
+fn apply_relocations(l: &mut L, inputs: &lu::Inputs, img: &mut Vector<u8>, jobs: u32) bool {
     let mut ptrs = Vector::<Ptr>::new();
     let mut err = String::new();
-    let ok = lu::run_relocs(l, b, img, l.secs.len(), reloc_weight, jobs, relocate, &mut ptrs, &mut err);
+    let ok = lu::run_relocs(l, inputs, img, l.secs.len(), reloc_weight, jobs, relocate, &mut ptrs, &mut err);
     for i in 0..ptrs.len() {
         let q = ptrs[i];
         pointer(l, q.at, q.value, q.g, q.addend);
@@ -1784,11 +1812,12 @@ extend Ptr as Copy {}
 // Copy input section `s` into `img` and patch all arm64 Mach-O relocations (UNSIGNED/SUBTRACTOR
 // data pointers, BRANCH26, PAGE21/PAGEOFF12, GOT, and TLVP). Writable 64-bit pointers are zeroed
 // in place and queued in `ptrs` so `chained_fixups` can encode dyld rebase/bind chains later.
-fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, ptrs: &mut Vector<Ptr>, err: &mut String) bool {
+fn relocate(l: &L, inputs: &lu::Inputs, img: lu::Img, s: usize, ptrs: &mut Vector<Ptr>, err: &mut String) bool {
     let sc = l.secs[s];
     if sc.out == lu::NONE || sc.fold != lu::NONE {
         return true;
     }
+    let b = inputs.slice(sc.file as usize);
     if !zerofill(sc.flags) {
         img.put((l.osecs[sc.out as usize].off + sc.at) as usize, b[sc.off..sc.off + sc.size as usize]);
     }
@@ -2020,7 +2049,7 @@ const fn defining(l: &L, k: u32) u32 {
 // Gather `__LD,__compact_unwind` records for all live code parts, resolve `UNWIND_ARM64_MODE_DWARF`
 // entries to their `__TEXT,__eh_frame` FDE offsets, fill zero-encoding gaps for uncovered code
 // symbols (and `__stubs`), and deduplicate common unwind encodings for `__TEXT,__unwind_info`.
-fn collect_unwind(l: &mut L, b: []u8) bool {
+fn collect_unwind(l: &mut L, inputs: &lu::Inputs) bool {
     // Parse 32-byte compact-unwind records and map each function reference onto its live output part.
     let mut keys = Vector::<u64>::new();
     let mut lens = Vector::<u64>::new();
@@ -2030,6 +2059,7 @@ fn collect_unwind(l: &mut L, b: []u8) bool {
             continue;
         }
         let f = l.files[sc.file as usize];
+        let b = inputs.slice(sc.file as usize);
         for r in 0..sc.nreloc as usize {
             let w0 = rel_r32(l, b, sc, sc.reloff + 8 * r);
             let w1 = rel_r32(l, b, sc, sc.reloff + 8 * r + 4);
@@ -2080,6 +2110,7 @@ fn collect_unwind(l: &mut L, b: []u8) bool {
                 continue;
             }
             let f = l.files[sc.file as usize];
+            let b = inputs.slice(sc.file as usize);
             let mut has_sub = false;
             let mut sub_off: u64 = 0;
             for r in 0..sc.nreloc as usize {
@@ -2621,20 +2652,23 @@ const fn cu_names<'a>(l: &L, b: Slice<'a, u8>, f: IFile, dir: &mut str<'a>, name
 const MIN_OS: u32 = 0x000C0000;
 
 fn sdk_version(o: &Opts) u32 {
-    let data = lu::read(format("{}/SDKSettings.json", o.sdk.as_str()).as_str());
+    let data = lu::Input::open(format("{}/SDKSettings.json", o.sdk.as_str()).as_str());
     if data.is_none() {
         return MIN_OS;
     }
-    let v = lu::sdk_settings_version(data.unwrap().as_slice());
+    let d = data.unwrap();
+    let v = lu::sdk_settings_version(d.as_slice());
     return ast::pick(v == 0, MIN_OS, v);
 }
 
 // Emit `__LINKEDIT` payloads (chained fixups, exports trie, function starts, symtab, indirect table,
 // string table), write the Mach-O header and all load commands into `img[0..hdr]`, and finish with
 // an ad-hoc SHA-256 code signature and deterministic `LC_UUID`.
-fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
+fn finish(l: &mut L, o: &Opts, inputs: &mut lu::Inputs, ars: &mut ar::Archives, img: &mut Vector<u8>) {
     // Encode chained fixups, STABS debug map, local symbols, sorted exports, and undefined imports.
     let fixups = chained_fixups(l, img);
+    l.fixes.free();
+    l.imps.free();
     let mut st = Vector::<u8>::new();
     st.push(b' ');
     st.push(0);
@@ -2645,9 +2679,12 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
         for fi in 0..l.files.len() {
             let f = l.files[fi];
             if f.debug {
-                debug_map(l, b, f, &mut st, &mut locs);
+                debug_map(l, inputs.slice(fi), f, &mut st, &mut locs);
             }
         }
+        inputs.clear_free();
+        ars.clear_free();
+        l.split_rels.free();
         for k in 0..l.syms.len() {
             let y = l.syms[k];
             if (y.ty & N_STAB) != 0 || (y.ty & N_TYPE) != N_SECT || !kept(l, k as u32) {
@@ -2776,14 +2813,16 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
     let npages = (sig_off + 4095) / 4096;
     let sig_size = 20 + 88 + ident.len() as u64 + 1 + 32 * npages;
     let le_size = sig_off + sig_size - le_off;
+    let final_len = (sig_off + sig_size) as usize;
+    if final_len > img.capacity() {
+        img.reserve_exact(final_len - img.len());
+    }
     img.extend_from_slice(&fixups);
     img.extend_from_slice(&trie);
     img.extend_from_slice(&fstarts);
-    let mut tab = Vector::<u8>::with_capacity(16 * nsyms);
-    put_osyms(&mut tab, &locs);
-    put_osyms(&mut tab, &exts);
-    put_osyms(&mut tab, &unds);
-    img.extend_from_slice(&tab);
+    put_osyms(img, &locs);
+    put_osyms(img, &exts);
+    put_osyms(img, &unds);
     img.extend_from_slice(&ind);
     ob::pad(img, str_off);
     img.extend_from_slice(&st);

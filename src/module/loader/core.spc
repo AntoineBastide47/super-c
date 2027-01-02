@@ -145,6 +145,19 @@ pub(package) struct ProveResume {
     pub(package) errs: errs::Errors,
 }
 
+extend ProveResume {
+    pub(package) fn empty() ProveResume {
+        return ProveResume {
+            owner: 0,
+            keep: irl::Keep::new(),
+            comp: Vector::<u32>::new(),
+            mods: Vector::<bool>::new(),
+            next: 0,
+            errs: errs::Errors::new(),
+        };
+    }
+}
+
 /// Collected solver budget usage (`spent` Z3/SMT steps) and optimization/lemma hints for `--lint-proofs`.
 pub(package) struct ProofLint {
     pub(package) spent: u64,
@@ -1993,6 +2006,8 @@ extend Package {
             stamp_mod: -1,
             stamp_hash: 0,
             tt: Box::<UnsafeCell<TypePool>>::new(UnsafeCell::<TypePool>::new(TypePool::new())),
+            prove_cache: irl::Keep::new(),
+            prove_resume: ProveResume::empty(),
             ok: true,
             jobs: 1,
         };

@@ -1782,6 +1782,10 @@ extend CoreBody {
         return bk;
     }
 
+    pub(package) const fn tables_ref(self: &Self) &CoreTables {
+        return &self.a.t;
+    }
+
     pub(package) const fn unseal(self: &mut Self) CoreTables {
         return self.a.unseal();
     }

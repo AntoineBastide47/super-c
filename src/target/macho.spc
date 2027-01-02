@@ -237,6 +237,12 @@ extend MachoScratch {
     pub(package) const fn new() MachoScratch {
         return MachoScratch {};
     }
+
+    pub(package) const fn shrink_if_large(self: &mut Self) {
+        if self.e.capacity() > 524288 || self.relbytes.capacity() > 524288 || self.strs.capacity() > 262144 || self.order.capacity() > 16384 {
+            *self = MachoScratch::new();
+        }
+    }
 }
 
 /// Serialize `o` as a Mach-O arm64 object into `out` (appends unwind/debug sections onto `o`), reusing `sc`.

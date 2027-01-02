@@ -65,6 +65,7 @@ pub(package) struct Run {
     worker_sc: UnsafeCell<Vector<Option<Box<Scratch>>>>,
     oc: oc::Cache,
     reused: atm::Atomic<u32>,
+    unique_bodies: u32,
     verify: bool,
     tv: bool,
     tv_stats: bool,
@@ -492,6 +493,7 @@ extend Run {
             worker_sc: UnsafeCell::<Vector<Option<Box<Scratch>>>>::new(worker_sc),
             oc: oc::Cache::off(),
             reused: atm::Atomic::<u32>::new(0),
+            unique_bodies: 0,
             verify: stdlib::env_is("SC_OPT_CACHE_VERIFY", "1"),
             tv: tv::enabled(),
             tv_stats: stdlib::env_is("SC_LIR_TV_STATS", "1"),
@@ -506,6 +508,11 @@ extend Run {
             preempt_sym: preempt_sym,
             cancel_sym: cancel_sym,
         };
+    }
+
+    /// Free the raw DAG edge list once the scheduler has copied it.
+    pub(package) fn drop_edges(self: &mut Self) {
+        self.edges = Vector::<u64>::new();
     }
 
     /// Attach an `--opt-report` sink; disables duplicate-body sharing so each function reports its
@@ -605,11 +612,7 @@ extend Run {
     }
 
     pub(package) fn reuse(self: &Self) (u32, u32) {
-        let mut n: u32 = 0;
-        for j in 0..self.held as usize {
-            n += (self.dup[j] == NONE) as u32;
-        }
-        return (n, self.reused.load(atm::MemoryOrder::Relaxed));
+        return (self.unique_bodies, self.reused.load(atm::MemoryOrder::Relaxed));
     }
 
     pub(package) const fn cost(self: &Self, j: u32) u64 {
@@ -1232,6 +1235,7 @@ extend Run {
         if r.oc.on {
             r.record(p, j, key, &ins, &rd, facts, sum, &mut sc.rec);
         }
+        sc.shrink_if_large();
         if pinned {
             unsafe *((*r.worker_sc.get()).as_mut_ptr() + wid) = Some(sc);
         } else {
@@ -1811,6 +1815,29 @@ extend Run {
         for k in 0..self.held as usize {
             self.wargs[k] = sums[k].wargs;
         }
+        let mut uniq: u32 = 0;
+        for j in 0..self.held as usize {
+            uniq += (self.dup[j] == NONE) as u32;
+        }
+        self.unique_bodies = uniq;
+        self.edges = Vector::<u64>::new();
+        self.order = Vector::<u32>::new();
+        self.fin = UnsafeCell::<Vector<u8>>::new(Vector::<u8>::new());
+        self.shape_why = Vector::<str<'static>>::new();
+        self.skip_wait = Vector::<bool>::new();
+        self.dup = Vector::<u32>::new();
+        self.unit = Vector::<u32>::new();
+        self.bunit = Vector::<u32>::new();
+        self.level = Vector::<u32>::new();
+        self.always = Vector::<bool>::new();
+        self.hint = Vector::<bool>::new();
+        self.sole = Vector::<bool>::new();
+        self.has_caller = Vector::<bool>::new();
+        self.seed_sums = Vector::<BodySum>::new();
+        self.sym_vec = Vector::<u8>::new();
+        self.sym_vfn = Vector::<u8>::new();
+        self.worker_sc = UnsafeCell::<Vector<Option<Box<Scratch>>>>::new(Vector::<Option<Box<Scratch>>>::new());
+        self.pools = Pools::new(0);
         if self.tv && self.tv_stats {
             let pv = unsafe atomic::load_u32(self.tv_proved.get(), 0);
             let sk = unsafe atomic::load_u32(self.tv_skipped.get(), 0);
@@ -1894,7 +1921,6 @@ extend Run {
             }
         }
         mark_rare_callees(pk, post_held, self.cf.jobs);
-        self.pools.free.give(sc);
     }
 
     /// Move the active `.opt_cache` handle out of `Run` so `commit()` can run asynchronously
@@ -3343,6 +3369,41 @@ pub(package) fn optimize(pk: &mut Package, sealed: &Vector<bool>, cf: Config) {
         r.job(r.order[k]);
     }
     r.finish(pk);
+}
+
+const COMPACT_CHUNK: usize = 64;
+
+struct CompactCtx {
+    bodies: *mut Body,
+    nb: usize,
+}
+
+fn compact_chunk(raw: *mut void, c: usize) {
+    let cx = unsafe &*(raw as *const CompactCtx);
+    let lo = c * COMPACT_CHUNK;
+    let hi = (lo + COMPACT_CHUNK).min(cx.nb);
+    let mut ps = PoolScratch::new();
+    for bi in lo..hi {
+        unsafe (*(cx.bodies + bi)).compact_excess(&mut ps);
+    }
+}
+
+/// Compact bloated `pool` tables and dead vector spare capacity across all bodies in `pk`.
+pub(package) fn compact_bodies(pk: &mut Package, jobs: u32) {
+    let nb = pk.bodies.len();
+    if nb == 0 {
+        return;
+    }
+    if jobs <= 1 || nb < COMPACT_CHUNK * 2 {
+        let mut ps = PoolScratch::new();
+        for bi in 0..nb {
+            pk.bodies.index_mut(bi).compact_excess(&mut ps);
+        }
+        return;
+    }
+    let nc = (nb + COMPACT_CHUNK - 1) / COMPACT_CHUNK;
+    let mut cx = CompactCtx { bodies: pk.bodies.as_mut_ptr(), nb: nb };
+    par::chunks(nc, jobs, compact_chunk, &mut cx);
 }
 
 const fn loc_file<'a>(p: &'a Package, l: Loc) str<'a> {

@@ -851,6 +851,16 @@ extend PutScratch {
             w: Writer::new(),
         };
     }
+
+    pub(package) const fn is_large(self: &Self) bool {
+        return self.w.buf.capacity() > 262144 || self.om_syms.capacity() > 4096 || self.of_syms.capacity() > 4096;
+    }
+
+    pub(package) fn shrink_if_large(self: &mut Self) {
+        if self.is_large() {
+            *self = PutScratch::new();
+        }
+    }
 }
 
 fn pool_ids_into(

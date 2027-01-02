@@ -8,6 +8,7 @@ import ast::ast as *;
 import ast::facts as facts;
 import module::loader as loader;
 import ir::core as irc;
+import ir::pack as irp;
 import ir::chash as irch;
 import ir::contracts as ir_ct;
 import ir::lower as irl;
@@ -112,7 +113,7 @@ fn prove_item_write_one(c: &ProveItemWriteCtx, m: usize, cfh_memo: &mut Map<u64,
         iout.push_byte(b' ');
         push_hex64(&mut iout, k2);
         iout.push_byte(b'\n');
-        let d = keep.kept.at(k).body.owner;
+        let d = keep.kept.at(k).owner;
         let own_dk = d.module as u64 << 32 | d.node as u64;
         let rds = if skip_body[k] {
             item_reads.at(k)
@@ -340,16 +341,18 @@ fn prove_item_key_one(
     spec_memo: &mut Map<u64, u64>,
     refs: &mut Vector<DefId>,
     ref_dks: &mut Vector<u64>,
+    raw: &mut Vector<u8>,
+    scratch: &mut irc::CoreBody,
     k: usize,
     out_k1: &mut u64,
     out_k2: &mut u64,
 ) bool {
-    let b = &keep.kept.at(k).body;
-    let bm = b.module as usize;
-    if b.blocks_len() == 0 || skip[bm] {
+    let kb = keep.kept.at(k);
+    let bm = kb.module as usize;
+    if kb.nblocks == 0 || skip[bm] {
         return false;
     }
-    let d = b.owner;
+    let d = kb.owner;
     if (d.node & NODE_BODY) != 0 || d.module as usize != bm {
         return false;
     }
@@ -364,6 +367,7 @@ fn prove_item_key_one(
     if sk == 0 {
         return false;
     }
+    let b = keep.body_or_unpack(k, raw, scratch);
     let dk = d.module as u64 << 32 | d.node as u64;
     let be = if beh.len() != 0 {
         beh.get(&dk).map(|x: &u64| *x).unwrap_or(0)
@@ -445,6 +449,8 @@ fn prove_item_key_w(arg: *mut void, idx: u32, _wid: usize) {
     let mut spec_memo = Map::<u64, u64>::new();
     let mut refs = Vector::<DefId>::new();
     let mut ref_dks = Vector::<u64>::new();
+    let mut raw_buf = Vector::<u8>::new();
+    let mut scratch_b = irc::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
     for j in 0..ks.len() {
         let k = ks[j];
         let mut k1: u64 = 0;
@@ -466,6 +472,8 @@ fn prove_item_key_w(arg: *mut void, idx: u32, _wid: usize) {
             &mut spec_memo,
             &mut refs,
             &mut ref_dks,
+            &mut raw_buf,
+            &mut scratch_b,
             k,
             &mut k1,
             &mut k2,
@@ -488,9 +496,11 @@ fn prove_hash_job_w(arg: *mut void, idx: u32, _wid: usize) {
     let mut tcache = Map::<u32, u64>::new();
     let mut lmap = Map::<u32, u32>::new();
     let mut seen_cl = Set::<u64>::new();
+    let mut raw_buf = Vector::<u8>::new();
+    let mut scratch_b = irc::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
     for j in 0..ks.len() {
         let k = ks[j];
-        let b = &keep.kept.at(k).body;
+        let b = keep.body_or_unpack(k, &mut raw_buf, &mut scratch_b);
         let bh = irch::body_hash(p, b, mh_id, c.sym_map, &mut tcache);
         let ch_v = irch::contract_hash_reuse(p, b, bh, mh_id, c.sym_map, &mut tcache, &mut lmap, &mut seen_cl);
         unsafe {
@@ -953,11 +963,15 @@ fn prove_keys(
             let fm = !p.in_std(m) || wflt.node != NODE_NONE && m == wflt.mid as usize || mp.starts_with("std::math");
             mod_fmath.push(fm);
         }
+        let mut f_raw = Vector::<u8>::new();
+        let mut f_body = irc::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
         for k in 0..keep.kept.len() {
-            let b = &keep.kept.at(k).body;
-            let bm = b.module as usize;
-            if bm < n && !mod_fmath[bm] && body_uses_float(p, b, wflt) {
-                mod_fmath.set(bm, true);
+            let bm = keep.kept.at(k).module as usize;
+            if bm < n && !mod_fmath[bm] {
+                let b = keep.body_or_unpack(k, &mut f_raw, &mut f_body);
+                if body_uses_float(p, b, wflt) {
+                    mod_fmath.set(bm, true);
+                }
             }
         }
     }
@@ -968,7 +982,7 @@ fn prove_keys(
     omi_mod.resize_default(n);
     if omi.len() != 0 {
         for k in 0..keep.kept.len() {
-            let d = keep.kept.at(k).body.owner;
+            let d = keep.kept.at(k).owner;
             let dk = d.module as u64 << 32 | d.node as u64;
             if omi.contains_key(&dk) {
                 let ym = d.module as usize;
@@ -1339,6 +1353,8 @@ fn transparent_spec_trans_hash(
     let mut vis = Set::<u64>::new();
     let mut q = Vector::<u64>::new();
     let mut refs = Vector::<DefId>::new();
+    let mut t_raw = Vector::<u8>::new();
+    let mut t_body = irc::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
     vis.insert(root_dk);
     q.push(root_dk);
     let mut acc: u64 = 0;
@@ -1372,7 +1388,7 @@ fn transparent_spec_trans_hash(
         };
         acc = acc.wrapping_add(ch::splitmix(sk ^ bh ^ ch_v.rotate_left(17) ^ be.rotate_left(31) ^ 0x535045435F3031u64));
         if ki != u32::MAX {
-            collect_body_refs(&keep.kept.at(ki as usize).body, &mut refs);
+            collect_body_refs(keep.body_or_unpack(ki as usize, &mut t_raw, &mut t_body), &mut refs);
             for j in 0..refs.len() {
                 let d = refs[j];
                 let dk = d.module as u64 << 32 | d.node as u64;
@@ -1520,7 +1536,7 @@ pub(module) fn prove_cached(
             }
             let mut buckets = Vector::<Vector<usize>>::new();
             for k in 0..nk {
-                let bm = keep.kept.at(k).body.module as usize;
+                let bm = keep.kept.at(k).module as usize;
                 let mut bi = mod_ix[bm];
                 if bi == usize::MAX || buckets.at(bi).len() >= 64 {
                     bi = buckets.len();
@@ -1549,16 +1565,16 @@ pub(module) fn prove_cached(
         mod_shell_h.resize_default(n);
         mod_clo_body_h.resize_default(n);
         for k in 0..nk {
-            let b = &keep.kept.at(k).body;
-            let om = b.owner.module as usize;
+            let owner = keep.kept.at(k).owner;
+            let om = owner.module as usize;
             let bh = body_h[k];
             let ch_v = contract_h[k];
-            let dk = b.owner.module as u64 << 32 | b.owner.node as u64;
-            if (b.owner.node & NODE_BODY) == 0 {
+            let dk = owner.module as u64 << 32 | owner.node as u64;
+            if (owner.node & NODE_BODY) == 0 {
                 def_kept.set(dk, k as u32);
                 if om < n && p.modules.at(om).has_ast {
-                    let a = p.module_ast_const(b.owner.module);
-                    if a.past_decls(b.owner.node) && a.valid(b.owner.node) && a.at_const(b.owner.node).kind != NodeKind::NODE_FUNCTION {
+                    let a = p.module_ast_const(owner.module);
+                    if a.past_decls(owner.node) && a.valid(owner.node) && a.at_const(owner.node).kind != NodeKind::NODE_FUNCTION {
                         mod_clo_body_h.set(om, mod_clo_body_h[om].wrapping_add(ch::splitmix(bh ^ 0x434C4F5F3031u64)));
                     }
                 }
@@ -1569,11 +1585,11 @@ pub(module) fn prove_cached(
                 if p.in_std(om) || in_std_tree(p, om) {
                     std_contract_h.insert(dk, ch_v);
                 } else {
-                    let sk0 = sym_map.get(om, b.owner.node);
+                    let sk0 = sym_map.get(om, owner.node);
                     let sk = if sk0 != 0 {
                         sk0
                     } else {
-                        skey_mix(mh_id[om], b.owner.node)
+                        skey_mix(mh_id[om], owner.node)
                     };
                     let mh = ch::splitmix(sk ^ ch_v ^ 0x434F4E545F3031u64);
                     mod_contract_h.set(om, mod_contract_h[om].wrapping_add(mh));
@@ -1677,21 +1693,24 @@ pub(module) fn prove_cached(
         let mut members = Map::<u32, u64>::new();
         for k in 0..keep.kept.len() {
             if k < comp.len() && comp[k] != recur::NONE {
-                let o = keep.kept.at(k).body.owner;
+                let o = keep.kept.at(k).owner;
                 let h = ch::splitmix(skey_mix(mh_id[o.module as usize], o.node) ^ body_h[k] ^ 0x632BE59BD9B4E019u64);
                 let c = members.get(&comp[k]).map(|x: &u64| *x).unwrap_or(0);
                 members.insert(comp[k], c.wrapping_add(h));
             }
         }
         let mut seen_sc = Set::<u64>::new();
+        let mut sc_raw = Vector::<u8>::new();
+        let mut sc_body = irc::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
         for k in 0..keep.kept.len() {
-            let b = &keep.kept.at(k).body;
-            let m = b.module as usize;
-            let mut h = ch::splitmix(skey_mix(mh_id[b.owner.module as usize], b.owner.node) ^ body_h[k]);
+            let kb = keep.kept.at(k);
+            let m = kb.module as usize;
+            let mut h = ch::splitmix(skey_mix(mh_id[kb.owner.module as usize], kb.owner.node) ^ body_h[k]);
             if k < comp.len() && comp[k] != recur::NONE {
                 h = h ^ ch::splitmix(members.get(&comp[k]).map(|x: &u64| *x).unwrap_or(0));
             }
-            if std_contract_h.len() != 0 {
+            if std_contract_h.len() != 0 && kb.nblocks != 0 {
+                let b = keep.body_or_unpack(k, &mut sc_raw, &mut sc_body);
                 let mut sc: u64 = 0;
                 for bi in 0..b.blocks_len() {
                     let t = b.block_ref(bi as u32).term;
@@ -1808,6 +1827,8 @@ pub(module) fn prove_cached(
                     key_mod.insert(keys[2 * m], m);
                 }
             }
+            let mut p_raw = Vector::<u8>::new();
+            let mut p_body = irc::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
             for line in old.split("\n") {
                 if !line.starts_with("p ") {
                     continue;
@@ -1842,7 +1863,10 @@ pub(module) fn prove_cached(
                             continue;
                         }
                         if let Some(k) = keep.ix.get(&skey_mix(0, om as u64 << 32 | node)) {
-                            if (*k) as usize < keep.kept.len() && fact_valid(&keep.kept.at((*k) as usize).body, pay) {
+                            if (*k) as usize < keep.kept.len() && fact_valid(
+                                keep.body_or_unpack((*k) as usize, &mut p_raw, &mut p_body),
+                                pay,
+                            ) {
                                 facts.push(*k << 32 | pay);
                             }
                         }
@@ -1997,7 +2021,7 @@ pub(module) fn prove_cached(
         let mut scc_members = Map::<u32, u64>::new();
         for k in 0..nk {
             if k < comp.len() && comp[k] != recur::NONE {
-                let o = keep.kept.at(k).body.owner;
+                let o = keep.kept.at(k).owner;
                 let sk0 = sym_map.get(o.module as usize, o.node);
                 let sk = if sk0 != 0 {
                     sk0
@@ -2013,8 +2037,8 @@ pub(module) fn prove_cached(
             let mut ik_buckets = Vector::<Vector<usize>>::new();
             let mut cur_b = Vector::<usize>::with_capacity(64);
             for k in 0..nk {
-                let b = &keep.kept.at(k).body;
-                if b.blocks_len() == 0 || skip[b.module as usize] {
+                let kb = keep.kept.at(k);
+                if kb.nblocks == 0 || skip[kb.module as usize] {
                     continue;
                 }
                 cur_b.push(k);
@@ -2057,6 +2081,8 @@ pub(module) fn prove_cached(
             let mut spec_memo = Map::<u64, u64>::new();
             let mut refs = Vector::<DefId>::new();
             let mut ref_dks = Vector::<u64>::new();
+            let mut raw_buf = Vector::<u8>::new();
+            let mut scratch_b = irc::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
             for k in 0..nk {
                 let mut k1: u64 = 0;
                 let mut k2: u64 = 0;
@@ -2077,6 +2103,8 @@ pub(module) fn prove_cached(
                     &mut spec_memo,
                     &mut refs,
                     &mut ref_dks,
+                    &mut raw_buf,
+                    &mut scratch_b,
                     k,
                     &mut k1,
                     &mut k2,
@@ -2103,6 +2131,8 @@ pub(module) fn prove_cached(
         let mut i_data = Vector::<Vector<u8>>::new();
         let i_batched = i_paths.len() >= 32 && bfs::read_files(&i_paths, &mut i_ok, &mut i_data);
         let mut i_pos: usize = 0;
+        let mut i_raw = Vector::<u8>::new();
+        let mut i_body = irc::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
         for m in 0..n {
             if skip[m] {
                 continue;
@@ -2141,8 +2171,10 @@ pub(module) fn prove_cached(
                     if line.starts_with("i ") {
                         if active && !cur_bad {
                             commit_prove_item(
-                                &keep.kept.at(cur_k).body,
+                                keep,
                                 cur_k,
+                                &mut i_raw,
+                                &mut i_body,
                                 &mut cur_reads,
                                 &cur_facts,
                                 &mut skip_body,
@@ -2164,7 +2196,7 @@ pub(module) fn prove_cached(
                         switch (parse_hex64(r0.slice(0, s0 as usize)), parse_hex64(r0.slice(s0 as usize + 1, r0.len()))) {
                             (Some(k1), Some(k2)) => {
                                 if let Some(k) = k1_to_k.get(&k1) {
-                                    if keep.kept.at(*k).body.module as usize == m && item_k2[*k] == k2 {
+                                    if keep.kept.at(*k).module as usize == m && item_k2[*k] == k2 {
                                         active = true;
                                         cur_k = *k;
                                     }
@@ -2269,8 +2301,10 @@ pub(module) fn prove_cached(
                 }
                 if active && !cur_bad {
                     commit_prove_item(
-                        &keep.kept.at(cur_k).body,
+                        keep,
                         cur_k,
+                        &mut i_raw,
+                        &mut i_body,
                         &mut cur_reads,
                         &cur_facts,
                         &mut skip_body,
@@ -2323,7 +2357,7 @@ pub(module) fn prove_cached(
             }
             if use_item_cache && item_hits != 0 {
                 for k in 0..nk {
-                    if skip_body[k] && keep.kept.at(k).body.module as usize == m {
+                    if skip_body[k] && keep.kept.at(k).module as usize == m {
                         let ir = item_reads.at(k);
                         for j in 0..ir.len() {
                             let r = ir[j];
@@ -2373,7 +2407,7 @@ pub(module) fn prove_cached(
         }
         for k in 0..nk {
             if item_elig[k] && (skip_body[k] || k < body_held.len() && body_held[k]) {
-                by_mod.index_mut(keep.kept.at(k).body.module as usize).push(k);
+                by_mod.index_mut(keep.kept.at(k).module as usize).push(k);
             }
         }
         let mut write_mods = Vector::<usize>::new();
@@ -2494,15 +2528,15 @@ pub(module) fn prove_cached(
             } else {
                 fresh[j - facts.len()]
             };
-            let b = &keep.kept.at((f >> 32) as usize).body;
-            if held[b.module as usize] {
+            let kb = keep.kept.at((f >> 32) as usize);
+            if held[kb.module as usize] {
                 plines.push(
                     format(
                         "p {:x} {:x} {:x} {}",
-                        keys[2 * b.module as usize],
-                        b.owner.node,
+                        keys[2 * kb.module as usize],
+                        kb.owner.node,
                         f & 0xFFFFFFFFu64,
-                        mnames.at(b.owner.module as usize).as_str(),
+                        mnames.at(kb.owner.module as usize).as_str(),
                     ),
                 );
             }
@@ -2527,9 +2561,9 @@ pub(module) fn prove_cached(
             } else {
                 fresh[j - item_facts.len()]
             };
-            let b = &keep.kept.at((f >> 32) as usize).body;
-            lines.index_mut(b.module as usize).push(
-                format("{:x} {:x} {}", b.owner.node, f & 0xFFFFFFFFu64, mnames.at(b.owner.module as usize).as_str()),
+            let kb = keep.kept.at((f >> 32) as usize);
+            lines.index_mut(kb.module as usize).push(
+                format("{:x} {:x} {}", kb.owner.node, f & 0xFFFFFFFFu64, mnames.at(kb.owner.module as usize).as_str()),
             );
         }
         mkdir_p(&p.prove_dir);
@@ -2759,6 +2793,8 @@ pub(module) fn shared_facts(
     text: str,
     facts: &mut Vector<u64>,
 ) {
+    let mut s_raw = Vector::<u8>::new();
+    let mut s_body = irc::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
     for line in text.split("\n") {
         if line.len() == 0 || line.starts_with("@") {
             continue;
@@ -2780,7 +2816,10 @@ pub(module) fn shared_facts(
         switch (parse_hex64(line.slice(0, a as usize)), parse_hex64(rest.slice(0, b as usize))) {
             (Some(node), Some(pay)) => {
                 if let Some(k) = keep.ix.get(&skey_mix(0, om as u64 << 32 | node)) {
-                    if (*k) as usize < keep.kept.len() && fact_valid(&keep.kept.at((*k) as usize).body, pay) {
+                    if (*k) as usize < keep.kept.len() && fact_valid(
+                        keep.body_or_unpack((*k) as usize, &mut s_raw, &mut s_body),
+                        pay,
+                    ) {
                         facts.push(*k << 32 | pay);
                     }
                 }
@@ -2793,26 +2832,63 @@ pub(module) fn shared_facts(
 pub(package) fn skip_kept_contracts(p: &loader::Package, keep: &mut irl::Keep, keep_pats: bool) {
     let ptr32 = lay::target_for(p.arch).ptr == 4;
     let mut inv_cache = Map::<usize, Vector<irc::FieldFact>>::new();
-    for k in 0..keep.kept.len() {
-        let req = req_ast(p, &keep.kept.at(k).body);
-        if keep.kept.at(k).body.contracts.len() != 0 {
-            if req != null {
-                note_kept_owns_disjoint(p, &mut keep.kept.index_mut(k).body);
-                note_kept_wide_ranges(p, &mut keep.kept.index_mut(k).body);
+    let mut any_struct_inv = false;
+    if (p.cg & bman::CG_NO_PROVE) == 0 {
+        for m in 0..p.modules.len() {
+            if !p.modules.at(m).has_ast {
+                continue;
             }
-            let keep_checks = p.contract_checks_run(keep.kept.at(k).body.module);
-            ir_ct::skip_contracts(&mut keep.kept.index_mut(k).body, keep_checks, keep_pats, req, ptr32);
+            let a = p.module_ast_const(m as ModuleId);
+            for j in 0..a.contracts.len() {
+                let o = a.contracts.at(j).owner;
+                if (o & NODE_BODY) == 0 && a.at_const(o).kind == NodeKind::NODE_STRUCT {
+                    any_struct_inv = true;
+                    break;
+                }
+            }
+            if any_struct_inv {
+                break;
+            }
         }
-        if req != null {
-            extract_kept_struct_invs(p, keep, k, &mut inv_cache);
+    }
+    let mut raw1 = Vector::<u8>::new();
+    let mut scratch1 = irc::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
+    let sp = keep.spill_mut_ptr();
+    let sp_c = sp as *const irp::SpillFile;
+    for k in 0..keep.kept.len() {
+        let kb = keep.kept.at(k);
+        let req = req_ast_def(p, kb.owner, kb.module);
+        let has_c = kb.has_contracts();
+        if !has_c && (req == null || !any_struct_inv) {
+            continue;
+        }
+        let mut dirty = false;
+        if has_c {
+            let b_mut = keep.kept.index_mut(k).ensure_unpacked(sp_c, &mut raw1);
+            if req != null {
+                note_kept_owns_disjoint(p, b_mut);
+                note_kept_wide_ranges(p, b_mut);
+            }
+            let keep_checks = p.contract_checks_run(b_mut.module);
+            ir_ct::skip_contracts(b_mut, keep_checks, keep_pats, req, ptr32);
+            dirty = true;
+        }
+        if req != null && any_struct_inv {
+            if extract_kept_struct_invs(p, keep, k, &mut inv_cache, &mut raw1, &mut scratch1) {
+                dirty = true;
+            }
+        }
+        if dirty {
+            keep.kept.index_mut(k).repack_or_spill(sp, &mut raw1);
         }
     }
     for k in 0..keep.kept.len() {
-        let req = req_ast(p, &keep.kept.at(k).body);
+        let ow = keep.kept.at(k).owner;
+        let km = keep.kept.at(k).module;
+        let req = req_ast_def(p, ow, km);
         if req == null {
             continue;
         }
-        let ow = keep.kept.at(k).body.owner;
         let oa = p.module_ast_const(ow.module);
         let (cs, ce) = oa.contracts_of(ow.node);
         let mut has_own_req = false;
@@ -2835,21 +2911,30 @@ pub(package) fn skip_kept_contracts(p: &loader::Package, keep: &mut irl::Keep, k
             Some(v) => (*v) as usize,
             None => keep.kept.len(),
         };
-        if tix >= keep.kept.len() || tix == k || keep.kept.at(tix).body.args != keep.kept.at(k).body.args {
+        if tix >= keep.kept.len() || tix == k {
             continue;
         }
+        let tb = keep.body_or_unpack(tix, &mut raw1, &mut scratch1);
         let mut er = Vector::<u64>::new();
-        er.extend_copy(&keep.kept.at(tix).body.entry_ranges);
+        er.extend_copy(&tb.entry_ranges);
         let mut el = Vector::<u64>::new();
-        el.extend_copy(&keep.kept.at(tix).body.entry_rels);
+        el.extend_copy(&tb.entry_rels);
         let mut efr = Vector::<u64>::new();
-        efr.extend_copy(&keep.kept.at(tix).body.entry_field_ranges);
+        efr.extend_copy(&tb.entry_field_ranges);
         let mut efl = Vector::<u64>::new();
-        efl.extend_copy(&keep.kept.at(tix).body.entry_field_rels);
+        efl.extend_copy(&tb.entry_field_rels);
         let mut ff = Vector::<irc::FieldFact>::new();
-        ff.extend_copy(&keep.kept.at(tix).body.field_facts);
-        let na = keep.kept.at(tix).body.noalias_params;
-        let dst = &mut keep.kept.index_mut(k).body;
+        ff.extend_copy(&tb.field_facts);
+        let na = tb.noalias_params;
+        let tb_args = tb.args;
+        if er.len() == 0 && el.len() == 0 && efr.len() == 0 && efl.len() == 0 && ff.len() == 0 && na == 0 {
+            continue;
+        }
+        let kb_cur = keep.body_or_unpack(k, &mut raw1, &mut scratch1);
+        if tb_args != kb_cur.args {
+            continue;
+        }
+        let dst = keep.kept.index_mut(k).ensure_unpacked(sp_c, &mut raw1);
         dst.noalias_params |= na;
         for j in 0..er.len() {
             dst.entry_ranges.push(er[j]);
@@ -2877,6 +2962,7 @@ pub(package) fn skip_kept_contracts(p: &loader::Package, keep: &mut irl::Keep, k
                 dst.field_facts.push(f);
             }
         }
+        keep.kept.index_mut(k).repack_or_spill(sp, &mut raw1);
     }
 }
 
@@ -3766,12 +3852,14 @@ fn extract_kept_struct_invs(
     keep: &mut irl::Keep,
     k: usize,
     inv_cache: &mut Map<usize, Vector<irc::FieldFact>>,
-) {
+    raw1: &mut Vector<u8>,
+    scratch1: &mut irc::CoreBody,
+) bool {
     let mut pairs = Vector::<u64>::new();
     {
-        let b = &keep.kept.at(k).body;
+        let b = keep.body_or_unpack(k, raw1, scratch1);
         if !p.modules.at(b.module as usize).has_ast {
-            return;
+            return false;
         }
         let a = p.module_ast_const(b.module);
         for l in b.returns..b.returns + b.args {
@@ -3815,12 +3903,19 @@ fn extract_kept_struct_invs(
             }
         }
     }
+    if pairs.len() == 0 {
+        return false;
+    }
+    let mut modified = false;
+    let mut raw2 = Vector::<u8>::new();
+    let mut scratch2 = irc::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
+    let sp_c = keep.spill_ptr();
     for j in 0..pairs.len() {
         let l = (pairs[j] >> 32) as u32;
         let iku = (pairs[j] & 0xFFFFFFFFu64) as usize;
         if inv_cache.get(&iku).is_none() {
             let mut facts = Vector::<irc::FieldFact>::new();
-            let ib = &keep.kept.at(iku).body;
+            let ib = keep.body_or_unpack(iku, raw1, scratch1);
             if p.modules.at(ib.module as usize).has_ast {
                 let ia = p.module_ast_const(ib.module);
                 let mut div_fns = Vector::<(NodeId, u64, u32)>::new();
@@ -3842,7 +3937,7 @@ fn extract_kept_struct_invs(
                     if let Some(cik) = keep.ix.get(&skey_mix(0, tm.callee.module as u64 << 32 | tm.callee.node as u64)) {
                         let ciku = (*cik) as usize;
                         if ciku < keep.kept.len() {
-                            let cb = &keep.kept.at(ciku).body;
+                            let cb = keep.body_or_unpack(ciku, &mut raw2, &mut scratch2);
                             let mut stat_consts = Vector::<(u32, u64)>::new();
                             if p.cir != null {
                                 for li in 0..cb.locals_len() {
@@ -3882,33 +3977,42 @@ fn extract_kept_struct_invs(
             inv_cache.insert(iku, facts);
         }
         if let Some(facts) = inv_cache.get(&iku) {
-            let dst = &mut keep.kept.index_mut(k).body.field_facts;
-            for fi in 0..facts.len() {
-                if dst.len() >= 16 {
-                    break;
+            if facts.len() != 0 {
+                let dst_b = keep.kept.index_mut(k).ensure_unpacked(sp_c, raw1);
+                let dst = &mut dst_b.field_facts;
+                for fi in 0..facts.len() {
+                    if dst.len() >= 16 {
+                        break;
+                    }
+                    let mut f = *facts.at(fi);
+                    f.param = l;
+                    dst.push(f);
+                    modified = true;
                 }
-                let mut f = *facts.at(fi);
-                f.param = l;
-                dst.push(f);
             }
         }
     }
+    return modified;
 }
 
-pub(module) fn req_ast(p: &loader::Package, b: &irc::CoreBody) *const Ast {
-    if (p.cg & bman::CG_NO_PROVE) != 0 || b.owner.node == NODE_NONE || (b.owner.node & NODE_BODY) != 0 || !p.modules.at(
-        b.owner.module as usize,
+pub(module) fn req_ast_def(p: &loader::Package, owner: DefId, module: ModuleId) *const Ast {
+    if (p.cg & bman::CG_NO_PROVE) != 0 || owner.node == NODE_NONE || (owner.node & NODE_BODY) != 0 || !p.modules.at(
+        owner.module as usize,
     ).has_ast {
         return null;
     }
-    let oa = p.module_ast_const(b.owner.module);
-    if oa.at_const(b.owner.node).kind != NodeKind::NODE_FUNCTION || oa.attr_of(b.owner.node, AttrKind::ATTR_EXPORT) != null || p.is_entry(
-        b.owner.module,
-        b.owner.node,
+    let oa = p.module_ast_const(owner.module);
+    if oa.at_const(owner.node).kind != NodeKind::NODE_FUNCTION || oa.attr_of(owner.node, AttrKind::ATTR_EXPORT) != null || p.is_entry(
+        owner.module,
+        owner.node,
     ) {
         return null;
     }
-    return p.module_ast_const(b.module);
+    return p.module_ast_const(module);
+}
+
+pub(module) fn req_ast(p: &loader::Package, b: &irc::CoreBody) *const Ast {
+    return req_ast_def(p, b.owner, b.module);
 }
 
 pub(module) fn run_prove_kept(
@@ -3966,11 +4070,18 @@ pub(module) fn run_prove_kept(
 pub(module) fn apply_proved_facts(irkeep: &mut irl::Keep, facts: &Vector<u64>) (u32, u32, u32, u32) {
     let (mut n_chk, mut n_bin, mut n_asrt, mut n_sw) = (0u32, 0u32, 0u32, 0u32);
     let mut sw_dead = Map::<u64, Vector<u32>>::new();
+    let mut dirty = Vector::<usize>::new();
+    let mut raw = Vector::<u8>::new();
+    let sp = irkeep.spill_mut_ptr();
+    let sp_c = sp as *const irp::SpillFile;
     for j in 0..facts.len() {
         let f = facts[j];
         let ki = (f >> 32) as usize;
         let payload = (f & 0xFFFFFFFFu64) as u32;
-        let body = &mut irkeep.kept.index_mut(ki).body;
+        if !irkeep.kept.at(ki).is_unpacked() {
+            dirty.push(ki);
+        }
+        let body = irkeep.kept.index_mut(ki).ensure_unpacked(sp_c, &mut raw);
         if (payload & irc::FACT_CALL_BOUNDS) != 0 {
             let bi = payload & irc::FACT_CALL_MASK;
             let tm = body.block(bi).term;
@@ -4085,7 +4196,10 @@ pub(module) fn apply_proved_facts(irkeep: &mut irl::Keep, facts: &Vector<u64>) (
         let ki = (skey >> 32) as usize;
         let bi = (skey & 0xFFFFFFFFu64) as usize;
         let arms = sw_dead.get(&skey).unwrap();
-        let body = &mut irkeep.kept.index_mut(ki).body;
+        if !irkeep.kept.at(ki).is_unpacked() {
+            dirty.push(ki);
+        }
+        let body = irkeep.kept.index_mut(ki).ensure_unpacked(sp_c, &mut raw);
         let tm = body.block(bi as u32).term;
         if tm.kind != irc::TM_SWITCH {
             continue;
@@ -4143,12 +4257,21 @@ pub(module) fn apply_proved_facts(irkeep: &mut irl::Keep, facts: &Vector<u64>) (
             }
         }
     }
+    if dirty.len() > 1 {
+        dirty.sort();
+        dirty.dedup();
+    }
+    for j in 0..dirty.len() {
+        irkeep.kept.index_mut(dirty[j]).repack_or_spill(sp, &mut raw);
+    }
     return (n_chk, n_bin, n_asrt, n_sw);
 }
 
 fn commit_prove_item(
-    body: &irc::CoreBody,
+    keep: &irl::Keep,
     cur_k: usize,
+    raw: &mut Vector<u8>,
+    scratch: &mut irc::CoreBody,
     cur_reads: &mut Vector<u64>,
     cur_facts: &Vector<u64>,
     skip_body: &mut Vector<bool>,
@@ -4162,6 +4285,10 @@ fn commit_prove_item(
     if cur_reads.len() != 0 {
         item_reads.set(cur_k, replace(cur_reads, Vector::<u64>::new()));
     }
+    if cur_facts.len() == 0 {
+        return;
+    }
+    let body = keep.body_or_unpack(cur_k, raw, scratch);
     for fi in 0..cur_facts.len() {
         let pay = cur_facts[fi];
         if fact_valid(body, pay) {

@@ -89,13 +89,12 @@ extend GateTable {
         }
     }
 
-    pub(module) fn shrink(self: &mut Self, max_cap: usize) {
+    pub(module) fn shrink(self: &mut Self, max_cap: usize, va_cap: usize) {
         let old_len = self.len;
         self.len = 0;
         if self.cap > max_cap {
-            const VA_CAP: usize = 64 * 1024 * 1024;
             let cap_bytes = self.buf.capacity() * sizeof(GateSlot);
-            if cap_bytes > VA_CAP {
+            if cap_bytes > va_cap {
                 self.buf = Vector::<GateSlot>::new();
                 self.cap = 0;
                 self.now = 1;
@@ -394,11 +393,17 @@ extend Cnf {
     }
 
     pub(package) fn shrink(self: &mut Self, tight: bool) {
+        self.shrink_with(tight, 1572864, 786432, 65536);
+    }
+
+    /// Releases oversized `Cnf` buffers down to `64 KiB` for per-worker `Kernel` instances.
+    pub(package) fn shrink_small(self: &mut Self) {
+        self.shrink_with(true, 65536, 65536, 65536);
+    }
+
+    fn shrink_with(self: &mut Self, tight: bool, va_lits: usize, va_ends: usize, va_units: usize) {
         let keep_bytes: usize = pick(tight, 32768, 65536);
         let keep_u32 = keep_bytes / sizeof(u32);
-        let va_lits: usize = 64 * 1024 * 1024;
-        let va_ends: usize = 32 * 1024 * 1024;
-        let va_units: usize = 8 * 1024 * 1024;
         if self.lits.capacity() * sizeof(u32) > va_lits {
             vec_decommit_keep(&mut self.lits, keep_bytes, va_lits);
         } else {
@@ -902,51 +907,67 @@ extend Blaster {
     }
 
     pub(package) fn shrink(self: &mut Self, tight: bool) {
+        self.shrink_with(tight, 786432, 65536, 262144);
+    }
+
+    /// Releases oversized `Blaster` buffers down to `64 KiB` for per-worker `Kernel` instances.
+    pub(package) fn shrink_small(self: &mut Self) {
+        self.shrink_with(true, 65536, 65536, 65536);
+    }
+
+    fn shrink_with(self: &mut Self, tight: bool, va_cap: usize, va_small: usize, gate_va: usize) {
         let keep_bytes: usize = pick(tight, 16384, 65536);
-        const VA_CAP: usize = 32 * 1024 * 1024;
-        const VA_SMALL: usize = 8 * 1024 * 1024;
         let cap_g: usize = pick(tight, 4096, 65536);
         let cap_m: usize = pick(tight, 4096, 32768);
         let cap_d: usize = pick(tight, 4096, 131072);
-        self.cnf.shrink(tight);
-        self.gates.shrink(cap_g);
-        self.muxes.shrink(cap_m);
-        self.atoms.shrink(cap_m);
+        if va_cap <= 65536 {
+            self.cnf.shrink_small();
+        } else {
+            self.cnf.shrink(tight);
+        }
+        self.gates.shrink(cap_g, gate_va);
+        self.muxes.shrink(cap_m, 65536);
+        self.atoms.shrink(cap_m, 65536);
         if self.sk_atom_stamp.len() > 8192 {
-            vec_decommit_keep(&mut self.sk_atom_stamp, keep_bytes, VA_SMALL);
-            vec_decommit_keep(&mut self.sk_atom_var, keep_bytes, VA_SMALL);
+            vec_decommit_keep(&mut self.sk_atom_stamp, keep_bytes, va_small);
+            vec_decommit_keep(&mut self.sk_atom_var, keep_bytes, va_small);
             self.sk_now = 0;
         }
-        self.vk.shrink(cap_m);
+        self.vk.shrink(cap_m, 65536);
         self.fm.clear_keeping(cap_d);
         self.nat.clear_keeping(cap_d);
         self.nan_of.clear_keeping(cap_d);
-        vec_decommit_keep(&mut self.dag, keep_bytes, VA_CAP);
-        vec_decommit_keep(&mut self.var_and, keep_bytes, VA_CAP);
-        vec_decommit_keep(&mut self.abst, keep_bytes, VA_SMALL);
-        vec_decommit_keep(&mut self.vecs, keep_bytes, VA_CAP);
-        vec_decommit_keep(&mut self.leaves, keep_bytes, VA_SMALL);
-        vec_decommit_keep(&mut self.work, keep_bytes, VA_SMALL);
-        vec_decommit_keep(&mut self.dep, keep_bytes, VA_SMALL);
-        vec_decommit_keep(&mut self.nstack, keep_bytes, VA_SMALL);
-        vec_decommit_keep(&mut self.fterms, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.dag, keep_bytes, va_cap);
+        vec_decommit_keep(&mut self.var_and, keep_bytes, va_cap);
+        vec_decommit_keep(&mut self.abst, keep_bytes, va_small);
+        vec_decommit_keep(&mut self.vecs, keep_bytes, va_cap);
+        vec_decommit_keep(&mut self.leaves, keep_bytes, va_small);
+        vec_decommit_keep(&mut self.work, keep_bytes, va_small);
+        vec_decommit_keep(&mut self.dep, keep_bytes, va_small);
+        vec_decommit_keep(&mut self.nstack, keep_bytes, va_small);
+        vec_decommit_keep(&mut self.fterms, keep_bytes, va_small);
         self.cands.clear();
         self.cands_made = false;
         self.boxes.clear();
-        vec_decommit_keep(&mut self.s_r, keep_bytes, VA_SMALL);
-        vec_decommit_keep(&mut self.s_p, keep_bytes, VA_SMALL);
-        vec_decommit_keep(&mut self.s_q, keep_bytes, VA_SMALL);
-        vec_decommit_keep(&mut self.s_c, keep_bytes, VA_SMALL);
-        vec_decommit_keep(&mut self.s_pp, keep_bytes, VA_SMALL);
-        vec_decommit_keep(&mut self.s_acc, keep_bytes, VA_SMALL);
-        vec_decommit_keep(&mut self.s_sum, keep_bytes, VA_SMALL);
-        vec_decommit_keep(&mut self.s_bd_lo, keep_bytes, VA_SMALL);
-        vec_decommit_keep(&mut self.s_bd_hi, keep_bytes, VA_SMALL);
-        vec_decommit_keep(&mut self.s_bd_m0, keep_bytes, VA_SMALL);
-        vec_decommit_keep(&mut self.s_bd_m1, keep_bytes, VA_SMALL);
-        vec_decommit_keep(&mut self.blit_span, keep_bytes, VA_SMALL);
+        vec_decommit_keep(&mut self.s_r, keep_bytes, va_small);
+        vec_decommit_keep(&mut self.s_p, keep_bytes, va_small);
+        vec_decommit_keep(&mut self.s_q, keep_bytes, va_small);
+        vec_decommit_keep(&mut self.s_c, keep_bytes, va_small);
+        vec_decommit_keep(&mut self.s_pp, keep_bytes, va_small);
+        vec_decommit_keep(&mut self.s_acc, keep_bytes, va_small);
+        vec_decommit_keep(&mut self.s_sum, keep_bytes, va_small);
+        vec_decommit_keep(&mut self.s_bd_lo, keep_bytes, va_small);
+        vec_decommit_keep(&mut self.s_bd_hi, keep_bytes, va_small);
+        vec_decommit_keep(&mut self.s_bd_m0, keep_bytes, va_small);
+        vec_decommit_keep(&mut self.s_bd_m1, keep_bytes, va_small);
+        vec_decommit_keep(&mut self.blit_span, keep_bytes, va_small);
         if self.vpool.len() > 16 {
             self.vpool.truncate(16);
+        }
+        for i in 0..self.vpool.len() {
+            if self.vpool.at(i).capacity() > 256 {
+                *self.vpool.index_mut(i) = Vector::<u32>::new();
+            }
         }
     }
 

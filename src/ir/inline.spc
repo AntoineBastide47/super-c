@@ -118,6 +118,16 @@ fn in_cycle(b: &ir::CoreBody, k: u32, seen: &mut Vector<bool>, work: &mut Vector
     return false;
 }
 
+fn has_call_cycle(b: &ir::CoreBody, seen: &mut Vector<bool>, work: &mut Vector<u32>) bool {
+    for k in 0..b.blocks_len() {
+        let t = &b.block_ref(k as u32).term;
+        if t.kind == ir::TM_CALL && t.callee.node != NODE_NONE && t.targs_len == 0 && in_cycle(b, k as u32, seen, work) {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn size_scale(b: &ir::CoreBody, pkg: &loader::Package) usize {
     let a = pkg.module_ast_const(b.module);
     for i in 0..(b.returns + b.args) as usize {
@@ -1196,19 +1206,24 @@ fn inline_called_chunk(raw: *mut void, c: usize) {
     let p = unsafe &*ctx.pkg;
     let keep = unsafe &*ctx.keep;
     let base = unsafe &*ctx.base;
+    let mut scratch_raw = Vector::<u8>::new();
+    let mut scratch_body = ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
     for i in lo..hi {
-        let b = &keep.kept.at(i).body;
-        for k in 0..b.blocks_len() {
-            let t = &b.block(k as u32).term;
-            if t.kind == ir::TM_CALL && t.callee.node != NODE_NONE && (!ctx.lir_mode || t.proved == ir::CP_NO_PANIC) {
-                let at = called_bit(base, t.callee);
-                if at >= 0 {
-                    let wp = unsafe (ctx.called + at as usize / 64);
-                    let _ = unsafe atomic::or_u64(wp, 1u64 << at as u64 % 64, 0);
+        let lw = keep.kept.at(i);
+        let d = lw.owner;
+        if lw.nblocks != 0 {
+            let b = keep.body_or_unpack(i, &mut scratch_raw, &mut scratch_body);
+            for k in 0..b.blocks_len() {
+                let t = &b.block(k as u32).term;
+                if t.kind == ir::TM_CALL && t.callee.node != NODE_NONE && (!ctx.lir_mode || t.proved == ir::CP_NO_PANIC) {
+                    let at = called_bit(base, t.callee);
+                    if at >= 0 {
+                        let wp = unsafe (ctx.called + at as usize / 64);
+                        let _ = unsafe atomic::or_u64(wp, 1u64 << at as u64 % 64, 0);
+                    }
                 }
             }
         }
-        let d = b.owner;
         let at = called_bit(base, d);
         if at >= 0 {
             let a = p.module_ast_const(d.module);
@@ -1225,6 +1240,7 @@ fn inline_called_chunk(raw: *mut void, c: usize) {
 struct InlineVetOut {
     vec_k: Vector<u64>,
     vec_b: Vector<ir::CoreBody>,
+    vec_cands: Vector<u32>,
     vet_k: Vector<u64>,
     vet_r: Vector<u64>, // `0` for accepted, `REJ_BASE | IJ_*` for rejected
     vet_info: Vector<Option<CalleeInfo>>,
@@ -1253,20 +1269,41 @@ fn inline_vet_chunk(raw: *mut void, c: usize) {
     let keep = unsafe &*ctx.keep;
     let base = unsafe &*ctx.base;
     let out = unsafe &mut *(ctx.outs + c);
+    let mut scratch_raw = Vector::<u8>::new();
+    let mut scratch_body = ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
+    let mut seen = Vector::<bool>::new();
+    let mut work = Vector::<u32>::new();
     for i in lo..hi {
         let lw = keep.kept.at(i);
-        let d = lw.body.owner;
+        let d = lw.owner;
         if Ast::in_body(d.node) {
             continue;
         }
         let key = callee_key(d);
-        if ctx.vec_prog && lw.closures.len() == 0 && holds_vector(&lw.body, p) {
-            out.vec_k.push(key);
-            out.vec_b.push(ir::CoreBody::compact_from(&lw.body));
-        }
+        let need_vec = ctx.vec_prog && lw.closures.len() == 0;
         let at = called_bit(base, d);
-        if at < 0 || (unsafe *(ctx.called + at as usize / 64) >> at as u64 % 64 & 1) == 0 {
-            if ctx.lir_mode && (lw.body.inline_size_ok || always_inline(p, d)) {
+        let is_called = at >= 0 && (unsafe *(ctx.called + at as usize / 64) >> at as u64 % 64 & 1) != 0;
+        if !need_vec && !is_called {
+            if ctx.lir_mode && (lw.inline_size_ok() || always_inline(p, d)) {
+                let mut ext = NODE_NONE;
+                let mut demand = false;
+                if vet_decl(p, d, &mut ext, &mut demand) == 0 {
+                    out.lir_small.push(key);
+                }
+            }
+            continue;
+        }
+        let b = keep.body_or_unpack(i, &mut scratch_raw, &mut scratch_body);
+        if need_vec {
+            if holds_vector(b, p) {
+                out.vec_k.push(key);
+                out.vec_b.push(ir::CoreBody::compact_from(b));
+            } else if lw.nblocks != 0 && has_call_cycle(b, &mut seen, &mut work) {
+                out.vec_cands.push(i as u32);
+            }
+        }
+        if !is_called {
+            if ctx.lir_mode && (lw.inline_size_ok() || always_inline(p, d)) {
                 let mut ext = NODE_NONE;
                 let mut demand = false;
                 if vet_decl(p, d, &mut ext, &mut demand) == 0 {
@@ -1277,14 +1314,14 @@ fn inline_vet_chunk(raw: *mut void, c: usize) {
         }
         let mut r: u64 = 0;
         let mut info = Option::<CalleeInfo>::None;
-        if !lw.body.inline_size_ok && !param_switch(p, &lw.body) && !always_inline(p, d) {
+        if !lw.inline_size_ok() && !param_switch(p, b) && !always_inline(p, d) {
             r = REJ_BASE | IJ_TOO_BIG as u64;
         } else {
             let mut ext = NODE_NONE;
             let mut demand = false;
             r = vet_decl(p, d, &mut ext, &mut demand);
             if r == 0 {
-                r = vet_body_ro(p, d, ext, &lw.body, lw.closures.len(), demand, ctx.vec_prog, &mut info);
+                r = vet_body_ro(p, d, ext, b, lw.closures.len(), demand, ctx.vec_prog, &mut info);
             }
         }
         out.vet_k.push(key);
@@ -1345,14 +1382,17 @@ extend InlineStore {
                         simd_set[w] |= bit;
                     }
                 }
+                let mut scratch_raw = Vector::<u8>::new();
+                let mut scratch_body = ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
                 for _ in 0..MAX_DEPTH {
                     let mut added = false;
                     for i in 0..nk {
-                        let b = &keep.kept.at(i).body;
-                        let oat = called_bit(&base, b.owner);
-                        if oat < 0 || (simd_set[oat as usize / 64] >> oat as u64 % 64 & 1) == 0 {
+                        let lw = keep.kept.at(i);
+                        let oat = called_bit(&base, lw.owner);
+                        if oat < 0 || (simd_set[oat as usize / 64] >> oat as u64 % 64 & 1) == 0 || lw.nblocks == 0 {
                             continue;
                         }
+                        let b = keep.body_or_unpack(i, &mut scratch_raw, &mut scratch_body);
                         for k in 0..b.blocks_len() {
                             let t = &b.block(k as u32).term;
                             if t.kind == ir::TM_CALL && t.callee.node != NODE_NONE {
@@ -1376,6 +1416,7 @@ extend InlineStore {
             }
         }
         // Phase 2: vet called bodies in parallel, then merge per-chunk outputs in chunk order for determinism.
+        let mut vec_cands = Vector::<u32>::new();
         if nk != 0 {
             let mut outs = Vector::<InlineVetOut>::with_capacity(nchunks);
             for _ in 0..nchunks {
@@ -1383,6 +1424,7 @@ extend InlineStore {
                     InlineVetOut {
                         vec_k: Vector::<u64>::new(),
                         vec_b: Vector::<ir::CoreBody>::new(),
+                        vec_cands: Vector::<u32>::new(),
                         vet_k: Vector::<u64>::new(),
                         vet_r: Vector::<u64>::new(),
                         vet_info: Vector::<Option<CalleeInfo>>::new(),
@@ -1416,6 +1458,9 @@ extend InlineStore {
                         );
                     }
                 }
+                if vec_prog {
+                    vec_cands.extend_from_slice(&o.vec_cands);
+                }
                 for j in 0..o.vet_k.len() {
                     let key = o.vet_k[j];
                     if self.keep_ix.contains_key(&key) {
@@ -1438,26 +1483,29 @@ extend InlineStore {
             }
         }
         // Phase 3: transitively record bodies that loop into vector-holding callees for feature-clone re-emission.
-        if !vec_prog {
+        if !vec_prog || vec_cands.len() == 0 {
             return;
         }
         let mut seen = Vector::<bool>::new();
         let mut work = Vector::<u32>::new();
+        let mut scratch_raw = Vector::<u8>::new();
+        let mut scratch_body = ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
         for _ in 0..MAX_DEPTH {
             let mut added = false;
-            for i in 0..keep.kept.len() {
+            for c in 0..vec_cands.len() {
+                let i = vec_cands[c] as usize;
                 let lw = keep.kept.at(i);
-                let d = lw.body.owner;
+                let d = lw.owner;
                 let key = callee_key(d);
-                if Ast::in_body(d.node) || lw.closures.len() != 0 || self.vec_ix.contains_key(&key) || !self.loops_into_vector(
-                    &lw.body,
-                    &mut seen,
-                    &mut work,
-                ) {
+                if self.vec_ix.contains_key(&key) {
+                    continue;
+                }
+                let b = keep.body_or_unpack(i, &mut scratch_raw, &mut scratch_body);
+                if !self.loops_into_vector(b, &mut seen, &mut work) {
                     continue;
                 }
                 self.vec_ix.insert(key, self.vec_bodies.len() as u64);
-                self.vec_bodies.push(ir::CoreBody::compact_from(&lw.body));
+                self.vec_bodies.push(ir::CoreBody::compact_from(b));
                 added = true;
             }
             if !added {
@@ -1606,17 +1654,17 @@ fn vet_body_ro(
     return 0;
 }
 
-/// Return true if `lw` would be accepted into `InlineStore::kept` or `vec_bodies`.
-pub(package) fn would_keep(p: &loader::Package, lw: &irl::KeptBody) bool {
-    let d = lw.body.owner;
+/// Return true if `b` would be accepted into `InlineStore::kept` or `vec_bodies`.
+pub(package) fn would_keep(p: &loader::Package, b: &ir::CoreBody, closures_len: usize) bool {
+    let d = b.owner;
     if Ast::in_body(d.node) {
         return false;
     }
     let vec_prog = p.names_vectors();
-    if vec_prog && lw.closures.len() == 0 && holds_vector(&lw.body, p) {
+    if vec_prog && closures_len == 0 && holds_vector(b, p) {
         return true;
     }
-    if !lw.body.inline_size_ok && !param_switch(p, &lw.body) && !always_inline(p, d) {
+    if !b.inline_size_ok && !param_switch(p, b) && !always_inline(p, d) {
         return false;
     }
     let mut ext = NODE_NONE;
@@ -1625,7 +1673,7 @@ pub(package) fn would_keep(p: &loader::Package, lw: &irl::KeptBody) bool {
         return false;
     }
     let mut info = Option::<CalleeInfo>::None;
-    return vet_body_ro(p, d, ext, &lw.body, lw.closures.len(), demand, vec_prog, &mut info) == 0;
+    return vet_body_ro(p, d, ext, b, closures_len, demand, vec_prog, &mut info) == 0;
 }
 
 pub(package) fn stats_line(st: &InlineStats, out: &mut String) {

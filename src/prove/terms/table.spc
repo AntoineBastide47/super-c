@@ -390,8 +390,8 @@ extend Terms {
 
     pub(package) fn clear(self: &mut Self) {
         self.gen = self.gen.wrapping_add(1);
-        const KEEP_BYTES: usize = 65536;
-        const VA_CAP: usize = 32 * 1024 * 1024;
+        const KEEP_BYTES: usize = 32768;
+        const VA_CAP: usize = 262144;
         vec_decommit_keep(&mut self.ts, KEEP_BYTES, VA_CAP);
         if self.nums.capacity() * sizeof(Num) > VA_CAP {
             self.nums = Vector::<Num>::new();
@@ -401,7 +401,7 @@ extend Terms {
             vec_decommit_trunc(&mut self.nums, 2, KEEP_BYTES, VA_CAP);
         }
         if self.ix_ctrl.len() > 16384 || self.ix_ctrl.capacity() > 65536 {
-            vec_decommit_trunc(&mut self.ix_ctrl, 4096, 16384, 16 * 1024 * 1024);
+            vec_decommit_trunc(&mut self.ix_ctrl, 4096, 16384, 65536);
             vec_decommit_trunc(&mut self.ix_vals, 4096, 16384, VA_CAP);
             if self.ix_vals.len() < self.ix_ctrl.len() {
                 vec_prep_u32(&mut self.ix_vals, self.ix_ctrl.len());
@@ -432,7 +432,7 @@ extend Terms {
         self.seq_viewa_kix = NONE;
         vec_decommit_keep(&mut self.args, KEEP_BYTES, VA_CAP);
         self.nvars = 0;
-        vec_decommit_keep(&mut self.bitty, 65536, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.bitty, 32768, 65536);
         self.big_seen = false;
         if self.choices.len() != 0 {
             if self.choices.len() > 4096 {
@@ -446,14 +446,14 @@ extend Terms {
         }
         vec_decommit_keep(&mut self.lf, KEEP_BYTES, VA_CAP);
         vec_decommit_keep(&mut self.forms, KEEP_BYTES, VA_CAP);
-        vec_decommit_keep(&mut self.fa, 65536, 4 * 1024 * 1024);
-        vec_decommit_keep(&mut self.fb, 65536, 4 * 1024 * 1024);
-        vec_decommit_keep(&mut self.pa, 65536, 4 * 1024 * 1024);
-        vec_decommit_keep(&mut self.pb, 65536, 4 * 1024 * 1024);
-        vec_decommit_keep(&mut self.pc, 65536, 4 * 1024 * 1024);
-        vec_decommit_keep(&mut self.pd, 65536, 4 * 1024 * 1024);
-        vec_decommit_keep(&mut self.mfs, 65536, 4 * 1024 * 1024);
-        vec_decommit_keep(&mut self.mst, 65536, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.fa, 32768, 65536);
+        vec_decommit_keep(&mut self.fb, 32768, 65536);
+        vec_decommit_keep(&mut self.pa, 32768, 65536);
+        vec_decommit_keep(&mut self.pb, 32768, 65536);
+        vec_decommit_keep(&mut self.pc, 32768, 65536);
+        vec_decommit_keep(&mut self.pd, 32768, 65536);
+        vec_decommit_keep(&mut self.mfs, 32768, 65536);
+        vec_decommit_keep(&mut self.mst, 32768, 65536);
         self.big_guard.clear_if_sole();
     }
 

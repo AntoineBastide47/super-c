@@ -655,6 +655,7 @@ pub(package) fn analyze_package_hotspot(
         cirp1.record_folds = true;
     }
     let mut irkeep = irl::Keep::new();
+    irkeep.enable_spill();
     p.init_full_std();
     p.ok = borrowck_all(p, &mut irkeep, false, true) && p.ok;
     Global::trim();
@@ -702,7 +703,7 @@ pub(package) fn analyze_package_hotspot(
         unsafe (*cirf).release_pass(bm);
     }
     for k in 0..irkeep.kept.len() {
-        let o = irkeep.kept.at(k).body.owner;
+        let o = irkeep.kept.at(k).owner;
         if p.ghost_fn(o) {
             *irkeep.kept.index_mut(k) = irl::KeptBody::empty(o.module, o.node);
         }
@@ -822,6 +823,7 @@ pub(package) fn inspect_package(
         cirp1.record_folds = true;
     }
     let mut irkeep = irl::Keep::new();
+    irkeep.enable_spill();
     p.init_full_std();
     p.ok = borrowck_all(p, &mut irkeep, false, true) && p.ok;
     Global::trim();
@@ -887,7 +889,7 @@ pub(package) fn inspect_package(
         unsafe (*cirf).release_pass(bm);
     }
     for k in 0..irkeep.kept.len() {
-        let o = irkeep.kept.at(k).body.owner;
+        let o = irkeep.kept.at(k).owner;
         if p.ghost_fn(o) {
             *irkeep.kept.index_mut(k) = irl::KeptBody::empty(o.module, o.node);
         }
@@ -1556,6 +1558,7 @@ pub(package) fn run_package_ws(
         cirp1.record_folds = true;
     }
     let mut irkeep = irl::Keep::new();
+    irkeep.enable_spill();
     let testing = topts != null && unsafe (*topts).enabled;
     p.init_full_std();
     if ws_cfg != null && lint {
@@ -1642,7 +1645,7 @@ pub(package) fn run_package_ws(
         let shp = tuc::shapes_early(p, &groot);
         p.ok = prove_cached(p, &irkeep, &comp, target, tstat, &mut facts, &shp, ws_cfg) && p.ok;
         for j in 0..facts.len() {
-            let o = irkeep.kept.at((facts[j] >> 32) as usize).body.owner;
+            let o = irkeep.kept.at((facts[j] >> 32) as usize).owner;
             let key = o.module as u64 << 32 | o.node as u64;
             let h = ch::splitmix(key ^ (facts[j] & 0xFFFFFFFFu64) << 32 ^ 0x2545F4914F6CDD1Du64);
             let s = p.prove_fd.get(&key).map(|x: &u64| *x).unwrap_or(0);
@@ -1663,8 +1666,13 @@ pub(package) fn run_package_ws(
     skip_kept_contracts(p, &mut irkeep, p.pat_checks_run());
     if tstat {
         let (mut nr, mut nrl, mut nnn, mut nfr, mut nfrl, mut nff) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+        let mut raw_ts = Vector::<u8>::new();
+        let mut scr_ts = irc::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
         for k in 0..irkeep.kept.len() {
-            let b = &irkeep.kept.at(k).body;
+            if !irkeep.kept.at(k).has_entry_facts() {
+                continue;
+            }
+            let b = irkeep.body_or_unpack(k, &mut raw_ts, &mut scr_ts);
             nr += (b.entry_ranges.len() / 3) as u32;
             nrl += b.entry_rels.len() as u32;
             nnn += b.entry_nonnull.count_ones() as u32;
@@ -1702,19 +1710,22 @@ pub(package) fn run_package_ws(
         cir_r.release_pass(bm);
     }
     for k in 0..irkeep.kept.len() {
-        let o = irkeep.kept.at(k).body.owner;
+        let o = irkeep.kept.at(k).owner;
         if p.ghost_fn(o) {
             *irkeep.kept.index_mut(k) = irl::KeptBody::empty(o.module, o.node);
         } else {
             let kb = irkeep.kept.index_mut(k);
-            if kb.body.user_moves.capacity() != 0 {
-                kb.body.user_moves = Vector::<u64>::new();
-            }
-            if kb.body.tail_jumps.capacity() != 0 {
-                kb.body.tail_jumps = Vector::<u32>::new();
-            }
-            if kb.body.quants.capacity() != 0 {
-                kb.body.quants = Vector::<irc::QuantSite>::new();
+            if let Some(bx) = &mut kb.body_box {
+                let b = bx.deref_mut();
+                if b.user_moves.capacity() != 0 {
+                    b.user_moves = Vector::<u64>::new();
+                }
+                if b.tail_jumps.capacity() != 0 {
+                    b.tail_jumps = Vector::<u32>::new();
+                }
+                if b.quants.capacity() != 0 {
+                    b.quants = Vector::<irc::QuantSite>::new();
+                }
             }
         }
     }
@@ -2208,7 +2219,7 @@ pub(package) fn run_package_ws(
         for k in 0..nat_objs.len() {
             let ob = nat_objs.at(k);
             let op = nat_obj_path(root, &p.modules[ob.m as usize].path, ob.own, ob.piece);
-            if !ob.old {
+            if !ob.old && !ob.written {
                 ots.push(ob.bytes.as_ptr() as usize);
                 ols.push(ob.bytes.len());
             }
@@ -2216,7 +2227,7 @@ pub(package) fn run_package_ws(
         }
         let mut wps = Vector::<String>::with_capacity(ots.len());
         for k in 0..nat_objs.len() {
-            if !nat_objs.at(k).old {
+            if !nat_objs.at(k).old && !nat_objs.at(k).written {
                 wps.push(ops.at(k).clone());
             }
         }
@@ -2236,13 +2247,22 @@ pub(package) fn run_package_ws(
                 keep.push(op);
                 continue;
             }
-            let body = unsafe str::from_raw(ob.bytes.as_ptr(), ob.bytes.len());
-            let rc = if orc[w] < 0 {
-                publish_file(&op, body)
+            let body = if ob.written {
+                ""
             } else {
-                orc[w]
+                unsafe str::from_raw(ob.bytes.as_ptr(), ob.bytes.len())
             };
-            w += 1;
+            let rc = if ob.written {
+                ob.pub_rc
+            } else {
+                let r = if orc[w] < 0 {
+                    publish_file(&op, body)
+                } else {
+                    orc[w]
+                };
+                w += 1;
+                r
+            };
             if rc < 0 {
                 unsafe stdio::perror(op.cstr());
                 err = true;
@@ -2250,7 +2270,9 @@ pub(package) fn run_package_ws(
             }
             sink_notify(osink, &mut co.pr, &op, body, 3, rc == 1);
             nat_paths.push(op.clone());
-            unsafe (*memp).objs.insert(op.clone(), replace(&mut ob.bytes, Vector::<u8>::new()));
+            if ob.bytes.len() != 0 {
+                unsafe (*memp).objs.insert(op.clone(), replace(&mut ob.bytes, Vector::<u8>::new()));
+            }
             keep.push(op);
         }
         if nat_all && !err {

@@ -118,6 +118,10 @@ extend Slp {
         return Slp { ptr: 8, vb: VBYTES };
     }
 
+    pub(package) const fn is_large(self: &Self) bool {
+        return self.iown.capacity() > 4096 || self.inuse.capacity() > 4096;
+    }
+
     /// Discover and cost-model vector packs in `b` without mutating it. Returns true if weighted
     /// savings outweigh splat/gather overhead; callers then invoke [`emit`].
     pub(package) fn plan(

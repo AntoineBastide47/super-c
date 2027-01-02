@@ -491,8 +491,7 @@ pub(package) fn pack_prove_blob(p: &loader::Package, keep: &irl::Keep, omi: &Map
     seen.resize_default(nk);
     let mut idxs = Vector::<usize>::new();
     for k in 0..nk {
-        let b = &keep.kept.at(k).body;
-        let d = b.owner;
+        let d = keep.kept.at(k).owner;
         if d.node == NODE_NONE || Ast::in_body(d.node) || d.module as usize >= p.modules.len() || !p.modules.at(
             d.module as usize,
         ).has_ast {
@@ -506,8 +505,10 @@ pub(package) fn pack_prove_blob(p: &loader::Package, keep: &irl::Keep, omi: &Map
     }
     // BFS over direct `TM_CALL` edges so `may_panic_body` / unfolding finds every transitive callee.
     let mut qi: usize = 0;
+    let mut raw_buf = Vector::<u8>::new();
+    let mut scratch_b = irc::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
     while qi < idxs.len() {
-        let b = &keep.kept.at(idxs[qi]).body;
+        let b = keep.body_or_unpack(idxs[qi], &mut raw_buf, &mut scratch_b);
         qi += 1;
         let nb = b.blocks_len();
         for bi in 0..nb {
@@ -535,7 +536,7 @@ pub(package) fn pack_prove_blob(p: &loader::Package, keep: &irl::Keep, omi: &Map
     omi_keys.save(&mut w);
     w.u64(idxs.len() as u64);
     for i in 0..idxs.len() {
-        keep.kept.at(idxs[i]).body.save(&mut w);
+        keep.body_or_unpack(idxs[i], &mut raw_buf, &mut scratch_b).save(&mut w);
     }
     return replace(&mut w.buf, String::new());
 }
@@ -554,19 +555,22 @@ pub(package) fn fill_prove_callees(
     let mut q = Vector::<usize>::new();
     let mut visited = Set::<usize>::new();
     for k in 0..emit_kept_len {
-        if is_prove_root(p, keep.kept.at(k).body.owner) {
+        if is_prove_root(p, keep.kept.at(k).owner) {
             visited.insert(k);
             q.push(k);
         }
     }
     let mut qi: usize = 0;
+    let mut raw_buf = Vector::<u8>::new();
+    let mut scratch_b = irc::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
     while qi < q.len() {
         let cur = q[qi];
         qi += 1;
-        let nb = keep.kept.at(cur).body.blocks_len();
+        let cur_b = keep.body_or_unpack(cur, &mut raw_buf, &mut scratch_b);
+        let nb = cur_b.blocks_len();
         let mut callees = Vector::<DefId>::new();
         for bi in 0..nb {
-            let tm = keep.kept.at(cur).body.block(bi as u32).term;
+            let tm = cur_b.block(bi as u32).term;
             if tm.kind == irc::TM_CALL && tm.callee.node != NODE_NONE {
                 callees.push(tm.callee);
             }

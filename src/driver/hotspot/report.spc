@@ -1115,15 +1115,20 @@ struct BodyParCtx {
     n: usize,
 }
 
-fn analyze_body_kept(p: &loader::Package, keep: &irl::Keep, mod_lines: &Vector<Vector<u32>>, ki: usize) Option<
-    BodyAnalysis
-> {
+fn analyze_body_kept(
+    p: &loader::Package,
+    keep: &irl::Keep,
+    mod_lines: &Vector<Vector<u32>>,
+    ki: usize,
+    raw: &mut Vector<u8>,
+    scratch: &mut ir::CoreBody,
+) Option<BodyAnalysis> {
     let nmods = p.modules.len();
     let kb = keep.kept.at(ki);
-    let b = &kb.body;
-    if b.blocks_len() == 0 || b.owner.node == ast::NODE_NONE || b.owner.module as usize >= nmods {
+    if kb.nblocks == 0 || kb.owner.node == ast::NODE_NONE || kb.owner.module as usize >= nmods {
         return None;
     }
+    let b = keep.body_or_unpack(ki, raw, scratch);
     let m = b.owner.module;
     let node = b.owner.node;
     let md = p.modules.at(m as usize);
@@ -1145,12 +1150,14 @@ fn body_par_worker(ctx: *const BodyParCtx) {
     let p = unsafe &*(*ctx).p;
     let keep = unsafe &*(*ctx).keep;
     let mod_lines = unsafe &*(*ctx).mod_lines;
+    let mut raw = Vector::<u8>::new();
+    let mut scratch = ir::CoreBody::new(ast::DefId { module: 0, node: ast::NODE_NONE }, 0);
     loop {
         let ki = unsafe (*ctx).next.fetch_add(1, atm::MemoryOrder::Relaxed);
         if ki >= unsafe (*ctx).n {
             return;
         }
-        unsafe *((*ctx).bas + ki) = analyze_body_kept(p, keep, mod_lines, ki);
+        unsafe *((*ctx).bas + ki) = analyze_body_kept(p, keep, mod_lines, ki, &mut raw, &mut scratch);
     }
 }
 
@@ -1167,9 +1174,8 @@ fn finish_kept_record(
     analyses: &mut Vector<BodyAnalysis>,
 ) {
     let kb = keep.kept.at(ki);
-    let b = &kb.body;
-    let m = b.owner.module;
-    let node = b.owner.node;
+    let m = kb.owner.module;
+    let node = kb.owner.node;
     let md = p.modules.at(m as usize);
     let a = p.module_ast_const(m);
     let sp = a.at_const(node).span;
@@ -1332,7 +1338,7 @@ pub(package) fn analyze(
     let nk = keep.kept.len();
     let mut order = Vector::<u128>::with_capacity(nk);
     for ki in 0..nk {
-        let o = keep.kept.at(ki).body.owner;
+        let o = keep.kept.at(ki).owner;
         order.push((o.module as u64 << 32 | o.node as u64) as u128 << 32 | ki as u64);
     }
     order.sort();
@@ -1394,9 +1400,11 @@ pub(package) fn analyze(
             }
         }
     } else {
+        let mut h_raw = Vector::<u8>::new();
+        let mut h_body = ir::CoreBody::new(ast::DefId { module: 0, node: ast::NODE_NONE }, 0);
         for oi in 0..nk {
             let ki = (order[oi] & 0xFFFFFFFF) as usize;
-            let bo = analyze_body_kept(p, keep, &mod_lines, ki);
+            let bo = analyze_body_kept(p, keep, &mod_lines, ki, &mut h_raw, &mut h_body);
             if bo.is_some() {
                 finish_kept_record(
                     p,
@@ -1416,9 +1424,11 @@ pub(package) fn analyze(
 
     let mut edges = Vector::<CallEdge>::new();
     let mut alerts = Vector::<AlertRecord>::new();
+    let mut s_raw = Vector::<u8>::new();
+    let mut s_body = ir::CoreBody::new(ast::DefId { module: 0, node: ast::NODE_NONE }, 0);
     for fi in 0..fns.len() {
         let ki = fns.at(fi).kept_idx;
-        let b = &keep.kept.at(ki).body;
+        let b = keep.body_or_unpack(ki, &mut s_raw, &mut s_body);
         let ba = analyses.at(fi);
         let m = b.owner.module;
         let md = p.modules.at(m as usize);
@@ -1528,9 +1538,9 @@ pub(package) fn analyze(
 
         for gi in 0..grp.len() {
             let u = grp[gi];
-            let kb = keep.kept.at(fns.at(u).kept_idx);
+            let kb = keep.body_or_unpack(fns.at(u).kept_idx, &mut s_raw, &mut s_body);
             let ba_u = analyses.at(u);
-            let msrc = p.modules.at(kb.body.owner.module as usize).source.as_str();
+            let msrc = p.modules.at(kb.owner.module as usize).source.as_str();
             let oe = &fns.at(u).out_edges;
             let mut is_rec_blk = Vector::<bool>::new();
             is_rec_blk.resize_default(ba_u.nb);
@@ -1547,10 +1557,10 @@ pub(package) fn analyze(
                         any_tail = true;
                     } else {
                         any_non_tail = true;
-                        if call_arg_is_halved(&kb.body, msrc, e.block) {
+                        if call_arg_is_halved(kb, msrc, e.block) {
                             any_halved = true;
                         }
-                        let sk = call_arg_stepped_kind(p, &kb.body, msrc, ba_u, e.block);
+                        let sk = call_arg_stepped_kind(p, kb, msrc, ba_u, e.block);
                         if sk == 2 {
                             any_stepped_scalar = true;
                         } else if sk == 1 {
@@ -1560,7 +1570,7 @@ pub(package) fn analyze(
                     if e.loop_depth > 0 {
                         any_in_loop = true;
                         let (rk, rb, bm) = if e.callee == u {
-                            classify_rec_in_loop(p, &kb.body, msrc, ba_u, e.block)
+                            classify_rec_in_loop(p, kb, msrc, ba_u, e.block)
                         } else {
                             (REC_TREE, 0u8, false)
                         };
@@ -1575,7 +1585,7 @@ pub(package) fn analyze(
                 }
             }
             if has_u_rec {
-                let u_path_rec = max_acyclic_path_rec_calls(&kb.body, ba_u, &is_rec_blk);
+                let u_path_rec = max_acyclic_path_rec_calls(kb, ba_u, &is_rec_blk);
                 if u_path_rec > max_path_rec_sites {
                     max_path_rec_sites = u_path_rec;
                 }
@@ -1601,8 +1611,8 @@ pub(package) fn analyze(
         let mut scc_pure = true;
         for gi in 0..grp.len() {
             let u = grp[gi];
-            let kb = keep.kept.at(fns.at(u).kept_idx);
-            if !body_locally_pure(p, &kb.body, &def_to_fn) {
+            let kb = keep.body_or_unpack(fns.at(u).kept_idx, &mut s_raw, &mut s_body);
+            if !body_locally_pure(p, kb, &def_to_fn) {
                 scc_pure = false;
                 break;
             }

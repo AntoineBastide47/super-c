@@ -664,7 +664,8 @@ pub(module) fn cemit_take_body(
         None => (-2) as i64,
     };
     if ki >= 0 && g.try_claim_kept(ki as usize) {
-        lw_out.take_kept_into(g.kept_mut(ki as usize));
+        let sp = g.spill_ptr();
+        lw_out.take_kept_with_spill(g.kept_mut(ki as usize), sp);
         pr.count(prb::C_TAKEN, 1);
         pr.stop(prb::P_ACQUIRE, am);
         return true;

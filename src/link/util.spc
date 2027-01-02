@@ -4,6 +4,7 @@
 // arm64 page/line padding (`keep_pad`), and deterministic chunk-parallel relocation dispatch.
 
 import std::platform::fs;
+import std::platform::vm;
 import codegen::obj as ob;
 import utils::par as par;
 import utils::names as nm;
@@ -31,22 +32,6 @@ pub(package) fn read(path: str) Option<Vector<u8>> {
     return Some(b);
 }
 
-pub(package) fn read_err(path: str, err: &mut String) Option<Vector<u8>> {
-    let mut b = Vector::<u8>::new();
-    if !read_input(path, &mut b, err) {
-        return None;
-    }
-    return Some(b);
-}
-
-pub(package) fn read_input(path: str, out: &mut Vector<u8>, err: &mut String) bool {
-    if read_append(path, out) {
-        return true;
-    }
-    err.format_into("cannot read '{}'", path);
-    return false;
-}
-
 pub(package) fn read_append(path: str, out: &mut Vector<u8>) bool {
     let opened = fs::open(path, fs::OpenOptions { read: true });
     if opened.is_err() {
@@ -72,8 +57,150 @@ pub(package) fn read_append(path: str, out: &mut Vector<u8>) bool {
     return true;
 }
 
+/// Read-only object, archive, or library input backed by `vm::Mapping` (POSIX `mmap`), an owned
+/// `Vector<u8>` (in-memory compiler buffers or non-mmap platforms), or a borrowed archive slice.
+pub(package) struct Input {
+    ptr: *const u8,
+    len: usize,
+    map: Option<vm::Mapping>,
+    buf: Vector<u8>,
+}
+
+extend Input {
+    pub(package) fn empty() Input {
+        return Input { ptr: null, len: 0, map: None, buf: Vector::<u8>::new() };
+    }
+
+    pub(package) fn from_vec(v: Vector<u8>) Input {
+        if v.len() == 0 {
+            return Input::empty();
+        }
+        let p = v.as_ptr();
+        let n = v.len();
+        return Input { ptr: p, len: n, map: None, buf: v };
+    }
+
+    pub(package) fn slice_view(b: []u8) Input {
+        return Input {
+            ptr: if b.len() == 0 {
+                null
+            } else {
+                b.as_ptr()
+            },
+            len: b.len(),
+            map: None,
+            buf: Vector::<u8>::new(),
+        };
+    }
+
+    pub(package) fn open(path: str) Option<Input> {
+        switch vm::map_file_readonly(path) {
+            Ok(m) => {
+                let p = m.as_ptr();
+                let n = m.len();
+                return Some(Input { ptr: p, len: n, map: Some(m), buf: Vector::<u8>::new() });
+            },
+            Err(e) => {
+                if e.kind == IoErrorKind::Unsupported {
+                    let mut b = Vector::<u8>::new();
+                    if !read_append(path, &mut b) {
+                        return None;
+                    }
+                    return Some(Input::from_vec(b));
+                }
+                if e.kind == IoErrorKind::InvalidInput {
+                    let st = fs::stat(path);
+                    if st.is_ok() && st.unwrap().kind == fs::FileKind::File && st.unwrap().size == 0 {
+                        return Some(Input::empty());
+                    }
+                }
+                return None;
+            },
+        }
+    }
+
+    pub(package) fn open_err(path: str, err: &mut String) Option<Input> {
+        let r = Input::open(path);
+        if r.is_none() {
+            err.format_into("cannot read '{}'", path);
+        }
+        return r;
+    }
+
+    pub(package) const fn as_slice(self: &Self) []u8 {
+        if self.len == 0 {
+            return ast::str_bytes("");
+        }
+        // Safety: `self.ptr` stays valid for `self.len` bytes across `Mapping`, owned `Vector<u8>`,
+        // and non-owning archive views whose backing `Archives` outlives `self`.
+        return unsafe Slice::<u8> { ptr: self.ptr, len: self.len };
+    }
+}
+
+/// Collection of linker input buffers indexed by `IFile` / `ISec.file`.
+pub(package) struct Inputs {
+    items: Vector<Input>,
+}
+
+extend Inputs {
+    pub(package) fn new() Inputs {
+        return Inputs { items: Vector::<Input>::new() };
+    }
+
+    pub(package) fn open_err(self: &mut Self, path: str, err: &mut String) Option<u32> {
+        let d = Input::open_err(path, err);
+        if d.is_none() {
+            return None;
+        }
+        return Some(self.push(d.unwrap()));
+    }
+
+    /// Consume in-memory object bytes for `path` from `mem` (when non-null) without copying.
+    pub(package) fn take_held(self: &mut Self, mem: *mut Mem, path: str) Option<u32> {
+        if mem == null {
+            return None;
+        }
+        // Safety: caller guarantees non-null `mem` is exclusively borrowed during sequential input loading.
+        let m = unsafe &mut *mem;
+        if m.objs.len() == 0 {
+            return None;
+        }
+        let key = String::from_str(path);
+        switch m.objs.remove(&key) {
+            Some(b) => {
+                return Some(self.push(Input::from_vec(b)));
+            },
+            None => {
+                return None;
+            },
+        }
+    }
+
+    pub(package) fn add_slice(self: &mut Self, b: []u8) u32 {
+        return self.push(Input::slice_view(b));
+    }
+
+    fn push(self: &mut Self, inp: Input) u32 {
+        let idx = self.items.len() as u32;
+        self.items.push(inp);
+        return idx;
+    }
+
+    pub(package) const fn len(self: &Self) usize {
+        return self.items.len();
+    }
+
+    pub(package) const fn slice(self: &Self, i: usize) []u8 {
+        return self.items[i].as_slice();
+    }
+
+    pub(package) fn clear_free(self: &mut Self) {
+        self.items.free();
+    }
+}
+
 /// In-memory object-file cache passed from compiler drivers to linkers to skip disk round-trips.
-/// Entries are removed on consumption via `take_held`.
+/// Entries are removed on consumption via `Inputs::take_held`.
 pub(package) struct Mem {
     pub(package) objs: Map<String, Vector<u8>>,
 }
@@ -81,29 +208,6 @@ pub(package) struct Mem {
 extend Mem {
     pub(package) fn new() Mem {
         return Mem { objs: Map::<String, Vector<u8>>::new() };
-    }
-}
-
-/// Consume in-memory object bytes for `path` from `mem` (when non-null) into `blob` and remove
-/// the entry from `mem`. Returns false if `mem` is null or does not hold `path`.
-pub(package) fn take_held(mem: *mut Mem, path: str, blob: &mut Vector<u8>) bool {
-    if mem == null {
-        return false;
-    }
-    // Safety: caller guarantees non-null `mem` is exclusively borrowed during sequential input loading.
-    let m = unsafe &mut *mem;
-    if m.objs.len() == 0 {
-        return false;
-    }
-    let key = String::from_str(path);
-    switch m.objs.remove(&key) {
-        Some(b) => {
-            blob.extend_from_slice(&b);
-            return true;
-        },
-        None => {
-            return false;
-        },
     }
 }
 
@@ -694,29 +798,40 @@ pub(package) const FOLD_ABS: u64 = 2u64 << 32;
 pub(package) const FOLD_SECTION: u64 = 3u64 << 32;
 
 pub(package) fn fold_hashes(ps: &mut Vector<FoldPart>, b: []u8, jobs: u32) {
-    let mut fc = FoldCtx { ps: ps.as_mut_ptr(), n: ps.len(), b: b.ptr };
+    let empty: []u32 = [];
+    fold_hashes_raw(ps, empty, null, b, jobs);
+}
+
+fn fold_hashes_raw(ps: &mut Vector<FoldPart>, files: []u32, inputs: *const Inputs, single: []u8, jobs: u32) {
+    let mut fc = FoldCtx { ps: ps.as_mut_ptr(), n: ps.len(), files: files.ptr, inputs: inputs, single: single.ptr };
     par::chunks((ps.len() + FOLD_CHUNK - 1) / FOLD_CHUNK, jobs, fold_chunk, (&mut fc) as *mut FoldCtx);
 }
 
 const FOLD_CHUNK: usize = 256;
 
-// Worker context for parallel `fold_hashes`; points into caller-owned `FoldPart` slice and input arena `b`.
+// Worker context for parallel `fold_hashes`; points into caller-owned `FoldPart` slice and input buffers.
 struct FoldCtx {
     ps: *mut FoldPart,
     n: usize,
-    b: *const u8,
+    files: *const u32,
+    inputs: *const Inputs,
+    single: *const u8,
 }
 
 const fn fold_chunk(ctx: *mut void, c: usize) {
-    // Safety: `fold_hashes` keeps `fc` alive across all workers; each chunk `c` exclusively writes
-    // `fc.ps[lo..hi]` and reads valid `fc.b[p.at..p.at + p.len]` slices.
+    // Safety: `fold_hashes_raw` keeps `fc` alive across all workers; each chunk `c` exclusively writes
+    // `fc.ps[lo..hi]` and reads valid `b[p.at..p.at + p.len]` slices.
     let fc = unsafe &*(ctx as *const FoldCtx);
     let lo = c * FOLD_CHUNK;
     let hi = (lo + FOLD_CHUNK).min(fc.n);
     for i in lo..hi {
         let p = unsafe &mut fc.ps[i];
+        let base = if fc.inputs == null {
+            unsafe (fc.single + p.at)
+        } else {
+            unsafe ((&*fc.inputs).slice(fc.files[i] as usize).ptr + p.at)
+        };
         let mut h = (p.key ^ p.len as u64).wrapping_mul(0x9E3779B97F4A7C15);
-        let base = unsafe (fc.b + p.at);
         let mut k: usize = 0;
         while k + 8 <= p.len {
             let v = unsafe *((base + k) as *const u64);
@@ -735,6 +850,11 @@ const fn fold_chunk(ctx: *mut void, c: usize) {
 /// Returns per-part canonical target index (the lowest index in its equivalence class), or `FOLD_NONE`
 /// for canonical representatives and singletons.
 pub(package) fn fold(ps: &Vector<FoldPart>, rs: &Vector<FoldRel>, b: []u8) Vector<u32> {
+    let empty: []u32 = [];
+    return fold_raw(ps, rs, empty, null, b);
+}
+
+fn fold_raw(ps: &Vector<FoldPart>, rs: &Vector<FoldRel>, files: []u32, inputs: *const Inputs, single: []u8) Vector<u32> {
     let n = ps.len();
     let mut cls = Vector::<u32>::new();
     cls.resize_default(n);
@@ -757,7 +877,26 @@ pub(package) fn fold(ps: &Vector<FoldPart>, rs: &Vector<FoldRel>, b: []u8) Vecto
     }
     keys.sort();
     let empty_cls: []u32 = [];
-    let mut nc = fold_group(&keys, empty_cls, &mut cls, 0, false, |x: usize, y: usize| fold_same(&ps[x], &ps[y], rs, b));
+    let mut nc = fold_group(
+        &keys,
+        empty_cls,
+        &mut cls,
+        0,
+        false,
+        |x: usize, y: usize| {
+            let bx = if inputs == null {
+                single
+            } else {
+                unsafe (&*inputs).slice(files[x] as usize)
+            };
+            let by = if inputs == null {
+                single
+            } else {
+                unsafe (&*inputs).slice(files[y] as usize)
+            };
+            return fold_same(&ps[x], &ps[y], rs, bx, by);
+        },
+    );
     let mut next = Vector::<u32>::new();
     next.resize_default(n);
     for _ in 0..n + 1 {
@@ -848,8 +987,8 @@ fn fold_group<F: fn(usize, usize) bool>(
     }
     return nc;
 }
-const fn fold_same(p: &FoldPart, q: &FoldPart, rs: &Vector<FoldRel>, b: []u8) bool {
-    if p.key != q.key || p.len != q.len || p.rn != q.rn || b[p.at..p.at + p.len] != b[q.at..q.at + q.len] {
+const fn fold_same(p: &FoldPart, q: &FoldPart, rs: &Vector<FoldRel>, bx: []u8, by: []u8) bool {
+    if p.key != q.key || p.len != q.len || p.rn != q.rn || bx[p.at..p.at + p.len] != by[q.at..q.at + q.len] {
         return false;
     }
     for k in 0..p.rn {
@@ -884,40 +1023,26 @@ extend OrderCall as Copy {}
 
 /// Sparse-to-dense call-graph builder feeding Ext-TSP code ordering (`order`) for one bucket.
 pub(package) struct CallGraph {
-    node: Vector<u32>, // section id -> dense node id (`NONE32` if unseen)
     of: Vector<u32>, // dense node id -> section id
     size: Vector<u64>, // dense node byte sizes
     cs: Vector<OrderCall>,
 }
 
 extend CallGraph {
-    pub(package) fn new(ns: usize) CallGraph {
-        let mut node = Vector::<u32>::with_capacity(ns);
-        for _ in 0..ns {
-            node.push(ob::NONE32);
-        }
-        return CallGraph {
-            node: node,
-            of: Vector::<u32>::new(),
-            size: Vector::<u64>::new(),
-            cs: Vector::<OrderCall>::new(),
-        };
+    pub(package) fn new() CallGraph {
+        return CallGraph { of: Vector::<u32>::new(), size: Vector::<u64>::new(), cs: Vector::<OrderCall>::new() };
     }
 
-    pub(package) fn call(self: &mut Self, from: u32, fs: u64, to: u32, ts: u64, w: u32) {
+    pub(package) fn call(self: &mut Self, node: &mut Vector<u32>, from: u32, fs: u64, to: u32, ts: u64, w: u32) {
         for (x, z) in [(from, fs), (to, ts)] {
-            if self.node[x as usize] == ob::NONE32 {
+            if node[x as usize] == ob::NONE32 {
                 let n = self.of.len() as u32;
-                self.node[x as usize] = n;
+                node[x as usize] = n;
                 self.of.push(x);
                 self.size.push(z);
             }
         }
-        self.cs.push(OrderCall { from: self.node[from as usize], to: self.node[to as usize], w: w });
-    }
-
-    pub(package) const fn named(self: &Self, s: usize) bool {
-        return self.node[s] != ob::NONE32;
+        self.cs.push(OrderCall { from: node[from as usize], to: node[to as usize], w: w });
     }
 
     pub(package) fn sections(self: &Self) Vector<u32> {
@@ -936,15 +1061,20 @@ extend CallGraph {
 pub(package) struct CallBuckets {
     gs: Vector<CallGraph>,
     bucket: Vector<u32>,
+    node: Vector<u32>, // section id -> dense node id in its unique bucket (`NONE32` if unseen)
 }
 
 extend CallBuckets {
     pub(package) fn new(ns: usize, nb: usize, bucket: Vector<u32>) CallBuckets {
         let mut gs = Vector::<CallGraph>::with_capacity(nb);
         for _ in 0..nb {
-            gs.push(CallGraph::new(ns));
+            gs.push(CallGraph::new());
         }
-        return CallBuckets { gs: gs, bucket: bucket };
+        let mut node = Vector::<u32>::with_capacity(ns);
+        for _ in 0..ns {
+            node.push(ob::NONE32);
+        }
+        return CallBuckets { gs: gs, bucket: bucket, node: node };
     }
 
     pub(package) fn edge(self: &mut Self, from: u32, fs: u64, to: u32, ts: u64, w: u32) {
@@ -953,7 +1083,7 @@ extend CallBuckets {
         }
         let bf = self.bucket[from as usize];
         if bf != NONE && bf == self.bucket[to as usize] {
-            self.gs.index_mut(bf as usize).call(from, fs, to, ts, w);
+            self.gs.index_mut(bf as usize).call(&mut self.node, from, fs, to, ts, w);
         }
     }
 
@@ -976,14 +1106,40 @@ extend CallBuckets {
     pub(package) fn seq(self: &Self, text: &Vector<bool>) Vector<u32> {
         let ns = text.len();
         let nb = self.gs.len();
+        let mut bhead = Vector::<u32>::new();
+        bhead.resize_default(nb + 1);
+        for s in 0..ns {
+            if text[s] && self.node[s] == ob::NONE32 {
+                let bi = self.bucket[s] as usize;
+                if bi < nb {
+                    bhead[bi + 1] += 1;
+                }
+            }
+        }
+        for bi in 0..nb {
+            bhead[bi + 1] += bhead[bi];
+        }
+        let mut unnamed = Vector::<u32>::new();
+        unnamed.resize_default(bhead[nb] as usize);
+        let mut cur = bhead.clone();
+        for s in 0..ns {
+            if text[s] && self.node[s] == ob::NONE32 {
+                let bi = self.bucket[s] as usize;
+                if bi < nb {
+                    let pos = cur[bi] as usize;
+                    cur[bi] = (pos + 1) as u32;
+                    unnamed[pos] = s as u32;
+                }
+            }
+        }
         let mut placed = Vector::<u32>::new();
         for bi in 0..nb {
             let ord = self.gs[bi].sections();
             placed.extend_copy(&ord);
-            for s in 0..ns {
-                if text[s] && self.bucket[s] == bi as u32 && !self.gs[bi].named(s) {
-                    placed.push(s as u32);
-                }
+            let lo = bhead[bi] as usize;
+            let hi = bhead[bi + 1] as usize;
+            if lo < hi {
+                placed.extend_from_slice(unnamed.index_range(lo..hi));
             }
         }
         return place_seq(text, &placed);
@@ -1807,21 +1963,20 @@ struct RelChunk<R> {
 // Read-only linker/input pointers plus disjoint output buffer `img` shared across `rel_chunk_run` workers.
 struct RelCtx<L, R> {
     l: *const L,
-    b: *const u8,
-    blen: usize,
+    inputs: *const Inputs,
     img: Img,
     chunks: *mut RelChunk<R>,
-    f: fn(&L, []u8, Img, usize, &mut Vector<R>, &mut String) bool,
+    f: fn(&L, &Inputs, Img, usize, &mut Vector<R>, &mut String) bool,
 }
 
 fn rel_chunk_run<L, R>(ctx: *mut void, c: usize) {
-    // Safety: `run_relocs` keeps `RelCtx`, `l`, `b`, and `chunks` alive across all workers; each
+    // Safety: `run_relocs` keeps `RelCtx`, `l`, `inputs`, and `chunks` alive across all workers; each
     // chunk `c` exclusively owns `chunks[c]` and writes disjoint output byte ranges in `x.img`.
     let x = unsafe &*(ctx as *const RelCtx<L, R>);
     let ch = unsafe &mut *(x.chunks + c);
-    let b = unsafe Slice::<u8> { ptr: x.b, len: x.blen };
+    let inputs = unsafe &*x.inputs;
     for s in ch.lo as usize..ch.hi as usize {
-        if !x.f(unsafe &*x.l, b, x.img, s, &mut ch.out, &mut ch.err) {
+        if !x.f(unsafe &*x.l, inputs, x.img, s, &mut ch.out, &mut ch.err) {
             ch.bad = true;
             return;
         }
@@ -1832,12 +1987,12 @@ fn rel_chunk_run<L, R>(ctx: *mut void, c: usize) {
 /// merging per-chunk outputs into `out` in deterministic section order and failing on the first error.
 pub(package) fn run_relocs<L, R: Copy>(
     l: &L,
-    b: []u8,
+    inputs: &Inputs,
     img: &mut Vector<u8>,
     n: usize,
     weight: fn(&L, usize) u64,
     jobs: u32,
-    f: fn(&L, []u8, Img, usize, &mut Vector<R>, &mut String) bool,
+    f: fn(&L, &Inputs, Img, usize, &mut Vector<R>, &mut String) bool,
     out: &mut Vector<R>,
     err: &mut String,
 ) bool {
@@ -1863,7 +2018,7 @@ pub(package) fn run_relocs<L, R: Copy>(
             },
         );
     }
-    let mut cx = RelCtx::<L, R> { l: l, b: b.ptr, blen: b.len(), img: Img::of(img), chunks: chunks.as_mut_ptr(), f: f };
+    let mut cx = RelCtx::<L, R> { l: l, inputs: inputs, img: Img::of(img), chunks: chunks.as_mut_ptr(), f: f };
     par::chunks(chunks.len(), jobs, rel_chunk_run::<L, R>, (&mut cx) as *mut RelCtx<L, R>);
     for c in 0..chunks.len() {
         let ch = chunks.index_mut(c);
@@ -1877,17 +2032,44 @@ pub(package) fn run_relocs<L, R: Copy>(
 }
 
 pub(package) interface FoldHost {
-    fn fold_rels(self: &mut Self, b: []u8, s: u32, ci: &Vector<u32>, rs: &mut Vector<FoldRel>);
+    fn fold_rels(self: &mut Self, inputs: &Inputs, s: u32, ci: &Vector<u32>, rs: &mut Vector<FoldRel>);
     fn fold_apply(self: &mut Self, from: u32, into: u32);
 }
 
 /// Run two-stage safe ICF over candidates `all` (each `r0` carries its item index in `0..n`):
 /// parallel byte hashing filters to hash-colliding candidates before extracting relocations and refining.
 pub(package) fn run_fold<H: FoldHost>(h: &mut H, all: &mut Vector<FoldPart>, b: []u8, n: usize, jobs: u32) {
+    let empty: []u32 = [];
+    let dummy = Inputs::new();
+    run_fold_impl(h, all, empty, &dummy, null, b, n, jobs);
+}
+
+pub(package) fn run_fold_inputs<H: FoldHost>(
+    h: &mut H,
+    all: &mut Vector<FoldPart>,
+    files: []u32,
+    inputs: &Inputs,
+    n: usize,
+    jobs: u32,
+) {
+    let empty: []u8 = [];
+    run_fold_impl(h, all, files, inputs, inputs, empty, n, jobs);
+}
+
+fn run_fold_impl<H: FoldHost>(
+    h: &mut H,
+    all: &mut Vector<FoldPart>,
+    files: []u32,
+    host_inputs: &Inputs,
+    raw_inputs: *const Inputs,
+    single: []u8,
+    n: usize,
+    jobs: u32,
+) {
     if all.len() < 2 {
         return;
     }
-    fold_hashes(all, b, jobs);
+    fold_hashes_raw(all, files, raw_inputs, single, jobs);
     let mut hs = Vector::<u128>::with_capacity(all.len());
     for i in 0..all.len() {
         hs.push(all[i].hash as u128 << 32 | i as u64);
@@ -1904,12 +2086,16 @@ pub(package) fn run_fold<H: FoldHost>(h: &mut H, all: &mut Vector<FoldPart>, b: 
     ci.resize_default(n);
     let mut ps = Vector::<FoldPart>::new();
     let mut idx = Vector::<u32>::new();
+    let mut sfiles = Vector::<u32>::new();
     for i in 0..all.len() {
         if shared[i] {
             let s = all[i].r0;
             ci[s as usize] = ps.len() as u32 + 1;
             idx.push(s);
             ps.push(all[i]);
+            if files.len() != 0 {
+                sfiles.push(files[i]);
+            }
         }
     }
     if ps.len() < 2 {
@@ -1918,12 +2104,12 @@ pub(package) fn run_fold<H: FoldHost>(h: &mut H, all: &mut Vector<FoldPart>, b: 
     let mut rs = Vector::<FoldRel>::new();
     for i in 0..ps.len() {
         let r0 = rs.len() as u32;
-        h.fold_rels(b, idx[i], &ci, &mut rs);
+        h.fold_rels(host_inputs, idx[i], &ci, &mut rs);
         let pi = ps.index_mut(i);
         pi.r0 = r0;
         pi.rn = rs.len() as u32 - r0;
     }
-    let into = fold(&ps, &rs, b);
+    let into = fold_raw(&ps, &rs, &sfiles, raw_inputs, single);
     for i in 0..into.len() {
         if into[i] != FOLD_NONE {
             h.fold_apply(idx[i], idx[into[i] as usize]);
@@ -2039,16 +2225,16 @@ extend Gc {
 }
 
 pub(package) interface GcHost {
-    fn gc_visit(self: &mut Self, b: []u8, s: u32, gc: &mut Gc);
-    fn gc_extra(self: &mut Self, b: []u8, gc: &mut Gc) bool;
+    fn gc_visit(self: &mut Self, inputs: &Inputs, s: u32, gc: &mut Gc);
+    fn gc_extra(self: &mut Self, inputs: &Inputs, gc: &mut Gc) bool;
 }
 
-pub(package) fn run_gc<H: GcHost>(h: &mut H, b: []u8, gc: &mut Gc) {
+pub(package) fn run_gc<H: GcHost>(h: &mut H, inputs: &Inputs, gc: &mut Gc) {
     loop {
         while let Some(s) = gc.work.pop() {
-            h.gc_visit(b, s, gc);
+            h.gc_visit(inputs, s, gc);
         }
-        if !h.gc_extra(b, gc) || gc.work.len() == 0 {
+        if !h.gc_extra(inputs, gc) || gc.work.len() == 0 {
             break;
         }
     }

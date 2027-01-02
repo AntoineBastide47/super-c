@@ -1504,6 +1504,70 @@ extend Lower {
         self.upack = replace(&mut pk.upack, replace(&mut self.upack, Map::<u32, u64>::new()));
         self.ls = replace(&mut pk.ls, replace(&mut self.ls, LScratch::new()));
     }
+
+    /// Free lowering scratch tables and type/layout caches once all bodies are lowered into `pkg`.
+    pub(package) fn release_scratch(self: &mut Self) {
+        self.pend = Vector::<u32>::new();
+        self.pend_dyn = Vector::<u64>::new();
+        self.pend_name = String::new();
+        self.dump = String::new();
+        self.fids = Vector::<u32>::new();
+        self.b = Body::empty();
+        self.li = Vector::<LInfo>::new();
+        self.cc = LCaches::new();
+        self.tg = Vector::<Map<u64, TyI>>::new();
+        self.tg_ids = Map::<u64, Vector<u32>>::new();
+        self.tg_envs = Vector::<Vector<mbe::MSub>>::new();
+        self.tg_mac = Vector::<bool>::new();
+        self.attr_seen = Set::<u32>::new();
+        self.dropped = Vector::<bool>::new();
+        self.lms = Vector::<lay::MemberAt>::new();
+        self.binds = Vector::<mbe::MSub>::new();
+        self.td = Tidy::new();
+        self.lays = Map::<u64, u32>::new();
+        self.var_ty = Vector::<u8>::new();
+        self.defs = Map::<u64, Value>::new();
+        self.cv = Vector::<u64>::new();
+        self.rpo = Vector::<u32>::new();
+        self.idom = Vector::<u32>::new();
+        self.hdr_before = Vector::<u32>::new();
+        self.wpos = Vector::<Vector<u32>>::new();
+        self.phis = Vector::<Phi>::new();
+        self.phi_ops = Vector::<Value>::new();
+        self.lblk = Vector::<u32>::new();
+        self.npred = Vector::<u32>::new();
+        self.preds = Vector::<u32>::new();
+        self.sat = Vector::<u32>::new();
+        self.sl = Vector::<u32>::new();
+        self.hints = Vector::<u64>::new();
+        self.edges = Vector::<DEdge>::new();
+        self.panics = Map::<u64, u32>::new();
+        self.pan_list = Vector::<u64>::new();
+        self.pan_loc = Vector::<u32>::new();
+        self.sym_map = Map::<u32, u32>::new();
+        self.zeros = Map::<u32, Value>::new();
+        self.scratch = Vector::<u32>::new();
+        self.sbuf = String::new();
+        self.escaped = Vector::<bool>::new();
+        self.order = Vector::<u32>::new();
+        self.ret_off = Vector::<u32>::new();
+        self.upack = Map::<u32, u64>::new();
+        self.uoffs = Vector::<u32>::new();
+        self.ti_pure = Vector::<u32>::new();
+        self.ti_ref = Vector::<u32>::new();
+        self.ti_sums = Vector::<iri::TiSummary>::new();
+        self.ls = LScratch::new();
+        self.rep_fn = String::new();
+        self.rep_batch = Vector::<optr::Entry>::new();
+        self.bh_fn = String::new();
+        self.rs_pts = Vector::<TypeId>::new();
+        self.rs_rts = Vector::<TypeId>::new();
+        self.rs_ptys = Vector::<u32>::new();
+        self.rs_body = Body::empty();
+        self.rs_lays = Map::<u64, u32>::new();
+        self.rs_offs = Vector::<u32>::new();
+        self.lent = false;
+    }
 }
 
 // Reusable per-body lowering scratch vectors cleared before each lowered function.

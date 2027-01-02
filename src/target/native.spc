@@ -272,6 +272,20 @@ extend ObjScratch {
             coff: coff::CoffScratch::new(),
         };
     }
+
+    /// Release bloated object/generator/writer buffers after an outlier large piece.
+    pub(package) fn shrink_if_large(self: &mut Self) {
+        self.obj.shrink_if_large();
+        self.macho.shrink_if_large();
+        self.elf.shrink_if_large();
+        self.coff.shrink_if_large();
+        if let Some(ga) = &mut self.a64 {
+            ga.shrink_if_large();
+        }
+        if let Some(gx) = &mut self.x64 {
+            gx.shrink_if_large();
+        }
+    }
 }
 
 /// Compile an object into `out` with optional bottom-up IPRA clobber table `ipra_ptr[0..ipra_len]`; pass `piece == NONE` for standalone intra-object IPRA.

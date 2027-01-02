@@ -422,7 +422,9 @@ fn borrow_pass_keeps_elaborated_bodies() {
     let node = h::find_fn(unsafe &*pkg, "f");
     let ki = keep.view(u, node);
     assert(ki >= 0, "the body is kept");
-    let kb = &keep.kept.at(ki as usize).body;
+    let mut raw = Vector::<u8>::new();
+    let mut scratch = irc::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
+    let kb = keep.body_or_unpack(ki as usize, &mut raw, &mut scratch);
     assert(kb.elaborated && kb.inline_size_ok, "kept elaborated, small before the rewrite");
     let mut guarded: u32 = 0;
     for b in 0..kb.blocks_len() {

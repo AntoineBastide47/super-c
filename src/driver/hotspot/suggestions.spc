@@ -1210,6 +1210,8 @@ pub(module) fn collect_rewrite_suggestions(
     } else {
         2048
     };
+    let mut s_raw = Vector::<u8>::new();
+    let mut s_body = ir::CoreBody::new(ast::DefId { module: 0, node: ast::NODE_NONE }, 0);
 
     for ri in 0..ranked.len() {
         let fi = ranked[ri];
@@ -1218,7 +1220,7 @@ pub(module) fn collect_rewrite_suggestions(
             continue;
         }
         let ki = f.kept_idx;
-        let b = &keep.kept.at(ki).body;
+        let b = keep.body_or_unpack(ki, &mut s_raw, &mut s_body);
         let ba = analyses.at(fi);
         let m = b.owner.module;
         let md = p.modules.at(m as usize);

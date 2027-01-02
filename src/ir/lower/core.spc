@@ -8,6 +8,7 @@ import ast::ast as *;
 import ast::facts as facts;
 import module::loader as loader;
 import ir::core as ir;
+import ir::pack as irp;
 import std::parallel::data as dpar;
 import std::mem::ptr;
 import ir::layout as lay;
@@ -190,29 +191,280 @@ pub(package) struct Lowerer {
     pub(package) need_n: NodeId,
     pub(module) cur: ir::BlockId,
     pub(module) run_start: u32,
+    pub(package) spill_buf: Vector<u8>,
 }
 
-/// Compact finished lowering retained in `Keep`: elaborated `CoreBody` plus queued closure `NodeId`s.
+pub(package) const KB_GENERIC: u16 = 1;
+pub(package) const KB_INLINE_OK: u16 = 2;
+pub(package) const KB_HAS_CONTRACTS: u16 = 4;
+pub(package) const KB_HAS_ENTRY_FACTS: u16 = 8;
+
+fn exact_u8(v: &Vector<u8>) Vector<u8> {
+    if v.len() == 0 {
+        return Vector::<u8>::new();
+    }
+    let mut out = Vector::<u8>::with_capacity(v.len());
+    out.extend_copy(v);
+    return out;
+}
+
+fn exact_node(v: &Vector<NodeId>) Vector<NodeId> {
+    if v.len() == 0 {
+        return Vector::<NodeId>::new();
+    }
+    let mut out = Vector::<NodeId>::with_capacity(v.len());
+    out.extend_copy(v);
+    return out;
+}
+
+const fn body_flags_of(b: &ir::CoreBody) u16 {
+    let mut fl: u16 = 0;
+    if b.is_generic {
+        fl |= KB_GENERIC;
+    }
+    if b.inline_size_ok {
+        fl |= KB_INLINE_OK;
+    }
+    if b.contracts.len() != 0 {
+        fl |= KB_HAS_CONTRACTS;
+    }
+    if b.entry_ranges.len() != 0 || b.entry_rels.len() != 0 || b.entry_nonnull != 0 || b.entry_field_ranges.len() != 0 || b.entry_field_rels.len() != 0 || b.field_facts.len() != 0 || b.ret_flags != 0 || b.body_flags != 0 {
+        fl |= KB_HAS_ENTRY_FACTS;
+    }
+    return fl;
+}
+
+/// Compact finished lowering retained in `Keep`: scalar metadata, packed/spilled `CoreBody`, and queued closure `NodeId`s.
 pub(package) struct KeptBody {
-    pub(package) body: ir::CoreBody,
-    t: ir::CoreTables,
+    pub(package) owner: DefId,
+    pub(package) module: ModuleId,
+    pub(package) flags: u16,
+    pub(package) nblocks: u32,
+    pub(package) spill_len: u32,
+    pub(package) spill_off: u64,
     pub(package) closures: Vector<NodeId>,
+    pub(package) packed: Vector<u8>,
+    pub(package) body_box: Option<Box<ir::CoreBody>>,
 }
 
 extend KeptBody {
     pub(package) fn copy(body: &ir::CoreBody, closures: &Vector<NodeId>) KeptBody {
-        return KeptBody { body: ir::CoreBody::compact_from(body), closures: closures.clone() };
+        let mut raw = Vector::<u8>::new();
+        irp::pack_body(body, true, &mut raw);
+        return KeptBody {
+            owner: body.owner,
+            module: body.module,
+            flags: body_flags_of(body),
+            nblocks: body.blocks_len() as u32,
+            spill_len: 0,
+            spill_off: 0,
+            closures: exact_node(closures),
+            packed: exact_u8(&raw),
+            body_box: None,
+        };
+    }
+
+    pub(package) fn clone_from(src: &KeptBody, spill: *const irp::SpillFile, raw: &mut Vector<u8>) KeptBody {
+        if let Some(bx) = &src.body_box {
+            raw.clear_copy();
+            irp::pack_body(bx.deref(), false, raw);
+            return KeptBody {
+                owner: src.owner,
+                module: src.module,
+                flags: src.flags,
+                nblocks: src.nblocks,
+                spill_len: 0,
+                spill_off: 0,
+                closures: exact_node(&src.closures),
+                packed: exact_u8(raw),
+                body_box: None,
+            };
+        }
+        if src.spill_len != 0 {
+            assert(spill != null, "spilled KeptBody requires active SpillFile");
+            raw.clear_copy();
+            raw.resize_default(src.spill_len as usize);
+            let ok = unsafe (*spill).read_at(src.spill_off, src.spill_len as usize, raw.as_mut_ptr());
+            assert(ok, "SpillFile::read_at failed");
+            return KeptBody {
+                owner: src.owner,
+                module: src.module,
+                flags: src.flags,
+                nblocks: src.nblocks,
+                spill_len: 0,
+                spill_off: 0,
+                closures: exact_node(&src.closures),
+                packed: exact_u8(raw),
+                body_box: None,
+            };
+        }
+        return KeptBody {
+            owner: src.owner,
+            module: src.module,
+            flags: src.flags,
+            nblocks: src.nblocks,
+            spill_len: 0,
+            spill_off: 0,
+            closures: exact_node(&src.closures),
+            packed: exact_u8(&src.packed),
+            body_box: None,
+        };
     }
 
     pub(package) fn from_body(body: ir::CoreBody) KeptBody {
-        return KeptBody { body: body, closures: Vector::<NodeId>::new() };
+        let mut raw = Vector::<u8>::new();
+        irp::pack_body(&body, false, &mut raw);
+        return KeptBody {
+            owner: body.owner,
+            module: body.module,
+            flags: body_flags_of(&body),
+            nblocks: body.blocks_len() as u32,
+            spill_len: 0,
+            spill_off: 0,
+            closures: Vector::<NodeId>::new(),
+            packed: exact_u8(&raw),
+            body_box: None,
+        };
     }
 
     pub(package) fn empty(m: ModuleId, owner: NodeId) KeptBody {
         return KeptBody {
-            body: ir::CoreBody::new(DefId { module: m, node: owner }, m),
+            owner: DefId { module: m, node: owner },
+            module: m,
+            flags: 0,
+            nblocks: 0,
+            spill_len: 0,
+            spill_off: 0,
             closures: Vector::<NodeId>::new(),
+            packed: Vector::<u8>::new(),
+            body_box: None,
         };
+    }
+
+    @always_inline
+    pub(package) const fn is_generic(self: &Self) bool {
+        return (self.flags & KB_GENERIC) != 0;
+    }
+
+    @always_inline
+    pub(package) const fn inline_size_ok(self: &Self) bool {
+        return (self.flags & KB_INLINE_OK) != 0;
+    }
+
+    @always_inline
+    pub(package) const fn has_contracts(self: &Self) bool {
+        return (self.flags & KB_HAS_CONTRACTS) != 0;
+    }
+
+    @always_inline
+    pub(package) const fn has_entry_facts(self: &Self) bool {
+        return (self.flags & KB_HAS_ENTRY_FACTS) != 0;
+    }
+
+    @always_inline
+    pub(package) const fn is_unpacked(self: &Self) bool {
+        return self.body_box.is_some();
+    }
+
+    pub(package) const fn unpacked_ref(self: &Self) &ir::CoreBody {
+        return self.body_box.as_ref().unwrap().deref();
+    }
+
+    pub(package) const fn retained_bytes(self: &Self) usize {
+        let bx = if let Some(b) = &self.body_box {
+            sizeof(ir::CoreBody) + b.deref().retained_bytes() as usize
+        } else {
+            0usize
+        };
+        return self.closures.capacity() * 4 + self.packed.capacity() + bx;
+    }
+
+    pub(package) fn unpack_into(self: &Self, spill: *const irp::SpillFile, raw: &mut Vector<u8>, dst: &mut ir::CoreBody) bool {
+        if let Some(bx) = &self.body_box {
+            *dst = ir::CoreBody::compact_from(bx.deref());
+            return true;
+        }
+        if self.spill_len != 0 {
+            if spill == null {
+                return false;
+            }
+            raw.clear_copy();
+            raw.resize_default(self.spill_len as usize);
+            if !unsafe (*spill).read_at(self.spill_off, self.spill_len as usize, raw.as_mut_ptr()) {
+                return false;
+            }
+            return irp::unpack_body(raw.as_slice(), dst);
+        }
+        if self.packed.len() != 0 {
+            return irp::unpack_body(&self.packed, dst);
+        }
+        dst.clear(self.owner, self.module);
+        return true;
+    }
+
+    pub(package) fn body_or_unpack<'a>(
+        self: &'a Self,
+        spill: *const irp::SpillFile,
+        raw: &mut Vector<u8>,
+        scratch: &'a mut ir::CoreBody,
+    ) &'a ir::CoreBody {
+        if let Some(bx) = &self.body_box {
+            return bx.deref();
+        }
+        let ok = self.unpack_into(spill, raw, scratch);
+        assert(ok, "KeptBody::unpack_into failed");
+        return scratch;
+    }
+
+    pub(package) fn ensure_unpacked(self: &mut Self, spill: *const irp::SpillFile, raw: &mut Vector<u8>) &mut ir::CoreBody {
+        if self.body_box.is_none() {
+            let mut b = Box::new(ir::CoreBody::new(self.owner, self.module));
+            let ok = self.unpack_into(spill, raw, b.deref_mut());
+            assert(ok, "KeptBody::ensure_unpacked failed");
+            self.body_box = Some(b);
+            self.packed = Vector::<u8>::new();
+        }
+        return self.body_box.as_mut().unwrap().deref_mut();
+    }
+
+    pub(package) fn repack_or_spill(self: &mut Self, spill: *mut irp::SpillFile, raw: &mut Vector<u8>) {
+        if let Some(bx) = replace(&mut self.body_box, Option::<Box<ir::CoreBody>>::None) {
+            let b = bx.deref();
+            self.owner = b.owner;
+            self.module = b.module;
+            self.flags = body_flags_of(b);
+            self.nblocks = b.blocks_len() as u32;
+            raw.clear_copy();
+            irp::pack_body(b, false, raw);
+            if spill != null && !b.is_generic && raw.len() >= SPILL_MIN_BYTES && raw.len() <= u32::MAX as usize {
+                if let Some(off) = unsafe (*spill).write_chunk(raw.as_slice()) {
+                    self.spill_off = off;
+                    self.spill_len = raw.len() as u32;
+                    self.packed = Vector::<u8>::new();
+                    return;
+                }
+            }
+            self.spill_off = 0;
+            self.spill_len = 0;
+            self.packed = exact_u8(raw);
+        }
+    }
+
+    pub(package) fn take_into(
+        self: &mut Self,
+        spill: *const irp::SpillFile,
+        raw: &mut Vector<u8>,
+        dst_body: &mut ir::CoreBody,
+        dst_closures: &mut Vector<NodeId>,
+    ) {
+        if let Some(mut bx) = replace(&mut self.body_box, Option::<Box<ir::CoreBody>>::None) {
+            *dst_body = replace(bx.deref_mut(), ir::CoreBody::new(self.owner, self.module));
+        } else {
+            let ok = self.unpack_into(spill, raw, dst_body);
+            assert(ok, "KeptBody::take_into failed");
+        }
+        *dst_closures = replace(&mut self.closures, Vector::<NodeId>::new());
+        *self = KeptBody::empty(self.owner.module, self.owner.node);
     }
 }
 
@@ -232,17 +484,63 @@ pub(package) fn module_bodies(p: &loader::Package, m: usize) usize {
     return n;
 }
 
+const SPILL_MIN_BYTES: usize = 4096;
+
 /// Package-lifetime store of borrowck-lowered `KeptBody`s keyed by `skey_mix(0, module << 32 | owner)`.
 /// Consumers take bodies out on first demand; `viewers > 0` forbids reallocation while CTFE reads it.
 pub(package) struct Keep {
     pub(package) ix: Map<u64, u64>,
     pub(package) kept: Vector<KeptBody>,
     pub(package) viewers: u32,
+    pub(package) spill: Option<Box<irp::SpillFile>>,
+    spill_buf: Vector<u8>,
+    spill_batch: Vector<u32>,
+    pack_scratch: Vector<u8>,
+    batch_mode: bool,
 }
 
 extend Keep {
     pub(package) fn new() Keep {
-        return Keep { ix: Map::<u64, u64>::new(), kept: Vector::<KeptBody>::new(), viewers: 0 };
+        return Keep {
+            ix: Map::<u64, u64>::new(),
+            kept: Vector::<KeptBody>::new(),
+            viewers: 0,
+            spill: None,
+            spill_buf: Vector::<u8>::new(),
+            spill_batch: Vector::<u32>::new(),
+            pack_scratch: Vector::<u8>::new(),
+            batch_mode: false,
+        };
+    }
+
+    pub(package) fn enable_spill(self: &mut Self) {
+        if self.spill.is_none() && !self.batch_mode {
+            self.spill = irp::SpillFile::open_temp();
+        }
+    }
+
+    pub(package) const fn enable_batch_spill(self: &mut Self) {
+        self.batch_mode = true;
+    }
+
+    @always_inline
+    pub(package) const fn spill_ptr(self: &Self) *const irp::SpillFile {
+        return switch &self.spill {
+            Some(sp) => sp.get(),
+            None => null,
+        };
+    }
+
+    @always_inline
+    pub(package) const fn spill_mut_ptr(self: &mut Self) *mut irp::SpillFile {
+        return switch &mut self.spill {
+            Some(sp) => sp.deref_mut(),
+            None => null,
+        };
+    }
+
+    pub(package) fn body_or_unpack<'a>(self: &'a Self, k: usize, raw: &mut Vector<u8>, scratch: &'a mut ir::CoreBody) &'a ir::CoreBody {
+        return self.kept.at(k).body_or_unpack(self.spill_ptr(), raw, scratch);
     }
 
     pub(package) fn reserve_bodies(self: &mut Self, n: usize) {
@@ -257,8 +555,7 @@ extend Keep {
     pub(package) const fn retained_bytes(self: &Self) usize {
         let mut b: usize = self.kept.capacity() * sizeof(KeptBody);
         for i in 0..self.kept.len() {
-            let kb = self.kept.at(i);
-            b += kb.body.retained_bytes() as usize + kb.closures.capacity() * 4;
+            b += self.kept.at(i).retained_bytes();
         }
         return b;
     }
@@ -266,6 +563,8 @@ extend Keep {
     pub(package) fn clear(self: &mut Self) {
         self.kept.clear();
         self.ix.clear_keeping(4096);
+        self.spill_buf.clear_copy();
+        self.spill_batch.clear_copy();
     }
 
     /// Return the `kept` index of non-generic body `(module, node)`, or `-1` if absent or generic.
@@ -273,7 +572,7 @@ extend Keep {
         let key = skey_mix(0, module as u64 << 32 | node as u64);
         switch self.ix.get(&key) {
             Some(v) => {
-                if self.kept.at((*v) as usize).body.is_generic {
+                if self.kept.at((*v) as usize).is_generic() {
                     return -1;
                 }
                 return (*v) as i64;
@@ -288,30 +587,69 @@ extend Keep {
     pub(package) fn remap_types(self: &mut Self, p: &loader::Package) usize {
         let mut n: usize = 0;
         for i in 0..self.kept.len() {
-            let m = self.kept.at(i).body.module as usize;
+            let m = self.kept.at(i).module as usize;
             if m < p.pub_map.len() && p.pub_map.at(m).len() != 0 {
                 n += 1;
             }
         }
+        if n == 0 {
+            return 0;
+        }
+        let sp = self.spill_mut_ptr();
         if p.jobs == 1 || self.kept.len() < 2 {
+            let mut raw = Vector::<u8>::new();
             for i in 0..self.kept.len() {
-                remap_kept(p, self.kept.index_mut(i));
+                remap_kept(p, self.kept.index_mut(i), sp, &mut raw);
             }
             return n;
         }
         let pa = (p as *const loader::Package) as usize;
         let ka = self.kept.as_mut_ptr() as usize;
+        let sa = sp as usize;
         dpar::range(
             0..self.kept.len(),
             |i: usize| {
-                // Safety: each worker exclusively mutates `self.kept[i]` while reading immutable `p`.
+                // Safety: each worker exclusively mutates `self.kept[i]` while reading immutable `p`
+                // and writing atomically to thread-safe `SpillFile`.
+                let mut raw = Vector::<u8>::new();
                 remap_kept(
                     unsafe &*ptr::from_addr_mut::<loader::Package>(pa),
                     unsafe &mut *(ptr::from_addr_mut::<KeptBody>(ka) + i),
+                    ptr::from_addr_mut::<irp::SpillFile>(sa),
+                    &mut raw,
                 );
             },
         );
         return n;
+    }
+
+    pub(package) fn flush_batch_spill(self: &mut Self, master: &mut Keep) {
+        if self.spill_batch.len() == 0 {
+            return;
+        }
+        if let Some(sp) = &master.spill {
+            if let Some(base_off) = sp.write_chunk(&self.spill_buf) {
+                for j in 0..self.spill_batch.len() {
+                    let idx = self.spill_batch[j] as usize;
+                    self.kept.index_mut(idx).spill_off += base_off;
+                }
+                self.spill_buf.clear_copy();
+                self.spill_batch.clear_copy();
+                return;
+            }
+        }
+        for j in 0..self.spill_batch.len() {
+            let idx = self.spill_batch[j] as usize;
+            let kb = self.kept.index_mut(idx);
+            let lo = kb.spill_off as usize;
+            let len = kb.spill_len as usize;
+            kb.packed = Vector::<u8>::with_capacity(len);
+            kb.packed.extend_from_slice(&self.spill_buf[lo..lo + len]);
+            kb.spill_off = 0;
+            kb.spill_len = 0;
+        }
+        self.spill_buf.clear_copy();
+        self.spill_batch.clear_copy();
     }
 
     pub(package) fn absorb(self: &mut Self, other: &mut Keep) {
@@ -321,7 +659,7 @@ extend Keep {
             assert(self.kept.len() + other.kept.len() <= self.kept.capacity(), "a viewed keep never reallocates");
         }
         for i in 0..other.kept.len() {
-            let d = other.kept.at(i).body.owner;
+            let d = other.kept.at(i).owner;
             let key = skey_mix(0, d.module as u64 << 32 | d.node as u64);
             if self.ix.contains_key(&key) {
                 continue;
@@ -333,12 +671,53 @@ extend Keep {
     }
 
     pub(package) fn put(self: &mut Self, src: &Lowerer) {
-        self.insert(KeptBody::copy(&src.body, &src.closures));
+        assert(self.viewers == 0 || self.kept.len() < self.kept.capacity(), "a viewed keep never reallocates");
+        let d = src.body.owner;
+        let key = skey_mix(0, d.module as u64 << 32 | d.node as u64);
+        if self.ix.contains_key(&key) {
+            return;
+        }
+        self.pack_scratch.clear_copy();
+        irp::pack_body(&src.body, true, &mut self.pack_scratch);
+        let mut kb = KeptBody {
+            owner: d,
+            module: src.body.module,
+            flags: body_flags_of(&src.body),
+            nblocks: src.body.blocks_len() as u32,
+            spill_len: 0,
+            spill_off: 0,
+            closures: exact_node(&src.closures),
+            packed: Vector::<u8>::new(),
+            body_box: None,
+        };
+        let plen = self.pack_scratch.len();
+        if !src.body.is_generic && plen >= SPILL_MIN_BYTES && plen <= u32::MAX as usize {
+            if self.batch_mode {
+                let rel = self.spill_buf.len() as u64;
+                self.spill_buf.extend_copy(&self.pack_scratch);
+                kb.spill_off = rel;
+                kb.spill_len = plen as u32;
+                self.spill_batch.push(self.kept.len() as u32);
+            } else if let Some(sp) = &self.spill {
+                if let Some(off) = sp.write_chunk(&self.pack_scratch) {
+                    kb.spill_off = off;
+                    kb.spill_len = plen as u32;
+                } else {
+                    kb.packed = exact_u8(&self.pack_scratch);
+                }
+            } else {
+                kb.packed = exact_u8(&self.pack_scratch);
+            }
+        } else {
+            kb.packed = exact_u8(&self.pack_scratch);
+        }
+        self.ix.insert(key, self.kept.len() as u64);
+        self.kept.push(kb);
     }
 
     pub(package) fn insert(self: &mut Self, kb: KeptBody) {
         assert(self.viewers == 0 || self.kept.len() < self.kept.capacity(), "a viewed keep never reallocates");
-        let d = kb.body.owner;
+        let d = kb.owner;
         let key = skey_mix(0, d.module as u64 << 32 | d.node as u64);
         if self.ix.contains_key(&key) {
             return;
@@ -419,18 +798,11 @@ extend Lowerer {
         self.env.truncate(0);
     }
 
-    /// Move a `KeptBody` out of `slot` into a finished `Lowerer`, leaving `slot` empty.
-    pub(package) fn take_kept(pkg: *const loader::Package, slot: &mut KeptBody) Lowerer {
-        let d = slot.body.owner;
-        let mut lw = Lowerer::new(pkg, d.module, d.node);
-        lw.take_kept_into(slot);
-        return lw;
-    }
-
-    pub(package) fn take_kept_into(self: &mut Self, slot: &mut KeptBody) {
-        let d = slot.body.owner;
-        self.body = replace(&mut slot.body, ir::CoreBody::new(d, d.module));
-        self.closures = replace(&mut slot.closures, Vector::<NodeId>::new());
+    pub(package) fn take_kept_with_spill(self: &mut Self, slot: &mut KeptBody, spill: *const irp::SpillFile) {
+        slot.take_into(spill, &mut self.spill_buf, &mut self.body, &mut self.closures);
+        if self.spill_buf.capacity() > 1048576 {
+            self.spill_buf = Vector::<u8>::new();
+        }
     }
 
     pub(module) fn begin_body(self: &mut Self, owner: NodeId) {
@@ -1187,9 +1559,11 @@ pub(module) const fn concrete_kind(k: TypeKind) bool {
     return k != TypeKind::TYPE_GENERIC && k != TypeKind::TYPE_ASSOC && k != TypeKind::TYPE_CONST_EXPR && k != TypeKind::TYPE_FIELD_PROJECTION && k != TypeKind::TYPE_CONST && k != TypeKind::TYPE_ERROR;
 }
 
-fn remap_kept(p: &loader::Package, lw: &mut KeptBody) {
-    let m = lw.body.module as usize;
+fn remap_kept(p: &loader::Package, lw: &mut KeptBody, spill: *mut irp::SpillFile, raw: &mut Vector<u8>) {
+    let m = lw.module as usize;
     if m < p.pub_map.len() && p.pub_map.at(m).len() != 0 {
-        lw.body.remap_types(p.pub_map.at(m));
+        let b = lw.ensure_unpacked(spill, raw);
+        b.remap_types(p.pub_map.at(m));
+        lw.repack_or_spill(spill, raw);
     }
 }

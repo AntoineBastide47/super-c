@@ -949,6 +949,7 @@ pub(package) struct Interp {
     pub(package) body_def: Vector<BodyKey>,
     pub(package) body_binds: Vector<ISub>,
     pub(package) body_slot: Vector<u64>,
+    pub(module) spill_raw: Vector<u8>,
     pub(package) keep_view: *mut irl::Keep,
     pub(package) copy_kept: bool,
     pub(package) parent: *const Interp,
@@ -2266,7 +2267,7 @@ extend Interp {
             if ki >= 0 {
                 self.st_kept_hits += 1;
                 let mut at = BODY_KEPT | ki as u64;
-                if self.copy_kept {
+                if self.copy_kept || !(unsafe &*self.keep_view).kept.at(ki as usize).is_unpacked() {
                     at = self.own_kept(ki as u64);
                 }
                 return self.body_add(bkey, m, fnode, binds, at);
@@ -2781,9 +2782,20 @@ extend Interp {
     }
 
     pub(module) fn own_kept(self: &mut Self, ki: u64) u64 {
-        let kl: *const irl::KeptBody = (unsafe &*self.keep_view).kept.at(ki as usize);
-        let mut kc = irl::KeptBody::copy(unsafe &(*kl).body, unsafe &(*kl).closures);
-        let lw = irl::Lowerer::take_kept(self.pkg, &mut kc);
+        let kv = unsafe &*self.keep_view;
+        let kl: *const irl::KeptBody = kv.kept.at(ki as usize);
+        let d = unsafe (*kl).owner;
+        let mut lw = irl::Lowerer::new(self.pkg, d.module, d.node);
+        if unsafe (*kl).is_unpacked() {
+            let mut kc = irl::KeptBody::copy(unsafe (*kl).unpacked_ref(), unsafe &(*kl).closures);
+            lw.take_kept_with_spill(&mut kc, null);
+        } else {
+            let _ = unsafe (*kl).unpack_into(kv.spill_ptr(), &mut self.spill_raw, &mut lw.body);
+            if self.spill_raw.capacity() > 262144 {
+                self.spill_raw = Vector::<u8>::new();
+            }
+            lw.closures.extend_copy(unsafe &(*kl).closures);
+        }
         self.bodies.push(Box::new(lw));
         return self.bodies.len() as u64 - 1;
     }
@@ -2792,7 +2804,7 @@ extend Interp {
         let sl = self.body_slot[bidx as usize];
         if (sl & BODY_KEPT) != 0 {
             assert(self.keep_view != null);
-            return &(unsafe &*self.keep_view).kept.at((sl & BODY_MASK) as usize).body;
+            return (unsafe &*self.keep_view).kept.at((sl & BODY_MASK) as usize).unpacked_ref();
         }
         if (sl & BODY_PARENT) != 0 {
             return &(unsafe &*self.parent).bodies.at((sl & BODY_MASK) as usize).get().body;
@@ -2926,6 +2938,27 @@ extend Interp {
         self.body_def.truncate(w);
         self.body_binds.truncate(wb);
         self.bodies.truncate(nb);
+        if self.spill_raw.capacity() > 65536 {
+            self.spill_raw = Vector::<u8>::new();
+        }
+    }
+
+    pub(package) fn clear_body_cache(self: &mut Self) {
+        assert(self.nframes == 0 && self.in_run == 0 && self.ndepth == 0, "clear_body_cache runs between evaluations");
+        self.bodies.clear();
+        self.body_keys.clear_copy();
+        self.body_plain.clear_copy();
+        self.body_ix.clear();
+        self.body_def.clear_copy();
+        self.body_binds.clear_copy();
+        self.body_slot.clear_copy();
+        self.bc_progs.clear();
+        self.bc_idx.clear_copy();
+        self.pa_bc_body = null;
+        self.pa_bc_prog = None;
+        if self.spill_raw.capacity() > 65536 {
+            self.spill_raw = Vector::<u8>::new();
+        }
     }
 
     pub(module) fn constfn_fail(self: &mut Self) {

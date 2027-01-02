@@ -583,6 +583,41 @@ extend Gen {
         self.cr.unbind();
     }
 
+    /// Release bloated per-generator scratch buffers after an outlier large piece/function.
+    pub(package) fn shrink_if_large(self: &mut Self) {
+        if self.c.b.capacity() <= 131072 && self.mir.mf.insts.capacity() <= 8192 && self.mir.ra_fn.insts.capacity() <= 8192 && !self.cr.is_large() {
+            return;
+        }
+        self.cr.shrink_if_large();
+        let cr = replace(&mut self.cr, place::Core::empty());
+        let ra_sc = replace(&mut self.mir.ra_sc, gra::RaScratch::new());
+        *self = Gen {
+            cr: cr,
+            win: self.win,
+            cpu: self.cpu,
+            avx: self.avx,
+            z512: self.z512,
+            xfix: self.xfix,
+            c: x::Code::new(),
+            disp_body: Body::empty(),
+            fb: x::RBP,
+            stop: NONE,
+            pro: x::Code::new(),
+            pro_warm: x::Code::new(),
+            fin: FinScratch::new(),
+            ipra_piece: NONE,
+            self_sym: NONE,
+            last_ipra: ~0u64,
+            mir: xmir::MirScratch {
+                mf: xmir::MirFn::new(),
+                ra_fn: gra::RaFunc::new(),
+                ra_res: gra::RaResult::new(),
+                ra_sc: ra_sc,
+            },
+            cg_verify: self.cg_verify,
+        };
+    }
+
     /// Attach bottom-up IPRA clobber/owner/SCC tables; caller must keep all pointers valid until `unbind`.
     pub(package) const fn set_ipra(
         self: &mut Self,

@@ -237,6 +237,12 @@ extend CoffScratch {
     pub(package) const fn new() CoffScratch {
         return CoffScratch {};
     }
+
+    pub(package) const fn shrink_if_large(self: &mut Self) {
+        if self.rord.capacity() > 16384 || self.symix.capacity() > 16384 || self.secs.capacity() > 4096 {
+            *self = CoffScratch::new();
+        }
+    }
 }
 
 /// Serialize `o` as a Windows x86-64 COFF object into `out`, splitting sections per `split` (`ob::SPLIT_*`).

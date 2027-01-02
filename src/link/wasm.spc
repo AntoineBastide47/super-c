@@ -39,6 +39,7 @@ struct IFile {
     pub(package) imp0: u32, // start in `L.fimps` (function imports only)
     pub(package) nimp: u32,
     pub(package) fn0: u32, // start in `L.funcs` (defined functions)
+    pub(package) nfn: u32,
     pub(package) seg0: u32, // start in `L.segs`
     pub(package) nseg: u32,
     pub(package) sec0: u32, // start in `L.secs`
@@ -47,11 +48,12 @@ struct IFile {
     pub(package) timp0: u32, // start in `L.timps` (table import names)
 }
 
-// Raw Wasm section span in the concatenated input buffer; custom sections (`id == 0`) carry an interned name.
+// Raw Wasm section span in `inputs.slice(file as usize)`; custom sections (`id == 0`) carry an interned name.
 struct ISec {
+    pub(package) file: u32,
     pub(package) id: u8,
     pub(package) name: u32,
-    pub(package) at: usize, // payload start byte offset in shared input blob
+    pub(package) at: usize, // payload start byte offset in `inputs.slice(file as usize)`
     pub(package) len: usize,
     pub(package) out: u64, // concatenated byte offset in merged DWARF output section
 }
@@ -65,8 +67,9 @@ struct IImp {
 
 // Defined Wasm function body tracked in `L.funcs`; `index` is the final output function index (`lu::NONE` if dead).
 struct IFunc {
+    pub(package) file: u32,
     pub(package) ty: u32, // merged signature index into `L.types`
-    pub(package) at: usize, // byte offset of length-prefixed body in shared input blob
+    pub(package) at: usize, // byte offset of length-prefixed body in `inputs.slice(file as usize)`
     pub(package) len: usize,
     pub(package) index: u32, // output Wasm function index, or `lu::NONE`
     pub(package) out: u64, // byte offset inside the emitted code section
@@ -76,9 +79,10 @@ struct IFunc {
 
 // Active data segment from an input object; `addr == lu::NONE` once discarded by GC.
 struct ISeg {
+    pub(package) file: u32,
     pub(package) name: u32,
     pub(package) align: u32, // log2 alignment from Linking.md segment-info subsection
-    pub(package) at: usize, // payload start byte offset in shared input blob
+    pub(package) at: usize, // payload start byte offset in `inputs.slice(file as usize)`
     pub(package) len: usize,
     pub(package) addr: u32, // assigned linear-memory address (or TLS offset when `tls`), or `lu::NONE` if dead
     pub(package) live: bool,
@@ -185,17 +189,17 @@ pub(package) fn link(o: &Opts, err: &mut String) bool {
         tls_align: 1,
     };
     let _ = l.st.names.intern("");
-    let mut blob = Vector::<u8>::new();
-    let ok = run(&mut l, o, &mut blob);
+    let ok = run(&mut l, o);
     if !ok {
         err.push_string(&l.err);
     }
     return ok;
 }
 
-fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
+fn run(l: &mut L, o: &Opts) bool {
     let mut ars = ar::Archives::new();
-    if !ar::load_inputs(l, &mut ars, nat::OBJ_WASM, &o.objs, o.mem, blob, parse_object) {
+    let mut inputs = lu::Inputs::new();
+    if !ar::load_inputs(l, &mut ars, nat::OBJ_WASM, &o.objs, o.mem, &mut inputs, parse_object) {
         return false;
     }
     for i in 0..o.libs.len() {
@@ -203,28 +207,29 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
             return false;
         }
     }
-    if !enter(l, 0) || !ar::take_members(l, &mut ars, blob) {
+    if !enter(l, 0) || !ar::take_members(l, &mut ars, &mut inputs) {
         return false;
     }
     mark_synth(l);
-    let b = blob.as_slice();
     let reactor = o.shared || o.no_entry;
     if o.gc || reactor {
-        collect(l, o, b, o.fold);
+        collect(l, o, &inputs, o.fold);
     } else {
-        init_all_live(l, b);
+        init_all_live(l, &inputs);
     }
-    if !resolve(l, o, b) {
+    if !resolve(l, o, &inputs) {
         return false;
     }
-    prune_imports(l, o, b);
-    assign_functions(l, o, b);
-    populate_table(l, b);
+    prune_imports(l, o, &inputs);
+    assign_functions(l, o, &inputs);
+    populate_table(l, &inputs);
     layout_memory(l, o);
     let mut m = Vector::<u8>::new();
-    if !write_module(l, o, b, &mut m) {
+    if !write_module(l, o, &inputs, &mut m) {
         return false;
     }
+    inputs.clear_free();
+    ars.clear_free();
     return lu::write_out(&o.out, &m, &mut l.err);
 }
 
@@ -241,9 +246,9 @@ extend L as ar::Members {
         return self.st.spell(self.st.gs[g].name);
     }
 
-    fn enter_member(self: &mut Self, name: str, at: usize, blob: &mut Vector<u8>) bool {
+    fn enter_member(self: &mut Self, name: str, file_idx: u32, inputs: &lu::Inputs) bool {
         let f0 = self.files.len();
-        return parse_object(self, name, at, blob) && enter(self, f0);
+        return parse_object(self, name, file_idx, inputs) && enter(self, f0);
     }
 
     fn err_mut(self: &mut Self) &mut String {
@@ -301,17 +306,18 @@ fn type_index(l: &mut L, enc: []u8) u32 {
     return (l.types.len() - 1) as u32;
 }
 
-// Decode one relocatable Wasm object starting at `at` in `blob`, deduplicating its type section,
+// Decode one relocatable Wasm object at `file_idx` in `inputs`, deduplicating its type section,
 // indexing its imports, code bodies, active data segments, and Linking.md v2 symbol/init subsections.
-fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
-    let b = blob.as_slice();
+fn parse_object(l: &mut L, path: str, file_idx: u32, inputs: &lu::Inputs) bool {
+    let b = inputs.slice(file_idx as usize);
     let end = b.len();
-    if end - at < 8 || lu::r32(b, at) != 0x6D736100 || lu::r32(b, at + 4) != 1 {
+    if end < 8 || lu::r32(b, 0) != 0x6D736100 || lu::r32(b, 4) != 1 {
         l.err.format_into("'{}' is not a wasm object", path);
         return false;
     }
     l.paths.push(String::from_str(path));
     let fi = l.files.len() as u32;
+    assert(fi == file_idx, "wasm: input index mismatch");
     let mut f = IFile {
         path: fi,
         sym0: l.syms.len() as u32,
@@ -320,6 +326,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
         imp0: l.fimps.len() as u32,
         nimp: 0,
         fn0: l.funcs.len() as u32,
+        nfn: 0,
         seg0: l.segs.len() as u32,
         nseg: 0,
         sec0: l.secs.len() as u32,
@@ -327,7 +334,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
         gimp0: l.gimps.len() as u32,
         timp0: l.timps.len() as u32,
     };
-    let mut p = at + 8;
+    let mut p: usize = 8;
     let mut linking: usize = 0;
     let mut linking_end: usize = 0;
     // Scan standard Wasm sections (1=type, 2=import, 3=func, 10=code, 11=data) and record the `linking` custom section.
@@ -345,7 +352,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                 linking_end = p + len;
             }
         }
-        l.secs.push(ISec { id: id, name: name, at: q, len: p + len - q, out: 0 });
+        l.secs.push(ISec { file: fi, id: id, name: name, at: q, len: p + len - q, out: 0 });
         f.nsec += 1;
         if id == 1 {
             let n = lu::read_uleb(b, &mut q);
@@ -397,6 +404,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                 let ty = lu::read_uleb(b, &mut q) as u32;
                 l.funcs.push(
                     IFunc {
+                        file: fi,
                         ty: l.ftypes[(f.type0 + ty) as usize],
                         at: 0,
                         len: 0,
@@ -406,6 +414,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                         fold: lu::NONE,
                     },
                 );
+                f.nfn += 1;
             }
         } else if id == 10 {
             let n = lu::read_uleb(b, &mut q);
@@ -429,7 +438,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                 let _ = sleb(b, &mut q);
                 q += 1;
                 let sz = lu::read_uleb(b, &mut q) as usize;
-                l.segs.push(ISeg { name: 0, align: 0, at: q, len: sz, addr: 0, live: true, tls: false });
+                l.segs.push(ISeg { file: fi, name: 0, align: 0, at: q, len: sz, addr: 0, live: true, tls: false });
                 f.nseg += 1;
                 q += sz;
             }
@@ -574,7 +583,7 @@ fn mark_synth(l: &mut L) {
     }
 }
 
-fn init_all_live(l: &mut L, b: []u8) {
+fn init_all_live(l: &mut L, inputs: &lu::Inputs) {
     l.live_ty.truncate(0);
     for _ in 0..l.types.len() {
         l.live_ty.push(true);
@@ -582,6 +591,7 @@ fn init_all_live(l: &mut L, b: []u8) {
     l.has_indirect = false;
     for fi in 0..l.files.len() {
         let f = l.files[fi];
+        let b = inputs.slice(fi);
         for s in f.sec0..f.sec0 + f.nsec {
             let sc = l.secs[s as usize];
             if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
@@ -603,7 +613,7 @@ fn init_all_live(l: &mut L, b: []u8) {
     }
 }
 
-fn resolve(l: &mut L, o: &Opts, b: []u8) bool {
+fn resolve(l: &mut L, o: &Opts, inputs: &lu::Inputs) bool {
     let mut miss = lu::Missing::new();
     if !o.gc && !o.shared && !o.no_entry {
         for g in 0..l.st.gs.len() {
@@ -618,6 +628,7 @@ fn resolve(l: &mut L, o: &Opts, b: []u8) bool {
     seen.resize_default(l.st.gs.len());
     for fi in 0..l.files.len() {
         let f = l.files[fi];
+        let b = inputs.slice(fi);
         for s in f.sec0..f.sec0 + f.nsec {
             let sc = l.secs[s as usize];
             if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
@@ -636,9 +647,9 @@ fn resolve(l: &mut L, o: &Opts, b: []u8) bool {
                 }
                 let src = ts.at + off;
                 let alive = if ts.id == 10 {
-                    l.funcs[func_at(l, src)].live
+                    l.funcs[func_at(l, fi as u32, src)].live
                 } else {
-                    l.segs[seg_of(l, src)].live
+                    l.segs[seg_of(l, fi as u32, src)].live
                 };
                 if !alive {
                     continue;
@@ -659,7 +670,7 @@ fn resolve(l: &mut L, o: &Opts, b: []u8) bool {
     return miss.report(&mut l.err);
 }
 
-fn prune_imports(l: &mut L, o: &Opts, b: []u8) {
+fn prune_imports(l: &mut L, o: &Opts, inputs: &lu::Inputs) {
     let mut imp_live = Vector::<bool>::new();
     imp_live.resize_default(l.oimps.len());
     l.need_ctor = false;
@@ -667,6 +678,7 @@ fn prune_imports(l: &mut L, o: &Opts, b: []u8) {
     let ctor_ty_idx = find_void_type(l);
     for fi in 0..l.files.len() {
         let f = l.files[fi];
+        let b = inputs.slice(fi);
         for s in f.sec0..f.sec0 + f.nsec {
             let sc = l.secs[s as usize];
             if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
@@ -686,9 +698,9 @@ fn prune_imports(l: &mut L, o: &Opts, b: []u8) {
                 let src = ts.at + off;
                 let mut is_init_arr = false;
                 let alive = if ts.id == 10 {
-                    l.funcs[func_at(l, src)].live
+                    l.funcs[func_at(l, fi as u32, src)].live
                 } else {
-                    let sg = seg_of(l, src);
+                    let sg = seg_of(l, fi as u32, src);
                     is_init_arr = l.st.spell(l.segs[sg].name).starts_with(".init_array");
                     l.segs[sg].live
                 };
@@ -781,7 +793,7 @@ const fn has_debug_secs(l: &L, o: &Opts) bool {
     return false;
 }
 
-fn assign_functions(l: &mut L, o: &Opts, b: []u8) {
+fn assign_functions(l: &mut L, o: &Opts, inputs: &lu::Inputs) {
     l.func_order.truncate(0);
     for i in 0..l.funcs.len() {
         if l.funcs[i].live {
@@ -794,6 +806,7 @@ fn assign_functions(l: &mut L, o: &Opts, b: []u8) {
         counts.resize_default(nf);
         for fi in 0..l.files.len() {
             let f = l.files[fi];
+            let b = inputs.slice(fi);
             for s in f.sec0..f.sec0 + f.nsec {
                 let sc = l.secs[s as usize];
                 if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
@@ -810,7 +823,7 @@ fn assign_functions(l: &mut L, o: &Opts, b: []u8) {
                     if ty != w::R_FUNCTION_INDEX_LEB {
                         continue;
                     }
-                    let caller = func_at(l, ts.at + off);
+                    let caller = func_at(l, fi as u32, ts.at + off);
                     if !l.funcs[caller].live {
                         continue;
                     }
@@ -866,6 +879,7 @@ fn assign_functions(l: &mut L, o: &Opts, b: []u8) {
     }
     for fi in 0..l.files.len() {
         let f = l.files[fi];
+        let b = inputs.slice(fi);
         for s in f.sec0..f.sec0 + f.nsec {
             let sc = l.secs[s as usize];
             if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
@@ -1004,7 +1018,7 @@ const fn target_type(l: &L, k: u32) u32 {
 // Perform reachability GC over functions and data segments with signature-gated `call_indirect`
 // pruning: table-referenced functions remain dormant until a live `call_indirect` uses their type
 // index. When `fold` is true, also records address-taken functions and runs safe ICF.
-fn collect(l: &mut L, o: &Opts, b: []u8, fold: bool) {
+fn collect(l: &mut L, o: &Opts, inputs: &lu::Inputs, fold: bool) {
     let nf = l.funcs.len() as u32;
     let n = nf as usize + l.segs.len();
     let reactor = o.shared || o.no_entry;
@@ -1019,8 +1033,10 @@ fn collect(l: &mut L, o: &Opts, b: []u8, fold: bool) {
     uses_table.resize_default(nf as usize);
     let mut gc = lu::Gc::new(n, ast::pick(fold, nf as usize, 0usize));
     let mut crel = Vector::<WRel>::new();
+    let mut csorted = true;
     for fi in 0..l.files.len() {
         let f = l.files[fi];
+        let b = inputs.slice(fi);
         for s in f.sec0..f.sec0 + f.nsec {
             let sc = l.secs[s as usize];
             if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
@@ -1036,18 +1052,25 @@ fn collect(l: &mut L, o: &Opts, b: []u8, fold: bool) {
                 let (ty, off, k, addend) = rd_rel(b, &mut q);
                 let src = ts.at + off;
                 if fold && ts.id == 10 {
+                    if crel.len() != 0 && wrel_before(
+                        WRel { src: src, file: fi as u32, k: 0, ty: 0, addend: 0 },
+                        crel[crel.len() - 1].file,
+                        crel[crel.len() - 1].src,
+                    ) {
+                        csorted = false;
+                    }
                     crel.push(WRel { src: src, file: fi as u32, k: k, ty: ty, addend: addend });
                 }
                 if ts.id == 10 && ty == w::R_TYPE_INDEX_LEB {
                     if src > ts.at && (b[src - 1] == w::CALL_INDIRECT || b[src - 1] == w::RETURN_CALL_INDIRECT) {
-                        let caller = func_at(l, src) as u32;
+                        let caller = func_at(l, fi as u32, src) as u32;
                         let oty = l.ftypes[(f.type0 + k) as usize];
                         ci_types.push(caller as u64 << 32 | oty as u64);
                     }
                     continue;
                 }
                 if ts.id == 10 && ty == w::R_TABLE_NUMBER_LEB {
-                    uses_table[func_at(l, src)] = true;
+                    uses_table[func_at(l, fi as u32, src)] = true;
                     continue;
                 }
                 let to = item_of(l, f.sym0 + k);
@@ -1059,9 +1082,9 @@ fn collect(l: &mut L, o: &Opts, b: []u8, fold: bool) {
                 }
                 let mut is_init_arr = false;
                 let from = if ts.id == 10 {
-                    func_at(l, src) as u32
+                    func_at(l, fi as u32, src) as u32
                 } else {
-                    let sg = seg_of(l, src);
+                    let sg = seg_of(l, fi as u32, src);
                     is_init_arr = l.st.spell(l.segs[sg].name).starts_with(".init_array");
                     nf + sg as u32
                 };
@@ -1208,11 +1231,14 @@ fn collect(l: &mut L, o: &Opts, b: []u8, fold: bool) {
         }
     }
     if fold {
-        fold_code(l, b, &gc.taken, &crel);
+        if !csorted {
+            sort_wrels(&mut crel);
+        }
+        fold_code(l, inputs, &gc.taken, &crel);
     }
 }
 
-// Flattened code-section relocation entry sorted by input byte offset `src` for streaming ICF and emission.
+// Flattened code-section relocation entry sorted by `(file, src)` for streaming ICF and emission.
 struct WRel {
     src: usize,
     file: u32,
@@ -1223,21 +1249,35 @@ struct WRel {
 
 extend WRel as Copy {}
 
+const fn wrel_before(r: WRel, file: u32, src: usize) bool {
+    return r.file < file || r.file == file && r.src < src;
+}
+
+fn sort_wrels(crel: &mut Vector<WRel>) {
+    crel.sort_by(
+        |a: &WRel, b: &WRel| if a.file != b.file {
+            a.file.cmp(&b.file)
+        } else {
+            a.src.cmp(&b.src)
+        },
+    );
+}
+
 // `lu::FoldHost` adapter exposing per-function Wasm relocations to the generic safe-ICF partitioner.
 struct WasmFold<'a> {
     l: &'a mut L,
     relocs: &'a Vector<WRel>,
-    cur: usize, // monotonic cursor over `relocs` sorted by `src`
+    cur: usize, // monotonic cursor over `relocs` sorted by `(file, src)`
 }
 
 extend<'a> WasmFold<'a> as lu::FoldHost {
-    fn fold_rels(self: &mut Self, _b: []u8, s: u32, ci: &Vector<u32>, rs: &mut Vector<lu::FoldRel>) {
+    fn fold_rels(self: &mut Self, _inputs: &lu::Inputs, s: u32, ci: &Vector<u32>, rs: &mut Vector<lu::FoldRel>) {
         let nf = self.l.funcs.len();
         let fx = self.l.funcs[s as usize];
-        while self.cur < self.relocs.len() && self.relocs[self.cur].src < fx.at {
+        while self.cur < self.relocs.len() && wrel_before(self.relocs[self.cur], fx.file, fx.at) {
             self.cur += 1;
         }
-        while self.cur < self.relocs.len() && self.relocs[self.cur].src < fx.at + fx.len {
+        while self.cur < self.relocs.len() && self.relocs[self.cur].file == fx.file && self.relocs[self.cur].src < fx.at + fx.len {
             let r = self.relocs[self.cur];
             self.cur += 1;
             let f = self.l.files[r.file as usize];
@@ -1283,7 +1323,7 @@ extend<'a> WasmFold<'a> as lu::FoldHost {
     }
 }
 
-fn fold_code(l: &mut L, b: []u8, taken: &Vector<u8>, relocs: &Vector<WRel>) {
+fn fold_code(l: &mut L, inputs: &lu::Inputs, taken: &Vector<u8>, relocs: &Vector<WRel>) {
     let nf = l.funcs.len();
     let mut at = Vector::<usize>::new();
     at.resize_default(nf);
@@ -1294,14 +1334,14 @@ fn fold_code(l: &mut L, b: []u8, taken: &Vector<u8>, relocs: &Vector<WRel>) {
         if fx.live && taken[i] == 0 && fx.len != 0 {
             at[i] = nb.len() + 1;
             all.push(lu::FoldPart { at: nb.len(), len: fx.len, key: fx.ty, hash: 0, r0: i as u32, rn: 0 });
-            nb.extend_from_slice(b[fx.at..fx.at + fx.len]);
+            nb.extend_from_slice(inputs.slice(fx.file as usize)[fx.at..fx.at + fx.len]);
         }
     }
     if all.len() < 2 {
         return;
     }
     for r in relocs.iter() {
-        let i = func_at(l, r.src);
+        let i = func_at(l, r.file, r.src);
         if at[i] != 0 {
             let p = at[i] - 1 + (r.src - l.funcs[i].at);
             let width: usize = ast::pick(
@@ -1460,9 +1500,10 @@ fn slot(l: &mut L, fx: u32) u32 {
     return n;
 }
 
-fn populate_table(l: &mut L, b: []u8) {
+fn populate_table(l: &mut L, inputs: &lu::Inputs) {
     for fi in 0..l.files.len() {
         let f = l.files[fi];
+        let b = inputs.slice(fi);
         for s in f.sec0..f.sec0 + f.nsec {
             let sc = l.secs[s as usize];
             if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
@@ -1481,9 +1522,9 @@ fn populate_table(l: &mut L, b: []u8) {
                 }
                 let src = ts.at + off;
                 let alive = if ts.id == 10 {
-                    l.funcs[func_at(l, src)].live
+                    l.funcs[func_at(l, fi as u32, src)].live
                 } else {
-                    let sg = seg_of(l, src);
+                    let sg = seg_of(l, fi as u32, src);
                     l.segs[sg].live && !l.st.spell(l.segs[sg].name).starts_with(".init_array")
                 };
                 if !alive {
@@ -1538,20 +1579,20 @@ const P_DATA: u8 = 1;
 const P_DEBUG: u8 = 2;
 const P_TLS_DATA: u8 = 3;
 
-const fn rel_pos(l: &L, mode: u8, base: usize, tsat: usize, src: usize) usize {
+const fn rel_pos(l: &L, mode: u8, base: usize, file: u32, tsat: usize, src: usize) usize {
     if mode == P_CODE {
-        return code_pos(l, src);
+        return code_pos(l, file, src);
     }
     if mode == P_DATA {
-        return data_pos(l, src);
+        return data_pos(l, file, src);
     }
     if mode == P_TLS_DATA {
-        return tls_data_pos(l, src);
+        return tls_data_pos(l, file, src);
     }
     return base + (src - tsat);
 }
 
-fn apply_rels(l: &mut L, f: IFile, b: []u8, sc: ISec, out: &mut Vector<u8>, mode: u8, base: usize) bool {
+fn apply_rels(l: &mut L, file: u32, f: IFile, b: []u8, sc: ISec, out: &mut Vector<u8>, mode: u8, base: usize) bool {
     let mut q = sc.at;
     let target = lu::read_uleb(b, &mut q) as u32;
     let tsec = l.secs[(f.sec0 + target) as usize];
@@ -1559,7 +1600,7 @@ fn apply_rels(l: &mut L, f: IFile, b: []u8, sc: ISec, out: &mut Vector<u8>, mode
     for _ in 0..n {
         let (ty, off, k, addend) = rd_rel(b, &mut q);
         let src = tsec.at + off;
-        let p = rel_pos(l, mode, base, tsec.at, src);
+        let p = rel_pos(l, mode, base, file, tsec.at, src);
         if p == usize::MAX {
             continue;
         }
@@ -1632,36 +1673,38 @@ fn apply_rels(l: &mut L, f: IFile, b: []u8, sc: ISec, out: &mut Vector<u8>, mode
     return true;
 }
 
-const fn code_pos(l: &L, src: usize) usize {
-    let fx = l.funcs[func_at(l, src)];
+const fn code_pos(l: &L, file: u32, src: usize) usize {
+    let fx = l.funcs[func_at(l, file, src)];
     if !fx.live {
         return usize::MAX;
     }
     return fx.out as usize + (src - fx.at);
 }
 
-const fn func_at(l: &L, src: usize) usize {
-    return lu::bsearch(0, l.funcs.len(), |m: usize| l.funcs[m].at + l.funcs[m].len <= src);
+const fn func_at(l: &L, file: u32, src: usize) usize {
+    let f = l.files[file as usize];
+    return lu::bsearch(f.fn0 as usize, (f.fn0 + f.nfn) as usize, |m: usize| l.funcs[m].at + l.funcs[m].len <= src);
 }
 
-const fn data_pos(l: &L, src: usize) usize {
-    let sg = l.segs[seg_of(l, src)];
+const fn data_pos(l: &L, file: u32, src: usize) usize {
+    let sg = l.segs[seg_of(l, file, src)];
     if sg.addr == lu::NONE || l.shared_memory && sg.tls {
         return usize::MAX;
     }
     return (sg.addr - l.data_lo) as usize + (src - sg.at);
 }
 
-const fn tls_data_pos(l: &L, src: usize) usize {
-    let sg = l.segs[seg_of(l, src)];
+const fn tls_data_pos(l: &L, file: u32, src: usize) usize {
+    let sg = l.segs[seg_of(l, file, src)];
     if sg.addr == lu::NONE || !sg.tls {
         return usize::MAX;
     }
     return sg.addr as usize + (src - sg.at);
 }
 
-const fn seg_of(l: &L, src: usize) usize {
-    return lu::bsearch(0, l.segs.len(), |m: usize| l.segs[m].at + l.segs[m].len <= src);
+const fn seg_of(l: &L, file: u32, src: usize) usize {
+    let f = l.files[file as usize];
+    return lu::bsearch(f.seg0 as usize, (f.seg0 + f.nseg) as usize, |m: usize| l.segs[m].at + l.segs[m].len <= src);
 }
 
 fn emit_sec(m: &mut Vector<u8>, id: u8, s: &mut Vector<u8>) {
@@ -1739,7 +1782,7 @@ fn emit_code_rel(l: &mut L, r: WRel, out: &mut Vector<u8>) i32 {
 // Serialize the linked Wasm32 module into `m`: relocate and optionally LEB-shrink/peephole code
 // bodies, build the active data image and retained DWARF sections, determine command/reactor exports,
 // and emit standard sections 1..11 plus optional `name` and debug custom sections.
-fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
+fn write_module(l: &mut L, o: &Opts, inputs: &lu::Inputs, m: &mut Vector<u8>) bool {
     // Only unpad 5-byte LEB128 relocations when no DWARF debug sections are retained (DWARF offsets
     // expect verbatim input body layout).
     let shrink_code = !has_debug_secs(l, o);
@@ -1757,6 +1800,7 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         let mut sorted = true;
         for fi in 0..l.files.len() {
             let f = l.files[fi];
+            let b = inputs.slice(fi);
             for s in f.sec0..f.sec0 + f.nsec {
                 let sc = l.secs[s as usize];
                 if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
@@ -1771,7 +1815,11 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
                 for _ in 0..cnt {
                     let (ty, off, k, addend) = rd_rel(b, &mut q);
                     let src = ts.at + off;
-                    if crel.len() != 0 && src < crel[crel.len() - 1].src {
+                    if crel.len() != 0 && wrel_before(
+                        WRel { src: src, file: fi as u32, k: 0, ty: 0, addend: 0 },
+                        crel[crel.len() - 1].file,
+                        crel[crel.len() - 1].src,
+                    ) {
                         sorted = false;
                     }
                     crel.push(WRel { src: src, file: fi as u32, k: k, ty: ty, addend: addend });
@@ -1779,7 +1827,7 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
             }
         }
         if !sorted {
-            crel.sort_by(|a: &WRel, b: &WRel| a.src.cmp(&b.src));
+            sort_wrels(&mut crel);
         }
         let nf = l.funcs.len();
         let mut rstart = Vector::<u32>::new();
@@ -1789,11 +1837,11 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         let mut ci: usize = 0;
         for fi in 0..nf {
             let fx = l.funcs[fi];
-            while ci < crel.len() && crel[ci].src < fx.at {
+            while ci < crel.len() && wrel_before(crel[ci], fx.file, fx.at) {
                 ci += 1;
             }
             rstart[fi] = ci as u32;
-            while ci < crel.len() && crel[ci].src < fx.at + fx.len {
+            while ci < crel.len() && crel[ci].file == fx.file && crel[ci].src < fx.at + fx.len {
                 ci += 1;
             }
             rend[fi] = ci as u32;
@@ -1802,6 +1850,7 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         for q in 0..l.func_order.len() {
             let fi = l.func_order[q] as usize;
             let fx = l.funcs[fi];
+            let b = inputs.slice(fx.file as usize);
             l.funcs.index_mut(fi).out = code.len() as u64;
             let mut p = fx.at;
             let _ = lu::read_uleb(b, &mut p);
@@ -1833,7 +1882,7 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
             let fi = l.func_order[q] as usize;
             let fx = l.funcs[fi];
             l.funcs.index_mut(fi).out = code.len() as u64;
-            code.extend_from_slice(b[fx.at..fx.at + fx.len]);
+            code.extend_from_slice(inputs.slice(fx.file as usize)[fx.at..fx.at + fx.len]);
         }
     }
     if l.need_ctor {
@@ -1859,12 +1908,13 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         if sg.addr == lu::NONE {
             continue;
         }
+        let sb = inputs.slice(sg.file as usize);
         if o.shared_memory && sg.tls {
             let at = sg.addr as usize;
-            tls_mem[at..at + sg.len].copy_from_slice(b[sg.at..sg.at + sg.len]);
+            tls_mem[at..at + sg.len].copy_from_slice(sb[sg.at..sg.at + sg.len]);
         } else {
             let at = (sg.addr - l.data_lo) as usize;
-            mem[at..at + sg.len].copy_from_slice(b[sg.at..sg.at + sg.len]);
+            mem[at..at + sg.len].copy_from_slice(sb[sg.at..sg.at + sg.len]);
         }
     }
     let mut dnames = Vector::<u32>::new();
@@ -1887,11 +1937,12 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
                 dbg.push(Vector::<u8>::new());
             }
             l.secs.index_mut(s).out = dbg[d as usize].len() as u64;
-            dbg.index_mut(d as usize).extend_from_slice(b[sc.at..sc.at + sc.len]);
+            dbg.index_mut(d as usize).extend_from_slice(inputs.slice(sc.file as usize)[sc.at..sc.at + sc.len]);
         }
     }
     for fi in 0..l.files.len() {
         let f = l.files[fi];
+        let b = inputs.slice(fi);
         for s in f.sec0..f.sec0 + f.nsec {
             let sc = l.secs[s as usize];
             if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
@@ -1902,17 +1953,17 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
             let mut ok = true;
             if ts.id == 10 {
                 if !shrink_code {
-                    ok = apply_rels(l, f, b, sc, &mut code, P_CODE, 0);
+                    ok = apply_rels(l, fi as u32, f, b, sc, &mut code, P_CODE, 0);
                 }
             } else if ts.id == 11 {
-                ok = apply_rels(l, f, b, sc, &mut mem, P_DATA, 0);
+                ok = apply_rels(l, fi as u32, f, b, sc, &mut mem, P_DATA, 0);
                 if ok && o.shared_memory && l.tls_size != 0 {
-                    ok = apply_rels(l, f, b, sc, &mut tls_mem, P_TLS_DATA, 0);
+                    ok = apply_rels(l, fi as u32, f, b, sc, &mut tls_mem, P_TLS_DATA, 0);
                 }
             } else {
                 for i in 0..dnames.len() {
                     if dnames[i] == ts.name {
-                        ok = apply_rels(l, f, b, sc, dbg.index_mut(i), P_DEBUG, ts.out as usize);
+                        ok = apply_rels(l, fi as u32, f, b, sc, dbg.index_mut(i), P_DEBUG, ts.out as usize);
                     }
                 }
             }

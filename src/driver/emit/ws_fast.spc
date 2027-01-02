@@ -601,11 +601,14 @@ pub(package) fn try_fast_package(
         return -1;
     }
     // Check capture summaries and inline-store eligibility on kept bodies of `emit_mods`.
+    let mut scratch_raw = Vector::<u8>::new();
+    let mut scratch_body = irc::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
     for k in 0..irkeep.kept.len() {
-        let kb = &irkeep.kept.at(k).body;
-        if kb.owner.node == NODE_NONE || Ast::in_body(kb.owner.node) {
+        let own = irkeep.kept.at(k).owner;
+        if own.node == NODE_NONE || Ast::in_body(own.node) {
             continue;
         }
+        let kb = irkeep.body_or_unpack(k, &mut scratch_raw, &mut scratch_body);
         if !extra.caps.body_matches(&p, kb) {
             return ws_bail("capture_mismatch");
         }
@@ -621,13 +624,13 @@ pub(package) fn try_fast_package(
             }
             if let Some(ix) = irkeep.ix.get(&skey_mix(0, m as u64 << 32 | nid as u64)) {
                 let lw = irkeep.kept.at((*ix) as usize);
-                let kb = &lw.body;
+                let kb = irkeep.body_or_unpack((*ix) as usize, &mut scratch_raw, &mut scratch_body);
                 for ci in 0..kb.contracts.len() {
                     if kb.contracts[ci].kind == ast::CT_DECREASES {
                         return ws_bail("decreases");
                     }
                 }
-                if inl::would_keep(&p, lw) {
+                if inl::would_keep(&p, kb, lw.closures.len()) {
                     return ws_bail("inline_size_ok");
                 }
             }
@@ -705,12 +708,20 @@ pub(package) fn try_fast_package(
             let mut body_h = Vector::<u64>::with_capacity(emit_kept_len);
             let mut tcache = Map::<u32, u64>::new();
             for k in 0..emit_kept_len {
-                body_h.push(irch::body_hash(&p, &irkeep.kept.at(k).body, &mh_id, &sym_map, &mut tcache));
+                body_h.push(
+                    irch::body_hash(
+                        &p,
+                        irkeep.body_or_unpack(k, &mut scratch_raw, &mut scratch_body),
+                        &mh_id,
+                        &sym_map,
+                        &mut tcache,
+                    ),
+                );
             }
             let mut members = Map::<u32, u64>::new();
             for k in 0..emit_kept_len {
                 if k < comp.len() && comp[k] != recur::NONE {
-                    let o = irkeep.kept.at(k).body.owner;
+                    let o = irkeep.kept.at(k).owner;
                     let h = ch::splitmix(skey_mix(mh_id[o.module as usize], o.node) ^ body_h[k] ^ 0x632BE59BD9B4E019u64);
                     let c = members.get(&comp[k]).map(|x: &u64| *x).unwrap_or(0);
                     members.insert(comp[k], c.wrapping_add(h));
@@ -725,13 +736,14 @@ pub(package) fn try_fast_package(
             }
             let mut seen_sc = Set::<u64>::new();
             for k in 0..emit_kept_len {
-                let b = &irkeep.kept.at(k).body;
-                let bm = b.module as usize;
-                let mut h = ch::splitmix(skey_mix(mh_id[b.owner.module as usize], b.owner.node) ^ body_h[k]);
+                let kb = irkeep.kept.at(k);
+                let bm = kb.module as usize;
+                let mut h = ch::splitmix(skey_mix(mh_id[kb.owner.module as usize], kb.owner.node) ^ body_h[k]);
                 if k < comp.len() && comp[k] != recur::NONE {
                     h = h ^ ch::splitmix(members.get(&comp[k]).map(|x: &u64| *x).unwrap_or(0));
                 }
-                if extra.prove_std_ch.len() != 0 {
+                if extra.prove_std_ch.len() != 0 && kb.nblocks != 0 {
+                    let b = irkeep.body_or_unpack(k, &mut scratch_raw, &mut scratch_body);
                     let mut sc: u64 = 0;
                     for bi in 0..b.blocks_len() {
                         let t = b.block_ref(bi as u32).term;
@@ -866,7 +878,7 @@ pub(package) fn try_fast_package(
                                     }
                                     if let Some(k) = irkeep.ix.get(&skey_mix(0, om as u64 << 32 | node)) {
                                         if (*k) as usize < emit_kept_len && fact_valid(
-                                            &irkeep.kept.at((*k) as usize).body,
+                                            irkeep.body_or_unpack((*k) as usize, &mut scratch_raw, &mut scratch_body),
                                             pay,
                                         ) {
                                             facts.push(*k << 32 | pay);
@@ -1027,14 +1039,14 @@ pub(package) fn try_fast_package(
                         if ki >= emit_kept_len {
                             continue;
                         }
-                        let b = &irkeep.kept.at(ki).body;
-                        if b.module as usize == m {
+                        let kb = irkeep.kept.at(ki);
+                        if kb.module as usize == m {
                             flines.push(
                                 format(
                                     "{:x} {:x} {}",
-                                    b.owner.node,
+                                    kb.owner.node,
                                     f & 0xFFFFFFFFu64,
-                                    mnames.at(b.owner.module as usize).as_str(),
+                                    mnames.at(kb.owner.module as usize).as_str(),
                                 ),
                             );
                         }
@@ -1132,7 +1144,7 @@ pub(package) fn try_fast_package(
                 irkeep.kept.truncate(emit_kept_len);
                 irkeep.ix.clear();
                 for k in 0..emit_kept_len {
-                    let d = irkeep.kept.at(k).body.owner;
+                    let d = irkeep.kept.at(k).owner;
                     irkeep.ix.insert(skey_mix(0, d.module as u64 << 32 | d.node as u64), k as u64);
                 }
             }
@@ -1209,9 +1221,8 @@ pub(package) fn try_fast_package(
                 let key = skey_mix(0, d.module as u64 << 32 | d.node as u64);
                 switch irkeep.ix.get(&key) {
                     Some(ix) => {
-                        extra.inls.kept.index_mut(i).body = irc::CoreBody::compact_from(
-                            &irkeep.kept.at((*ix) as usize).body,
-                        );
+                        let b_tmp = irkeep.body_or_unpack((*ix) as usize, &mut scratch_raw, &mut scratch_body);
+                        extra.inls.kept.index_mut(i).body = irc::CoreBody::compact_from(b_tmp);
                     },
                     None => {
                         return ws_bail("inl_refresh_miss");
@@ -1225,7 +1236,8 @@ pub(package) fn try_fast_package(
                 let key = skey_mix(0, d.module as u64 << 32 | d.node as u64);
                 switch irkeep.ix.get(&key) {
                     Some(ix) => {
-                        extra.inls.vec_bodies.set(i, irc::CoreBody::compact_from(&irkeep.kept.at((*ix) as usize).body));
+                        let b_tmp = irkeep.body_or_unpack((*ix) as usize, &mut scratch_raw, &mut scratch_body);
+                        extra.inls.vec_bodies.set(i, irc::CoreBody::compact_from(b_tmp));
                     },
                     None => {
                         return ws_bail("inl_vec_refresh_miss");
@@ -1417,6 +1429,11 @@ pub(package) fn try_fast_package(
         };
         let rc = if ob.old {
             0i32
+        } else if ob.written {
+            if ob.pub_rc < 0 {
+                return -1;
+            }
+            ob.pub_rc
         } else {
             let body = unsafe str::from_raw(ob.bytes.as_ptr(), ob.bytes.len());
             let r = publish_file(&op, body);
@@ -1446,19 +1463,12 @@ pub(package) fn try_fast_package(
                     let ob = nat_objs.index_mut(j);
                     let op = nat_ops.at(j).clone();
                     let rel = nat_rels.at(j).clone();
-                    let body = unsafe str::from_raw(ob.bytes.as_ptr(), ob.bytes.len());
-                    sink_notify(
-                        sink,
-                        &mut pr,
-                        &op,
-                        if ob.old {
-                            ""
-                        } else {
-                            body
-                        },
-                        3,
-                        !ob.old && nat_pub_rc[j] == 1,
-                    );
+                    let body = if ob.old || ob.written {
+                        ""
+                    } else {
+                        unsafe str::from_raw(ob.bytes.as_ptr(), ob.bytes.len())
+                    };
+                    sink_notify(sink, &mut pr, &op, body, 3, !ob.old && nat_pub_rc[j] == 1);
                     if ob.bytes.len() != 0 {
                         unsafe (*memp).objs.insert(op, replace(&mut ob.bytes, Vector::<u8>::new()));
                     }
@@ -1479,19 +1489,12 @@ pub(package) fn try_fast_package(
         let ob = nat_objs.index_mut(j);
         let op = nat_ops.at(j).clone();
         let rel = nat_rels.at(j).clone();
-        let body = unsafe str::from_raw(ob.bytes.as_ptr(), ob.bytes.len());
-        sink_notify(
-            sink,
-            &mut pr,
-            &op,
-            if ob.old {
-                ""
-            } else {
-                body
-            },
-            3,
-            !ob.old && nat_pub_rc[j] == 1,
-        );
+        let body = if ob.old || ob.written {
+            ""
+        } else {
+            unsafe str::from_raw(ob.bytes.as_ptr(), ob.bytes.len())
+        };
+        sink_notify(sink, &mut pr, &op, body, 3, !ob.old && nat_pub_rc[j] == 1);
         if ob.bytes.len() != 0 {
             unsafe (*memp).objs.insert(op, replace(&mut ob.bytes, Vector::<u8>::new()));
         }

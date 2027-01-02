@@ -12,6 +12,7 @@ import borrowck::borrowck as bck;
 import ir::core as ir;
 import ir::interp as iri;
 import ir::lower as irl;
+import ir::pack as irpk;
 import ir::print as irp;
 import ir::verify as irv;
 import ir::facts as fx;
@@ -1732,4 +1733,49 @@ fn exit_cases_00() {
     const_eval_keeps_call_shape_of_a_later_method(&mut b);
     tail_call_mutual_and_indirect_run_in_constant_stack(&mut b);
     b.run();
+}
+
+@test
+fn pack_and_spill_roundtrip_preserves_ir() {
+    let p = typed_package(
+        M"(struct Pair { a: i32, b: i32 }
+fn leaf(x: i32) i32 { return x + 1; }
+fn driver(n: i32) i32 {
+    let mut pr = Pair { a: n, b: 0 };
+    for i in 0..n {
+        if i == 2 { pr.b += leaf(i); } else { pr.b += i; }
+    }
+    return pr.a + pr.b;
+}
+fn main() i32 { return driver(5); }
+)",
+    );
+    let u = (p.modules.len() - 1) as ModuleId;
+    let tp = p.module_ast_const(u).type_bound();
+    let fns = ["leaf", "driver", "main"];
+    let mut keep = irl::Keep::new();
+    keep.enable_spill();
+    let mut expected = Vector::<String>::new();
+    for fi in 0..3usize {
+        let node = h::find_fn(&p, fns[fi]);
+        assert(node != NODE_NONE, "function found");
+        let mut lw = irl::Lowerer::new(&p, u, node);
+        assert(lw.lower_fn(node), "body lowers");
+        let mut raw = Vector::<u8>::new();
+        irpk::pack_body(&lw.body, false, &mut raw);
+        let mut unpacked = ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
+        assert(irpk::unpack_body(&raw, &mut unpacked), "pack_body unpacks");
+        assert(irv::verify(&unpacked, tp, &p).len() == 0, "unpacked body verifies");
+        let want = irp::print_body(&lw.body);
+        assert(irp::print_body(&unpacked).as_str() == want.as_str(), "pack/unpack matches print_body");
+        expected.push(want);
+        keep.put(&lw);
+    }
+    let mut raw2 = Vector::<u8>::new();
+    let mut scratch = ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
+    for fi in 0..3usize {
+        let b = keep.body_or_unpack(fi, &mut raw2, &mut scratch);
+        assert(irv::verify(b, tp, &p).len() == 0, "kept/spilled body verifies");
+        assert(irp::print_body(b).as_str() == expected[fi].as_str(), "kept/spilled print_body matches");
+    }
 }

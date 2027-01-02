@@ -646,6 +646,47 @@ extend Gen {
         self.ipra_nmods = 0;
     }
 
+    /// Release bloated per-generator scratch buffers after an outlier large piece/function.
+    pub(package) fn shrink_if_large(self: &mut Self) {
+        if self.code.capacity() <= 32768 && self.p_out.capacity() <= 32768 && self.mir.mf.insts.capacity() <= 8192 && self.mir.ra_fn.insts.capacity() <= 8192 && self.outliner.pool.capacity() <= 32768 && !self.cr.is_large() {
+            return;
+        }
+        self.cr.shrink_if_large();
+        let cr = replace(&mut self.cr, place::Core::empty());
+        let ra_sc = replace(&mut self.mir.ra_sc, gra::RaScratch::new());
+        let apple = self.apple;
+        let elf = self.elf;
+        *self = Gen {
+            cr: cr,
+            apple: apple,
+            elf: elf,
+            paired: NONE,
+            landed: NONE,
+            last_goto: NONE,
+            ec_save: (0, NONE, NONE),
+            scr: XSCR,
+            dit: -1,
+            va_save: NONE,
+            zreg: NOREG,
+            pv: VNONE,
+            pc: C_COUNT,
+            pa: VNONE,
+            pb: VNONE,
+            ipra_piece: NONE,
+            self_sym: NONE,
+            last_ipra: ~0u64,
+            track_pos: NONE,
+            outlined_lo: NONE,
+            disp_body: Body::empty(),
+            mir: amir::MirState {
+                mf: amir::MirFn::new(),
+                ra_fn: gra::RaFunc::new(),
+                ra_res: gra::RaResult::new(),
+                ra_sc: ra_sc,
+            },
+        };
+    }
+
     /// Detach and return the cleared object-symbol cache for reuse by the next object's generator.
     pub(package) fn take_osyms(self: &mut Self) place::Osyms {
         let mut t = replace(&mut self.cr.osym, place::Osyms::new());

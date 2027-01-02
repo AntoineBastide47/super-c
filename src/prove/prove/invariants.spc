@@ -3698,7 +3698,7 @@ extend Prover {
         let k = self.keep_ref();
         let mut stack = Vector::<DefId>::new();
         for j in 0..k.kept.len() {
-            let d = k.kept.at(j).body.owner;
+            let d = k.kept.at(j).owner;
             if self.is_inv_method(d) && self.reads_raw(d) {
                 stack.push(d);
             }

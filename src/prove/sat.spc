@@ -207,11 +207,17 @@ extend Sat {
     /// Decommit oversized clause, watch, trail, and proof buffers back down to `keep` bytes (`32 KiB`
     /// when `tight`, `64 KiB` otherwise) and reset incremental state so worker memory stays bounded.
     pub(package) fn shrink(self: &mut Self, tight: bool) {
+        self.shrink_with(tight, 65536, 65536, 65536, 65536);
+    }
+
+    /// Decommits `BitsSlot` SAT buffers with higher VA limits (`1.5 MiB` pool, `1 MiB` clauses) than per-worker `Solver.sat`.
+    pub(package) fn shrink_bits(self: &mut Self, tight: bool) {
+        self.shrink_with(tight, 1024 * 1024, 1024 * 1024, 131072, 65536);
+    }
+
+    fn shrink_with(self: &mut Self, tight: bool, va_pool: usize, va_cl: usize, va_var: usize, va_aux: usize) {
         // Phase 1: clear incremental/LRAT pointers and decommit the clause pool, proof stream, and analysis scratch buffers.
         let keep: usize = pick(tight, 32768, 65536);
-        let va_pool: usize = 64 * 1024 * 1024;
-        let va_cl: usize = 64 * 1024 * 1024;
-        let va_aux: usize = 32 * 1024 * 1024;
         self.lr = null;
         self.lr_spill = null;
         self.inc_reset();
@@ -326,10 +332,10 @@ extend Sat {
         self.nclauses = 0;
         self.cl_hi = 0;
         vec_decommit_keep(&mut self.free_clauses, keep, va_aux);
-        vec_decommit_keep(&mut self.whead, keep, va_cl);
+        vec_decommit_keep(&mut self.whead, keep, va_var);
         vec_decommit_keep(&mut self.val, keep, va_aux);
-        vec_decommit_keep(&mut self.vdata, keep, va_cl);
-        vec_decommit_keep(&mut self.dec, keep, va_cl);
+        vec_decommit_keep(&mut self.vdata, keep, va_var);
+        vec_decommit_keep(&mut self.dec, keep, va_var);
         if self.bumped_cap * sizeof(u32) > keep {
             if self.bumped.capacity() * sizeof(u32) > va_aux {
                 vec_decommit_used(&mut self.bumped, self.bumped_cap * sizeof(u32), keep, va_aux);

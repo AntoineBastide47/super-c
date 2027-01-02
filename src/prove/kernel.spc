@@ -152,8 +152,8 @@ extend Proof {
     }
 
     pub(package) fn shrink(self: &mut Self) {
-        const KEEP: usize = 65536;
-        const VA_CAP: usize = 8 * 1024 * 1024;
+        const KEEP: usize = 16384;
+        const VA_CAP: usize = 65536;
         vec_decommit_keep(&mut self.facts, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.cargs, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.nodes, KEEP, VA_CAP);
@@ -222,8 +222,8 @@ extend Stated {
     }
 
     pub(package) fn shrink(self: &mut Self) {
-        const KEEP: usize = 65536;
-        const VA_CAP: usize = 8 * 1024 * 1024;
+        const KEEP: usize = 16384;
+        const VA_CAP: usize = 65536;
         vec_decommit_keep(&mut self.rows, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.pool, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.eqs, KEEP, VA_CAP);
@@ -602,6 +602,10 @@ extend Lrat {
         return false;
     }
 
+    pub(package) const fn footprint(self: &Self) usize {
+        return self.cl_lits.capacity() + self.spans.capacity() + self.val.capacity() + self.step_hints.capacity();
+    }
+
     pub(package) const fn needs_shrink(self: &Self) bool {
         return self.cl_lits.len() > 131072 || self.spans.len() > 65536 || self.val.len() > 131072 || self.step_hints.len() > 65536;
     }
@@ -611,13 +615,21 @@ extend Lrat {
     }
 
     pub(package) fn shrink(self: &mut Self, tight: bool) {
+        self.shrink_with(tight, 786432);
+    }
+
+    /// Releases oversized `Lrat` literal buffers down to `256 KiB` for per-worker `Kernel` instances.
+    pub(package) fn shrink_small(self: &mut Self) {
+        self.shrink_with(true, 262144);
+    }
+
+    fn shrink_with(self: &mut Self, tight: bool, va_lits: usize) {
         let keep: usize = pick(tight, 16384, 65536);
-        let va_cap: usize = 32 * 1024 * 1024;
-        let va_lits: usize = 64 * 1024 * 1024;
+        let va_cap: usize = 65536;
         vec_decommit_keep(&mut self.spans, keep, va_cap);
         vec_decommit_keep(&mut self.cl_lits, keep, va_lits);
         vec_decommit_keep(&mut self.val, keep, va_cap);
-        vec_decommit_keep(&mut self.touched, keep, 8 * 1024 * 1024);
+        vec_decommit_keep(&mut self.touched, keep, 65536);
         vec_decommit_keep(&mut self.step_hints, keep, va_cap);
         vec_decommit_keep(&mut self.step_used, keep, va_cap);
         vec_decommit_keep(&mut self.orig_used, keep, va_cap);
@@ -1527,9 +1539,8 @@ extend Kernel {
     }
 
     pub(package) fn shrink(self: &mut Self) {
-        const KEEP: usize = 65536;
-        const VA_CAP: usize = 8 * 1024 * 1024;
-        let tight = true;
+        const KEEP: usize = 16384;
+        const VA_CAP: usize = 65536;
         self.forget();
         self.lwatch_head.clear_keeping(16384);
         if self.lwatch_h.len() > 32768 {
@@ -1538,9 +1549,9 @@ extend Kernel {
         }
         vec_decommit_keep(&mut self.sub_heads, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.lwatch, KEEP, VA_CAP);
-        self.sk.shrink(tight);
-        self.bl.shrink(tight);
-        self.lr.shrink(tight);
+        self.sk.shrink_small();
+        self.bl.shrink_small();
+        self.lr.shrink_small();
         self.st_scratch.st.shrink();
         vec_decommit_keep(&mut self.lems, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.have, KEEP, VA_CAP);

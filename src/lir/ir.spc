@@ -1700,11 +1700,22 @@ extend PoolScratch {
 }
 
 fn settle<T: Copy>(v: &mut Vector<T>) Vector<T> {
+    if v.len() == 0 {
+        return Vector::<T>::new();
+    }
     let spare = v.capacity() - v.len();
     if spare <= v.len() >> 1 || spare * sizeof(T) <= 512 {
         return replace(v, Vector::<T>::new());
     }
     return exact(v);
+}
+
+const fn vec_excess<T: Copy>(v: &Vector<T>) bool {
+    if v.len() == 0 {
+        return v.capacity() != 0;
+    }
+    let spare = v.capacity() - v.len();
+    return spare > v.len() >> 1 && spare * sizeof(T) > 512;
 }
 
 fn exact<T: Copy>(v: &Vector<T>) Vector<T> {
@@ -1973,6 +1984,47 @@ extend Body {
             self.pool.shrink_to_fit();
         }
         self.compact_lines(&mut s.lmap);
+    }
+
+    pub(package) fn compact_excess(self: &mut Self, s: &mut PoolScratch) {
+        if self.pool.len() > self.insts.len() * 2 + 64 || vec_excess(&self.lines) {
+            self.compact_pool(s);
+        }
+        let need = vec_excess(&self.insts) || vec_excess(&self.locs) || vec_excess(&self.blocks) || vec_excess(
+            &self.params,
+        ) || vec_excess(&self.pool) || vec_excess(&self.words) || vec_excess(&self.slots) || vec_excess(&self.syms) || vec_excess(
+            &self.msgs,
+        ) || vec_excess(&self.lines) || vec_excess(&self.inl) || vec_excess(&self.refs) || vec_excess(&self.owned) || vec_excess(
+            &self.ranges,
+        ) || vec_excess(&self.rels) || vec_excess(&self.field_ranges) || vec_excess(&self.field_rels) || vec_excess(
+            &self.scopes,
+        ) || vec_excess(&self.counts);
+        if need {
+            *self = self.take_compact();
+        }
+    }
+
+    /// Free code, block, metadata, and analysis vectors while leaving `naked`, `tail_call`,
+    /// `sig`, and `pool` intact so concurrent native pieces can safely inspect callee ABI facts.
+    pub(package) fn release_code(self: &mut Self) {
+        self.insts = Vector::<Inst>::new();
+        self.locs = Vector::<u32>::new();
+        self.blocks = Vector::<Block>::new();
+        self.params = Vector::<u8>::new();
+        self.words = Vector::<u64>::new();
+        self.slots = Vector::<Slot>::new();
+        self.syms = Vector::<u32>::new();
+        self.msgs = Vector::<u32>::new();
+        self.lines = Vector::<Loc>::new();
+        self.inl = Vector::<u32>::new();
+        self.refs = Vector::<u32>::new();
+        self.owned = Vector::<u64>::new();
+        self.ranges = Vector::<u64>::new();
+        self.rels = Vector::<u64>::new();
+        self.field_ranges = Vector::<u64>::new();
+        self.field_rels = Vector::<u64>::new();
+        self.scopes = Vector::<Scope>::new();
+        self.counts = Vector::<u64>::new();
     }
 
     pub(package) fn compact_lines(self: &mut Self, map: &mut Vector<u32>) {

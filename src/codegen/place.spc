@@ -1114,6 +1114,58 @@ pub(package) struct Core {
 }
 
 extend Core {
+    pub(package) fn empty() Core {
+        return Core {
+            o: null,
+            ptr: 8,
+            lv: lv::Live::new(),
+            lay: ab::CallLayout::new(),
+            self_lay: ab::CallLayout::new(),
+            pkg: null,
+            clob: ~0u64,
+            btest_x: NONE,
+            cond: Cond { inst: NONE, cc: 0 },
+            pend: Cond { inst: NONE, cc: 0 },
+            into_store: NONE,
+            ret_load: NONE,
+            max_align: 16,
+            sret_off: -1,
+            arr_at: NONE,
+            canary: -1,
+            fat: NONE,
+            tail_ret: NONE,
+            osym: Osyms::new(),
+            cs: ob::CStrs::new(),
+            vscratch: cgv::Scratch::new(),
+        };
+    }
+
+    pub(package) const fn is_large(self: &Self) bool {
+        return self.va.capacity() > 8192 || self.lv.pos.capacity() > 8192 || self.lv.sin.capacity() > 16384 || self.rels.capacity() > 8192 || self.rows.capacity() > 8192;
+    }
+
+    /// Release bloated liveness/placement buffers after an outlier large function while preserving `owner` and `tks`.
+    pub(package) fn shrink_if_large(self: &mut Self) {
+        if !self.is_large() {
+            return;
+        }
+        let o = self.o;
+        let ptr = self.ptr;
+        let pkg = self.pkg;
+        let vregs = self.vregs;
+        let tks = self.tks;
+        let cg_verify = self.cg_verify;
+        let owner = replace(&mut self.owner, Vector::<u32>::new());
+        *self = Core::empty();
+        self.o = o;
+        self.ptr = ptr;
+        self.pkg = pkg;
+        self.vregs = vregs;
+        self.tks = tks;
+        self.cg_verify = cg_verify;
+        self.owner = owner;
+    }
+
     pub(package) fn new(pkg: &Package, o: &mut ob::Obj, nregs: u32) Core {
         let mut owner = Vector::<u32>::with_capacity(nregs as usize);
         for _ in 0..nregs {

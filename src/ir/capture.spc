@@ -175,18 +175,18 @@ extend CaptureStore {
         self.grp.reserve(nk);
         self.src.reserve(nk);
         for i in 0..nk {
-            let b = &keep.kept.at(i).body;
-            if b.owner.node == NODE_NONE || Ast::in_body(b.owner.node) {
+            let own = keep.kept.at(i).owner;
+            if own.node == NODE_NONE || Ast::in_body(own.node) {
                 continue;
             }
-            let k = key_of(b.owner);
+            let k = key_of(own);
             if self.ix.contains_key(&k) {
                 continue;
             }
             let at = self.esc.len() as u32;
             self.ix.insert(k, at);
             self.push_entry(i as u32);
-            let g = group_of(pkg, b.owner);
+            let g = group_of(pkg, own);
             if g != 0 {
                 if !self.gix.contains_key(&g) {
                     self.gix.insert(g, self.esc.len() as u64);
@@ -199,7 +199,7 @@ extend CaptureStore {
         let mut total_blks: usize = 0;
         for x in 0..n {
             if self.src[x] != ir::IR_NONE {
-                total_blks += keep.kept.at(self.src[x] as usize).body.blocks_len();
+                total_blks += keep.kept.at(self.src[x] as usize).nblocks as usize;
             }
         }
         self.blk.reserve(n);
@@ -209,12 +209,18 @@ extend CaptureStore {
         queued.resize_default(n);
         let mut rescan = Vector::<u32>::with_capacity(n);
         let mut views = Vector::<u32>::new();
+        let mut scratch_raw = Vector::<u8>::new();
+        let mut scratch_body = ir::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
         for x in 0..n {
             self.blk.push(self.tgt.len() as u32);
             if self.src[x] == ir::IR_NONE {
                 continue;
             }
-            let b = &keep.kept.at(self.src[x] as usize).body;
+            let b = keep.body_or_unpack(self.src[x] as usize, &mut scratch_raw, &mut scratch_body);
+            let no_track = no_tracked_escape(pkg, b);
+            if no_track {
+                self.esc.set(x, ~0u64);
+            }
             let scalar = scalar_result(pkg, b);
             if !scalar {
                 rescan.push(x as u32);
@@ -223,16 +229,18 @@ extend CaptureStore {
                     views.push(x as u32);
                 }
             }
-            for k in 0..b.blocks_len() {
-                let t = b.block(k as u32).term;
-                let e = if t.kind == ir::TM_CALL {
-                    self.entry(target(pkg, &t))
-                } else {
-                    ir::IR_NONE
-                };
-                self.tgt.push(e);
-                if e != ir::IR_NONE && t.dests_len != 0 && t.args_len != 0 && !scalar {
-                    pairs.push(e as u64 << 32 | x as u64);
+            if !(scalar && no_track) {
+                for k in 0..b.blocks_len() {
+                    let t = b.block(k as u32).term;
+                    let e = if t.kind == ir::TM_CALL {
+                        self.entry(target(pkg, &t))
+                    } else {
+                        ir::IR_NONE
+                    };
+                    self.tgt.push(e);
+                    if e != ir::IR_NONE && t.dests_len != 0 && t.args_len != 0 && !scalar {
+                        pairs.push(e as u64 << 32 | x as u64);
+                    }
                 }
             }
         }
@@ -260,7 +268,15 @@ extend CaptureStore {
             budget -= 1;
             let x = rescan.pop().unwrap() as usize;
             queued.set(x, false);
-            let r = scan(pkg, self, &keep.kept.at(self.src[x] as usize).body, x as u32, &mut edges, &mut held, false).ret;
+            let r = scan(
+                pkg,
+                self,
+                keep.body_or_unpack(self.src[x] as usize, &mut scratch_raw, &mut scratch_body),
+                x as u32,
+                &mut edges,
+                &mut held,
+                false,
+            ).ret;
             if r == self.ret[x] {
                 continue;
             }
@@ -291,7 +307,12 @@ extend CaptureStore {
             let mut changed = false;
             for v in 0..views.len() {
                 let x = views[v] as usize;
-                let r = view_len_param(pkg, self, &keep.kept.at(self.src[x] as usize).body, &mut lv);
+                let r = view_len_param(
+                    pkg,
+                    self,
+                    keep.body_or_unpack(self.src[x] as usize, &mut scratch_raw, &mut scratch_body),
+                    &mut lv,
+                );
                 if r != self.rlen[x] {
                     self.rlen.set(x, r);
                     changed = true;
@@ -303,8 +324,16 @@ extend CaptureStore {
         }
         // Phase 3: collect local escape bits and call-graph `Edge`s, then close `esc` via worklist.
         for x in 0..self.esc.len() {
-            if self.src[x] != ir::IR_NONE {
-                let e = scan(pkg, self, &keep.kept.at(self.src[x] as usize).body, x as u32, &mut edges, &mut held, true).esc;
+            if self.src[x] != ir::IR_NONE && self.esc[x] == 0 {
+                let e = scan(
+                    pkg,
+                    self,
+                    keep.body_or_unpack(self.src[x] as usize, &mut scratch_raw, &mut scratch_body),
+                    x as u32,
+                    &mut edges,
+                    &mut held,
+                    true,
+                ).esc;
                 self.esc.set(x, e);
             }
         }
@@ -729,6 +758,27 @@ fn flow(pkg: &loader::Package, b: &ir::CoreBody, da: &Ast, held: &mut Vector<u64
         return false;
     }
     held.set(l, held[l] | v);
+    return true;
+}
+
+fn no_tracked_escape(pkg: &loader::Package, b: &ir::CoreBody) bool {
+    if b.has_reflect || b.has_lists {
+        return true;
+    }
+    let da = pkg.module_ast_const(b.module);
+    let nl = b.locals_len();
+    let np = b.args.min(64);
+    for i in 0..np {
+        let l = (b.returns + i) as usize;
+        if l >= nl {
+            break;
+        }
+        let lty = b.local(l as u32).ty;
+        let y = da.type_at(lty);
+        if y.kind == TypeKind::TYPE_REFERENCE || y.kind == TypeKind::TYPE_POINTER || is_view_ty(pkg, da, lty) {
+            return false;
+        }
+    }
     return true;
 }
 

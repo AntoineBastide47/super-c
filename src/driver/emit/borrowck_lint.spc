@@ -125,6 +125,7 @@ pub(module) fn bc_job_w(ctx: *mut void, j: u32, wid: usize) {
             } else {
                 let chunk_n = (job.hi - job.lo) as usize;
                 let res_n = (unsafe st.nbodies[m]).min(chunk_n * 2 + 8);
+                keep.enable_batch_spill();
                 keep.reserve(res_n);
                 &mut keep
             };
@@ -168,6 +169,7 @@ pub(module) fn bc_job_w(ctx: *mut void, j: u32, wid: usize) {
     let ce = p.cir as *mut iri::Interp;
     if st.master != null && p.jobs != 1 {
         let tk = slot.ctx.st.pr.start();
+        keep.flush_batch_spill(unsafe &mut *st.master);
         if ce != null {
             unsafe (*ce).eng_lock();
         }
@@ -302,6 +304,8 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
     let mut bodies = replace(&mut slot.bodies, Vector::<irl::Lowerer>::new());
     bodies.truncate(0);
     let mut scanned: usize = 0;
+    let mut scan_raw = Vector::<u8>::new();
+    let mut scan_scratch = irc::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
     let mut bt = BcTouch {
         p: st.p,
         dropped: false,
@@ -315,7 +319,7 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
     };
     loop {
         for i in scanned..kp.kept.len() {
-            let b = &kp.kept.at(i).body;
+            let b = kp.body_or_unpack(i, &mut scan_raw, &mut scan_scratch);
             if b.module as usize < n && p.bc_lazy(b.module as usize) {
                 bt.touch_mod(b.module as usize);
             }
@@ -2237,6 +2241,12 @@ fn ap_job_w(ctx: *mut void, j: u32, wid: usize) {
         }
         if errs.errors.len() != 0 {
             *unsafe &mut *(st.outs + it) = Some(Box::new(errs));
+        }
+    }
+    if !serial {
+        let e = unsafe &mut *cev;
+        if e.bodies.len() > 128 {
+            e.clear_body_cache();
         }
     }
 }

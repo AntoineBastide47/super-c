@@ -1284,7 +1284,7 @@ extend Prover {
     }
 
     fn mutual(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator, ci: u32) {
-        let cb = &self.keep_ref().kept.at(ci as usize).body;
+        let cb = self.kept_idx(ci as usize);
         self.note_read(cb.owner);
         let cm = cb.module;
         let a = self.ast_of(cm);

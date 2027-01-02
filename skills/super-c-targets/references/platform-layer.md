@@ -22,12 +22,14 @@ from large OS and foreign C pointers on free and realloc. Remote frees batch up 
 client-side before one atomic CAS push; macOS arm64 reads its thread heap from `tpidrro_el0` after
 self-verifying the `pthread_key_create` offset. A freed block carries a mark in its second word so a
 double free aborts with a report, and thread exit (pthread key or FLS callback) flushes pending remote
-batches, retires empty slabs, and hands live slabs off for adoption. Excess empty slabs and
-`sc_lk_trim` (`Global::trim`) decommit pages back to the OS (`MADV_FREE_REUSABLE` on macOS,
-`MADV_DONTNEED` on Linux, `VirtualFree(MEM_DECOMMIT)` on Windows); `sc_lk_decommit_tail`
-(`Global::decommit_tail`) decommits unused page-aligned tails of large `> 64 KiB` allocations without
-freeing their virtual range (`MADV_FREE_REUSABLE` on macOS/iOS, `MADV_DONTNEED` on Linux/Android,
-`VirtualAlloc(MEM_RESET)` on Windows; no-op on wasm and blocks `<= 64 KiB`). `sc_lk_cache_hold` holds
+batches, retires empty slabs, and hands live slabs off for adoption. Excess empty slabs and `sc_lk_trim` (`Global::trim`) drain cross-thread slab caches, unmap fully
+empty 4 MiB arenas (`munmap` on POSIX, `VirtualFree(MEM_RELEASE)` on Windows), and decommit
+remaining idle slab pages (`MADV_FREE_REUSABLE` on macOS, `MADV_DONTNEED` on Linux,
+`VirtualFree(MEM_DECOMMIT)` on Windows); `sc_lk_decommit_tail` (`Global::decommit_tail`) releases
+unused page-aligned tails of large `> 64 KiB` allocations without freeing their virtual range
+(`MAP_FIXED` anonymous zero-page replacement with `MADV_FREE_REUSABLE` fallback on macOS/iOS,
+`MADV_DONTNEED` on Linux/Android, `VirtualAlloc(MEM_RESET)` on Windows; no-op on wasm and blocks
+`<= 64 KiB`). `sc_lk_cache_hold` holds
 new slab and large-tier allocations onto the C allocator while `std::testing::bench_sys` counts
 allocations.
 

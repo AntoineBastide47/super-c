@@ -57,22 +57,9 @@ extend BitsPool {
         sem.acquire_masked();
         unsafe sc_runtime::sc_rt_spin_lock(lock.get());
         let slots = unsafe &mut *slots_cell.get();
-        let n = slots.len();
-        let got: Option<Box<BitsSlot>> = if n == 0 {
+        let got: Option<Box<BitsSlot>> = if slots.len() == 0 {
             None
         } else {
-            let mut best: usize = n - 1;
-            let mut best_sz = slots.at(best).bl.footprint() + slots.at(best).sat.footprint();
-            for i in 0..n - 1 {
-                let sz = slots.at(i).bl.footprint() + slots.at(i).sat.footprint();
-                if sz > best_sz {
-                    best = i;
-                    best_sz = sz;
-                }
-            }
-            if best + 1 != n {
-                slots.swap(best, n - 1);
-            }
             slots.pop()
         };
         unsafe sc_runtime::sc_rt_spin_unlock(lock.get());
@@ -83,16 +70,16 @@ extend BitsPool {
     }
 
     pub(package) fn give(self: &Self, mut s: Box<BitsSlot>, heavy: bool, force_shrink: bool) {
+        let over_fp = s.bl.footprint() > 393216 || s.sat.footprint() > 393216 || s.lr.footprint() > 196608;
         let need = if heavy {
-            force_shrink || s.bl.needs_shrink() || s.sat.needs_shrink() || s.lr.needs_shrink()
+            force_shrink || over_fp || s.bl.needs_shrink() || s.sat.needs_shrink() || s.lr.needs_shrink()
         } else {
-            force_shrink || s.bl.needs_shrink_light() || s.sat.needs_shrink_light() || s.lr.needs_shrink_light()
+            force_shrink || over_fp || s.bl.needs_shrink_light() || s.sat.needs_shrink_light() || s.lr.needs_shrink_light()
         };
         if need {
-            let tight = !heavy || force_shrink;
-            s.bl.shrink(tight);
-            s.sat.shrink(tight);
-            s.lr.shrink(tight);
+            s.bl.shrink(true);
+            s.sat.shrink_bits(true);
+            s.lr.shrink(true);
         }
         let (sem, lock, slots_cell) = if heavy {
             (&self.heavy_sem, &self.heavy_lock, &self.heavy_slots)
@@ -1909,20 +1896,24 @@ extend Lp {
 
     pub(module) fn shrink(self: &mut Self) {
         const KEEP: usize = 16384;
-        const VA_CAP: usize = 8 * 1024 * 1024;
+        const VA_CAP: usize = 65536;
         self.na = 0;
         self.nv = 0;
         self.nr = 0;
         self.col_stride = 0;
         self.ix.clear_keeping(4096);
-        if self.rows.len() > 512 {
-            self.rows.truncate(512);
-        }
-        for r in 0..self.rows.len() {
-            if self.rows.at(r).capacity() > 512 {
-                *self.rows.index_mut(r) = Vector::<Cell>::new();
-            } else {
-                self.rows.index_mut(r).clear_copy();
+        if self.rows.capacity() > 256 {
+            self.rows = Vector::<Vector<Cell>>::new();
+        } else {
+            if self.rows.len() > 64 {
+                self.rows.truncate(64);
+            }
+            for r in 0..self.rows.len() {
+                if self.rows.at(r).capacity() > 64 {
+                    *self.rows.index_mut(r) = Vector::<Cell>::new();
+                } else {
+                    self.rows.index_mut(r).clear_copy();
+                }
             }
         }
         vec_decommit_keep(&mut self.atom, KEEP, VA_CAP);
@@ -3635,7 +3626,7 @@ pub(package) struct Solver {
     pub(package) bits_pool: *const BitsPool,
     pub(module) heavy_held: bool,
     pub(module) bits_is_float: bool,
-    pub(module) dirty: bool,
+    pub(package) dirty: bool,
 }
 
 extend Solver {

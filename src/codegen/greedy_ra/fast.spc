@@ -2,7 +2,7 @@
 // low-pressure functions ahead of full greedy register allocation.
 import codegen::greedy_ra::intervals as *;
 
-const SCRATCH_CAP_LIMIT: usize = 65536;
+const SCRATCH_CAP_LIMIT: usize = 16384;
 const SCRATCH_SMALL_CAP: usize = 4096;
 
 @always_inline

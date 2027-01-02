@@ -1212,6 +1212,10 @@ extend JoinFact as Copy {}
 
 extend Opt {
     pub(package) fn new() Opt {
+        return Opt::empty_like(!stdlib::env_is("SC_LIR_PROMOTE", "0"), null);
+    }
+
+    fn empty_like(promote: bool, shared: *const Pools) Opt {
         return Opt {
             pslots: true,
             recent_cap: RECENT_MAX,
@@ -1240,7 +1244,8 @@ extend Opt {
             cl_places: 0,
             cl_thread: 0,
             cl_dedup: 0,
-            promote: !stdlib::env_is("SC_LIR_PROMOTE", "0"),
+            promote: promote,
+            shared: shared,
             fx_sc: FxScratch::new(),
             pure: ScopedMap::default(),
             mem: ScopedMap::default(),
@@ -1258,6 +1263,24 @@ extend Opt {
             pkg_preempt_sym: NONE,
             pkg_cancel_sym: NONE,
         };
+    }
+
+    /// Release bloated optimizer buffers after an outlier large body; O(1) no-op for normal bodies.
+    pub(package) fn shrink_if_large(self: &mut Self) {
+        if self.pbody.insts.capacity() <= 32768 && self.snap.insts.capacity() <= 32768 && self.icls.capacity() <= 32768 && self.rpo.capacity() <= 4096 && self.places.capacity() <= 16384 && self.pure.head.len() <= 16384 && self.mem.head.len() <= 16384 && self.cps.out.capacity() <= 65536 {
+            return;
+        }
+        let pvec = self.pkg_sym_vec;
+        let pvfn = self.pkg_sym_vfn;
+        let pn = self.pkg_sym_n;
+        let ppre = self.pkg_preempt_sym;
+        let pcan = self.pkg_cancel_sym;
+        *self = Opt::empty_like(self.promote, self.shared);
+        self.pkg_sym_vec = pvec;
+        self.pkg_sym_vfn = pvfn;
+        self.pkg_sym_n = pn;
+        self.pkg_preempt_sym = ppre;
+        self.pkg_cancel_sym = pcan;
     }
 
     pub(package) const fn call_fx(self: &Self, pk: &Package, b: &Body, t: Inst) u8 {
@@ -3080,7 +3103,10 @@ extend Opt {
             &mut self.pbody,
         );
         if let Some(x) = own {
-            let prev = replace(&mut self.prom, x);
+            let mut prev = replace(&mut self.prom, x);
+            if prev.is_large() {
+                prev = pr::Promoter::new();
+            }
             self.shared_ref().proms.give(prev);
         }
         if !promoted && !split {
@@ -3324,7 +3350,10 @@ extend Opt {
 
     fn slp_done(self: &mut Self, own: Option<sl::Slp>) {
         if let Some(x) = own {
-            let prev = replace(&mut self.slp, x);
+            let mut prev = replace(&mut self.slp, x);
+            if prev.is_large() {
+                prev = sl::Slp::new();
+            }
             self.shared_ref().slps.give(prev);
         }
     }
@@ -3337,6 +3366,13 @@ extend Opt {
         y.saved = replace(&mut self.saved, sv);
         let sl = replace(&mut y.saved_lb, Vector::<u64>::new());
         y.saved_lb = replace(&mut self.saved_lb, sl);
+        if y.unr.is_large() || y.saved.capacity() > 1024 {
+            y = LoopParts {
+                unr: lu::LoopOpt::new(),
+                saved: Vector::<Vector<u32>>::new(),
+                saved_lb: Vector::<u64>::new(),
+            };
+        }
         return y;
     }
 
@@ -4376,6 +4412,20 @@ extend RecScratch {
             put: oc::PutScratch::new(),
         };
     }
+
+    /// Release bloated per-body cache-recording buffers while retaining package-sized stamp tables.
+    pub(package) fn shrink_if_large(self: &mut Self) {
+        if self.sig_buf.insts.capacity() <= 16384 && self.sig_map.capacity() <= 32768 && self.syms.capacity() <= 16384 && !self.put.is_large() {
+            return;
+        }
+        self.syms = Vector::<u32>::new();
+        self.calls = Vector::<u32>::new();
+        self.reads = Vector::<u32>::new();
+        self.hash_refs = Vector::<u32>::new();
+        self.sig_buf = Body::empty();
+        self.sig_map = Vector::<u64>::new();
+        self.put.shrink_if_large();
+    }
 }
 
 /// Bundled per-worker optimization state combining inliner, scalar optimizer, and cache-recording scratch.
@@ -4383,6 +4433,15 @@ pub(package) struct Scratch {
     pub(package) il: il::Inliner,
     pub(package) o: Opt,
     pub(package) rec: RecScratch,
+}
+
+extend Scratch {
+    /// Bound high-water scratch retention across worker slots after outlier large functions.
+    pub(package) fn shrink_if_large(self: &mut Self) {
+        self.il.shrink_if_large();
+        self.o.shrink_if_large();
+        self.rec.shrink_if_large();
+    }
 }
 
 pub(package) const fn packed(b: &Body) bool {

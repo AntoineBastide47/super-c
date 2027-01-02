@@ -79,10 +79,9 @@ const LATE_DLLS: []str = ["user32.dll", "advapi32.dll", "shell32.dll"];
 const SYNCH_DLL: str = "api-ms-win-core-synch-l1-2-0.dll";
 const SYNCH_EXPORTS: []str = ["WaitOnAddress", "WakeByAddressAll", "WakeByAddressSingle"];
 
-// Loaded COFF input object indexing into `L.secs`, `L.syms`, and the concatenated input buffer.
+// Loaded COFF input object indexing into `L.secs` and `L.syms`.
 struct IFile {
     pub(package) path: u32, // index into `L.paths`
-    pub(package) at: usize, // byte offset of the COFF image in the shared input blob
     pub(package) sec0: u32,
     pub(package) nsec: u32,
     pub(package) sym0: u32,
@@ -96,8 +95,8 @@ struct ISec {
     pub(package) flags: u32,
     pub(package) align: u64,
     pub(package) size: u64,
-    pub(package) off: usize, // raw payload offset in the shared input blob
-    pub(package) reloff: usize, // relocation table offset in the shared input blob
+    pub(package) off: usize, // raw payload offset in `inputs.slice(file as usize)`
+    pub(package) reloff: usize, // relocation table offset in `inputs.slice(file as usize)`
     pub(package) nreloc: u32,
     pub(package) out: u32, // index into `L.osecs`, or `lu::NONE` if discarded
     pub(package) at: u64, // byte offset within output section `out`
@@ -235,17 +234,17 @@ pub(package) fn link(o: &Opts, err: &mut String) bool {
         shared: o.shared,
         base: ast::pick(o.shared, DLL_BASE, EXE_BASE),
     };
-    let mut blob = Vector::<u8>::new();
-    let ok = run(&mut l, o, &mut blob);
+    let ok = run(&mut l, o);
     if !ok {
         err.push_string(&l.err);
     }
     return ok;
 }
 
-fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
+fn run(l: &mut L, o: &Opts) bool {
     let mut ars = ar::Archives::new();
-    if !ar::load_inputs(l, &mut ars, nat::OBJ_COFF, &o.objs, o.mem, blob, parse_object) {
+    let mut inputs = lu::Inputs::new();
+    if !ar::load_inputs(l, &mut ars, nat::OBJ_COFF, &o.objs, o.mem, &mut inputs, parse_object) {
         return false;
     }
     for i in 0..o.libs.len() {
@@ -256,27 +255,28 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
     }
     let main = l.st.intern("main");
     l.st.gs.index_mut(main as usize).strong = !l.shared;
-    if !resolve_objects(l, 0) || !ar::take_members(l, &mut ars, blob) {
+    if !resolve_objects(l, 0) || !ar::take_members(l, &mut ars, &mut inputs) {
         return false;
     }
     bind_weak(l);
-    if !ar::take_members(l, &mut ars, blob) {
+    if !ar::take_members(l, &mut ars, &mut inputs) {
         return false;
     }
     bind_weak(l);
     if !resolve_imports(l, o) || !finish_symbols(l, main) || !no_dtors(l) {
         return false;
     }
-    let b = blob.as_slice();
     if o.gc {
-        collect(l, b, main, &o.exports, o.fold, o.jobs);
+        collect(l, &inputs, main, &o.exports, o.fold, o.jobs);
     }
-    layout(l, o, b);
+    layout(l, o, &inputs);
     let mut img = Vector::<u8>::new();
     img.resize_default(file_end(l) as usize);
-    if !apply(l, b, &mut img, o.jobs) {
+    if !apply(l, &inputs, &mut img, o.jobs) {
         return false;
     }
+    inputs.clear_free();
+    ars.clear_free();
     write_synthetic(l, o, main, &mut img);
     finish(l, o, &mut img);
     return lu::write_out(&o.out, &img, &mut l.err);
@@ -295,9 +295,9 @@ extend L as ar::Members {
         return self.st.spell(self.st.gs[g].name);
     }
 
-    fn enter_member(self: &mut Self, name: str, at: usize, blob: &mut Vector<u8>) bool {
+    fn enter_member(self: &mut Self, name: str, file_idx: u32, inputs: &lu::Inputs) bool {
         let f0 = self.files.len();
-        return parse_object(self, name, at, blob) && resolve_objects(self, f0);
+        return parse_object(self, name, file_idx, inputs) && resolve_objects(self, f0);
     }
 
     fn err_mut(self: &mut Self) &mut String {
@@ -305,21 +305,23 @@ extend L as ar::Members {
     }
 }
 
-fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
-    let b = blob.as_slice();
-    if b.len() - at < 20 || lu::r16(b, at) != 0x8664 || lu::r16(b, at + 16) != 0 {
+fn parse_object(l: &mut L, path: str, file_idx: u32, inputs: &lu::Inputs) bool {
+    let b = inputs.slice(file_idx as usize);
+    if b.len() < 20 || lu::r16(b, 0) != 0x8664 || lu::r16(b, 16) != 0 {
         l.err.format_into("'{}' is not an x86-64 COFF object", path);
         return false;
     }
     l.paths.push(String::from_str(path));
     let fi = l.files.len() as u32;
-    let nsec = lu::r16(b, at + 2) as usize;
-    let symtab = at + lu::r32(b, at + 8) as usize;
-    let nsym = lu::r32(b, at + 12) as usize;
+    assert(fi == file_idx, "pe: input index mismatch");
+    let nsec = lu::r16(b, 2) as usize;
+    let symtab = lu::r32(b, 8) as usize;
+    let nsym = lu::r32(b, 12) as usize;
     let strtab = symtab + 18 * nsym;
     let sec0 = l.secs.len() as u32;
+    l.secs.reserve(nsec);
     for k in 0..nsec {
-        let h = at + 20 + 40 * k;
+        let h = 20 + 40 * k;
         let mut name = lu::cstr(b[h..h + 8], 0);
         if name.starts_with("/") {
             name = lu::cstr(b, strtab + lu::parse_dec(name.slice(1, name.len())).unwrap_or(0) as usize);
@@ -329,7 +331,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
         let raw = lu::r32(b, h + 20) as usize;
         let nrel0 = lu::r16(b, h + 32);
         let ovfl = (flags & SCN_NRELOC_OVFL) != 0 && nrel0 == 0xFFFF;
-        let reloff = at + lu::r32(b, h + 24) as usize;
+        let reloff = lu::r32(b, h + 24) as usize;
         let nrel = if ovfl {
             lu::r32(b, reloff) - 1
         } else {
@@ -342,7 +344,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                 flags: flags,
                 align: ast::pick(al == 0, 1u64, 1u64 << (al.max(1) - 1) as u64),
                 size: lu::r32(b, h + 16),
-                off: ast::pick(raw == 0, 0usize, at + raw),
+                off: raw,
                 reloff: ast::pick(ovfl, reloff + 10, reloff),
                 nreloc: nrel,
                 out: lu::NONE,
@@ -354,6 +356,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
         );
     }
     let sym0 = l.syms.len() as u32;
+    l.syms.reserve(nsym);
     let mut k: usize = 0;
     while k < nsym {
         let e = symtab + 18 * k;
@@ -395,7 +398,6 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
     l.files.push(
         IFile {
             path: (l.paths.len() - 1) as u32,
-            at: at,
             sec0: sec0,
             nsec: nsec as u32,
             sym0: sym0,
@@ -541,8 +543,9 @@ fn mark_sec(l: &L, s: u32, gc: &mut lu::Gc) {
 }
 
 extend L as lu::GcHost {
-    fn gc_visit(self: &mut Self, b: []u8, s: u32, gc: &mut lu::Gc) {
+    fn gc_visit(self: &mut Self, inputs: &lu::Inputs, s: u32, gc: &mut lu::Gc) {
         let sc = self.secs[s as usize];
+        let b = inputs.slice(sc.file as usize);
         let f = self.files[sc.file as usize];
         for i in 0..sc.nreloc as usize {
             let e = sc.reloff + 10 * i;
@@ -555,7 +558,7 @@ extend L as lu::GcHost {
         }
     }
 
-    fn gc_extra(self: &mut Self, _b: []u8, gc: &mut lu::Gc) bool {
+    fn gc_extra(self: &mut Self, _inputs: &lu::Inputs, gc: &mut lu::Gc) bool {
         let n0 = gc.work.len();
         for s in 0..self.secs.len() {
             let a = self.secs[s].assoc;
@@ -572,7 +575,7 @@ fn root_sec(l: &L, s: u32, gc: &mut lu::Gc) {
     gc.take(s);
 }
 
-fn collect(l: &mut L, b: []u8, main: u32, exports: &Option<Set<String>>, fold: bool, jobs: u32) {
+fn collect(l: &mut L, inputs: &lu::Inputs, main: u32, exports: &Option<Set<String>>, fold: bool, jobs: u32) {
     let mut gc = lu::Gc::new(l.secs.len(), ast::pick(fold, l.secs.len(), 0usize));
     for s in 0..l.secs.len() {
         if (l.secs[s].flags & (SCN_LNK_COMDAT | SCN_LNK_INFO | SCN_LNK_REMOVE | SCN_DISCARDABLE)) == 0 {
@@ -588,14 +591,14 @@ fn collect(l: &mut L, b: []u8, main: u32, exports: &Option<Set<String>>, fold: b
             }
         }
     }
-    lu::run_gc(l, b, &mut gc);
+    lu::run_gc(l, inputs, &mut gc);
     for s in 0..l.secs.len() {
         if (l.secs[s].flags & SCN_LNK_COMDAT) != 0 && !gc.live[s] {
             l.secs.index_mut(s).flags |= SCN_LNK_REMOVE;
         }
     }
     if fold {
-        fold_code(l, b, &gc.taken, jobs);
+        fold_code(l, inputs, &gc.taken, jobs);
     }
 }
 
@@ -624,8 +627,9 @@ const fn call_at(b: []u8, sc: ISec, at: usize, ty: u32) bool {
 }
 
 extend L as lu::FoldHost {
-    fn fold_rels(self: &mut Self, b: []u8, s: u32, ci: &Vector<u32>, rs: &mut Vector<lu::FoldRel>) {
+    fn fold_rels(self: &mut Self, inputs: &lu::Inputs, s: u32, ci: &Vector<u32>, rs: &mut Vector<lu::FoldRel>) {
         let sc = self.secs[s as usize];
+        let b = inputs.slice(sc.file as usize);
         let f = self.files[sc.file as usize];
         for j in 0..sc.nreloc as usize {
             let e = sc.reloff + 10 * j;
@@ -668,7 +672,7 @@ extend L as lu::FoldHost {
     }
 }
 
-fn fold_code(l: &mut L, b: []u8, taken: &Vector<u8>, jobs: u32) {
+fn fold_code(l: &mut L, inputs: &lu::Inputs, taken: &Vector<u8>, jobs: u32) {
     let ns = l.secs.len();
     let mut cand = Vector::<bool>::new();
     cand.resize_default(ns);
@@ -691,6 +695,7 @@ fn fold_code(l: &mut L, b: []u8, taken: &Vector<u8>, jobs: u32) {
         }
     }
     let mut all = Vector::<lu::FoldPart>::new();
+    let mut pfiles = Vector::<u32>::new();
     for s in 0..ns {
         if !cand[s] {
             continue;
@@ -698,8 +703,9 @@ fn fold_code(l: &mut L, b: []u8, taken: &Vector<u8>, jobs: u32) {
         let sc = l.secs[s];
         let key = lu::hash_str(sc.flags as u64 ^ sc.align << 40, out_name(l.sn.spell(sc.name), sc.flags));
         all.push(lu::FoldPart { at: sc.off, len: sc.size as usize, key: key, hash: 0, r0: s as u32, rn: 0 });
+        pfiles.push(sc.file);
     }
-    lu::run_fold(l, &mut all, b, ns, jobs);
+    lu::run_fold_inputs(l, &mut all, &pfiles, inputs, ns, jobs);
     for s in 0..ns {
         let sc = l.secs[s];
         if sc.assoc != lu::NONE && l.secs[sc.assoc as usize].fold != lu::NONE && (sc.flags & SCN_DISCARDABLE) == 0 {
@@ -800,7 +806,7 @@ pub(package) fn static_lib(o: &Opts, name: str, path: &mut String) bool {
             if !lu::is_file(&p) {
                 continue;
             }
-            let d = lu::read(&p);
+            let d = lu::Input::open(&p);
             if d.is_none() {
                 continue;
             }
@@ -809,7 +815,7 @@ pub(package) fn static_lib(o: &Opts, name: str, path: &mut String) bool {
             let mut syms = Vector::<(str, u32)>::new();
             let mut why = String::new();
             let mut imports = false;
-            if ar::read(nat::OBJ_COFF, &data, &mut ms, &mut syms, &mut imports, &mut why) && ms.len() != 0 && !imports {
+            if ar::read(nat::OBJ_COFF, data.as_slice(), &mut ms, &mut syms, &mut imports, &mut why) && ms.len() != 0 && !imports {
                 path.push_string(&p);
                 return true;
             }
@@ -932,7 +938,7 @@ fn load_dll(l: &mut L, o: &Opts, dll: str, required: bool) bool {
         }
         return true;
     }
-    let data = lu::read_err(&path, &mut l.err);
+    let data = lu::Input::open_err(&path, &mut l.err);
     if data.is_none() {
         return false;
     }
@@ -1125,7 +1131,7 @@ fn grow(l: &mut L, o: u32, size: u64, align: u64) u64 {
 // Assign every surviving COFF section, COMMON symbol, import thunk, and synthetic PE directory
 // (unwind info, TLS directory, DLL export table, and `.idata`) to an output section, compact away
 // empty sections, compute page-aligned RVAs and 512-byte file offsets, and alias ICF-folded sections.
-fn layout(l: &mut L, o: &Opts, b: []u8) {
+fn layout(l: &mut L, o: &Opts, inputs: &lu::Inputs) {
     l.o_text = out_section(l, ".text", out_flags(".text"));
     l.o_rdata = out_section(l, ".rdata", out_flags(".rdata"));
     l.o_data = out_section(l, ".data", out_flags(".data"));
@@ -1135,7 +1141,7 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     l.o_pdata = out_section(l, ".pdata", out_flags(".pdata"));
     l.entry_at = grow(l, l.o_text, ENTRY_SIZE, 16);
     // Sort live input sections by CRT `$`-suffix order and Ext-TSP code rank so `.CRT$XC*`/`.CRT$XL*` stay contiguous.
-    let rank = code_rank(l, b);
+    let rank = code_rank(l, inputs);
     let mut keyed = Vector::<(String, u64, u32)>::new();
     for s in 0..l.secs.len() {
         let sc = l.secs[s];
@@ -1321,7 +1327,7 @@ const fn canon_sec(l: &L, mut sec: u32) u32 {
     return sec;
 }
 
-fn code_rank(l: &L, b: []u8) Vector<u64> {
+fn code_rank(l: &L, inputs: &lu::Inputs) Vector<u64> {
     let ns = l.secs.len();
     let mut text = Vector::<bool>::with_capacity(ns);
     let mut skey = Vector::<u64>::with_capacity(ns);
@@ -1377,7 +1383,7 @@ fn code_rank(l: &L, b: []u8) Vector<u64> {
         if (sc.flags & SCN_LNK_REMOVE) != 0 && sc.size >= 12 && l.sn.spell(sc.name) == ob::CALLS_COFF {
             has_calls[sc.file as usize] = true;
             cb.read_records(
-                b,
+                inputs.slice(sc.file as usize),
                 sc.off,
                 sc.size,
                 l.files[sc.file as usize].sym0,
@@ -1403,6 +1409,7 @@ fn code_rank(l: &L, b: []u8) Vector<u64> {
         if has_calls[sc.file as usize] || sc.nreloc == 0 {
             continue;
         }
+        let b = inputs.slice(sc.file as usize);
         let f = l.files[sc.file as usize];
         for i in 0..sc.nreloc as usize {
             let e = sc.reloff + 10 * i;
@@ -1559,11 +1566,11 @@ const fn reloc_weight(l: &L, s: usize) u64 {
     return l.secs[s].nreloc as u64 + 1;
 }
 
-fn apply(l: &mut L, b: []u8, img: &mut Vector<u8>, jobs: u32) bool {
+fn apply(l: &mut L, inputs: &lu::Inputs, img: &mut Vector<u8>, jobs: u32) bool {
     fill_code(l, img);
     let mut rels = Vector::<u32>::new();
     let mut err = String::new();
-    let ok = lu::run_relocs(l, b, img, l.secs.len(), reloc_weight, jobs, relocate, &mut rels, &mut err);
+    let ok = lu::run_relocs(l, inputs, img, l.secs.len(), reloc_weight, jobs, relocate, &mut rels, &mut err);
     l.relocs.extend_from_slice(&rels);
     if !ok {
         l.err.push_string(&err);
@@ -1571,11 +1578,12 @@ fn apply(l: &mut L, b: []u8, img: &mut Vector<u8>, jobs: u32) bool {
     return ok;
 }
 
-fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, rels: &mut Vector<u32>, err: &mut String) bool {
+fn relocate(l: &L, inputs: &lu::Inputs, img: lu::Img, s: usize, rels: &mut Vector<u32>, err: &mut String) bool {
     let sc = l.secs[s];
     if sc.out == lu::NONE || sc.fold != lu::NONE {
         return true;
     }
+    let b = inputs.slice(sc.file as usize);
     if sc.off != 0 && (l.osecs[sc.out as usize].flags & SCN_UDATA) == 0 {
         img.put((l.osecs[sc.out as usize].off + sc.at) as usize, b[sc.off..sc.off + sc.size as usize]);
     }

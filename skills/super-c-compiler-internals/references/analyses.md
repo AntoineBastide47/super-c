@@ -110,7 +110,7 @@ uses `KB_CFG`/`KB_PREDS`/`KB_INSTS`/`KB_DOM`/`KB_NEST`/`KB_MEM`/`KB_SLOTS`; CFG 
 
 | Fact | Producer | Stored in | Valid until |
 |---|---|---|---|
-| Object bytes in memory | `nat::object` | `NatObj.bytes` -> `lu::Mem` | link finishes |
+| Object bytes (in-memory or streamed) | `nat::object_with_scratch` | Disk builds stream `.o` directly (`NatObj.written`, `NatObj.bytes` empty) and evict LIR body code (`Body::release_code`); in-memory builds hold `NatObj.bytes` -> `lu::Mem` | link finishes |
 | Per-TU cache image and optimizer cache | `driver::tuc`, `lir::ocache` | `.tu_cache`, `.opt_cache/` | next emitting/optimizing build |
 | Workspace incremental image | `driver::ws_image` (`src/driver/ws_image.spc`) | `.ws_image`, `.ws_objs`, `.ws_dirty` | next incremental native build (validated by Gates 1 to 3) |
 | Parsed objects, split sections, live/address-taken parts, ICF classes | linker `parse_object`, `split_sections`, `mark_live`/`collect`, `fold_code` | linker state (`ISec.fold`, `IFunc.fold`) | end of link |

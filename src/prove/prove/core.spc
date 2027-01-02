@@ -829,7 +829,7 @@ extend StatedIx {
 
     fn shrink(self: &mut Self) {
         const KEEP: usize = 16384;
-        const VA_CAP: usize = 8 * 1024 * 1024;
+        const VA_CAP: usize = 65536;
         if self.parts_stamp.len() > 8192 {
             vec_decommit_keep(&mut self.parts_stamp, KEEP, VA_CAP);
             self.parts_now = 0;
@@ -1122,7 +1122,7 @@ extend TermMark {
 
     pub(module) fn reset_epoch(self: &mut Self, nt: usize) {
         if self.stamp.len() > 131072 && nt <= 32768 {
-            vec_decommit_keep(&mut self.stamp, 262144, 16 * 1024 * 1024);
+            vec_decommit_keep(&mut self.stamp, 16384, 65536);
             self.cur = 0;
         }
         if self.stamp.len() < nt {
@@ -1134,6 +1134,21 @@ extend TermMark {
             self.cur = 1;
         }
         self.stack.clear_copy();
+        self.seen_n = 0;
+    }
+
+    pub(module) const fn cap_over(self: &Self) bool {
+        return self.stamp.capacity() > 32768 || self.stack.capacity() > 16384 || self.ops.capacity() > 16384;
+    }
+
+    /// Shrinks traversal stamp and work stacks back to `64 KiB` when any buffer exceeds its warm bound.
+    pub(module) fn shrink(self: &mut Self) {
+        if self.stamp.capacity() > 32768 {
+            vec_decommit_keep(&mut self.stamp, 16384, 65536);
+            self.cur = 0;
+        }
+        vec_decommit_keep(&mut self.stack, 16384, 65536);
+        vec_decommit_keep(&mut self.ops, 16384, 65536);
         self.seen_n = 0;
     }
 
@@ -1342,7 +1357,7 @@ extend ProverScratch {
 
     fn shrink(self: &mut Self) {
         const KEEP: usize = 16384;
-        const VA_CAP: usize = 8 * 1024 * 1024;
+        const VA_CAP: usize = 65536;
         if self.nt_stamp.len() > 8192 {
             vec_decommit_keep(&mut self.nt_stamp, KEEP, VA_CAP);
             vec_decommit_keep(&mut self.nt_bits, KEEP, VA_CAP);
@@ -2181,6 +2196,8 @@ pub(module) struct Prover {
     pub(module) key_base: Map<u64, u64>,
     pub(module) eta_src: Map<u32, u32>,
     pub(module) six: StatedIx,
+    pub(module) kept_cache: UnsafeCell<Map<usize, Box<ir::CoreBody>>>,
+    pub(module) kept_raw: UnsafeCell<Vector<u8>>,
     pub(module) parts: u32,
     pub(module) alias: Map<u32, u64>,
     pub(module) alias_pool: Vector<u32>,
@@ -2805,6 +2822,8 @@ extend Prover {
             st_arg_of: HashU32U32::new(),
             st_varg0: HashU32U32::new(),
             six: StatedIx::new(),
+            kept_cache: UnsafeCell::<Map<usize, Box<ir::CoreBody>>>::new(Map::<usize, Box<ir::CoreBody>>::new()),
+            kept_raw: UnsafeCell::<Vector<u8>>::new(Vector::<u8>::new()),
         };
     }
 
@@ -2843,11 +2862,32 @@ extend Prover {
         return unsafe &*self.refine;
     }
 
+    pub(module) fn kept_idx(self: &Self, k: usize) &'static ir::CoreBody {
+        let kp = self.keep_ref();
+        let kb = kp.kept.at(k);
+        if kb.is_unpacked() {
+            return unsafe &*(kb.unpacked_ref() as *const ir::CoreBody);
+        }
+        let kc = unsafe &mut *self.kept_cache.get();
+        return switch kc.entry(k) {
+            Occupied(o) => unsafe &*(o.get().deref() as *const ir::CoreBody),
+            Vacant(v) => {
+                let raw = unsafe &mut *self.kept_raw.get();
+                let mut bx = Box::new(ir::CoreBody::new(kb.owner, kb.module));
+                let ok = kb.unpack_into(kp.spill_ptr(), raw, bx.deref_mut());
+                assert(ok, "Prover::kept_idx unpack failed");
+                let p = bx.deref() as *const ir::CoreBody;
+                let _ = v.insert(bx);
+                unsafe &*p
+            },
+        };
+    }
+
     pub(module) fn kept(self: &Self, d: DefId) Option<&'static ir::CoreBody> {
         self.note_read(d);
         let k = self.keep_ref();
         return switch k.ix.get(&skey_mix(0, d.module as u64 << 32 | d.node as u64)) {
-            Some(v) => Some(&k.kept.at((*v) as usize).body),
+            Some(v) => Some(self.kept_idx((*v) as usize)),
             None => None,
         };
     }
@@ -3356,7 +3396,14 @@ extend Prover {
             }
         }
         self.tm.reset_fast();
-        self.pf.reset();
+        if self.pf.cap_over() {
+            if self.sv.dirty {
+                self.sv.forget();
+            }
+            self.pf.shrink();
+        } else {
+            self.pf.reset();
+        }
         if self.proved.head.len() != 0 {
             self.proved.clear();
         }
@@ -3419,7 +3466,7 @@ extend Prover {
     }
 
     // Resets all per-body term-keyed caches, quantifier closures, lazy-spec records, and scratch pools
-    // on `Prover` between verified functions while decommitting oversized buffers (>4 MiB) to bound RSS.
+    // on `Prover` between verified functions while dropping oversized buffers (>64 KiB) to bound RSS.
     pub(module) fn clear_terms(self: &mut Self) {
         // Phase 1: bump scratch epochs and clear term-indexed maps (`term_flags`, `wnf_memo`, `st_*`, `def_of`).
         let ps = unsafe &mut *self.ps.get();
@@ -3430,8 +3477,8 @@ extend Prover {
             ps.cone_vnow = 1;
         }
         let nt_clear = self.tm.ts.len();
-        if self.term_flags.len() > 65536 {
-            vec_decommit_keep(&mut self.term_flags, 262144, 16 * 1024 * 1024);
+        if self.term_flags.capacity() > 16384 {
+            vec_decommit_keep(&mut self.term_flags, 16384, 65536);
         } else if nt_clear != 0 && self.term_flags.len() != 0 {
             let zn = nt_clear.min(self.term_flags.len());
             for zi in 0..zn {
@@ -3442,6 +3489,17 @@ extend Prover {
         self.has_seq_term = false;
         self.sv.forget();
         self.tm.clear();
+        if self.pf.cap_over() {
+            self.pf.shrink();
+        } else {
+            self.pf.reset();
+        }
+        if self.tw1.get_ref().cap_over() {
+            self.tw1.get_mut().shrink();
+        }
+        if self.tw2.get_ref().cap_over() {
+            self.tw2.get_mut().shrink();
+        }
         reset_map(&mut self.fr_of, 4096);
         reset_map(&mut self.fp_of, 4096);
         self.fp_buf.clear_copy();
@@ -3513,20 +3571,20 @@ extend Prover {
         if self.st_varg0.len() != 0 {
             self.st_varg0.clear_keeping(4096);
         }
-        vec_decommit_keep(&mut self.st_bad_el, 65536, 4 * 1024 * 1024);
-        vec_decommit_keep(&mut self.st_bad, 65536, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.st_bad_el, 32768, 65536);
+        vec_decommit_keep(&mut self.st_bad, 32768, 65536);
         if self.def_of.len() != 0 {
             self.def_of.clear_keeping(8192);
         }
         self.six.shrink();
         self.ps.get_mut().shrink();
-        vec_decommit_keep(&mut self.s_sm, 65536, 4 * 1024 * 1024);
-        vec_decommit_keep(&mut self.s_sv, 65536, 4 * 1024 * 1024);
-        vec_decommit_keep(self.s_lin.get_mut(), 65536, 4 * 1024 * 1024);
-        vec_decommit_keep(self.s_lin_st.get_mut(), 65536, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.s_sm, 32768, 65536);
+        vec_decommit_keep(&mut self.s_sv, 32768, 65536);
+        vec_decommit_keep(self.s_lin.get_mut(), 32768, 65536);
+        vec_decommit_keep(self.s_lin_st.get_mut(), 32768, 65536);
         reset_map(&mut self.s_mv, 4096);
         reset_map(&mut self.s_decide_memo, 4096);
-        vec_decommit_keep(&mut self.s_inst_vals, 65536, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.s_inst_vals, 32768, 65536);
         if self.lf_eqs.len() != 0 {
             self.lf_eqs.clear_keeping(4096);
         }
@@ -3704,7 +3762,7 @@ extend Prover {
         reset_map(&mut self.ptr_apart, 4096);
         reset_map(&mut self.held_by_ptr, 4096);
         reset_map(&mut self.claims_span, 4096);
-        vec_decommit_keep(&mut self.claims_pool, 65536, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.claims_pool, 32768, 65536);
         self.ov_src = 0;
         self.ov = self.ov_new(OV_BASE, NONE);
         reset_map(&mut self.pvars, 4096);
@@ -3718,24 +3776,24 @@ extend Prover {
         self.pp_def_seen.clear_keeping(8192);
         self.op_cbound.clear_keeping(4096);
         self.op_cupper_ix.clear_keeping(4096);
-        vec_decommit_keep(&mut self.op_cupper_vals, 65536, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.op_cupper_vals, 32768, 65536);
         self.op_ceq_ix.clear_keeping(4096);
-        vec_decommit_keep(&mut self.op_ceq_vals, 65536, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.op_ceq_vals, 32768, 65536);
         self.op_peers_ix.clear_keeping(4096);
-        // Phase 3: cap recycled pool lengths and decommit oversized scratch vectors (>4 MiB) before next body.
-        vec_decommit_keep(&mut self.op_peers_vals, 65536, 4 * 1024 * 1024);
+        // Phase 3: cap recycled pool lengths and decommit oversized scratch vectors (>64 KiB) before next body.
+        vec_decommit_keep(&mut self.op_peers_vals, 32768, 65536);
         if self.op_const_pool.len() > 8 {
             self.op_const_pool.truncate(8);
         }
-        vec_decommit_keep(&mut self.pp_list, 65536, 4 * 1024 * 1024);
-        vec_decommit_keep(&mut self.fac_pool, 65536, 4 * 1024 * 1024);
+        vec_decommit_keep(&mut self.pp_list, 32768, 65536);
+        vec_decommit_keep(&mut self.fac_pool, 32768, 65536);
         if self.fac_spans.capacity() > 8192 {
             self.fac_spans = Vector::<u64>::new();
         } else {
             self.fac_spans.clear_copy();
         }
-        if self.sub_pool.len() > 16 {
-            self.sub_pool.truncate(16);
+        if self.sub_pool.len() > 8 {
+            self.sub_pool.truncate(8);
         }
         for i in 0..self.sub_pool.len() {
             if self.sub_pool.at(i).state.capacity() > 2048 || self.sub_pool.at(i).conds.capacity() > 1024 {
@@ -3748,8 +3806,8 @@ extend Prover {
                 };
             }
         }
-        if self.path_pool.len() > 16 {
-            self.path_pool.truncate(16);
+        if self.path_pool.len() > 8 {
+            self.path_pool.truncate(8);
         }
         for i in 0..self.path_pool.len() {
             if self.path_pool.at(i).state.capacity() > 2048 || self.path_pool.at(i).pc.capacity() > 1024 {
@@ -3759,19 +3817,24 @@ extend Prover {
         if self.subs_pool.len() > 8 {
             self.subs_pool.truncate(8);
         }
-        if self.u32_pool.len() > 16 {
-            self.u32_pool.truncate(16);
+        for i in 0..self.subs_pool.len() {
+            if self.subs_pool.at(i).capacity() > 64 {
+                *self.subs_pool.index_mut(i) = Vector::<Sub>::new();
+            }
+        }
+        if self.u32_pool.len() > 8 {
+            self.u32_pool.truncate(8);
         }
         for i in 0..self.u32_pool.len() {
-            if self.u32_pool.at(i).capacity() > 8192 {
+            if self.u32_pool.at(i).capacity() > 2048 {
                 *self.u32_pool.index_mut(i) = Vector::<u32>::new();
             }
         }
-        if self.u64_pool.len() > 16 {
-            self.u64_pool.truncate(16);
+        if self.u64_pool.len() > 8 {
+            self.u64_pool.truncate(8);
         }
         for i in 0..self.u64_pool.len() {
-            if self.u64_pool.at(i).capacity() > 8192 {
+            if self.u64_pool.at(i).capacity() > 2048 {
                 *self.u64_pool.index_mut(i) = Vector::<u64>::new();
             }
         }

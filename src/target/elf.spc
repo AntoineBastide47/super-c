@@ -241,6 +241,12 @@ extend ElfScratch {
     pub(package) const fn new() ElfScratch {
         return ElfScratch {};
     }
+
+    pub(package) const fn shrink_if_large(self: &mut Self) {
+        if self.syms.capacity() > 524288 || self.strtab.capacity() > 262144 || self.shstr.capacity() > 262144 || self.symix.capacity() > 16384 {
+            *self = ElfScratch::new();
+        }
+    }
 }
 
 /// Serialize `o` as an ELF64 relocatable object for arm64 (`a64`) or x86-64 into `out`, splitting sections per `split` (`ob::SPLIT_*`).

@@ -1234,7 +1234,7 @@ pub(package) fn recompile_with_disk(
         return true;
     }
     if changed.len() == 0 {
-        p.prove_resume = loader::ProveResume {};
+        p.prove_resume = loader::ProveResume::empty();
         let mut aff = Vector::<bool>::new();
         aff.resize_default(n);
         let mut scratch = Vector::<DiagRec>::new();
@@ -1263,7 +1263,7 @@ pub(package) fn recompile_with_disk(
         stats_line(p, "round", t0, st);
         return true;
     }
-    p.prove_resume = loader::ProveResume {};
+    p.prove_resume = loader::ProveResume::empty();
     let mut body_sliced = Vector::<bool>::new();
     let mut body_fn = Vector::<NodeId>::new();
     let mut shaped = Vector::<bool>::new();
@@ -2104,7 +2104,7 @@ pub(package) fn ensure_bodies(p: &mut loader::Package, i: usize) {
         return;
     }
     if resume_reads(p, i) {
-        p.prove_resume = loader::ProveResume {};
+        p.prove_resume = loader::ProveResume::empty();
     }
     let mut gone = Vector::<bool>::new();
     gone.resize_default(p.modules.len());
@@ -2435,7 +2435,7 @@ pub(package) fn borrowck_pending(
     }
     let ro = p.prove_resume.owner as usize;
     if ro != 0 && (ro > n || ovk[ro - 1] < 0 || p.bc_pending[ro - 1]) {
-        p.prove_resume = loader::ProveResume {};
+        p.prove_resume = loader::ProveResume::empty();
     }
     for m in 0..n {
         if p.prove_owed[m] && ovk[m] >= 0 && p.prove_resume.owner as usize != m + 1 {
@@ -2525,7 +2525,7 @@ pub(package) fn borrowck_pending(
                 yielded = proofs.is_none();
                 back = parse_back_demanded(p, &cirv) || back;
                 if back {
-                    p.prove_resume = loader::ProveResume {};
+                    p.prove_resume = loader::ProveResume::empty();
                 }
             }
             if !back || yielded {
@@ -2601,7 +2601,7 @@ fn hydrate_prove_sources(p: &mut loader::Package, keep: &irl::Keep, mods: &Vecto
         }
     }
     for i in 0..keep.kept.len() {
-        let q = keep.kept.at(i).body.module as usize;
+        let q = keep.kept.at(i).module as usize;
         if q < n && !p.hydrate_closure_sources(q) {
             return false;
         }
@@ -2693,7 +2693,7 @@ const fn resume_reads(p: &loader::Package, q: usize) bool {
         return true;
     }
     for i in 0..r.keep.kept.len() {
-        if r.keep.kept.at(i).body.module as usize == q {
+        if r.keep.kept.at(i).module as usize == q {
             return true;
         }
     }
@@ -2708,7 +2708,7 @@ fn resume_proofs(
     sctx: *mut void,
     out: &mut BcRound,
 ) bool {
-    let mut r = replace(&mut p.prove_resume, loader::ProveResume {});
+    let mut r = replace(&mut p.prove_resume, loader::ProveResume::empty());
     let m = (r.owner - 1) as usize;
     if err[m] {
         p.prove_owed.set(m, false);
@@ -2785,9 +2785,11 @@ fn prove_reach(
     let mut pc_bytes = p.prove_cache.retained_bytes();
     let mut scanned: usize = 0;
     let mut done = true;
+    let mut s_raw = Vector::<u8>::new();
+    let mut s_body = core::CoreBody::new(DefId { module: 0, node: NODE_NONE }, 0);
     for _ in 0..nitems + 1 {
         for i in scanned..keep.kept.len() {
-            let b = &keep.kept.at(i).body;
+            let b = keep.body_or_unpack(i, &mut s_raw, &mut s_body);
             for k in 0..b.blocks_len() {
                 let t = &b.block(k as u32).term;
                 if t.kind == core::TM_CALL && t.callee.module as usize < n {
@@ -2852,8 +2854,8 @@ fn prove_reach(
                 if pc_bytes < PROVE_CACHE_MAX {
                     for s2 in k0..keep.kept.len() {
                         let kb = keep.kept.at(s2);
-                        pc_bytes += kb.body.retained_bytes() as usize + kb.closures.capacity() * 4;
-                        unsafe (*pkg).prove_cache.insert(irl::KeptBody::copy(&kb.body, &kb.closures));
+                        pc_bytes += kb.retained_bytes();
+                        unsafe (*pkg).prove_cache.insert(irl::KeptBody::clone_from(kb, keep.spill_ptr(), &mut s_raw));
                         if pc_bytes >= PROVE_CACHE_MAX {
                             break;
                         }
@@ -2892,12 +2894,13 @@ fn prove_cached(p: &loader::Package, keep: &mut irl::Keep, q: ModuleId, node: No
             return false;
         },
     }
+    let mut c_raw = Vector::<u8>::new();
     for _ in 0..c.kept.len() + 1 {
         if work.len() == 0 {
             break;
         }
         let kb = c.kept.at(work.pop().unwrap() as usize);
-        keep.insert(irl::KeptBody::copy(&kb.body, &kb.closures));
+        keep.insert(irl::KeptBody::clone_from(kb, c.spill_ptr(), &mut c_raw));
         for k in 0..kb.closures.len() {
             if let Some(v) = c.ix.get(&skey_mix(0, q as u64 << 32 | kb.closures[k] as u64)) {
                 work.push(*v);
@@ -2910,7 +2913,7 @@ fn prove_cached(p: &loader::Package, keep: &mut irl::Keep, q: ModuleId, node: No
 fn prove_cache_drop(p: &mut loader::Package, gone: &Vector<bool>) {
     let mut old = replace(&mut p.prove_cache, irl::Keep::new());
     for i in 0..old.kept.len() {
-        let q = old.kept.at(i).body.module as usize;
+        let q = old.kept.at(i).module as usize;
         if q >= gone.len() || !gone[q] {
             p.prove_cache.insert(replace(old.kept.index_mut(i), irl::KeptBody::empty(0, NODE_NONE)));
         }

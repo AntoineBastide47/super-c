@@ -1472,7 +1472,7 @@ extend HashU32U32 {
         self.len = 0;
         if self.slots.len() > max_cap {
             let cap_bytes = self.slots.capacity() * sizeof(HashU32Slot);
-            if self.slots.len() > 1048576 || cap_bytes > 16 * 1024 * 1024 {
+            if self.slots.len() > 32768 || cap_bytes > 262144 {
                 self.slots = Vector::<HashU32Slot>::new();
                 self.now = 1;
                 return;
@@ -1688,7 +1688,7 @@ extend HybridU32Map {
     pub(package) fn clear_keeping(self: &mut Self, max_cap: usize) {
         self.clear();
         if self.fast.len() > 4096 {
-            vec_decommit_trunc(&mut self.fast, 0, 16384, 262144);
+            vec_decommit_trunc(&mut self.fast, 0, 16384, 65536);
             self.now = 1;
         }
         if self.ovf.slots.len() != 0 {
@@ -1874,7 +1874,7 @@ extend HashU32Set {
         self.len = 0;
         if self.slots.len() > max_cap {
             let cap_bytes = self.slots.capacity() * sizeof(HashU32SetSlot);
-            if self.slots.len() > 1048576 || cap_bytes > 16 * 1024 * 1024 {
+            if self.slots.len() > 32768 || cap_bytes > 262144 {
                 self.slots = Vector::<HashU32SetSlot>::new();
                 self.now = 1;
                 return;
@@ -2027,7 +2027,7 @@ extend HashU64U32 {
         self.len = 0;
         if self.slots.len() > max_cap {
             let cap_bytes = self.slots.capacity() * sizeof(HashU64Slot);
-            if self.slots.len() > 1048576 || cap_bytes > 16 * 1024 * 1024 {
+            if self.slots.len() > 32768 || cap_bytes > 262144 {
                 self.slots.clear_copy();
                 self.slots = Vector::<HashU64Slot>::new();
                 self.now = 1;

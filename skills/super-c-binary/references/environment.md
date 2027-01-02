@@ -22,6 +22,7 @@
 | `SC_UNITY_MAX` | C byte cap for single-unit `--emit-c` `__sc_unity.c` (default 2 MiB; `1` forces packs; `0` disables unity/packs) |
 | `SC_JOBSERVER` | Shared slot jobserver (`<slots>,<fd>` POSIX, `<slots>,<path>` Windows; `none` starts a private tree) |
 | `SC_BUILD_MEM_BUDGET` | Cap estimated in-flight bytes across parallel jobs (`64M`, `2G`; invalid value is fatal) |
+| `SC_IR_SPILL` | `0`: disable POSIX temp-file spilling of packed `KeptBody` records (`src/ir/pack.spc`) |
 | `SC_BLOCK_COUNTS` | `-fblock-counts` binary: append per-function block counts on exit (`%p` = pid) |
 | `SC_BLOCK_PROFILE` | `-fblock-counts` binary: append per-block counts on exit for `SC_PROFILE_USE` |
 | `SC_BRANCH_HINTS` | `-fbranch-hint-check` binary: write sorted JSONL `likely()`/`unlikely()` hit/miss counts on exit (`-` or unset = stderr) |
