@@ -1,0 +1,11 @@
+id = "super-c"
+name = "Super-C"
+version = "0.1.0"
+schema_version = 1
+authors = ["Super-C Contributors"]
+description = "Super-C language support via super-c lsp"
+repository = "https://github.com/AntoineBastide47/super-c"
+
+[language_servers.super-c]
+name = "Super-C"
+languages = ["Super-C", "Super-C LIR"]

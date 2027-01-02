@@ -22,6 +22,8 @@ import build_system::manifest as bman;
 import build_system::build as bsys;
 import build_system::update as bupd;
 import lsp::server as lsp_srv;
+import lsp::install as lsp_inst;
+import lsp::install_tui as lsp_tui;
 import bindgen::bindgen as bindgen;
 import api::protocol as pr;
 import api::server as tsrv;
@@ -541,10 +543,13 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         },
         MODE_LSP => {
             while i < argc {
-                if argv[i] == "--capabilities" || argv[i] == "--version" || argv[i] == "--step" {} else if !co.common_flag(
-                    argv[i],
-                ) {
-                    co.reject(argv[i]);
+                let a = argv[i];
+                if a == "--capabilities" || a == "--version" || a == "--step" || a == "--stdio" || a == "install" || a == "uninstall" || a == "--uninstall" || a == "--all" || a == "--ask" || a == "--dry-run" || a.starts_with(
+                    "--editor=",
+                ) {} else if a == "--editor" && i + 1 < argc {
+                    i = i + 1;
+                } else if !co.common_flag(a) {
+                    co.reject(a);
                 }
                 i = i + 1;
             }
@@ -1322,6 +1327,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         return tsrv::run_socket(ts, ts_socket);
     }
     if mode == Mode::MODE_LSP {
+        let mut force_stdio = false;
         for i in 2..argv.len() {
             if argv[i] == "--capabilities" {
                 let caps = lsp_srv::capabilities_with(true, true, true);
@@ -1335,6 +1341,13 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             if argv[i] == "--step" {
                 return lsp_srv::init_step_session(&std_dir, co.target);
             }
+            if argv[i] == "--stdio" {
+                force_stdio = true;
+            }
+        }
+        let inst_opts = lsp_inst::parse_install_opts(&argv);
+        if inst_opts.explicit_subcmd || !force_stdio && lsp_tui::is_interactive_tty() {
+            return lsp_inst::run_install_cli(&inst_opts);
         }
         let rc = lsp_srv::run(&std_dir, co.target);
         return rc;

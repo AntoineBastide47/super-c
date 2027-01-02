@@ -1,0 +1,6 @@
+name = "Super-C"
+path_suffixes = ["spc"]
+line_comments = ["// "]
+block_comment = ["/* ", " */"]
+tab_size = 4
+hard_tabs = false

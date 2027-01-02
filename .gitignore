@@ -38,6 +38,7 @@ __pycache__/
 # Generated folders and files
 **/build
 super-c
+!editors/zed/languages/super-c/
 stage*-super-c
 super-c.wasm
 profile.json.gz

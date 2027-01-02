@@ -325,7 +325,7 @@ COMMANDS:
     clean [--full]         sweep the global cache and build/ (--full: delete build/ instead)
     fmt  [<path>...]       format source in place (or verify with --check)
     lint [<path>...]       report lint warnings (apply fixes with --fix)
-    lsp                    run the language server over stdio
+    lsp [install|uninstall] run the language server over stdio (in a terminal, install editor LSP)
     new <name>             scaffold a new project directory
     init                   scaffold a project in the current directory
     vendor <src> [name]    copy a git repository or a local folder into vendor/<name>

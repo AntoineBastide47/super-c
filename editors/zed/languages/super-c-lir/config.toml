@@ -1,0 +1,5 @@
+name = "Super-C LIR"
+path_suffixes = ["lir"]
+line_comments = ["; "]
+tab_size = 4
+hard_tabs = false
