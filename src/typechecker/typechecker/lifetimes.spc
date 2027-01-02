@@ -1719,7 +1719,7 @@ extend<'a> TypeChecker<'a> {
             if rd.node == NODE_NONE || args.len == 0 {
                 return packed;
             }
-            let ncalleeLt = self.variance_nlt(rd);
+            let ncallee_lt = self.variance_nlt(rd);
             let mut p = packed;
             let mut lti: i32 = 0;
             let mut tyi: i32 = 0;
@@ -1730,7 +1730,7 @@ extend<'a> TypeChecker<'a> {
                     cvar = self.variance_param(rd, lti);
                     lti = lti + 1;
                 } else {
-                    cvar = self.variance_param(rd, ncalleeLt + tyi);
+                    cvar = self.variance_param(rd, ncallee_lt + tyi);
                     tyi = tyi + 1;
                 }
                 p = self.variance_walk(dd, aid, self.v_transform(ctx, cvar), p, depth + 1);

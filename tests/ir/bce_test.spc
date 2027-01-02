@@ -256,7 +256,7 @@ fn safety_mutation_and_zst(b: &mut h::ExitBatch) {
 // a range check from the facts of its bounds; the length of `[T; N]` is the constant N.
 @test
 fn removal_array_constant_bounds() {
-    let SRC: str = M"(fn two(m: &[[i32; 8]; 4], i: usize, j: usize) i32 {
+    const SRC: str = M"(fn two(m: &[[i32; 8]; 4], i: usize, j: usize) i32 {
     if i < 4 && j < 8 {
         return m[i][j];
     }
@@ -336,7 +336,7 @@ fn bce_clamp(a: &[i32; 16], i: i64) i32 {
 // minimum with `len - 1` after a non-empty test.
 @test
 fn removal_slice_offsets() {
-    let SRC: str = M"(fn bce_pairs(a: []i32) i32 {
+    const SRC: str = M"(fn bce_pairs(a: []i32) i32 {
     let mut s = 0;
     let mut i: usize = 0;
     while i + 1 < a.len() {
@@ -610,7 +610,7 @@ fn bce_eq_len_field(a: []i32, b: []i32) i32 {
 
 @test
 fn removal_canonical_loops() {
-    let SRC: str = M"(pub struct T { pub c: Array<u8, 256> }
+    const SRC: str = M"(pub struct T { pub c: Array<u8, 256> }
 fn sum_in(s: []i32) i32 {
     let mut t = 0;
     for v in s { t += v; }
@@ -652,7 +652,7 @@ pub fn add7(a: &mut [i32; 1024]) {
 
 @test
 fn removal_keeps_unproved() {
-    let SRC: str = M"(struct W<'a> { pub s: []'a i32 }
+    const SRC: str = M"(struct W<'a> { pub s: []'a i32 }
 fn poke() {}
 fn get_dyn(s: []i32, i: usize) i32 { return s[i]; }
 fn get_mut(v: &mut Vector<i32>, i: usize) i32 {
@@ -796,14 +796,14 @@ fn verifier_rejects_malformed_checks() {
 
 fn affine_guard_removes_check(b: &mut h::ExitBatch) {
     // the exact `k + 1` value proven by the dominating guard re-proves at the access.
-    let SRC: str = "fn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for i in 0..64 {\n        v.push(i);\n    }\n    let k = argv.len() + 20;\n    let mut s = 0;\n    if k + 1 < v.len() {\n        s += v[k + 1];\n    }\n    return s - 22;\n}\n";
+    const SRC: str = "fn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for i in 0..64 {\n        v.push(i);\n    }\n    let k = argv.len() + 20;\n    let mut s = 0;\n    if k + 1 < v.len() {\n        s += v[k + 1];\n    }\n    return s - 22;\n}\n";
     expect_c_user("affine guard removes the body check", SRC, "__sc_bounds(", false);
     b.add("affine guard behavior", SRC, 0);
 }
 
 fn coalescing_groups_adjacent_checks(b: &mut h::ExitBatch) {
     // Three adjacent accesses collapse to ONE group check at the first site.
-    let SRC: str = "fn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for i in 0..64 {\n        v.push(i);\n    }\n    let j = argv.len() + 40;\n    let x = v[j];\n    let y = v[j + 1];\n    let z = v[j + 2];\n    return x + y + z - 126;\n}\n";
+    const SRC: str = "fn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for i in 0..64 {\n        v.push(i);\n    }\n    let j = argv.len() + 40;\n    let x = v[j];\n    let y = v[j + 1];\n    let z = v[j + 2];\n    return x + y + z - 126;\n}\n";
     let c = h::compile_c_user(SRC);
     assert(c.ok(), "coalescing snippet compiles");
     assert(spelled(&c, "__sc_bounds_group("), "group check emitted");
@@ -811,7 +811,7 @@ fn coalescing_groups_adjacent_checks(b: &mut h::ExitBatch) {
     b.add("group behavior", SRC, 0);
     // Where overflow traps (opt-level 0 and 1), a sum between two members panics first when it
     // overflows: the group stops before it, and the program traps on the overflow.
-    let SUM: str = "fn main(argv: Vector<str>) i32 {\n    let a: [i32; 4] = [1, 2, 3, 2147483647];\n    let j = argv.len() + 2; // == 3: a[j + 1] is out of bounds\n    let x = a[j];\n    let t = x + 1;\n    return t + a[j + 1];\n}\n";
+    const SUM: str = "fn main(argv: Vector<str>) i32 {\n    let a: [i32; 4] = [1, 2, 3, 2147483647];\n    let j = argv.len() + 2; // == 3: a[j + 1] is out of bounds\n    let x = a[j];\n    let t = x + 1;\n    return t + a[j + 1];\n}\n";
     b.add_trap("an overflow between two members traps first", SUM, "attempt to add with overflow");
 }
 
@@ -844,11 +844,11 @@ extend Buf as Index<i32, []i32> {
 fn guard_widening_groups_any_container() {
     // Three guards over one root and one length, with pure code between: one group test at the first,
     // and the member guards fold, for std's Vector and for the program's own container alike.
-    let SRC = format(
+    let src = format(
         "{}fn tri_user(b: &Buf, j: usize) i32 {{\n    let x = b[j];\n    let y = b[j + 1];\n    let z = b[j + 2];\n    return x + y + z;\n}}\nfn tri_vec(v: &Vector<i32>, j: usize) i32 {{\n    let x = v[j];\n    let y = v[j + 1];\n    let z = v[j + 2];\n    return x + y + z;\n}}\nfn tri_sum(v: &Vector<i32>, j: usize) i32 {{\n    return v[j] + v[j + 1] + v[j + 2];\n}}\nfn sum_user(b: &Buf) i32 {{\n    let mut s = 0;\n    for i in 0..b.n {{\n        s += b[i];\n    }}\n    return s;\n}}\n",
         BUF,
     );
-    let c = h::compile_c_user(&SRC);
+    let c = h::compile_c_user(&src);
     assert(c.ok(), "guard widening cases compile");
     let code = unsafe str::from_cstr(c.code);
     check_in_fn("a user container's guards widen", code, "int32_t tri_user(", "__sc_bounds_group(", true);
@@ -863,22 +863,22 @@ fn guard_widening_groups_any_container() {
 
 fn guard_widening_keeps_its_panic(b: &mut h::ExitBatch) {
     // The widened test fails with the guards' own panic, and only where a member would.
-    let SRC = format(
+    let src = format(
         "{}fn tri(b: &Buf, j: usize) i32 {{\n    return b[j] + b[j + 1] + b[j + 2];\n}}\nfn main(argv: Vector<str>) i32 {{\n    let mut v = Vector::<i32>::new();\n    for i in 0..64 {{\n        v.push(i);\n    }}\n    let b = Buf {{ ptr: v.as_ptr(), n: v.len() }};\n    return tri(&b, argv.len() + 60) - 186;\n}}\n",
         BUF,
     );
-    b.add("the last member in range", &SRC, 0);
-    let BAD = SRC.replace("argv.len() + 60", "argv.len() + 61");
-    b.add_trap("the last member out of range", &BAD, "panic: Buf[i]: index out of bounds");
+    b.add("the last member in range", &src, 0);
+    let bad = src.replace("argv.len() + 60", "argv.len() + 61");
+    b.add_trap("the last member out of range", &bad, "panic: Buf[i]: index out of bounds");
 }
 
 @test
 fn guard_widening_stops_at_effects_and_other_panics() {
-    let SRC = format(
+    let src = format(
         "{}fn f_store(b: &Buf, j: usize, out: &mut i32) i32 {{\n    let x = b[j];\n    *out = x;\n    return x + b[j + 1];\n}}\nfn g_same(s: []i32, j: usize) i32 {{\n    if j >= s.len() {{\n        panic(\"out\");\n    }}\n    if j + 1 >= s.len() {{\n        panic(\"out\");\n    }}\n    return 0;\n}}\nfn g_differ(s: []i32, j: usize) i32 {{\n    if j >= s.len() {{\n        panic(\"first\");\n    }}\n    if j + 1 >= s.len() {{\n        panic(\"second\");\n    }}\n    return 0;\n}}\n",
         BUF,
     );
-    let c = h::compile_c_user(&SRC);
+    let c = h::compile_c_user(&src);
     assert(c.ok(), "guard widening effect cases compile");
     let code = unsafe str::from_cstr(c.code);
     check_in_fn("no group across a store", code, "int32_t f_store(", "__sc_bounds_group(", false);
@@ -889,7 +889,7 @@ fn guard_widening_stops_at_effects_and_other_panics() {
 
 fn coalescing_blocked_by_mutation(b: &mut h::ExitBatch) {
     // A growth call between the accesses invalidates the group: per-element checks stay.
-    let SRC: str = "fn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for i in 0..64 {\n        v.push(i);\n    }\n    let j = argv.len() + 40;\n    let mut s = 0;\n    s += v[j];\n    v.push(64);\n    s += v[j + 1];\n    return s - 83;\n}\n";
+    const SRC: str = "fn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for i in 0..64 {\n        v.push(i);\n    }\n    let j = argv.len() + 40;\n    let mut s = 0;\n    s += v[j];\n    v.push(64);\n    s += v[j + 1];\n    return s - 83;\n}\n";
     let c = h::compile_c_user(SRC);
     assert(c.ok(), "blocked group snippet compiles");
     assert(!spelled(&c, "__sc_bounds_group("), "no group across a mutating call");
@@ -1088,7 +1088,7 @@ fn sig_escaped_ref_kills() {
 
 @test
 fn sig_held_target_kills() {
-    let SRC: str = M"(struct G<'a> {
+    const SRC: str = M"(struct G<'a> {
     v: &'a mut Vector<i32>,
 }
 extend<'a> G<'a> as Free {
@@ -1280,7 +1280,7 @@ fn loop_header_kills_lengths_the_loop_writes_cases(b: &mut h::ExitBatch) {
 fn interval_facts_remove_strided_checks(b: &mut h::ExitBatch) {
     // `n = len - len % 4` is a multiple of 4 below the length and `i` steps by 4 from 0, so
     // `i + 3 < n <= len` for every access of the unrolled body.
-    let SRC: str = "fn sum4(s: []i32) i32 {\n    let n = s.len() - s.len() % 4;\n    let mut t = 0;\n    let mut i: usize = 0;\n    while i < n {\n        t += s[i] + s[i + 1] + s[i + 2] + s[i + 3];\n        i += 4;\n    }\n    return t;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    return sum4(v[0..v.len()]) - 28;\n}\n";
+    const SRC: str = "fn sum4(s: []i32) i32 {\n    let n = s.len() - s.len() % 4;\n    let mut t = 0;\n    let mut i: usize = 0;\n    while i < n {\n        t += s[i] + s[i + 1] + s[i + 2] + s[i + 3];\n        i += 4;\n    }\n    return t;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    return sum4(v[0..v.len()]) - 28;\n}\n";
     let c = h::compile_c_user(SRC);
     assert(c.ok(), "strided sum compiles");
     assert(!spelled(&c, "__sc_bounds("), "no element check");
@@ -1290,7 +1290,7 @@ fn interval_facts_remove_strided_checks(b: &mut h::ExitBatch) {
 
 fn interval_join_keeps_the_hull(b: &mut h::ExitBatch) {
     // `k` is 2 or 5 after the join and the length is at least 8 past the guard.
-    let SRC: str = "fn hull(s: []i32, c: bool) i32 {\n    if s.len() < 8 {\n        return 0;\n    }\n    let k: usize = if c {\n        2\n    } else {\n        5\n    };\n    return s[k];\n}\nfn masked(s: []i32, k: usize) i32 {\n    if s.len() >= 8 {\n        return s[k & 7] + s[k % 8];\n    }\n    return 0;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..8 {\n        v.push(k);\n    }\n    let s: []i32 = v[0..8];\n    return hull(s, argv.len() == 1) + masked(s, argv.len() + 8) - 4;\n}\n";
+    const SRC: str = "fn hull(s: []i32, c: bool) i32 {\n    if s.len() < 8 {\n        return 0;\n    }\n    let k: usize = if c {\n        2\n    } else {\n        5\n    };\n    return s[k];\n}\nfn masked(s: []i32, k: usize) i32 {\n    if s.len() >= 8 {\n        return s[k & 7] + s[k % 8];\n    }\n    return 0;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..8 {\n        v.push(k);\n    }\n    let s: []i32 = v[0..8];\n    return hull(s, argv.len() == 1) + masked(s, argv.len() + 8) - 4;\n}\n";
     expect_c_user("hull and mask bounds prove the accesses", SRC, "__sc_bounds(", false);
     b.add("hull behavior", SRC, 0);
 }
@@ -1298,7 +1298,7 @@ fn interval_join_keeps_the_hull(b: &mut h::ExitBatch) {
 // `for i in iter::rev(s..e)` counts down from `e` while `i > s`: the values, empty and reversed ranges,
 // a signed range, `break` and `continue`, and the evaluation of each bound once, start first.
 fn reverse_range_loops(b: &mut h::ExitBatch) {
-    let SRC: str = "import std::iter;\n@noinline\nfn bce_revsum(a: []i32) i32 {\n    let mut s: i32 = 0;\n    for i in iter::rev(0..a.len()) {\n        s = s * 3 + a[i];\n    }\n    return s;\n}\nfn bound(g: &mut i64, v: i64, w: i64) i64 {\n    *g = *g * 10 + w;\n    return v;\n}\nfn main(argv: Vector<str>) i32 {\n    let z = argv.len() - 1;\n    let v: [i32; 4] = [1, 2, 3, 4];\n    if bce_revsum(v[0..4]) != 142 {\n        return 1;\n    }\n    let mut t: i64 = 0;\n    for i in iter::rev((3 + z)..(3 + z)) {\n        t += i as i64 + 1;\n    }\n    for i in iter::rev((5 + z)..(2 + z)) {\n        t += i as i64 + 1;\n    }\n    if t != 0 {\n        return 2;\n    }\n    for i in iter::rev((-3 + z as i64)..(2 + z as i64)) {\n        if i == 0 {\n            continue;\n        }\n        if i == -3 {\n            break;\n        }\n        t = t * 10 + i + 5;\n    }\n    if t != 643 {\n        return 3;\n    }\n    let mut g: i64 = 0;\n    t = 0;\n    for i in iter::rev(bound(&mut g, 1, 1)..bound(&mut g, 4, 2)) {\n        t = t * 10 + i;\n    }\n    if t != 321 || g != 12 {\n        return 4;\n    }\n    return 0;\n}\n";
+    const SRC: str = "import std::iter;\n@noinline\nfn bce_revsum(a: []i32) i32 {\n    let mut s: i32 = 0;\n    for i in iter::rev(0..a.len()) {\n        s = s * 3 + a[i];\n    }\n    return s;\n}\nfn bound(g: &mut i64, v: i64, w: i64) i64 {\n    *g = *g * 10 + w;\n    return v;\n}\nfn main(argv: Vector<str>) i32 {\n    let z = argv.len() - 1;\n    let v: [i32; 4] = [1, 2, 3, 4];\n    if bce_revsum(v[0..4]) != 142 {\n        return 1;\n    }\n    let mut t: i64 = 0;\n    for i in iter::rev((3 + z)..(3 + z)) {\n        t += i as i64 + 1;\n    }\n    for i in iter::rev((5 + z)..(2 + z)) {\n        t += i as i64 + 1;\n    }\n    if t != 0 {\n        return 2;\n    }\n    for i in iter::rev((-3 + z as i64)..(2 + z as i64)) {\n        if i == 0 {\n            continue;\n        }\n        if i == -3 {\n            break;\n        }\n        t = t * 10 + i + 5;\n    }\n    if t != 643 {\n        return 3;\n    }\n    let mut g: i64 = 0;\n    t = 0;\n    for i in iter::rev(bound(&mut g, 1, 1)..bound(&mut g, 4, 2)) {\n        t = t * 10 + i;\n    }\n    if t != 321 || g != 12 {\n        return 4;\n    }\n    return 0;\n}\n";
     // the in-process C emission sees no std module: a project build emits the C
     let cb = h::diff_build(SRC, ["--emit-c"]);
     assert(cb.built, "a reverse range loop builds");
@@ -1309,7 +1309,7 @@ fn reverse_range_loops(b: &mut h::ExitBatch) {
 
 fn interval_widening_terminates_on_nested_loops(b: &mut h::ExitBatch) {
     // Both headers widen; the branch bounds `j < i < 64` still prove the inner access.
-    let SRC: str = "fn nested(s: []i32) i32 {\n    if s.len() < 64 {\n        return 0;\n    }\n    let mut t = 0;\n    let mut i: usize = 0;\n    while i < 64 {\n        let mut j: usize = 0;\n        while j < i {\n            t += s[j];\n            j += 1;\n        }\n        i += 1;\n    }\n    return t;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for _k in 0..64 {\n        v.push(1);\n    }\n    return nested(v[0..64]) - 2016 + argv.len() as i32 - 1;\n}\n";
+    const SRC: str = "fn nested(s: []i32) i32 {\n    if s.len() < 64 {\n        return 0;\n    }\n    let mut t = 0;\n    let mut i: usize = 0;\n    while i < 64 {\n        let mut j: usize = 0;\n        while j < i {\n            t += s[j];\n            j += 1;\n        }\n        i += 1;\n    }\n    return t;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for _k in 0..64 {\n        v.push(1);\n    }\n    return nested(v[0..64]) - 2016 + argv.len() as i32 - 1;\n}\n";
     expect_c_user("the inner access is proven", SRC, "__sc_bounds(", false);
     b.add("nested behavior", SRC, 0);
 }
@@ -1412,23 +1412,23 @@ extend VecProgs {
 @test
 fn vector_access_group_checks() {
     let mut vp = VecProgs::new();
-    let STRIDED: str = "import std::simd;\nfn sum(s: []i32, d: []mut i32) i32 {\n    let n = s.len() - s.len() % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < n {\n        let v = simd::load::<i32, 4>(s, i);\n        acc = acc.wrapping_add(v);\n        i += 4;\n    }\n    return acc[0] + acc[3] + d.len() as i32;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let mut d = [0; 4];\n    return sum(v[0..v.len()], d) - 18;\n}\n";
+    const STRIDED: str = "import std::simd;\nfn sum(s: []i32, d: []mut i32) i32 {\n    let n = s.len() - s.len() % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < n {\n        let v = simd::load::<i32, 4>(s, i);\n        acc = acc.wrapping_add(v);\n        i += 4;\n    }\n    return acc[0] + acc[3] + d.len() as i32;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let mut d = [0; 4];\n    return sum(v[0..v.len()], d) - 18;\n}\n";
     vp.add("the strided load is proven", STRIDED, false, "");
-    let BARE: str = "import std::simd;\nfn sum(s: []i32) i32 {\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < s.len() {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 8 {\n        v.push(k as i32);\n    }\n    return sum(v[0..v.len()]);\n}\n";
+    const BARE: str = "import std::simd;\nfn sum(s: []i32) i32 {\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < s.len() {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 8 {\n        v.push(k as i32);\n    }\n    return sum(v[0..v.len()]);\n}\n";
     vp.add(
         "the bare length keeps the check: the last partial load traps",
         BARE,
         true,
         "4 lanes from 8 but the length is 9",
     );
-    let SHRINK: str = "import std::simd;\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 7 {\n        v.push(k as i32);\n    }\n    let n = v.len() - v.len() % 4;\n    let mut t = 0;\n    let mut i: usize = 0;\n    while i < n {\n        t += simd::load::<i32, 4>(v[0..v.len()], i)[0];\n        let _ = v.pop();\n        let _ = v.pop();\n        let _ = v.pop();\n        i += 4;\n    }\n    return t;\n}\n";
+    const SHRINK: str = "import std::simd;\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 7 {\n        v.push(k as i32);\n    }\n    let n = v.len() - v.len() % 4;\n    let mut t = 0;\n    let mut i: usize = 0;\n    while i < n {\n        t += simd::load::<i32, 4>(v[0..v.len()], i)[0];\n        let _ = v.pop();\n        let _ = v.pop();\n        let _ = v.pop();\n        i += 4;\n    }\n    return t;\n}\n";
     vp.add(
         "a pop in the loop keeps the check: the load past the shrunk length traps",
         SHRINK,
         true,
         "4 lanes from 4 but the length is 5",
     );
-    let BETWEEN: str = "import std::simd;\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 7 {\n        v.push(k as i32);\n    }\n    let i = argv.len() + 3; // == 4\n    if i + 4 > v.len() {\n        return 9;\n    }\n    let a = simd::load::<i32, 4>(v[0..v.len()], i);\n    let _ = v.pop();\n    let b = simd::load::<i32, 4>(v[0..v.len()], i);\n    return a[0] + b[0];\n}\n";
+    const BETWEEN: str = "import std::simd;\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 7 {\n        v.push(k as i32);\n    }\n    let i = argv.len() + 3; // == 4\n    if i + 4 > v.len() {\n        return 9;\n    }\n    let a = simd::load::<i32, 4>(v[0..v.len()], i);\n    let _ = v.pop();\n    let b = simd::load::<i32, 4>(v[0..v.len()], i);\n    return a[0] + b[0];\n}\n";
     vp.add(
         "a store to the length's base keeps the second check, which traps",
         BETWEEN,
@@ -1437,9 +1437,9 @@ fn vector_access_group_checks() {
     );
     // A slice built by a struct literal: its length is the value of its `len` operand, so the loop
     // over that value's aligned part is proven; a later write to the field keeps the check.
-    let VIEW: str = "import std::simd;\nfn sum(p: *const i32, n: usize) i32 {\n    let s = unsafe Slice::<i32> { ptr: p, len: n };\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, s.len) - 4;\n}\n";
+    const VIEW: str = "import std::simd;\nfn sum(p: *const i32, n: usize) i32 {\n    let s = unsafe Slice::<i32> { ptr: p, len: n };\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, s.len) - 4;\n}\n";
     vp.add("a view literal's length is its len operand", VIEW, false, "");
-    let VIEW_SET: str = "import std::simd;\nfn sum(p: *const i32, n: usize) i32 {\n    let mut s = unsafe Slice::<i32> { ptr: p, len: n };\n    unsafe s.len = n - 3;\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, s.len) - 4;\n}\n";
+    const VIEW_SET: str = "import std::simd;\nfn sum(p: *const i32, n: usize) i32 {\n    let mut s = unsafe Slice::<i32> { ptr: p, len: n };\n    unsafe s.len = n - 3;\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, s.len) - 4;\n}\n";
     vp.add(
         "a write to the view's len keeps the check: the second load traps",
         VIEW_SET,
@@ -1448,9 +1448,9 @@ fn vector_access_group_checks() {
     );
     // A function that returns a view of its parameter's length (`ir::capture`): its call's result has
     // the argument's length, as the literal has; a function that returns another length keeps the check.
-    let VIEW_GENERIC: str = "import std::simd;\nfn view<'a, T>(p: *const T, n: usize) []'a T {\n    return unsafe Slice::<T> { ptr: p, len: n };\n}\nfn sum(p: *const i32, n: usize) i32 {\n    let s = view(p, n);\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, s.len) - 4;\n}\n";
+    const VIEW_GENERIC: str = "import std::simd;\nfn view<'a, T>(p: *const T, n: usize) []'a T {\n    return unsafe Slice::<T> { ptr: p, len: n };\n}\nfn sum(p: *const i32, n: usize) i32 {\n    let s = view(p, n);\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, s.len) - 4;\n}\n";
     vp.add("a call that returns a view of its argument's length", VIEW_GENERIC, false, "");
-    let VIEW_CALL_SHORT: str = "import std::simd;\nfn view<'a, T>(p: *const T, n: usize) []'a T {\n    return unsafe Slice::<T> { ptr: p, len: n - 3 };\n}\nfn sum(p: *const i32, n: usize) i32 {\n    let s = view(p, n);\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, s.len) - 4;\n}\n";
+    const VIEW_CALL_SHORT: str = "import std::simd;\nfn view<'a, T>(p: *const T, n: usize) []'a T {\n    return unsafe Slice::<T> { ptr: p, len: n - 3 };\n}\nfn sum(p: *const i32, n: usize) i32 {\n    let s = view(p, n);\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, s.len) - 4;\n}\n";
     vp.add(
         "a call that returns a view of another length keeps the check",
         VIEW_CALL_SHORT,
@@ -1460,13 +1460,13 @@ fn vector_access_group_checks() {
     // A view a call returns has the length of the argument its callee builds the view from, through a
     // chain of such calls, called or inlined (the inlined result moves through the callee's result
     // slots); a callee that changes that parameter first gives no length.
-    let VIEW_CALL: str = "import std::simd;\n@noinline\nfn view<'a>(p: *const i32, n: usize) []'a i32 {\n    return unsafe Slice::<i32> { ptr: p, len: n };\n}\nfn sum(p: *const i32, n: usize) i32 {\n    let s = view(p, n);\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, s.len) - 4;\n}\n";
+    const VIEW_CALL: str = "import std::simd;\n@noinline\nfn view<'a>(p: *const i32, n: usize) []'a i32 {\n    return unsafe Slice::<i32> { ptr: p, len: n };\n}\nfn sum(p: *const i32, n: usize) i32 {\n    let s = view(p, n);\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, s.len) - 4;\n}\n";
     vp.add("a call's view has its argument's length", VIEW_CALL, false, "");
-    let VIEW_CHAIN: str = "import std::simd;\nfn view<'a>(p: *const i32, n: usize) []'a i32 {\n    return unsafe Slice::<i32> { ptr: p, len: n };\n}\nfn outer<'a>(p: *const i32, k: usize) []'a i32 {\n    let s = view(p, k);\n    return s;\n}\nfn sum(p: *const i32, n: usize) i32 {\n    let s = outer(p, n);\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, s.len) - 4;\n}\n";
+    const VIEW_CHAIN: str = "import std::simd;\nfn view<'a>(p: *const i32, n: usize) []'a i32 {\n    return unsafe Slice::<i32> { ptr: p, len: n };\n}\nfn outer<'a>(p: *const i32, k: usize) []'a i32 {\n    let s = view(p, k);\n    return s;\n}\nfn sum(p: *const i32, n: usize) i32 {\n    let s = outer(p, n);\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, s.len) - 4;\n}\n";
     vp.add("a chain of inlined calls keeps the view's length", VIEW_CHAIN, false, "");
-    let VIEW_CHAIN_CALLS: str = "import std::simd;\n@noinline\nfn view<'a>(p: *const i32, n: usize) []'a i32 {\n    return unsafe Slice::<i32> { ptr: p, len: n };\n}\n@noinline\nfn outer<'a>(p: *const i32, k: usize) []'a i32 {\n    let s = view(p, k);\n    return s;\n}\nfn sum(p: *const i32, n: usize) i32 {\n    let s = outer(p, n);\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, s.len) - 4;\n}\n";
+    const VIEW_CHAIN_CALLS: str = "import std::simd;\n@noinline\nfn view<'a>(p: *const i32, n: usize) []'a i32 {\n    return unsafe Slice::<i32> { ptr: p, len: n };\n}\n@noinline\nfn outer<'a>(p: *const i32, k: usize) []'a i32 {\n    let s = view(p, k);\n    return s;\n}\nfn sum(p: *const i32, n: usize) i32 {\n    let s = outer(p, n);\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, s.len) - 4;\n}\n";
     vp.add("a chain of calls keeps the view's length", VIEW_CHAIN_CALLS, false, "");
-    let VIEW_CUT: str = "import std::simd;\n@noinline\nfn view<'a>(p: *const i32, mut n: usize) []'a i32 {\n    n = n - 3;\n    return unsafe Slice::<i32> { ptr: p, len: n };\n}\nfn sum(p: *const i32, n: usize) i32 {\n    let s = view(p, n);\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, s.len) - 4;\n}\n";
+    const VIEW_CUT: str = "import std::simd;\n@noinline\nfn view<'a>(p: *const i32, mut n: usize) []'a i32 {\n    n = n - 3;\n    return unsafe Slice::<i32> { ptr: p, len: n };\n}\nfn sum(p: *const i32, n: usize) i32 {\n    let s = view(p, n);\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, s.len) - 4;\n}\n";
     vp.add(
         "a callee that changes the length parameter keeps the check: the second load traps",
         VIEW_CUT,
@@ -1476,14 +1476,14 @@ fn vector_access_group_checks() {
     // A callee that writes the caller's length variable (through a reference argument; through a pointer
     // in a static, behind a chain of calls) gives no length: the view has the argument's value from
     // before the call, the variable another one after it.
-    let VIEW_WRITES_ARG: str = "import std::simd;\n@noinline\nfn view<'a>(p: *const i32, n: usize, q: &mut usize) []'a i32 {\n    *q = 4000;\n    return unsafe Slice::<i32> { ptr: p, len: n };\n}\nfn sum(p: *const i32, n0: usize) i32 {\n    let mut n = n0;\n    let s = view(p, n, &mut n);\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\n\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, 8) - 12;\n}\n";
+    const VIEW_WRITES_ARG: str = "import std::simd;\n@noinline\nfn view<'a>(p: *const i32, n: usize, q: &mut usize) []'a i32 {\n    *q = 4000;\n    return unsafe Slice::<i32> { ptr: p, len: n };\n}\nfn sum(p: *const i32, n0: usize) i32 {\n    let mut n = n0;\n    let s = view(p, n, &mut n);\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\n\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, 8) - 12;\n}\n";
     vp.add(
         "a callee that writes the length variable through a reference keeps the check",
         VIEW_WRITES_ARG,
         true,
         "4 lanes from 8 but the length is 8",
     );
-    let VIEW_WRITES_STATIC: str = "import std::simd;\nstatic mut G: *mut usize = null;\n@noinline\nfn view<'a>(p: *const i32, n: usize) []'a i32 {\n    unsafe {\n        *G = 4000;\n    }\n    return unsafe Slice::<i32> { ptr: p, len: n };\n}\n@noinline\nfn outer<'a>(p: *const i32, k: usize) []'a i32 {\n    return view(p, k);\n}\nfn sum(p: *const i32, n0: usize) i32 {\n    let mut n = n0;\n    unsafe {\n        G = &mut n as *mut usize;\n    }\n    let s = outer(p, n);\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\n\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, 8) - 12;\n}\n";
+    const VIEW_WRITES_STATIC: str = "import std::simd;\nstatic mut G: *mut usize = null;\n@noinline\nfn view<'a>(p: *const i32, n: usize) []'a i32 {\n    unsafe {\n        *G = 4000;\n    }\n    return unsafe Slice::<i32> { ptr: p, len: n };\n}\n@noinline\nfn outer<'a>(p: *const i32, k: usize) []'a i32 {\n    return view(p, k);\n}\nfn sum(p: *const i32, n0: usize) i32 {\n    let mut n = n0;\n    unsafe {\n        G = &mut n as *mut usize;\n    }\n    let s = outer(p, n);\n    let m = n - n % 4;\n    let mut acc = Simd::<i32, 4>::splat(0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc.wrapping_add(simd::load::<i32, 4>(s, i));\n        i += 4;\n    }\n    return acc[0];\n}\n\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 9 {\n        v.push(k as i32);\n    }\n    let s = v[0..v.len()];\n    return sum(s.ptr, 8) - 12;\n}\n";
     vp.add(
         "a chain whose callee writes the length variable through a static's pointer keeps the check",
         VIEW_WRITES_STATIC,
@@ -1492,7 +1492,7 @@ fn vector_access_group_checks() {
     );
     // An early-return guard bounds the loop's limit by the other slice's length: both accesses are
     // proven (`i < m <= n <= y.len()`).
-    let GUARD: str = "import std::simd;\nfn sum(x: []f32, y: []f32) f32 {\n    let n = x.len();\n    if y.len() < n {\n        return 0.0;\n    }\n    let m = n - n % 4;\n    let mut acc = Simd::<f32, 4>::splat(0.0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc + simd::load::<f32, 4>(x, i) * simd::load::<f32, 4>(y, i);\n        i += 4;\n    }\n    let mut s = acc[0] + acc[1] + acc[2] + acc[3];\n    for k in m..n {\n        s = s + x[k] * y[k];\n    }\n    return s;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<f32>::new();\n    for k in 0..argv.len() + 8 {\n        v.push(k as f32);\n    }\n    return sum(v[0..v.len()], v[0..v.len()]) as i32 - 204;\n}\n";
+    const GUARD: str = "import std::simd;\nfn sum(x: []f32, y: []f32) f32 {\n    let n = x.len();\n    if y.len() < n {\n        return 0.0;\n    }\n    let m = n - n % 4;\n    let mut acc = Simd::<f32, 4>::splat(0.0);\n    let mut i: usize = 0;\n    while i < m {\n        acc = acc + simd::load::<f32, 4>(x, i) * simd::load::<f32, 4>(y, i);\n        i += 4;\n    }\n    let mut s = acc[0] + acc[1] + acc[2] + acc[3];\n    for k in m..n {\n        s = s + x[k] * y[k];\n    }\n    return s;\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<f32>::new();\n    for k in 0..argv.len() + 8 {\n        v.push(k as f32);\n    }\n    return sum(v[0..v.len()], v[0..v.len()]) as i32 - 204;\n}\n";
     vp.add("a guard proves the other slice and the scalar tail", GUARD, false, "");
     vp.check();
 }
@@ -1502,7 +1502,7 @@ fn vector_access_group_checks() {
 // `i + d` is exact. Any other bound, or a zero-sized view as long as usize::MAX, keeps the checks.
 @test
 fn removal_step_counters_where_sums_wrap() {
-    let SRC: str = "struct Z {}\n@noinline\nfn bce_pair(a: []i32) i32 {\n    let mut s: i32 = 0;\n    let mut i: usize = 0;\n    while i + 1 < a.len() {\n        s += a[i] * a[i + 1];\n        i += 2;\n    }\n    return s;\n}\n@noinline\nfn bce_three(a: []i32) i32 {\n    let mut s: i32 = 0;\n    let mut i: usize = 0;\n    while i + 3 <= a.len() {\n        s += a[i] + a[i + 1] + a[i + 2];\n        i += 3;\n    }\n    return s;\n}\n@noinline\nfn bce_big(a: []i32, i0: usize, n: usize) i32 {\n    let mut s: i32 = 0;\n    let mut i = i0;\n    while i + 1 < n {\n        s += a[i];\n        i += 2;\n    }\n    return s;\n}\n@noinline\nfn bce_zst(s: []Z, i0: usize) i32 {\n    let mut c: i32 = 0;\n    if i0 > s.len() {\n        return -1;\n    }\n    let mut i = i0;\n    while i + 1 < s.len() {\n        let _ = &s[i];\n        c += 1;\n        i += 2;\n    }\n    return c;\n}\nfn main(argv: Vector<str>) i32 {\n    let v: [i32; 6] = [1, 2, 3, 4, 5, 6];\n    let zs = Z {};\n    let big = unsafe Slice::<Z> { ptr: &zs, len: argv.len() };\n    return bce_pair(v[0..6]) + bce_three(v[0..6]) + bce_big(v[0..6], 0, 6) + bce_zst(big, 0) - 65;\n}\n";
+    const SRC: str = "struct Z {}\n@noinline\nfn bce_pair(a: []i32) i32 {\n    let mut s: i32 = 0;\n    let mut i: usize = 0;\n    while i + 1 < a.len() {\n        s += a[i] * a[i + 1];\n        i += 2;\n    }\n    return s;\n}\n@noinline\nfn bce_three(a: []i32) i32 {\n    let mut s: i32 = 0;\n    let mut i: usize = 0;\n    while i + 3 <= a.len() {\n        s += a[i] + a[i + 1] + a[i + 2];\n        i += 3;\n    }\n    return s;\n}\n@noinline\nfn bce_big(a: []i32, i0: usize, n: usize) i32 {\n    let mut s: i32 = 0;\n    let mut i = i0;\n    while i + 1 < n {\n        s += a[i];\n        i += 2;\n    }\n    return s;\n}\n@noinline\nfn bce_zst(s: []Z, i0: usize) i32 {\n    let mut c: i32 = 0;\n    if i0 > s.len() {\n        return -1;\n    }\n    let mut i = i0;\n    while i + 1 < s.len() {\n        let _ = &s[i];\n        c += 1;\n        i += 2;\n    }\n    return c;\n}\nfn main(argv: Vector<str>) i32 {\n    let v: [i32; 6] = [1, 2, 3, 4, 5, 6];\n    let zs = Z {};\n    let big = unsafe Slice::<Z> { ptr: &zs, len: argv.len() };\n    return bce_pair(v[0..6]) + bce_three(v[0..6]) + bce_big(v[0..6], 0, 6) + bce_zst(big, 0) - 65;\n}\n";
     let cb = h::diff_build(SRC, ["--emit-c", "--profile=wrap"]);
     assert(cb.built, "step counters build under wrap");
     let c = cli::read_text(format("{}/build/wrap/raw/main.c", cb.proj.dir()).as_str());
@@ -1524,7 +1524,7 @@ fn removal_step_counters_where_sums_wrap() {
 // `overflow-checks = false`, with start = usize::MAX - 1 the sum is 1, the guard passes, and the load must still trap.
 @test
 fn vector_group_needs_an_unwrapped_last_lane() {
-    let SRC: str = "import std::simd;\n@noinline\nfn get(a: []i32, i: usize) i32 {\n    let j = i + 3;\n    if j >= a.len() {\n        return -1;\n    }\n    return simd::load::<i32, 4>(a, i)[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 15 {\n        v.push(k as i32);\n    }\n    return get(v[0..v.len()], usize::MAX - argv.len());\n}\n";
+    const SRC: str = "import std::simd;\n@noinline\nfn get(a: []i32, i: usize) i32 {\n    let j = i + 3;\n    if j >= a.len() {\n        return -1;\n    }\n    return simd::load::<i32, 4>(a, i)[0];\n}\nfn main(argv: Vector<str>) i32 {\n    let mut v = Vector::<i32>::new();\n    for k in 0..argv.len() + 15 {\n        v.push(k as i32);\n    }\n    return get(v[0..v.len()], usize::MAX - argv.len());\n}\n";
     let b = h::diff_build(SRC, ["--profile=wrap"]);
     assert(b.built, "builds under wrap");
     let r = h::diff_run(&b, "");

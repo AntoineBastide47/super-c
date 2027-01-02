@@ -139,10 +139,10 @@ extend CEmit {
                             if op0.kind == ir::OP_CONST {
                                 let c0 = b.constant(op0.data);
                                 if c0.kind == ir::CK_WIDE {
-                                    let aW = self.p().module_ast_const(b.module);
-                                    let wW = *aW.wide_lits.at(c0.val as usize);
+                                    let a_w = self.p().module_ast_const(b.module);
+                                    let w_w = *a_w.wide_lits.at(c0.val as usize);
                                     dst.push_str("0x");
-                                    dst.push_hex(wW.limbs[0], false);
+                                    dst.push_hex(w_w.limbs[0], false);
                                     dst.push_str("ULL");
                                     return true;
                                 }
@@ -928,10 +928,10 @@ extend CEmit {
             return false;
         }
         if c.ty != TYPE_NONE {
-            let mut rmS = b.module;
-            let mut rtS = c.ty;
-            self.rty(b, c.ty, &mut rmS, &mut rtS);
-            if self.p().module_ast_const(rmS).type_at(rtS).kind == TypeKind::TYPE_POINTER {
+            let mut rm_s = b.module;
+            let mut rt_s = c.ty;
+            self.rty(b, c.ty, &mut rm_s, &mut rt_s);
+            if self.p().module_ast_const(rm_s).type_at(rt_s).kind == TypeKind::TYPE_POINTER {
                 dst.push_str("(");
                 if !self.ty_c(b.module, c.ty, "", dst) {
                     return false;
@@ -1143,15 +1143,15 @@ extend CEmit {
     }
 
     fn arr_slice_wrap(self: &mut Self, b: &ir::CoreBody, opid: ir::OperandId, want: TypeId, dst: &mut String) bool {
-        let opP = b.operand(opid);
-        if opP.kind != ir::OP_COPY && opP.kind != ir::OP_MOVE {
+        let op_p = b.operand(opid);
+        if op_p.kind != ir::OP_COPY && op_p.kind != ir::OP_MOVE {
             return false;
         }
-        let n = self.arr_n(b, opP.ty);
+        let n = self.arr_n(b, op_p.ty);
         let alen = if n >= 0 {
             n
         } else {
-            self.place_c_arr_len(b, opP.data)
+            self.place_c_arr_len(b, op_p.data)
         };
         if alen < 0 {
             return false;
@@ -1177,8 +1177,8 @@ extend CEmit {
         let mut ok = true;
         if alen == 0 || self.mg.is_zst(rm, it.args[0]) {
             let mut am = b.module;
-            let mut at = opP.ty;
-            self.rty(b, opP.ty, &mut am, &mut at);
+            let mut at = op_p.ty;
+            self.rty(b, op_p.ty, &mut am, &mut at);
             ok = self.zst_sentinel_ref(am, at, dst);
         } else if self.mg.ptr_wraps(rm, it.args[0]) {
             dst.push_str("(void *)");
@@ -1671,26 +1671,26 @@ extend CEmit {
             let k = rv.c as u32;
             if k == ir::IN_SIZEOF as u32 || k == ir::IN_ALIGNOF as u32 {
                 {
-                    let mut rmZ = b.module;
-                    let mut rtZ = rv.b;
-                    self.rty(b, rv.b, &mut rmZ, &mut rtZ);
-                    if self.mg.is_zst(rmZ, rtZ) {
+                    let mut rm_z = b.module;
+                    let mut rt_z = rv.b;
+                    self.rty(b, rv.b, &mut rm_z, &mut rt_z);
+                    if self.mg.is_zst(rm_z, rt_z) {
                         if k == ir::IN_SIZEOF as u32 {
                             dst.push_str("0");
                         } else {
-                            let loz = self.mg.layout_sub(rmZ, rtZ);
+                            let loz = self.mg.layout_sub(rm_z, rt_z);
                             dst.push_u64(pick(loz.ok && loz.align > 1, loz.align, 1));
                         }
                         return true;
                     }
-                    let yz = *self.p().module_ast_const(rmZ).type_at(rtZ);
+                    let yz = *self.p().module_ast_const(rm_z).type_at(rt_z);
                     if yz.kind == TypeKind::TYPE_ARRAY {
-                        let nz = self.mg.arr_len(rmZ, &yz);
+                        let nz = self.mg.arr_len(rm_z, &yz);
                         if nz < 0 {
                             return self.fail("array-length");
                         }
                         dst.push_str(mbe::if_s(k == ir::IN_SIZEOF as u32, "sizeof(", "_Alignof("));
-                        let okz = self.mg.ctype(rmZ, yz.as_data.elem, "", dst);
+                        let okz = self.mg.ctype(rm_z, yz.as_data.elem, "", dst);
                         dst.push_str("[");
                         dst.push_u64(nz as u64);
                         dst.push_str("])");
@@ -1786,10 +1786,10 @@ extend CEmit {
                 if rv.b == TYPE_NONE {
                     return self.fail("dangling");
                 }
-                let mut rmD = b.module;
-                let mut rtD = rv.b;
-                self.rty(b, rv.b, &mut rmD, &mut rtD);
-                return self.zst_sentinel_ref(rmD, rtD, dst);
+                let mut rm_d = b.module;
+                let mut rt_d = rv.b;
+                self.rty(b, rv.b, &mut rm_d, &mut rt_d);
+                return self.zst_sentinel_ref(rm_d, rt_d, dst);
             }
             if k == ir::IN_ZEROED as u32 {
                 if rv.target != TYPE_NONE && self.erased(b, rv.target) {
@@ -1819,20 +1819,20 @@ extend CEmit {
                     self.sput(ts);
                     return self.fail("va-arg");
                 }
-                let mut rmA = b.module;
-                let mut rtA = rv.target;
-                self.rty(b, rv.target, &mut rmA, &mut rtA);
-                let yA = *self.p().module_ast_const(rmA).type_at(rtA);
+                let mut rm_a = b.module;
+                let mut rt_a = rv.target;
+                self.rty(b, rv.target, &mut rm_a, &mut rt_a);
+                let y_a = *self.p().module_ast_const(rm_a).type_at(rt_a);
                 let mut promoted = "";
-                if yA.kind == TypeKind::TYPE_BUILTIN {
-                    let bt = yA.builtin();
+                if y_a.kind == TypeKind::TYPE_BUILTIN {
+                    let bt = y_a.builtin();
                     if bt == BuiltinType::BT_F32 {
                         promoted = "double";
                     } else if bt == BuiltinType::BT_BOOL || bt == BuiltinType::BT_CHAR || bt == BuiltinType::BT_I8 || bt == BuiltinType::BT_U8 || bt == BuiltinType::BT_I16 || bt == BuiltinType::BT_U16 {
                         promoted = "int";
                     }
                 }
-                let ck = self.mg.c128_kind(rmA, rtA);
+                let ck = self.mg.c128_kind(rm_a, rt_a);
                 if ck != 0 {
                     promoted = mbe::if_s(ck == 1, "SC_C128_S", "SC_C128_U");
                     dst.push_str("SC_C128_OUT(");
@@ -1856,15 +1856,15 @@ extend CEmit {
                 return ok;
             }
             if k == ir::IN_DYN_TID as u32 {
-                let mut rmT = b.module;
-                let mut rtT = rv.target;
-                self.rty(b, rv.target, &mut rmT, &mut rtT);
-                let yT = *self.p().module_ast_const(rmT).type_at(rtT);
-                if yT.kind != TypeKind::TYPE_REFERENCE {
+                let mut rm_t = b.module;
+                let mut rt_t = rv.target;
+                self.rty(b, rv.target, &mut rm_t, &mut rt_t);
+                let y_t = *self.p().module_ast_const(rm_t).type_at(rt_t);
+                if y_t.kind != TypeKind::TYPE_REFERENCE {
                     return self.fail("dyn-tid");
                 }
                 let mut spell = self.sget();
-                if !self.mg.type_m(rmT, yT.as_data.elem, &mut spell) {
+                if !self.mg.type_m(rm_t, y_t.as_data.elem, &mut spell) {
                     self.sput(spell);
                     return self.fail("dyn-tid");
                 }
@@ -2108,8 +2108,8 @@ extend CEmit {
         }
         let mut is_arri = false;
         if !is_arr && by.kind == TypeKind::TYPE_INSTANCE {
-            let itA = *self.p().module_ast_const(rm).instance(by.as_data.inst);
-            is_arri = self.is_prelude(itA.module, itA.decl, "Array");
+            let it_a = *self.p().module_ast_const(rm).instance(by.as_data.inst);
+            is_arri = self.is_prelude(it_a.module, it_a.decl, "Array");
         }
         if ok {
             dst.push_str("(");

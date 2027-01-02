@@ -487,7 +487,7 @@ fn golden_pattern_mut_binding() {
 // section separated by a colon; empty sections keep their colons. Covers the asm-operand formatter.
 @test
 fn asm_statement_formatting() {
-    let SRC: str = "fn add_one(x: i32) i32 {\n    let mut out: i32 = 0;\n    asm(\"addl $1, %0\" : \"=r\"(out) : \"r\"(x));\n    return out;\n}\nfn barrier() {\n    asm(\"\" :  :  : \"memory\");\n}\n";
+    const SRC: str = "fn add_one(x: i32) i32 {\n    let mut out: i32 = 0;\n    asm(\"addl $1, %0\" : \"=r\"(out) : \"r\"(x));\n    return out;\n}\nfn barrier() {\n    asm(\"\" :  :  : \"memory\");\n}\n";
     expect_fmt(SRC, SRC);
 }
 

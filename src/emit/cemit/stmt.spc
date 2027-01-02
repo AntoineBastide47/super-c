@@ -133,12 +133,12 @@ extend CEmit {
                 let y = self.rty_y(b, op.ty);
                 let is_arr = (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && y.kind == TypeKind::TYPE_ARRAY;
                 if is_arr {
-                    let mut dstA = self.sget();
-                    dstA.push_string(&lhs);
-                    dstA.push_str(".");
-                    dstA.push_string(&fnm);
-                    ok = self.emit_array_copy(&mut post, b, &dstA, op.data);
-                    self.sput(dstA);
+                    let mut dst_a = self.sget();
+                    dst_a.push_string(&lhs);
+                    dst_a.push_str(".");
+                    dst_a.push_string(&fnm);
+                    ok = self.emit_array_copy(&mut post, b, &dst_a, op.data);
+                    self.sput(dst_a);
                     continue;
                 }
                 if emitted != 0 {
@@ -458,17 +458,17 @@ extend CEmit {
                 ) {
                     return self.emit_array_init(o, b, s, &rv0);
                 }
-                let mut rmS = b.module;
-                let mut rtS = b.place(s.place).ty;
-                self.rty(b, b.place(s.place).ty, &mut rmS, &mut rtS);
-                let yS = *self.p().module_ast_const(rmS).type_at(rtS);
-                if yS.kind == TypeKind::TYPE_INSTANCE {
-                    let itS = *self.p().module_ast_const(rmS).instance(yS.as_data.inst);
-                    if (self.is_prelude(itS.module, itS.decl, "Slice") || self.is_prelude(
-                        itS.module,
-                        itS.decl,
+                let mut rm_s = b.module;
+                let mut rt_s = b.place(s.place).ty;
+                self.rty(b, b.place(s.place).ty, &mut rm_s, &mut rt_s);
+                let y_s = *self.p().module_ast_const(rm_s).type_at(rt_s);
+                if y_s.kind == TypeKind::TYPE_INSTANCE {
+                    let it_s = *self.p().module_ast_const(rm_s).instance(y_s.as_data.inst);
+                    if (self.is_prelude(it_s.module, it_s.decl, "Slice") || self.is_prelude(
+                        it_s.module,
+                        it_s.decl,
                         "SliceMut",
-                    )) && itS.n >= 1 {
+                    )) && it_s.n >= 1 {
                         let mut lhs9 = self.sget();
                         let mut cast9 = self.sget();
                         let mut et9 = self.sget();
@@ -477,7 +477,7 @@ extend CEmit {
                             b.place(s.place).ty,
                             "",
                             &mut cast9,
-                        ) && self.mg.ctype(rmS, itS.args[0], "", &mut et9);
+                        ) && self.mg.ctype(rm_s, it_s.args[0], "", &mut et9);
                         if ok9 {
                             o.push_str("  ");
                             let fuse9 = pl9.proj_len == 0 && *self.sx_fuse.at(root9 as usize) && !*self.sx_declared.at(
@@ -537,11 +537,11 @@ extend CEmit {
         {
             let rv0 = b.rvalue(s.rvalue);
             if rv0.kind == ir::RV_DYN {
-                let mut omD = b.module;
-                let mut otD = b.operand(rv0.a).ty;
-                self.rty(b, b.operand(rv0.a).ty, &mut omD, &mut otD);
-                if self.p().module_ast_const(omD).type_at(otD).kind == TypeKind::TYPE_FUNCTION {
-                    return self.emit_dyn_env_store(o, b, s, &rv0, omD, otD);
+                let mut om_d = b.module;
+                let mut ot_d = b.operand(rv0.a).ty;
+                self.rty(b, b.operand(rv0.a).ty, &mut om_d, &mut ot_d);
+                if self.p().module_ast_const(om_d).type_at(ot_d).kind == TypeKind::TYPE_FUNCTION {
+                    return self.emit_dyn_env_store(o, b, s, &rv0, om_d, ot_d);
                 }
             }
         }
@@ -886,9 +886,9 @@ extend CEmit {
             }
         }
         if cv < 0 {
-            let nR = self.arr_n(b, b.place(s.place).ty);
-            if nR > 0 {
-                cv = nR;
+            let n_r = self.arr_n(b, b.place(s.place).ty);
+            if n_r > 0 {
+                cv = n_r;
             }
         }
         if cv < 0 {
@@ -1669,17 +1669,17 @@ extend CEmit {
                 }
                 if ok && t.callee.node == NODE_NONE {
                     let cop = b.operand(t.a);
-                    let mut cmV = b.module;
-                    let mut ctV = cop.ty;
-                    let mut envV: usize = 0;
-                    if !self.mg.resolve_env(b.module, cop.ty, &mut cmV, &mut ctV, &mut envV) {
-                        cmV = b.module;
-                        ctV = cop.ty;
-                        envV = self.mg.subs.len();
+                    let mut cm_v = b.module;
+                    let mut ct_v = cop.ty;
+                    let mut env_v: usize = 0;
+                    if !self.mg.resolve_env(b.module, cop.ty, &mut cm_v, &mut ct_v, &mut env_v) {
+                        cm_v = b.module;
+                        ct_v = cop.ty;
+                        env_v = self.mg.subs.len();
                     }
-                    let cy = *self.p().module_ast_const(cmV).type_at(ctV);
+                    let cy = *self.p().module_ast_const(cm_v).type_at(ct_v);
                     if cy.kind == TypeKind::TYPE_DYN {
-                        ok = self.dyn_request(cmV, ctV);
+                        ok = self.dyn_request(cm_v, ct_v);
                         if ok {
                             ok = self.emit_operand(b, t.a, sink);
                         }
@@ -1688,8 +1688,8 @@ extend CEmit {
                     } else if cy.kind == TypeKind::TYPE_FUNCTION {
                         if let Some(cf) = self.p().module_ast_const(cy.module).closure_fact_ref(cy.as_data.decl) {
                             if cf.ncaps != 0 {
-                                let h0 = self.mg.hide_from(envV, cmV, ctV);
-                                ok = self.mg.closure_sym_ty(cmV, &cy, sink);
+                                let h0 = self.mg.hide_from(env_v, cm_v, ct_v);
+                                ok = self.mg.closure_sym_ty(cm_v, &cy, sink);
                                 self.mg.unhide(h0);
                                 env_first = true;
                             }

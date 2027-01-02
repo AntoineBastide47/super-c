@@ -1505,7 +1505,7 @@ pub(package) fn run_package_ws(
     let istats = stdlib::getenv("SC_ITEM_STATS") != null;
     p.icost_on = istats && p.jobs == 1;
     resolve_stage(p, lint);
-    if !p.ok {
+    if !p.ok || p.lint_warnings != 0 && unsafe diag::WARN_AS_ERROR {
         return 1;
     }
     bst::mark(bst::B_RESOLVE);
@@ -1531,7 +1531,7 @@ pub(package) fn run_package_ws(
             eprint("typecheck-stage conformances+obligations: {} ms\n", ticks_ms() - td0);
         }
     }
-    if !p.ok {
+    if !p.ok || p.lint_warnings != 0 && unsafe diag::WARN_AS_ERROR {
         return 1;
     }
     bst::mark(bst::B_TYPECHECK);
@@ -1595,6 +1595,9 @@ pub(package) fn run_package_ws(
         lint_unused_items(p, -1, null);
         lint_feature_unsafe(p, -1, null);
         stage_ms(tstat, &mut tp0, "phase lint");
+        if p.lint_warnings != 0 && unsafe diag::WARN_AS_ERROR {
+            return 1;
+        }
     }
     for m in 0..n {
         if p.modules[m].has_ast {
@@ -1716,7 +1719,7 @@ pub(package) fn run_package_ws(
         }
     }
     Global::trim();
-    if !p.ok {
+    if !p.ok || p.lint_warnings != 0 && unsafe diag::WARN_AS_ERROR {
         return 1;
     }
     bst::mark(bst::B_CHECKS);

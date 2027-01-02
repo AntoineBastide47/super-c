@@ -1024,17 +1024,17 @@ extend CEmit {
         if ftl == TYPE_NONE {
             return 0 - 1;
         }
-        let yF = *da.type_at(ftl);
-        if yF.kind != TypeKind::TYPE_ARRAY {
+        let y_f = *da.type_at(ftl);
+        if y_f.kind != TypeKind::TYPE_ARRAY {
             return 0 - 1;
         }
         let ay = *self.p().module_ast_const(rm).type_at(rt);
         let mut nb: usize = 0;
-        if yF.arr_sym() && ay.kind == TypeKind::TYPE_INSTANCE {
+        if y_f.arr_sym() && ay.kind == TypeKind::TYPE_INSTANCE {
             let it = *self.p().module_ast_const(rm).instance(ay.as_data.inst);
             nb = self.mg.push_generics(dm, da.ext(it.decl).aggregate.generics, rm, &it);
         }
-        let n = self.mg.arr_len(dm, &yF);
+        let n = self.mg.arr_len(dm, &y_f);
         self.mg.pop_subs(nb);
         if n > 0 {
             return n;

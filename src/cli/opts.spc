@@ -114,6 +114,7 @@ pub(package) struct CommonOpts {
     pub(package) arch: i32,
     pub(package) bootstrap_tags: bool,
     pub(package) lint: bool,
+    pub(package) deny_warnings: bool,
     pub(package) bad: bool, // set on any unrecognized flag or invalid value
     pub(package) rejected: String,
     pub(package) target_features: String,
@@ -200,6 +201,8 @@ extend CommonOpts {
             self.bootstrap_tags = true;
         } else if arg == "--no-lint" {
             self.lint = false;
+        } else if arg == "-Werror" || arg == "--deny-warnings" {
+            self.deny_warnings = true;
         } else if arg.starts_with("--no-trusted-code=") {
             let pkg = arg[18..];
             if pkg.len() == 0 {
@@ -390,6 +393,7 @@ OPTIONS:
     --const-eval-steps=N   compile-time evaluation step budget
     --const-eval-memory=B  compile-time evaluation memory budget (B, or NK/NM/NG)
     --no-lint              disable the on-by-default lints during a build
+    -Werror, --deny-warnings  promote all warnings to errors and fail builds on warnings
     --no-trusted-code=PKG  forbid trusted code inside vendored package PKG (or `*` / `project`, repeatable)
     --forbid-capabilities=PKG=CAPS  forbid OS/FFI capabilities (fs,net,process,env,dylib,vm,signal,numa,platform,ffi,all) in PKG
     --diagnostics-json[=F] emit diagnostics as JSONL (to stderr, or to file F)

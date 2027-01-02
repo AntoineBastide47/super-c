@@ -920,30 +920,30 @@ extend<'a> TypeChecker<'a> {
         return self.tc_ty_walk(t, depth, 3);
     }
 
-    fn tc_array_type(self: &mut Self, m: ModuleId, lenNode: NodeId, elem: TypeId) TypeId {
+    fn tc_array_type(self: &mut Self, m: ModuleId, len_node: NodeId, elem: TypeId) TypeId {
         self.eng_hold(true);
-        let r9 = self.tc_array_type_i(m, lenNode, elem);
+        let r9 = self.tc_array_type_i(m, len_node, elem);
         self.eng_hold(false);
         return r9;
     }
 
-    fn tc_array_type_i(self: &mut Self, m: ModuleId, lenNode: NodeId, elem: TypeId) TypeId {
+    fn tc_array_type_i(self: &mut Self, m: ModuleId, len_node: NodeId, elem: TypeId) TypeId {
         if self.cir() == null {
             return TYPE_ERROR;
         }
         self.ev_err = false;
-        let lv = self.ev(m, lenNode);
+        let lv = self.ev(m, len_node);
         if lv.kind == iri::IV_INT && lv.i >= 0 && lv.i <= 0xFFFFFFFFi64 {
             let at = self.ast_mut().intern_type(
                 Ty { kind: TYPE_ARRAY, as_data: TyAs { arr: TyArr { elem: elem, len: lv.i as u32 } } },
             );
             if m == self.cur_module() && self.st_nocache == 0 {
-                let _ = self.tc_size_limit(at, self.mod_ast_ref(m).at_const(lenNode).span);
+                let _ = self.tc_size_limit(at, self.mod_ast_ref(m).at_const(len_node).span);
             }
             return at;
         }
         if lv.kind == iri::IV_NONE {
-            let lt = self.tc_sym_len(m, lenNode);
+            let lt = self.tc_sym_len(m, len_node);
             if self.lin_err {
                 return TYPE_ERROR;
             }
@@ -954,11 +954,11 @@ extend<'a> TypeChecker<'a> {
         if m != self.cur_module() || self.st_nocache != 0 {
             return TYPE_ERROR;
         }
-        let key = m as u64 << 32 | lenNode as u64;
+        let key = m as u64 << 32 | len_node as u64;
         if self.ev_err || self.reported.contains(&key) {
             return TYPE_ERROR;
         }
-        let sp = self.mod_ast_ref(m).at_const(lenNode).span;
+        let sp = self.mod_ast_ref(m).at_const(len_node).span;
         if self.cir_mut().trap_get().len() != 0 {
             self.reported.insert(key);
             self.errors.emit_span(
@@ -980,14 +980,14 @@ extend<'a> TypeChecker<'a> {
                 sp,
                 format("array length must be a non-negative constant expression"),
             );
-        } else if self.tc_len_names_param(m, lenNode, 0) {
+        } else if self.tc_len_names_param(m, len_node, 0) {
             self.reported.insert(key);
             self.errors.emit_span(
                 dc::ARRAY_LENGTH_MUST_LINEAR_EXPRESSION_OVER,
                 sp,
                 format("array length must be a linear expression over const generic parameters"),
             );
-        } else if !self.tc_mentions_generic(m, lenNode, 0) {
+        } else if !self.tc_mentions_generic(m, len_node, 0) {
             self.reported.insert(key);
             self.errors.emit_span(
                 dc::ARRAY_LENGTH_MUST_CONSTANT_EXPRESSION,
@@ -998,10 +998,10 @@ extend<'a> TypeChecker<'a> {
         return TYPE_ERROR;
     }
 
-    pub(module) fn tc_sym_len(self: &mut Self, m: ModuleId, lenNode: NodeId) TypeId {
+    pub(module) fn tc_sym_len(self: &mut Self, m: ModuleId, len_node: NodeId) TypeId {
         let mut lf = ConstLin::new(BuiltinType::BT_COUNT);
         self.lin_err = false;
-        if !self.tc_mentions_generic(m, lenNode, 0) || !self.tc_lin_top(m, lenNode, BuiltinType::BT_COUNT, &mut lf) || lf.is_concrete() {
+        if !self.tc_mentions_generic(m, len_node, 0) || !self.tc_lin_top(m, len_node, BuiltinType::BT_COUNT, &mut lf) || lf.is_concrete() {
             return TYPE_NONE;
         }
         let p0 = lf.p[0];

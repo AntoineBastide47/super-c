@@ -709,7 +709,7 @@ fn main() i32 {
 // hover from the schema.
 @test
 fn lsp_build_toml() {
-    let BAD: str = "bin = \"app\"\nroot = \"src/main.spc\"\nbogus = 1\n\n[profile.release]\nnope = 2\n\n[command.build]\nrun = [\"x\"]\n";
+    const BAD: str = "bin = \"app\"\nroot = \"src/main.spc\"\nbogus = 1\n\n[profile.release]\nnope = 2\n\n[command.build]\nrun = [\"x\"]\n";
     let p = cli::proj_new();
     p.mkfile("build.toml", BAD);
     p.mkfile("src/main.spc", MAIN_OK);
@@ -1142,7 +1142,7 @@ fn lsp_close_and_watched_file_incremental() {
 // pull) plus full, ranged, and delta semantic tokens.
 @test
 fn lsp_lir_diagnostics_and_semantic_tokens() {
-    let LIR_OK: str = M"(lir v1 ptr 8 vec 0
+    const LIR_OK: str = M"(lir v1 ptr 8 vec 0
 sym @add1 fn global
 fn @add1
   sig (i64) -> i64
@@ -1152,7 +1152,7 @@ b0(v0: i64):
   v2 = add.i64 v0, v1
   ret v2
 )";
-    let LIR_BAD_VERIFY: str = M"(lir v1 ptr 8 vec 0
+    const LIR_BAD_VERIFY: str = M"(lir v1 ptr 8 vec 0
 sym @bad fn global
 fn @bad
   sig (i64) -> i64
@@ -1160,7 +1160,7 @@ fn @bad
 b0(v0: i64):
   ret v0
 )";
-    let LIR_BAD_PARSE: str = "lir v99 ptr 8 vec 0\n";
+    const LIR_BAD_PARSE: str = "lir v99 ptr 8 vec 0\n";
 
     let p = cli::proj_new();
     p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");

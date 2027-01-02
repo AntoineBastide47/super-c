@@ -1374,19 +1374,19 @@ extend CEmit {
         if ct.a == ir::IR_NONE {
             return false;
         }
-        let mut cmV = b.module;
-        let mut ctV = b.operand(ct.a).ty;
-        let mut envV: usize = 0;
-        if !self.mg.resolve_env(b.module, ctV, &mut cmV, &mut ctV, &mut envV) {
-            cmV = b.module;
-            ctV = b.operand(ct.a).ty;
-            envV = self.mg.subs.len();
+        let mut cm_v = b.module;
+        let mut ct_v = b.operand(ct.a).ty;
+        let mut env_v: usize = 0;
+        if !self.mg.resolve_env(b.module, ct_v, &mut cm_v, &mut ct_v, &mut env_v) {
+            cm_v = b.module;
+            ct_v = b.operand(ct.a).ty;
+            env_v = self.mg.subs.len();
         }
-        let cy = *self.p().module_ast_const(cmV).type_at(ctV);
+        let cy = *self.p().module_ast_const(cm_v).type_at(ct_v);
         if !cy.fn_sig() {
             return false;
         }
-        let ca = self.p().module_ast_const(cmV);
+        let ca = self.p().module_ast_const(cm_v);
         if ca.sig_len(&cy, false) != b.args || ca.sig_len(&cy, true) != 1 {
             return false;
         }
@@ -1397,8 +1397,8 @@ extend CEmit {
             ok = false;
         }
         if ok {
-            let h0 = self.mg.hide_from(envV, cmV, ctV);
-            ok = self.ty_c(cmV, ca.sig_at(&cy, true, 0), "", &mut s2) && s1.as_str() == s2.as_str();
+            let h0 = self.mg.hide_from(env_v, cm_v, ct_v);
+            ok = self.ty_c(cm_v, ca.sig_at(&cy, true, 0), "", &mut s2) && s1.as_str() == s2.as_str();
             self.mg.unhide(h0);
         }
         for k in 0..b.args {
@@ -1411,8 +1411,8 @@ extend CEmit {
                 ok = false;
                 break;
             }
-            let h0 = self.mg.hide_from(envV, cmV, ctV);
-            ok = self.ty_c(cmV, ca.sig_at(&cy, false, k), "", &mut s2) && s1.as_str() == s2.as_str();
+            let h0 = self.mg.hide_from(env_v, cm_v, ct_v);
+            ok = self.ty_c(cm_v, ca.sig_at(&cy, false, k), "", &mut s2) && s1.as_str() == s2.as_str();
             self.mg.unhide(h0);
         }
         self.sput(s1);

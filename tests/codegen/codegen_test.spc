@@ -63,12 +63,12 @@ fn structured_backend() {
     // A root module's items keep their bare C names (a module prefixes its own), so the collision
     // checks build together in one root program: parameters named after a type, an enum constant,
     // and a mangled generic call symbol must not hide those symbols.
-    let COLLIDES: str = "struct Node { pub v: i32 }\nfn take(Node: i32, n: Node) i32 { return Node + n.v; }\nenum C { Red, Green }\nfn pick(C_Red: i32) C { return C::Red; }\nfn id<T>(x: T) T { return x; }\nfn collide(id__i32: i32) i32 { return id::<i32>(7) + id__i32; }\nfn main() i32 { return (take(2, Node { v: 3 }) - 5) + (pick(1) as i32) + (collide(1) - 8); }\n";
+    const COLLIDES: str = "struct Node { pub v: i32 }\nfn take(Node: i32, n: Node) i32 { return Node + n.v; }\nenum C { Red, Green }\nfn pick(C_Red: i32) C { return C::Red; }\nfn id<T>(x: T) T { return x; }\nfn collide(id__i32: i32) i32 { return id::<i32>(7) + id__i32; }\nfn main() i32 { return (take(2, Node { v: 3 }) - 5) + (pick(1) as i32) + (collide(1) - 8); }\n";
     h::expect_exit("variables named after types, enum constants, and mangled symbols stay correct", COLLIDES, 0);
 
     // A user item cannot spell a generated symbol (`id__i32_1` beside the instance `id__i32`): the
     // name is reserved, so no item collides with an instance.
-    let GCOLLIDE2: str = "fn id<T>(x: T) T { return x; }\nfn id__i32_1(x: i32) i32 { return x + 1; }\nfn collide(id__i32: i32) i32 { return id::<i32>(7) + id__i32_1(id__i32); }\nfn main() i32 { return collide(1) - 9; }\n";
+    const GCOLLIDE2: str = "fn id<T>(x: T) T { return x; }\nfn id__i32_1(x: i32) i32 { return x + 1; }\nfn collide(id__i32: i32) i32 { return id::<i32>(7) + id__i32_1(id__i32); }\nfn main() i32 { return collide(1) - 9; }\n";
     h::expect_err_msg("an item named like an instance symbol", GCOLLIDE2, "the name 'id__i32_1' is reserved");
 
     // A labeled multi-level break is not simple: the body uses the goto layout as its fallback.
@@ -299,7 +299,7 @@ fn multi_return(b: &mut h::ExitBatch) {
 // per-instantiation static_assert still runs.
 @test
 fn const_generic_callee_inlines() {
-    let FILL: str = "fn fill<const N: usize>(v: i32) [i32; N] {\n    static_assert(N > 1, \"two lanes\");\n    return [v; N];\n}\n";
+    const FILL: str = "fn fill<const N: usize>(v: i32) [i32; N] {\n    static_assert(N > 1, \"two lanes\");\n    return [v; N];\n}\n";
     let mut ok = String::from_str(FILL);
     ok.push_str("fn f() i32 {\n    let a = fill::<4>(2);\n    return a[3];\n}\n");
     h::expect_c_absent("the call is inlined", &ok, "fill__4(2");

@@ -1085,43 +1085,43 @@ extend<'a> TypeChecker<'a> {
             }
             return;
         }
-        let aT = *self.type_at(arg_ty);
+        let a_t = *self.type_at(arg_ty);
         let mut se: TypeId = TYPE_NONE;
-        if top && aT.kind == TypeKind::TYPE_ARRAY && self.slice_kind(param_ty, &mut se) != 0 {
-            self.tc_infer_ev(se, aT.as_data.arr.elem, false);
+        if top && a_t.kind == TypeKind::TYPE_ARRAY && self.slice_kind(param_ty, &mut se) != 0 {
+            self.tc_infer_ev(se, a_t.as_data.arr.elem, false);
             return;
         }
-        if top && aT.kind == TypeKind::TYPE_REFERENCE && self.slice_kind(param_ty, &mut se) != 0 {
-            let ve = self.tc_view_elem(aT.as_data.elem);
+        if top && a_t.kind == TypeKind::TYPE_REFERENCE && self.slice_kind(param_ty, &mut se) != 0 {
+            let ve = self.tc_view_elem(a_t.as_data.elem);
             if ve != TYPE_NONE {
                 self.tc_infer_ev(se, ve, false);
                 return;
             }
         }
-        if top && p.kind == TypeKind::TYPE_POINTER && aT.kind == TypeKind::TYPE_REFERENCE {
-            self.tc_infer_ev(p.as_data.elem, aT.as_data.elem, false);
+        if top && p.kind == TypeKind::TYPE_POINTER && a_t.kind == TypeKind::TYPE_REFERENCE {
+            self.tc_infer_ev(p.as_data.elem, a_t.as_data.elem, false);
             return;
         }
-        if aT.kind == p.kind && (p.kind == TypeKind::TYPE_POINTER || p.kind == TypeKind::TYPE_REFERENCE || p.kind == TypeKind::TYPE_SLICE || p.arr_like()) {
-            self.tc_infer_ev(p.as_data.elem, aT.as_data.elem, false);
+        if a_t.kind == p.kind && (p.kind == TypeKind::TYPE_POINTER || p.kind == TypeKind::TYPE_REFERENCE || p.kind == TypeKind::TYPE_SLICE || p.arr_like()) {
+            self.tc_infer_ev(p.as_data.elem, a_t.as_data.elem, false);
             if p.arr_sym() {
-                let alt = if aT.arr_sym() {
-                    aT.as_data.arr.len
+                let alt = if a_t.arr_sym() {
+                    a_t.as_data.arr.len
                 } else {
-                    self.ast_mut().const_value(aT.as_data.arr.len, BuiltinType::BT_USIZE)
+                    self.ast_mut().const_value(a_t.as_data.arr.len, BuiltinType::BT_USIZE)
                 };
                 self.tc_infer_ev(p.as_data.arr.len, alt, false);
             }
-        } else if p.kind == TypeKind::TYPE_INSTANCE && aT.kind == TypeKind::TYPE_INSTANCE {
+        } else if p.kind == TypeKind::TYPE_INSTANCE && a_t.kind == TypeKind::TYPE_INSTANCE {
             let pi = *self.ast_ref().instance(p.as_data.inst);
-            let ai = *self.ast_ref().instance(aT.as_data.inst);
+            let ai = *self.ast_ref().instance(a_t.as_data.inst);
             let view = top && self.slice_kind(param_ty, null) == 1 && self.slice_kind(arg_ty, null) == 2;
             if (pi.decl == ai.decl && pi.module == ai.module || view) && pi.n == ai.n {
                 for i in 0..pi.n {
                     self.tc_infer_ev(pi.args[i as usize], ai.args[i as usize], false);
                 }
             }
-        } else if p.kind == TypeKind::TYPE_FUNCTION && aT.kind == TypeKind::TYPE_FUNCTION {
+        } else if p.kind == TypeKind::TYPE_FUNCTION && a_t.kind == TypeKind::TYPE_FUNCTION {
             let ps = self.fn_sig(param_ty);
             let as2 = self.fn_sig(arg_ty);
             if ps.np == as2.np {

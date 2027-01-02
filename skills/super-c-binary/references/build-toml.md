@@ -199,6 +199,7 @@ build-level) -> `--target-feature=L` (`+name`/`-name`) -> implication closure.
 | `--simd-width=256\|512`, `--simd-dispatch=L\|off` | AVX-512 width / runtime vector+scalar dispatch levels |
 | `--bootstrap-tags` | Accept unknown attributes, std `@intrinsic`s, and `build.toml` keys (older compiler building newer source) |
 | `--no-lint` | Disable lint pass |
+| `-Werror`, `--deny-warnings` | Promote warnings to `error:` diagnostics (text and JSON) and fail builds on warnings (keyed in emit stamp) |
 | `--no-trusted-code=PKG` | Ban trusted code (`unsafe`/`extern`/`@trusted`/`@unsafe`/`asm`) in `PKG` (`*` = all vendor packages) |
 | `--forbid-capabilities=PKG=CAPS` | Ban comma-separated OS capabilities (`fs`, `net`, `process`, `env`, `dylib`, `vm`, `signal`, `numa`, `platform`, `ffi`, `all`) in `PKG` |
 | `--diagnostics-json[=PATH]` | Emit deterministic JSON diagnostics (with `code`, `severity`, `message`, `span`, `notes`, `suggestions`) to `PATH` or stderr |

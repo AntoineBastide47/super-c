@@ -58,7 +58,7 @@ prebuild `bench/simd_baseline` via `sh bench/simd_baseline/kernels.sh`. Details:
 
 ```sh
 super-c fmt [--check] [-s] [--jobs=N] [path|-]       # Wadler width 120; @fmt.skip exempts; -s (--simplify) strips unneeded turbofish/let annotations
-super-c lint [--fix] [--const] [--proofs] [--docs] [--jobs=N] [--target=T --arch=A --target-cpu=C]
+super-c lint [--fix] [--const] [--proofs] [--docs] [-Werror|--deny-warnings] [--jobs=N] [--target=T --arch=A --target-cpu=C]
 ```
 
 - `fmt` preserves trailing `;` (value vs statement blocks) and `return a, b;` vs `return (a, b);`.
@@ -67,8 +67,11 @@ super-c lint [--fix] [--const] [--proofs] [--docs] [--jobs=N] [--target=T --arch
   standalone scripts), unnecessary `mut`/`unsafe`/casts, unreachable code, constant conditions
   (skips build constants and `do { } while false`), dead stores, discarded pure results,
   `missing-free` (error), bare variant/slice-arg simplifications, redundant `@target_feature`
-  `unsafe`, and concurrency hazards (unbounded blocking waits in `Free::free`, loop arms matching
-  close/cancel outcomes without exiting or mutating the loop condition; `src/driver/lint_conc.spc`).
+  `unsafe`, concurrency hazards (unbounded blocking waits in `Free::free`, loop arms matching
+  close/cancel outcomes without exiting or mutating the loop condition; `src/driver/lint_conc.spc`),
+  and stylistic rules (5,000-line file cap, `UPPER_SNAKE_CASE` constants, lowercase `snake_case`
+  functions/parameters/variables/modules, and `PascalCase` structs/enums/unions/interfaces,
+  skipping `extern "C"`, `@export`/`@import`, and `_`-prefixed names; `src/driver/lint_style.spc`).
   Nested subdirectories with `build.toml` lint as nested projects. Reuses the cached prelude
   image (`<base>/.prelude/`) when no linted input lies under `std/` or `ffi/`.
 - `--const` suggests `const fn` (skips `@no_const` and `@platform`/`@arch`/`@when`-gated items).

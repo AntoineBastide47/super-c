@@ -674,8 +674,13 @@ extend<'a> TypeChecker<'a> {
                 BT_I32 | BT_U32 | BT_F32 | BT_CHAR => (4, 4),
                 BT_I64 | BT_U64 | BT_F64 => (8, 8),
                 BT_ISIZE | BT_USIZE => (p_sz, p_sz),
-                BT_STR => (p_sz * 2, p_sz),
+                BT_C32 => (8, 4),
+                BT_C64 => (16, 8),
+                _ => (0, 0),
             };
+            if al == 0 {
+                return lay::Layout { ok: false, size: 0, align: 0, unbound: false, big: false };
+            }
             return lay::Layout { ok: true, size: sz, align: al, unbound: false, big: false };
         }
         if let Some(hit) = self.tc_lay_cache.get(&ty) {

@@ -663,6 +663,7 @@ pub(package) fn hotspot_run(
                     target: co.target,
                     bootstrap_tags: co.bootstrap_tags,
                     lint: false,
+                    deny_warnings: false,
                     transpiler: "",
                     target_features: co.target_features.as_str(),
                     simd_width: co.simd_width,

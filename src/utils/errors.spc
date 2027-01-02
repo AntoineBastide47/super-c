@@ -12,10 +12,19 @@ pub(package) const ERRORS_MAX: usize = 256;
 /// Suppress `log` output during `fmt -s` verification checks.
 pub(package) static mut SILENT: bool = false;
 
+/// Treat warnings as errors (`-Werror` / `--deny-warnings`).
+pub(package) static mut WARN_AS_ERROR: bool = false;
+
 /// Emit diagnostics as JSONL (`--diagnostics-json[=PATH]`).
 pub(package) static mut JSON_MODE: bool = false;
 static mut JSON_PATH_BUF: [u8; 4096] = [0; 4096];
 static mut JSON_PATH_LEN: usize = 0;
+
+/// Enable treating warnings as errors (`-Werror` / `--deny-warnings`).
+pub(package) fn enable_warn_as_error() {
+    // Safety: configured once on the main CLI thread before worker threads log diagnostics.
+    unsafe WARN_AS_ERROR = true;
+}
 
 /// Enable JSONL diagnostic output; empty `path` writes to stderr, non-empty truncates then appends.
 pub(package) fn enable_json(path: str) {
@@ -378,12 +387,17 @@ extend Errors {
         }
         self.rendered_errors = re;
         let mut rw = Vector::<String>::new();
+        let warn_kind = if unsafe WARN_AS_ERROR {
+            "error"
+        } else {
+            "warning"
+        };
         for k in 0..self.warns.len() {
             rw.push(
                 if json_on {
-                    render_json(self.warns.at(k), source, &line_starts, file, &self.note_pool, "warning")
+                    render_json(self.warns.at(k), source, &line_starts, file, &self.note_pool, warn_kind)
                 } else {
-                    render(self.warns.at(k), source, &line_starts, file, &self.note_pool, "warning")
+                    render(self.warns.at(k), source, &line_starts, file, &self.note_pool, warn_kind)
                 },
             );
         }

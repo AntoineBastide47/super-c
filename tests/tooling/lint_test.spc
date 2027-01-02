@@ -1007,13 +1007,13 @@ fn lint_sets_test_for_the_test_suite() {
 
 // A qualified variant the bare name resolves and a view method call a `&` argument replaces are
 // warnings whose fixes write the shorter forms; the fixed program means the same. A variant whose bare
-// name another binding takes (`Dot`) and a temporary's view (`format(..)`) stay as written.
+// name another binding takes (`DOT`) and a temporary's view (`format(..)`) stay as written.
 @test
 fn shorter_form_lints_and_fixes() {
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
-        "enum Shape {\n    Circle(i32),\n    Unit,\n    Dot,\n}\nconst Dot: i32 = 1;\nfn count(s: str) usize {\n    return s.len();\n}\nfn sh() Shape {\n    return Shape::Circle(2);\n}\nfn dot() Shape {\n    return Shape::Dot;\n}\nfn main() i32 {\n    let s = String::from_str(\"ab\");\n    let o: Option<i32> = Option::Some(3);\n    let n = count(format(\"{}\", Dot).as_str());\n    let d = switch dot() {\n        Shape::Dot => 0,\n        _ => 1,\n    };\n    return count(s.as_str()) as i32 + o.unwrap() + n as i32 + d + switch sh() {\n        Circle(c) => c,\n        Unit => 0,\n        Shape::Dot => 1,\n    } - 8;\n}\n",
+        "enum Shape {\n    Circle(i32),\n    Unit,\n    DOT,\n}\nconst DOT: i32 = 1;\nfn count(s: str) usize {\n    return s.len();\n}\nfn sh() Shape {\n    return Shape::Circle(2);\n}\nfn dot() Shape {\n    return Shape::DOT;\n}\nfn main() i32 {\n    let s = String::from_str(\"ab\");\n    let o: Option<i32> = Option::Some(3);\n    let n = count(format(\"{}\", DOT).as_str());\n    let d = switch dot() {\n        Shape::DOT => 0,\n        _ => 1,\n    };\n    return count(s.as_str()) as i32 + o.unwrap() + n as i32 + d + switch sh() {\n        Circle(c) => c,\n        Unit => 0,\n        Shape::DOT => 1,\n    } - 8;\n}\n",
     );
     let mut mp = String::from_str(p.dir());
     mp.push_str("/main.spc");
@@ -1024,7 +1024,7 @@ fn shorter_form_lints_and_fixes() {
     assert(r.out_has("write 'Circle': the variant resolves without its enum here"));
     assert(r.out_has("write 'Some': the variant resolves without its enum here"));
     assert(r.out_has("write '&s': the argument converts to the view it needs"));
-    assert(!r.out_has("write 'Dot'"));
+    assert(!r.out_has("write 'DOT'"));
     assert(!r.out_has("write '&format("));
     let mut fargs = String::from_str("lint --fix \"");
     fargs.push_str(&mp);
@@ -1034,8 +1034,8 @@ fn shorter_form_lints_and_fixes() {
     assert(fixed.as_str().contains("return Circle(2);"));
     assert(fixed.as_str().contains("let o: Option<i32> = Some(3);"));
     assert(fixed.as_str().contains("count(&s)"));
-    assert(fixed.as_str().contains("return Shape::Dot;"));
-    assert(fixed.as_str().contains("count(format(\"{}\", Dot).as_str())"));
+    assert(fixed.as_str().contains("return Shape::DOT;"));
+    assert(fixed.as_str().contains("count(format(\"{}\", DOT).as_str())"));
     assert(p.compile("main.spc").ok());
 }
 
@@ -1185,4 +1185,112 @@ fn raw_ptr_slice_and_simd_unsafe_lints() {
     oargs.push_str("\"");
     let or = p.run_raw(&oargs);
     assert(or.ok());
+}
+
+// Stylistic lints enforce the 5000-line file cap and naming rules (UPPER_SNAKE_CASE constants,
+// lowercase snake_case functions/parameters/variables/modules, PascalCase structs/enums/unions/
+// interfaces) while skipping `extern "C"`, `@export`/`@import`, `_`-prefixed names, and unit
+// enum variants in `switch` patterns.
+@test
+fn style_lint_naming_and_file_length() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "BadMod.spc",
+        "const badConst: i32 = 1;\nstruct bad_struct {\n    pub x: i32,\n}\nenum bad_enum {\n    First,\n}\nunion bad_union {\n    pub a: i32,\n    pub b: f32,\n}\ninterface bad_iface {\n    fn BadMethod(self: &Self) i32;\n}\nstruct GoodType {\n    pub v: i32,\n}\nextend GoodType {\n    fn BadInherent(self: &Self) i32 {\n        return self.v;\n    }\n}\nfn BadFunc(BadParam: i32) i32 {\n    const localConst: i32 = 2;\n    let BadVar = BadParam + badConst + localConst;\n    let mut acc = BadVar;\n    for BadIter in 0..1 {\n        acc += BadIter;\n    }\n    let f = |BadClo: i32| BadClo;\n    let g = GoodType { v: f(acc) };\n    let _s = bad_struct { x: 0 };\n    let _u = bad_union { a: 0 };\n    let _e = bad_enum::First;\n    return switch g.BadInherent() {\n        BadBind => BadBind,\n    };\n}\nfn main() i32 {\n    return BadFunc(0) - 3;\n}\n",
+    );
+    p.mkfile(
+        "exempt_ok.spc",
+        "extern \"C\" \"c_abi.h\" {\n    fn SomeCFunc(BadCParam: i32) i32;\n    struct c_abi_struct {\n        pub x: i32,\n    }\n}\nconst GOOD_CONST: i32 = 1;\nconst _ignoredConst: i32 = 2;\nstruct GoodStruct {\n    pub x: i32,\n}\nstruct _ignored_struct {\n    pub x: i32,\n}\nenum GoodEnum {\n    First,\n    Second,\n}\nunion GoodUnion {\n    pub a: i32,\n    pub b: f32,\n}\ninterface GoodIface {\n    fn good_method(self: &Self) i32;\n}\nextend GoodStruct as GoodIface {\n    fn good_method(self: &Self) i32 {\n        return self.x;\n    }\n}\n@export(\"MyExportedFn\")\nfn MyExportedFn(good_param: i32) i32 {\n    let _IgnoredVar = good_param;\n    return good_param + GOOD_CONST + _ignoredConst;\n}\nfn _IgnoredFn() i32 {\n    return 0;\n}\nfn good_fn(good_param: i32) i32 {\n    let good_var = GoodStruct { x: good_param };\n    let _u = GoodUnion { a: 0 };\n    let _ig = _ignored_struct { x: 0 };\n    let e = GoodEnum::First;\n    let v = switch e {\n        First => 1,\n        Second => 2,\n    };\n    return good_var.good_method() + v + _IgnoredFn();\n}\nfn main() i32 {\n    return good_fn(0) - 1;\n}\n",
+    );
+    let mut long_src = String::new();
+    for _ in 0..5000 {
+        long_src.push_str("// pad\n");
+    }
+    long_src.push_str("fn main() i32 {\n    return 0;\n}\n");
+    p.mkfile("long_file.spc", &long_src);
+
+    let mut limit_src = String::new();
+    for _ in 0..4997 {
+        limit_src.push_str("// pad\n");
+    }
+    limit_src.push_str("fn main() i32 {\n    return 0;\n}\n");
+    p.mkfile("at_limit.spc", &limit_src);
+
+    let root = p.dir();
+    let bad_args = format("lint \"{}/BadMod.spc\" \"{}/long_file.spc\"", root, root);
+    let br = p.run_raw(&bad_args);
+    assert(br.exit != 0, "style violations fail lint");
+    assert(br.out_has("module 'BadMod' should use lowercase snake_case"));
+    assert(br.out_has("constant 'badConst' should use UPPER_SNAKE_CASE"));
+    assert(br.out_has("constant 'localConst' should use UPPER_SNAKE_CASE"));
+    assert(br.out_has("struct 'bad_struct' should use PascalCase"));
+    assert(br.out_has("enum 'bad_enum' should use PascalCase"));
+    assert(br.out_has("union 'bad_union' should use PascalCase"));
+    assert(br.out_has("interface 'bad_iface' should use PascalCase"));
+    assert(br.out_has("function 'BadMethod' should use lowercase snake_case"));
+    assert(br.out_has("function 'BadInherent' should use lowercase snake_case"));
+    assert(br.out_has("function 'BadFunc' should use lowercase snake_case"));
+    assert(br.out_has("parameter 'BadParam' should use lowercase snake_case"));
+    assert(br.out_has("parameter 'BadClo' should use lowercase snake_case"));
+    assert(br.out_has("variable 'BadVar' should use lowercase snake_case"));
+    assert(br.out_has("variable 'BadIter' should use lowercase snake_case"));
+    assert(br.out_has("variable 'BadBind' should use lowercase snake_case"));
+    assert(br.out_has("file has 5003 lines (limit is 5000): large files slow down compiler speed"));
+
+    let ok_args = format("lint \"{}/exempt_ok.spc\" \"{}/at_limit.spc\"", root, root);
+    let or = p.run_raw(&ok_args);
+    assert(or.ok(), "exemptions and exact 5000-line file lint clean");
+
+    let dp = cli::proj_new();
+    dp.mkfile("build.toml", "bin = \"dir_mod_test\"\nroot = \"src/main.spc\"\n");
+    dp.mkfile("src/BadDir/good.spc", "pub fn val() i32 {\n    return 0;\n}\n");
+    dp.mkfile("src/main.spc", "import BadDir::good as g;\nfn main() i32 {\n    return g::val();\n}\n");
+    let dr = cli::superc_in(dp.dir(), "lint");
+    assert(dr.exit != 0, "non-snake_case directory module fails lint");
+    assert(dr.out_has("module 'BadDir' should use lowercase snake_case"));
+}
+
+// `-Werror` / `--deny-warnings` promotes warnings to `error:` diagnostics (text and JSON) and
+// causes `build` to exit non-zero on warnings while leaving plain `build` succeeding with warnings.
+@test
+fn deny_warnings_flag_promotes_warnings_to_errors() {
+    let p = cli::proj_new();
+    p.mkfile("warn.spc", "fn main() i32 {\n    let unused_val = 1;\n    return 0;\n}\n");
+    p.mkfile("clean.spc", "fn main() i32 {\n    return 0;\n}\n");
+    let root = p.dir();
+
+    let l_plain = p.run_raw(format("lint \"{}/warn.spc\"", root).as_str());
+    assert(l_plain.exit != 0);
+    assert(l_plain.out_has("warning: unused variable 'unused_val'"));
+    assert(!l_plain.out_has("error: unused variable 'unused_val'"));
+
+    let l_werr = p.run_raw(format("lint -Werror \"{}/warn.spc\"", root).as_str());
+    assert(l_werr.exit != 0);
+    assert(l_werr.out_has("error: unused variable 'unused_val'"));
+    assert(!l_werr.out_has("warning: unused variable 'unused_val'"));
+
+    let l_json = p.run_raw(format("lint --deny-warnings --diagnostics-json \"{}/warn.spc\"", root).as_str());
+    assert(l_json.exit != 0);
+    assert(l_json.out_has("\"severity\":\"error\""));
+    assert(!l_json.out_has("\"severity\":\"warning\""));
+
+    if !cli::on_wasm() {
+        let b_plain = p.run_raw(format("build \"{}/warn.spc\" -o \"{}/bin_ok\"", root, root).as_str());
+        assert(b_plain.ok(), "plain build succeeds despite warning");
+        assert(b_plain.out_has("warning: unused variable 'unused_val'"));
+
+        let b_werr = p.run_raw(format("build -Werror \"{}/warn.spc\" -o \"{}/bin_fail\"", root, root).as_str());
+        assert(b_werr.exit != 0, "build -Werror fails on warning");
+        assert(b_werr.out_has("error: unused variable 'unused_val'"));
+
+        let b_deny = p.run_raw(format("build --deny-warnings \"{}/warn.spc\" -o \"{}/bin_fail2\"", root, root).as_str());
+        assert(b_deny.exit != 0, "build --deny-warnings fails on warning");
+        assert(b_deny.out_has("error: unused variable 'unused_val'"));
+
+        let b_clean = p.run_raw(format("build -Werror \"{}/clean.spc\" -o \"{}/bin_clean\"", root, root).as_str());
+        assert(b_clean.ok(), "build -Werror succeeds on clean file");
+    }
+
+    let l_clean = p.run_raw(format("lint -Werror \"{}/clean.spc\"", root).as_str());
+    assert(l_clean.ok(), "lint -Werror succeeds on clean file");
 }

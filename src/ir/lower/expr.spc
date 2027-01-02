@@ -3027,10 +3027,10 @@ extend Lowerer {
                 let ie = self.f.node(e).as_data.field_initializer.name;
                 let mut iv: i64 = -1;
                 if self.p().cir != null {
-                    let cevA = unsafe &mut *(self.p().cir as *mut iri::Interp);
-                    let cvA = cevA.eval(self.module, ie);
-                    if cvA.kind == iri::IV_INT {
-                        iv = cvA.i;
+                    let cev_a = unsafe &mut *(self.p().cir as *mut iri::Interp);
+                    let cv_a = cev_a.eval(self.module, ie);
+                    if cv_a.kind == iri::IV_INT {
+                        iv = cv_a.i;
                     }
                 }
                 if iv < 0 {

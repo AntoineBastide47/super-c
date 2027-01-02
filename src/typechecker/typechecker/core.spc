@@ -1821,13 +1821,13 @@ extend<'a> TypeChecker<'a> {
     }
     /// Conservatively test whether two place expressions may alias.
     /// Requires the same root binding; differing field names or differing constant indices are disjoint.
-    pub(package) fn places_overlap(self: &mut Self, aN: NodeId, bN: NodeId) bool {
+    pub(package) fn places_overlap(self: &mut Self, a_n: NodeId, b_n: NodeId) bool {
         let mut sa = Steps16 {};
         let mut sb = Steps16 {};
         let mut na: i32 = 0;
         let mut nb: i32 = 0;
-        let ra = self.place_decompose(aN, &mut sa, &mut na);
-        let rb = self.place_decompose(bN, &mut sb, &mut nb);
+        let ra = self.place_decompose(a_n, &mut sa, &mut na);
+        let rb = self.place_decompose(b_n, &mut sb, &mut nb);
         if ra == NODE_NONE || rb == NODE_NONE || ra != rb {
             return false;
         }

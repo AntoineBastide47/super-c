@@ -8,6 +8,8 @@
 | Types, enum variants | `PascalCase` | `Counter`, `Shape::Circle` |
 | Constants | `UPPER_SNAKE_CASE` | `SOURCE_PAD`, `ERRORS_MAX` |
 
+- `super-c lint` enforces these naming conventions (parameters included) and a 5,000-line file cap
+  (`src/driver/lint_style.spc`), skipping `extern "C"`, `@export`/`@import`, and `_`-prefixed names.
 - Units and qualifiers go last, most significant to least (`latency_ms_max`).
 - Prefix helpers with their parent operation (`resolve_call_args()` for `resolve_call()`).
 - Name the concurrency feature "coroutines" (spawned with `launch`), never "goroutines" or `go`.

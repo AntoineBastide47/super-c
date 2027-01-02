@@ -1494,7 +1494,7 @@ fn interface_defaults_bind_the_conformance_arguments(b: &mut h::ExitBatch) {
 // a conformance or bound with other arguments would run its methods on these argument types.
 @test
 fn bounds_need_the_interface_arguments() {
-    let I: str = "interface I<A> { fn put(self: &Self, a: A) i32; }\ninterface J<B>: I<B> { fn j(self: &Self) i32; }\nstruct F { pub x: i32 }\nextend F as I<i32> { pub fn put(self: &F, a: i32) i32 { return a; } }\n";
+    const I: str = "interface I<A> { fn put(self: &Self, a: A) i32; }\ninterface J<B>: I<B> { fn j(self: &Self) i32; }\nstruct F { pub x: i32 }\nextend F as I<i32> { pub fn put(self: &F, a: i32) i32 { return a; } }\n";
     h::expect_err_msg(
         "a function bound",
         format(

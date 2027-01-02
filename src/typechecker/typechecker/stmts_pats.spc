@@ -1096,8 +1096,8 @@ extend TypeChecker {
         let mut rm = self.cur_module();
         let mut ok = false;
         if core != NODE_NONE && self.ast_ref().at_const(core).kind == NodeKind::NODE_CALL {
-            let calleeId = self.ast_ref().at_const(core).as_data.call.callee;
-            let callee = self.ast_ref().type_of(calleeId);
+            let callee_id = self.ast_ref().at_const(core).as_data.call.callee;
+            let callee = self.ast_ref().type_of(callee_id);
             if callee != TYPE_NONE {
                 let ct = *self.type_at(callee);
                 if ct.kind == TypeKind::TYPE_FUNCTION {
@@ -1109,7 +1109,7 @@ extend TypeChecker {
                     ok = true;
                 }
             } else {
-                let cn = self.ast_ref().at_const(calleeId);
+                let cn = self.ast_ref().at_const(callee_id);
                 if cn.kind == NodeKind::NODE_MEMBER {
                     let md = self.ast_ref().resolution_def(cn.as_data.member.member);
                     if md.node != NODE_NONE && md.module == self.cur_module() && self.mod_ast_ref(md.module).at_const(
@@ -2533,9 +2533,9 @@ extend TypeChecker {
             if n.as_data.pattern.children.len != 0 {
                 return self.tc_pat_needs_view(self.ast_ref().list(n.as_data.pattern.children)[0], base, view_ty);
             }
-            let nameId = n.as_data.pattern.name;
+            let name_id = n.as_data.pattern.name;
             if base_is_enum {
-                let v = self.find_member(bmod, bdecl, self.name_span(nameId));
+                let v = self.find_member(bmod, bdecl, self.name_span(name_id));
                 if v != NODE_NONE && self.mod_ast_ref(bmod).at_const(v).kind == NodeKind::NODE_VARIANT && self.mod_ast_ref(
                     bmod,
                 ).at_const(v).as_data.variant.payload.len == 0 {
@@ -2545,7 +2545,7 @@ extend TypeChecker {
             let mut vmod: ModuleId = 0;
             let mut vdecl = NODE_NONE;
             if self.aggregate_decl(self.strip(view_ty), &mut vmod, &mut vdecl) && self.mod_ast_ref(vmod).at_const(vdecl).kind == NodeKind::NODE_ENUM {
-                let v = self.find_member(vmod, vdecl, self.name_span(nameId));
+                let v = self.find_member(vmod, vdecl, self.name_span(name_id));
                 if v != NODE_NONE && self.mod_ast_ref(vmod).at_const(v).kind == NodeKind::NODE_VARIANT && self.mod_ast_ref(
                     vmod,
                 ).at_const(v).as_data.variant.payload.len == 0 {
@@ -2555,19 +2555,19 @@ extend TypeChecker {
             return 0;
         }
         if n.kind == NodeKind::NODE_PATTERN_STRUCT {
-            let nameId = n.as_data.pattern.name;
-            if base_is_enum && nameId != NODE_NONE {
-                let v = self.find_member(bmod, bdecl, self.name_span(nameId));
+            let name_id = n.as_data.pattern.name;
+            if base_is_enum && name_id != NODE_NONE {
+                let v = self.find_member(bmod, bdecl, self.name_span(name_id));
                 if v != NODE_NONE && self.mod_ast_ref(bmod).at_const(v).kind == NodeKind::NODE_VARIANT {
                     return -1;
                 }
             }
             if base_is_struct {
-                if nameId == NODE_NONE {
+                if name_id == NODE_NONE {
                     return -1;
                 }
                 let bn = self.mod_ast_ref(bmod).at_const(self.mod_ast_ref(bmod).ext_name(bdecl)).as_data.name.text;
-                if spans_eq2(self.source, self.name_span(nameId), self.mod_src(bmod), bn) {
+                if spans_eq2(self.source, self.name_span(name_id), self.mod_src(bmod), bn) {
                     return -1;
                 }
             }
@@ -2673,7 +2673,7 @@ extend TypeChecker {
             let bty = pick(bind_ref != 0, self.tc_ref(expected, bind_ref == 2), expected);
             self.ast_mut().set_type(id, bty);
         } else if nk == NodeKind::NODE_PATTERN_NAME {
-            let nameId = self.ast_ref().at_const(id).as_data.pattern.name;
+            let name_id = self.ast_ref().at_const(id).as_data.pattern.name;
             let mut bmod: ModuleId = 0;
             let mut decl = NODE_NONE;
             let mut gp = Defs8 {};
@@ -2681,19 +2681,19 @@ extend TypeChecker {
             let mut gn: i32 = 0;
             let agok = self.aggregate_of(self.strip(expected), &mut bmod, &mut decl, &mut gp, &mut ga, &mut gn);
             if agok && self.mod_ast_ref(bmod).at_const(decl).kind == NodeKind::NODE_ENUM {
-                let v = self.find_member(bmod, decl, self.name_span(nameId));
+                let v = self.find_member(bmod, decl, self.name_span(name_id));
                 if v != NODE_NONE && self.mod_ast_ref(bmod).at_const(v).kind == NodeKind::NODE_VARIANT && self.mod_ast_ref(
                     bmod,
                 ).at_const(v).as_data.variant.payload.len == 0 {
-                    self.ast_mut().set_resolution_def(nameId, DefId { module: bmod, node: v });
+                    self.ast_mut().set_resolution_def(name_id, DefId { module: bmod, node: v });
                     return;
                 }
             }
-            let dup = self.ast_ref().resolution_def(nameId);
+            let dup = self.ast_ref().resolution_def(name_id);
             if dup.node != NODE_NONE && dup.module == self.cur_module() && dup.node != id && self.ast_ref().at_const(
                 dup.node,
             ).kind == NodeKind::NODE_PATTERN_NAME {
-                let nsp = self.name_span(nameId);
+                let nsp = self.name_span(name_id);
                 self.errors.emit_span(
                     dc::DUPLICATE_DEFINITION,
                     nsp,
@@ -2708,7 +2708,7 @@ extend TypeChecker {
             }
         } else if nk == NodeKind::NODE_PATTERN_STRUCT {
             let base = self.strip(expected);
-            let nameId = self.ast_ref().at_const(id).as_data.pattern.name;
+            let name_id = self.ast_ref().at_const(id).as_data.pattern.name;
             let mut bmod: ModuleId = 0;
             let mut decl = NODE_NONE;
             let mut gp = Defs8 {};
@@ -2716,11 +2716,11 @@ extend TypeChecker {
             let mut gn: i32 = 0;
             let agg = self.aggregate_of(base, &mut bmod, &mut decl, &mut gp, &mut ga, &mut gn);
             let mut variant = NODE_NONE;
-            if agg && nameId != NODE_NONE && self.mod_ast_ref(bmod).at_const(decl).kind == NodeKind::NODE_ENUM {
-                let v = self.find_member(bmod, decl, self.name_span(nameId));
+            if agg && name_id != NODE_NONE && self.mod_ast_ref(bmod).at_const(decl).kind == NodeKind::NODE_ENUM {
+                let v = self.find_member(bmod, decl, self.name_span(name_id));
                 if v != NODE_NONE && self.mod_ast_ref(bmod).at_const(v).kind == NodeKind::NODE_VARIANT {
                     variant = v;
-                    self.ast_mut().set_resolution_def(nameId, DefId { module: bmod, node: variant });
+                    self.ast_mut().set_resolution_def(name_id, DefId { module: bmod, node: variant });
                     self.tc_pat_qual(self.ast_ref().at_const(id).as_data.pattern.qual, bmod, variant, base);
                 }
             }
@@ -2729,10 +2729,10 @@ extend TypeChecker {
                 let vpl = self.mod_ast_ref(bmod).at_const(variant).as_data.variant.payload;
                 for i in 0..children.len {
                     let fid = self.ast_ref().list(children)[i as usize];
-                    let fldName = self.ast_ref().at_const(fid).as_data.pattern.name;
-                    let fn2 = self.name_span(fldName);
+                    let fld_name = self.ast_ref().at_const(fid).as_data.pattern.name;
+                    let fn2 = self.name_span(fld_name);
                     let mut ft = TYPE_NONE;
-                    let mut matchId = NODE_NONE;
+                    let mut match_id = NODE_NONE;
                     for j in 0..vpl.len {
                         let pfid = self.mod_ast_ref(bmod).list(vpl)[j as usize];
                         let pf = self.mod_ast_ref(bmod).at_const(pfid);
@@ -2742,13 +2742,13 @@ extend TypeChecker {
                             self.mod_src(bmod),
                             self.mod_ast_ref(bmod).at_const(pf.as_data.field.name).as_data.name.text,
                         ) {
-                            matchId = pfid;
+                            match_id = pfid;
                             ft = self.subst_type(self.decl_type_in(bmod, pfid), &gp[0], &ga[0], gn);
                             break;
                         }
                     }
-                    if matchId != NODE_NONE {
-                        self.ast_mut().set_resolution_def(fldName, DefId { module: bmod, node: matchId });
+                    if match_id != NODE_NONE {
+                        self.ast_mut().set_resolution_def(fld_name, DefId { module: bmod, node: match_id });
                     } else {
                         self.err_no_field(fn2, base);
                     }
@@ -2758,8 +2758,8 @@ extend TypeChecker {
                     }
                 }
             } else {
-                if agg && nameId != NODE_NONE {
-                    self.ast_mut().set_resolution_def(nameId, DefId { module: bmod, node: decl });
+                if agg && name_id != NODE_NONE {
+                    self.ast_mut().set_resolution_def(name_id, DefId { module: bmod, node: decl });
                 }
                 for i in 0..children.len {
                     self.check_pattern(self.ast_ref().list(children)[i as usize], base, bind_ref);
@@ -2767,7 +2767,7 @@ extend TypeChecker {
             }
         } else if nk == NodeKind::NODE_PATTERN_FIELD {
             let base = self.strip(expected);
-            let nameId = self.ast_ref().at_const(id).as_data.pattern.name;
+            let name_id = self.ast_ref().at_const(id).as_data.pattern.name;
             let mut bmod: ModuleId = 0;
             let mut decl = NODE_NONE;
             let mut gp = Defs8 {};
@@ -2775,8 +2775,8 @@ extend TypeChecker {
             let mut gn: i32 = 0;
             let agg = self.aggregate_of(base, &mut bmod, &mut decl, &mut gp, &mut ga, &mut gn);
             let mut field_type = pick(base == TYPE_ERROR, TYPE_ERROR, TYPE_NONE);
-            if agg && nameId != NODE_NONE {
-                let fname = self.name_span(nameId);
+            if agg && name_id != NODE_NONE {
+                let fname = self.name_span(name_id);
                 if self.tc_is_gen_struct(bmod, decl) {
                     let gi = self.tc_gen_expand(base, fname, true);
                     let mut ghit: i32 = -1;
@@ -2815,14 +2815,14 @@ extend TypeChecker {
                             );
                         }
                         let ib = self.strip(base);
-                        self.ast_mut().gen_field_refs.push(GenFieldRef { node: nameId, inst_ty: ib, field_idx: fidx });
+                        self.ast_mut().gen_field_refs.push(GenFieldRef { node: name_id, inst_ty: ib, field_idx: fidx });
                     } else {
                         self.err_no_field(fname, base);
                     }
                 } else {
                     let field = self.find_member(bmod, decl, fname);
                     if field != NODE_NONE {
-                        self.ast_mut().set_resolution_def(nameId, DefId { module: bmod, node: field });
+                        self.ast_mut().set_resolution_def(name_id, DefId { module: bmod, node: field });
                         self.check_field_visibility(bmod, field, fname);
                         field_type = self.subst_type(self.decl_type_in(bmod, field), &gp[0], &ga[0], gn);
                     } else {
@@ -2844,7 +2844,7 @@ extend TypeChecker {
             self.check_tuple_pattern(id, expected, bind_ref);
         } else if nk == NodeKind::NODE_PATTERN_TUPLE {
             let base = self.strip(expected);
-            let nameId = self.ast_ref().at_const(id).as_data.pattern.name;
+            let name_id = self.ast_ref().at_const(id).as_data.pattern.name;
             let mut bmod: ModuleId = self.cur_module();
             let mut decl0 = NODE_NONE;
             let mut gp = Defs8 {};
@@ -2854,8 +2854,8 @@ extend TypeChecker {
             let agg = agok && self.mod_ast_ref(bmod).at_const(decl0).kind == NodeKind::NODE_ENUM;
             let decl = pick(agg, decl0, NODE_NONE);
             let mut variant = NODE_NONE;
-            if nameId != NODE_NONE && base != TYPE_ERROR {
-                let vname = self.name_span(nameId);
+            if name_id != NODE_NONE && base != TYPE_ERROR {
+                let vname = self.name_span(name_id);
                 if decl == NODE_NONE {
                     let ty = self.type_str(base);
                     self.errors.emit_span(
@@ -2870,7 +2870,7 @@ extend TypeChecker {
                 } else {
                     variant = self.find_member(bmod, decl, vname);
                     if variant != NODE_NONE {
-                        self.ast_mut().set_resolution_def(nameId, DefId { module: bmod, node: variant });
+                        self.ast_mut().set_resolution_def(name_id, DefId { module: bmod, node: variant });
                         self.tc_pat_qual(self.ast_ref().at_const(id).as_data.pattern.qual, bmod, variant, base);
                     } else {
                         let ty = self.type_str(base);

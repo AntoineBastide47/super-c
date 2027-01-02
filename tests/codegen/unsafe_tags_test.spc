@@ -194,7 +194,7 @@ fn link_section_rejects() {
     p.mkfile("wst.spc", "@unsafe(link_section = \".x\")\nstatic mut G: i32 = 1;\nfn main() i32 { return 0; }\n");
     assert(p.compile_flags("--target=wasm", "wst.spc").ok(), "a WebAssembly data segment takes a name");
 
-    let PLACE: str = "'@unsafe(link_section = ...)' may only be applied to a function with a body";
+    const PLACE: str = "'@unsafe(link_section = ...)' may only be applied to a function with a body";
     h::expect_err_msg(
         "not on a const",
         "@unsafe(link_section = \".x\")\nconst C: i32 = 0;\nfn main() i32 { return C; }\n",
@@ -320,7 +320,7 @@ fn naked_context_primitive_is_file_scope_assembly() {
 // convention, and the target has naked functions.
 @test
 fn naked_rejects() {
-    let BODY: str = "the body of a '@unsafe(naked)' function holds only 'asm(\"...\");' statements";
+    const BODY: str = "the body of a '@unsafe(naked)' function holds only 'asm(\"...\");' statements";
     h::expect_err_msg(
         "no statement but asm",
         "@unsafe(naked)\nfn f() {\n    let x = 1;\n}\nfn main() i32 { return 0; }\n",
@@ -356,7 +356,7 @@ fn naked_rejects() {
         "@unsafe(naked)\nfn f() {\n}\nfn main() i32 { return 0; }\n",
         "a '@unsafe(naked)' function needs a body of 'asm' statements",
     );
-    let GEN: str = "a '@unsafe(naked)' function cannot be generic or an interface method";
+    const GEN: str = "a '@unsafe(naked)' function cannot be generic or an interface method";
     h::expect_err_msg(
         "not generic",
         "@unsafe(naked)\nfn f<T>(x: *const T) {\n    asm(\"ret\");\n}\nfn main() i32 { return 0; }\n",
@@ -383,7 +383,7 @@ fn naked_rejects() {
         "@always_inline\n@unsafe(naked)\nfn f() {\n    asm(\"ret\");\n}\nfn main() i32 { return 0; }\n",
         "a '@unsafe(naked)' function cannot be inlined",
     );
-    let SIG: str = "a '@unsafe(naked)' function takes and returns only integers, floats, 'bool', 'char' and raw pointers";
+    const SIG: str = "a '@unsafe(naked)' function takes and returns only integers, floats, 'bool', 'char' and raw pointers";
     h::expect_err_msg(
         "no struct parameter",
         "struct S { a: i32 }\n@unsafe(naked)\nfn f(s: S) {\n    asm(\"ret\");\n}\nfn main() i32 { return 0; }\n",
@@ -399,7 +399,7 @@ fn naked_rejects() {
         "@unsafe(naked)\nfn f() (i32, i32) {\n    asm(\"ret\");\n}\nfn main() i32 { return 0; }\n",
         SIG,
     );
-    let PLACE: str = "'@unsafe(naked)' may only be applied to a function with a body outside an 'extern \"C\"' block";
+    const PLACE: str = "'@unsafe(naked)' may only be applied to a function with a body outside an 'extern \"C\"' block";
     h::expect_err_msg(
         "not on an extern function",
         "extern \"C\" {\n    @unsafe(naked) fn abs(x: i32) i32;\n}\nfn main() i32 { return 0; }\n",

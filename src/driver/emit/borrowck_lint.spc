@@ -9,6 +9,7 @@ import graph::items as gitems;
 import driver::audit as audit;
 import driver::lint_conc as lconc;
 import driver::lint_doc as ldoc;
+import driver::lint_style as lstyle;
 import driver::lint_unsafe as lunsafe;
 import lexer::token as tok;
 import ast::ast as *;
@@ -1675,6 +1676,21 @@ fn lint_unsafe_patterns(p: &mut loader::Package, only_mod: i32) {
     }
 }
 
+fn lint_style_pass(p: &mut loader::Package, only_mod: i32) {
+    for m in 0..p.modules.len() {
+        if !p.modules[m].has_ast || p.lint_set.len() == 0 && only_mod < 0 && p.modules[m].prelude || !lint_reported(
+            p,
+            m,
+            only_mod,
+        ) {
+            continue;
+        }
+        let mut errs = diag::Errors::new();
+        lstyle::check_module(p, m, &mut errs);
+        lint_flush(p, m, &mut errs, null);
+    }
+}
+
 fn lint_docs_pass(p: &mut loader::Package, only_mod: i32) {
     for m in 0..p.modules.len() {
         if !p.modules[m].has_ast || p.lint_set.len() == 0 && p.modules[m].prelude || !lint_reported(p, m, only_mod) {
@@ -1840,12 +1856,13 @@ struct LumCtx {
     nrm: usize,
 }
 
-// Parallel worker context for concurrent concurrency-safety and unnecessary-unsafe lint passes.
+// Parallel worker context for concurrent concurrency-safety, unsafe, and style lint passes.
 struct LcuCtx {
     p: *const loader::Package,
     rmods: *const Vector<usize>,
     conc: *mut Option<Box<diag::Errors>>,
     unsf: *mut Option<Box<diag::Errors>>,
+    styl: *mut Option<Box<diag::Errors>>,
     next: *const atm::Atomic<usize>,
     nrm: usize,
 }
@@ -1989,7 +2006,11 @@ fn lint_unused_members(p: &mut loader::Package, only_mod: i32) {
 fn lint_conc_and_unsafe_par(p: &mut loader::Package, only_mod: i32) {
     let mut rmods = Vector::<usize>::new();
     for m in 0..p.modules.len() {
-        if p.modules[m].has_ast && !p.modules[m].prelude && lint_reported(p, m, only_mod) {
+        if p.modules[m].has_ast && (p.lint_set.len() != 0 || only_mod >= 0 || !p.modules[m].prelude) && lint_reported(
+            p,
+            m,
+            only_mod,
+        ) {
             rmods.push(m);
         }
     }
@@ -1997,13 +2018,16 @@ fn lint_conc_and_unsafe_par(p: &mut loader::Package, only_mod: i32) {
     if p.jobs == 1 || nrm <= 1 {
         lint_concurrency(p, only_mod);
         lint_unsafe_patterns(p, only_mod);
+        lint_style_pass(p, only_mod);
         return;
     }
     let mut conc_outs = Vector::<Option<Box<diag::Errors>>>::with_capacity(nrm);
     let mut unsf_outs = Vector::<Option<Box<diag::Errors>>>::with_capacity(nrm);
+    let mut styl_outs = Vector::<Option<Box<diag::Errors>>>::with_capacity(nrm);
     for _ in 0..nrm {
         conc_outs.push(Option::<Box<diag::Errors>>::None);
         unsf_outs.push(Option::<Box<diag::Errors>>::None);
+        styl_outs.push(Option::<Box<diag::Errors>>::None);
     }
     let nw = (p.jobs as usize).min(nrm);
     let next = atm::Atomic::<usize>::new(0);
@@ -2012,6 +2036,7 @@ fn lint_conc_and_unsafe_par(p: &mut loader::Package, only_mod: i32) {
         rmods: &rmods,
         conc: conc_outs.as_mut_ptr(),
         unsf: unsf_outs.as_mut_ptr(),
+        styl: styl_outs.as_mut_ptr(),
         next: &next,
         nrm: nrm,
     };
@@ -2031,15 +2056,22 @@ fn lint_conc_and_unsafe_par(p: &mut loader::Package, only_mod: i32) {
                     break;
                 }
                 let m = rms[i];
-                let mut ec = diag::Errors::new();
-                lconc::check_module(pk, m, &mut ec);
-                if ec.has_warnings() || ec.has_errors() {
-                    *unsafe &mut *(c.conc + i) = Some(Box::new(ec));
+                if !pk.modules[m].prelude {
+                    let mut ec = diag::Errors::new();
+                    lconc::check_module(pk, m, &mut ec);
+                    if ec.has_warnings() || ec.has_errors() {
+                        *unsafe &mut *(c.conc + i) = Some(Box::new(ec));
+                    }
+                    let mut eu = diag::Errors::new();
+                    lunsafe::check_module(pk, m, &mut eu);
+                    if eu.has_warnings() || eu.has_errors() {
+                        *unsafe &mut *(c.unsf + i) = Some(Box::new(eu));
+                    }
                 }
-                let mut eu = diag::Errors::new();
-                lunsafe::check_module(pk, m, &mut eu);
-                if eu.has_warnings() || eu.has_errors() {
-                    *unsafe &mut *(c.unsf + i) = Some(Box::new(eu));
+                let mut es = diag::Errors::new();
+                lstyle::check_module(pk, m, &mut es);
+                if es.has_warnings() || es.has_errors() {
+                    *unsafe &mut *(c.styl + i) = Some(Box::new(es));
                 }
             }
             wgc.done();
@@ -2053,6 +2085,11 @@ fn lint_conc_and_unsafe_par(p: &mut loader::Package, only_mod: i32) {
     }
     for i in 0..nrm {
         if let Some(mut e) = replace(unsf_outs.index_mut(i), Option::<Box<diag::Errors>>::None) {
+            lint_flush(p, rmods[i], e.deref_mut(), null);
+        }
+    }
+    for i in 0..nrm {
+        if let Some(mut e) = replace(styl_outs.index_mut(i), Option::<Box<diag::Errors>>::None) {
             lint_flush(p, rmods[i], e.deref_mut(), null);
         }
     }

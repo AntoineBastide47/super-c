@@ -988,6 +988,9 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         }
         diag::enable_json(&co.diag_json_path);
     }
+    if co.deny_warnings {
+        diag::enable_warn_as_error();
+    }
     if proj_dir.len() != 0 {
         if out_bin.len() != 0 && !path::is_absolute(out_bin) {
             out_abs = canon_cwd();
@@ -1149,6 +1152,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     target: co.target,
                     bootstrap_tags: co.bootstrap_tags,
                     lint: co.lint,
+                    deny_warnings: co.deny_warnings,
                     transpiler: "",
                     target_features: co.target_features.as_str(),
                     simd_width: co.simd_width,
@@ -1308,6 +1312,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             target: co.target,
             bootstrap_tags: co.bootstrap_tags,
             lint: co.lint,
+            deny_warnings: co.deny_warnings,
             transpiler: "",
             target_features: co.target_features.as_str(),
             simd_width: co.simd_width,
@@ -1388,6 +1393,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 target: co.target,
                 bootstrap_tags: co.bootstrap_tags,
                 lint: co.lint,
+                deny_warnings: co.deny_warnings,
                 transpiler: transpiler,
                 target_features: co.target_features.as_str(),
                 simd_width: co.simd_width,
@@ -1446,6 +1452,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             target: co.target,
             bootstrap_tags: co.bootstrap_tags,
             lint: false,
+            deny_warnings: co.deny_warnings,
             transpiler: "",
             target_features: co.target_features.as_str(),
             simd_width: co.simd_width,

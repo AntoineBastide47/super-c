@@ -126,9 +126,9 @@ fn unsigned_overflow_methods_never_trap() {
     assert(mx.wrapping_mul(&two) == mx - one);
     assert(two.wrapping_pow(128).is_zero() && two.checked_pow(128).is_none());
     let (s, so) = mx.overflowing_add(&two);
-    let (d, dO) = u128::zero().overflowing_sub(&one);
+    let (d, d_o) = u128::zero().overflowing_sub(&one);
     let (m, mo) = mx.overflowing_mul(&two);
-    assert(s == one && so && d == mx && dO && m == mx - one && mo);
+    assert(s == one && so && d == mx && d_o && m == mx - one && mo);
     // A width that is not a multiple of 64 wraps at its own width.
     let one100 = UInt::<100>::one();
     let (w, wo) = UInt::<100>::max().overflowing_add(&one100);

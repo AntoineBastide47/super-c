@@ -3,6 +3,7 @@ import lir::lower::types as *;
 import lir::lower::body as *;
 import lir::lower::expr as *;
 import lir::lower::unit as *;
+import lir::lower::wrappers as *;
 import lir::ir as *;
 import ast::ast as *;
 import emit::cemit as cbe;

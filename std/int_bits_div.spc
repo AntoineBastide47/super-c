@@ -1230,20 +1230,20 @@ extend<const BITS: usize> IntBits<BITS> {
         v_lo: int,
         qhat: int,
         r_ext: int,
-        U: int,
-        V: int,
+        u_val: int,
+        v_val: int,
         n: int,
     )
         requires n >= 2 && 0 <= u2 && u2 < b64() && 0 <= u1 && u1 < b64() && 0 <= u_lo && u_lo < base64(n - 1)
         requires 0 <= v_lo && v_lo < base64(n - 1) && 1 <= vtop && vtop < b64()
-        requires U == (u2 * b64() + u1) * base64(n - 1) + u_lo && V == vtop * base64(n - 1) + v_lo
-        requires U < b64() * V && u2 <= vtop
+        requires u_val == (u2 * b64() + u1) * base64(n - 1) + u_lo && v_val == vtop * base64(n - 1) + v_lo
+        requires u_val < b64() * v_val && u2 <= vtop
         requires qhat * vtop + r_ext == u2 * b64() + u1 && 0 <= r_ext && 0 <= qhat && qhat < b64()
         requires (u2 == vtop ==> qhat == b64() - 1) && (u2 < vtop ==> r_ext < vtop)
-        ensures (qhat + 1) * V > U
+        ensures (qhat + 1) * v_val > u_val
     {
         if u2 == vtop {
-            assert (qhat + 1) * V == b64() * V by {};
+            assert (qhat + 1) * v_val == b64() * v_val by {};
         } else {
             let b1 = base64(n - 1);
             base64_pos(n - 1);
@@ -1251,7 +1251,7 @@ extend<const BITS: usize> IntBits<BITS> {
             mul_le_nn(u2 * b64() + u1 + 1, (qhat + 1) * vtop, b1, b1);
             mul_assoc(qhat + 1, vtop, b1);
             mul_le_nn(0, qhat + 1, 0, v_lo);
-            assert (qhat + 1) * V == (qhat + 1) * (vtop * b1) + (qhat + 1) * v_lo && (u2 * b64() + u1 + 1) * b1 == (u2 * b64() + u1) * b1 + b1 by {};
+            assert (qhat + 1) * v_val == (qhat + 1) * (vtop * b1) + (qhat + 1) * v_lo && (u2 * b64() + u1 + 1) * b1 == (u2 * b64() + u1) * b1 + b1 by {};
         }
     }
 
@@ -1265,17 +1265,17 @@ extend<const BITS: usize> IntBits<BITS> {
         v_lo2: int,
         qhat: int,
         rhat: int,
-        U: int,
-        V: int,
+        u_val: int,
+        v_val: int,
         n: int,
     )
         requires n >= 2 && 0 <= u2 && 0 <= u1 && 0 <= u0 && u0 < b64() && 0 <= u_lo2 && u_lo2 < base64(n - 2)
         requires 0 <= v_lo2 && v_lo2 < base64(n - 2) && 1 <= vtop && 0 <= vnext && vnext < b64()
-        requires U == ((u2 * b64() + u1) * b64() + u0) * base64(n - 2) + u_lo2
-        requires V == (vtop * b64() + vnext) * base64(n - 2) + v_lo2
+        requires u_val == ((u2 * b64() + u1) * b64() + u0) * base64(n - 2) + u_lo2
+        requires v_val == (vtop * b64() + vnext) * base64(n - 2) + v_lo2
         requires qhat * vtop + rhat == u2 * b64() + u1 && 0 <= rhat && rhat < b64() && 0 <= qhat && qhat < b64()
         requires qhat * vnext > rhat * b64() + u0
-        ensures qhat > 0 && qhat * V > U && (qhat - 1) * vtop + (rhat + vtop) == u2 * b64() + u1
+        ensures qhat > 0 && qhat * v_val > u_val && (qhat - 1) * vtop + (rhat + vtop) == u2 * b64() + u1
     {
         let b2 = base64(n - 2);
         base64_pos(n - 2);
@@ -1292,7 +1292,7 @@ extend<const BITS: usize> IntBits<BITS> {
         mul_le_nn((u2 * b64() + u1) * b64() + u0 + 1, qhat * (vtop * b64() + vnext), b2, b2);
         mul_assoc(qhat, vtop * b64() + vnext, b2);
         mul_le_nn(0, qhat, 0, v_lo2);
-        assert qhat * V == qhat * ((vtop * b64() + vnext) * b2) + qhat * v_lo2 && ((u2 * b64() + u1) * b64() + u0 + 1) * b2 == ((u2 * b64() + u1) * b64() + u0) * b2 + b2 by {};
+        assert qhat * v_val == qhat * ((vtop * b64() + vnext) * b2) + qhat * v_lo2 && ((u2 * b64() + u1) * b64() + u0 + 1) * b2 == ((u2 * b64() + u1) * b64() + u0) * b2 + b2 by {};
     }
 
     pub(package) lemma knuth_qhat_bound_alg(
@@ -1305,19 +1305,19 @@ extend<const BITS: usize> IntBits<BITS> {
         v_lo2: int,
         qhat: int,
         r_ext: int,
-        U: int,
-        V: int,
+        u_val: int,
+        v_val: int,
         n: int,
         big: bool,
     )
         requires n >= 2 && 0 <= u2 && 0 <= u1 && 0 <= u0 && u0 < b64() && 0 <= u_lo2 && u_lo2 < base64(n - 2)
         requires 0 <= v_lo2 && v_lo2 < base64(n - 2) && 2 <= vtop && 0 <= vnext && vnext < b64()
-        requires U == ((u2 * b64() + u1) * b64() + u0) * base64(n - 2) + u_lo2
-        requires V == (vtop * b64() + vnext) * base64(n - 2) + v_lo2
+        requires u_val == ((u2 * b64() + u1) * b64() + u0) * base64(n - 2) + u_lo2
+        requires v_val == (vtop * b64() + vnext) * base64(n - 2) + v_lo2
         requires qhat * vtop + r_ext == u2 * b64() + u1 && 0 <= r_ext && 0 <= qhat && qhat < b64()
         requires big ==> r_ext >= b64()
         requires !big ==> r_ext < b64() && qhat * vnext <= r_ext * b64() + u0
-        ensures qhat * V < U + V
+        ensures qhat * v_val < u_val + v_val
     {
         let b2 = base64(n - 2);
         let b1 = base64(n - 1);
@@ -1327,7 +1327,7 @@ extend<const BITS: usize> IntBits<BITS> {
         mul_le_nn(0, qhat, 0, v_lo2);
         mul_le_nn(qhat, b64() - 1, v_lo2, b2);
         assert (b64() - 1) * b2 == b64() * b2 - b2 && qhat * v_lo2 < b1 by {};
-        assert V >= b1 by {
+        assert v_val >= b1 by {
             mul_le_nn(2, vtop, b64(), b64());
             mul_le_nn(b64(), vtop * b64() + vnext, b2, b2);
         };
@@ -1340,7 +1340,7 @@ extend<const BITS: usize> IntBits<BITS> {
             assert qhat * (vtop * b64() + vnext) == qhat * (vtop * b64()) + qhat * vnext && qhat * (vtop * b64() + vnext) <= (u2 * b64() + u1) * b64() + u0 by {};
             mul_le_nn(qhat * (vtop * b64() + vnext), (u2 * b64() + u1) * b64() + u0, b2, b2);
             mul_assoc(qhat, vtop * b64() + vnext, b2);
-            assert qhat * V == qhat * ((vtop * b64() + vnext) * b2) + qhat * v_lo2 && qhat * V < U + b1 by {};
+            assert qhat * v_val == qhat * ((vtop * b64() + vnext) * b2) + qhat * v_lo2 && qhat * v_val < u_val + b1 by {};
         } else {
             mul_eq_r(qhat * vtop + r_ext, u2 * b64() + u1, b64());
             mul_assoc(qhat, vtop, b64());
@@ -1348,7 +1348,7 @@ extend<const BITS: usize> IntBits<BITS> {
             assert qhat * (vtop * b64() + vnext) <= (u2 * b64() + u1) * b64() + u0 by {};
             mul_le_nn(qhat * (vtop * b64() + vnext), (u2 * b64() + u1) * b64() + u0, b2, b2);
             mul_assoc(qhat, vtop * b64() + vnext, b2);
-            assert qhat * V == qhat * ((vtop * b64() + vnext) * b2) + qhat * v_lo2 && qhat * V < U + b1 by {};
+            assert qhat * v_val == qhat * ((vtop * b64() + vnext) * b2) + qhat * v_lo2 && qhat * v_val < u_val + b1 by {};
         }
     }
 
@@ -1442,27 +1442,27 @@ extend<const BITS: usize> IntBits<BITS> {
         u_win_new: int,
         q_hi1: int,
         qhat: int,
-        V: int,
+        v_val: int,
         target: int,
         j: int,
     )
         requires 0 <= j
-        requires u_pref + u_win_old * base64(j) + q_hi1 * base64(j + 1) * V == target
-        requires u_win_new + qhat * V == u_win_old
-        ensures u_pref + u_win_new * base64(j) + (q_hi1 * b64() + qhat) * base64(j) * V == target
+        requires u_pref + u_win_old * base64(j) + q_hi1 * base64(j + 1) * v_val == target
+        requires u_win_new + qhat * v_val == u_win_old
+        ensures u_pref + u_win_new * base64(j) + (q_hi1 * b64() + qhat) * base64(j) * v_val == target
     {
         let bj = base64(j);
         assert base64(j + 1) == b64() * bj by {};
-        mul_eq_r(u_win_new + qhat * V, u_win_old, bj);
-        assert (u_win_new + qhat * V) * bj == u_win_new * bj + qhat * V * bj by {};
-        mul_assoc(qhat, V, bj);
-        mul_assoc(qhat, bj, V);
-        assert V * bj == bj * V by {};
-        mul_eq_r(V * bj, bj * V, qhat);
+        mul_eq_r(u_win_new + qhat * v_val, u_win_old, bj);
+        assert (u_win_new + qhat * v_val) * bj == u_win_new * bj + qhat * v_val * bj by {};
+        mul_assoc(qhat, v_val, bj);
+        mul_assoc(qhat, bj, v_val);
+        assert v_val * bj == bj * v_val by {};
+        mul_eq_r(v_val * bj, bj * v_val, qhat);
         mul_eq_r(base64(j + 1), b64() * bj, q_hi1);
         mul_assoc(q_hi1, b64(), bj);
         assert (q_hi1 * b64() + qhat) * bj == q_hi1 * b64() * bj + qhat * bj by {};
-        assert (q_hi1 * b64() * bj + qhat * bj) * V == q_hi1 * b64() * bj * V + qhat * bj * V by {};
+        assert (q_hi1 * b64() * bj + qhat * bj) * v_val == q_hi1 * b64() * bj * v_val + qhat * bj * v_val by {};
     }
 
     @always_inline
@@ -1489,8 +1489,8 @@ extend<const BITS: usize> IntBits<BITS> {
         a_top: int,
         c: int,
         c_top: int,
-        U: int,
-        V: int,
+        u_val: int,
+        v_val: int,
         q_old: int,
         q_new: int,
         bn: int,
@@ -1498,19 +1498,19 @@ extend<const BITS: usize> IntBits<BITS> {
     )
         requires 0 <= c_top && c_top <= 1 && bn1 == b64() * bn && bn >= 1
         requires 0 <= u_lo + s_top * bn && u_lo + s_top * bn < bn1
-        requires u_sub_lo + a_top * bn + q_old * V == U + bn1
-        requires u_lo + c * bn == u_sub_lo + V
+        requires u_sub_lo + a_top * bn + q_old * v_val == u_val + bn1
+        requires u_lo + c * bn == u_sub_lo + v_val
         requires s_top + c_top * b64() == a_top + c
-        requires q_new == q_old - 1 && U < q_old * V && q_old * V < U + V
-        ensures u_lo + s_top * bn == U - q_new * V && u_lo + s_top * bn < V
+        requires q_new == q_old - 1 && u_val < q_old * v_val && q_old * v_val < u_val + v_val
+        ensures u_lo + s_top * bn == u_val - q_new * v_val && u_lo + s_top * bn < v_val
     {
         mul_eq_r(s_top + c_top * b64(), a_top + c, bn);
         assert (s_top + c_top * b64()) * bn == s_top * bn + c_top * b64() * bn by {};
         assert (a_top + c) * bn == a_top * bn + c * bn by {};
         mul_assoc(c_top, b64(), bn);
         mul_eq_r(b64() * bn, bn1, c_top);
-        assert (q_new + 1) * V == q_new * V + V by {};
-        assert u_lo + s_top * bn + c_top * bn1 == U - q_new * V + bn1 by {};
+        assert (q_new + 1) * v_val == q_new * v_val + v_val by {};
+        assert u_lo + s_top * bn + c_top * bn1 == u_val - q_new * v_val + bn1 by {};
     }
 
     pub(package) lemma un_tail_keep(
@@ -1569,12 +1569,12 @@ extend<const BITS: usize> IntBits<BITS> {
         ) + IntBits::<BITS>::vn_val(vn, n)
         ensures IntBits::<BITS>::un_val(un, j, n + 1) < IntBits::<BITS>::vn_val(vn, n)
     {
-        let V = IntBits::<BITS>::vn_val(vn, n);
+        let v_val = IntBits::<BITS>::vn_val(vn, n);
         IntBits::<BITS>::un_val_step(un_sub, j, n);
         let u_sub_lo = IntBits::<BITS>::un_val(un_sub, j, n);
         let c_top = (s_top < a_top) as int;
         IntBits::<BITS>::knuth_add_limb_bv(a_top, 0u64, c, a_top, s_top, (s_top < a_top) as u64);
-        let U = IntBits::<BITS>::un_val(un_sub, j, n + 1) + qhat_old as int * V - base64((n + 1) as int);
+        let u_val = IntBits::<BITS>::un_val(un_sub, j, n + 1) + qhat_old as int * v_val - base64((n + 1) as int);
         IntBits::<BITS>::un_val_unchanged(un, prev_un, 0, j, j + n);
         IntBits::<BITS>::un_val_unchanged(un, prev_un, j, n, j + n);
         IntBits::<BITS>::un_val_step(un, j, n);
@@ -1587,8 +1587,8 @@ extend<const BITS: usize> IntBits<BITS> {
             a_top as int,
             c as int,
             c_top,
-            U,
-            V,
+            u_val,
+            v_val,
             qhat_old as int,
             qhat_old as int - 1,
             base64(n as int),
@@ -1622,7 +1622,7 @@ extend<const BITS: usize> IntBits<BITS> {
     {
         ghost let un_sub = *un;
         ghost let u_pref = IntBits::<BITS>::un_val(&un_sub, 0, j);
-        ghost let V = IntBits::<BITS>::vn_val(vn, n);
+        ghost let v_val = IntBits::<BITS>::vn_val(vn, n);
         IntBits::<BITS>::un_val_step(&un_sub, j, n);
         ghost let u_sub_lo = IntBits::<BITS>::un_val(&un_sub, j, n);
         ghost let a_sub_top = un_sub[j + n];
@@ -1684,7 +1684,7 @@ extend<const BITS: usize> IntBits<BITS> {
             };
             i = i + 1;
         }
-        assert i == n && IntBits::<BITS>::un_val(un, j, n) + c as int * base64(n as int) == u_sub_lo + V by {
+        assert i == n && IntBits::<BITS>::un_val(un, j, n) + c as int * base64(n as int) == u_sub_lo + v_val by {
             mul_eq_r(base64(i as int), base64(n as int), c as int);
         };
         let a_top = un[j + n];
@@ -1809,8 +1809,8 @@ extend<const BITS: usize> IntBits<BITS> {
     {
         ghost let un_before = *un;
         ghost let u_pref = IntBits::<BITS>::un_val(&un_before, 0, j);
-        ghost let U = IntBits::<BITS>::un_val(&un_before, j, n + 1);
-        ghost let V = IntBits::<BITS>::vn_val(vn, n);
+        ghost let u_val = IntBits::<BITS>::un_val(&un_before, j, n + 1);
+        ghost let v_val = IntBits::<BITS>::vn_val(vn, n);
         let mut qhat = qhat_in;
         let (carry, borrow) = IntBits::<BITS>::knuth_sub_loop(un, vn, j, n, qhat);
         let t = un[j + n];
@@ -1821,7 +1821,7 @@ extend<const BITS: usize> IntBits<BITS> {
         IntBits::<BITS>::set_un(un, j + n, d2);
         assert base64((n + 1) as int) == b64() * base64(n as int) by {};
 
-        assert IntBits::<BITS>::un_val(un, 0, j) == u_pref && IntBits::<BITS>::un_val(un, j, n + 1) + qhat as int * V == U + neg as int * base64(
+        assert IntBits::<BITS>::un_val(un, 0, j) == u_pref && IntBits::<BITS>::un_val(un, j, n + 1) + qhat as int * v_val == u_val + neg as int * base64(
             (n + 1) as int,
         ) by {
             IntBits::<BITS>::knuth_sub_limb_bv(t, carry, borrow, d1, d2, (t < carry) as u64 | (d1 < borrow) as u64);
@@ -1837,18 +1837,18 @@ extend<const BITS: usize> IntBits<BITS> {
         if unlikely(t < carry || d1 < borrow) {
             assert neg && neg as int == 1 by {};
             mul_eq_r(neg as int, 1, base64((n + 1) as int));
-            assert qhat > 0 && U < qhat as int * V by {
+            assert qhat > 0 && u_val < qhat as int * v_val by {
                 IntBits::<BITS>::un_val_bounds(un, j, n + 1);
                 IntBits::<BITS>::un_val_bounds(&un_before, j, n + 1);
                 IntBits::<BITS>::vn_val_bounds(vn, n);
             };
             IntBits::<BITS>::knuth_addback(un, vn, j, n, qhat);
             qhat = qhat - 1;
-            assert (qhat as int + 1) * V == qhat as int * V + V by {};
+            assert (qhat as int + 1) * v_val == qhat as int * v_val + v_val by {};
         } else {
             mul_eq_r(neg as int, 0, base64((n + 1) as int));
         }
-        assert un[j + n] == 0 && IntBits::<BITS>::un_val(un, j, n) < V && IntBits::<BITS>::un_val(un, j, n) + qhat as int * V == U by {
+        assert un[j + n] == 0 && IntBits::<BITS>::un_val(un, j, n) < v_val && IntBits::<BITS>::un_val(un, j, n) + qhat as int * v_val == u_val by {
             IntBits::<BITS>::un_val_step(un, j, n);
             IntBits::<BITS>::un_val_bounds(un, j, n);
             IntBits::<BITS>::vn_val_bounds(vn, n);
@@ -2104,8 +2104,8 @@ extend<const BITS: usize> IntBits<BITS> {
         let u2 = un[j + n];
         let u1 = un[j + n - 1];
         let u0 = un[j + n - 2];
-        ghost let U = IntBits::<BITS>::un_val(un, j, n + 1);
-        ghost let V = IntBits::<BITS>::vn_val(vn, n);
+        ghost let u_val = IntBits::<BITS>::un_val(un, j, n + 1);
+        ghost let v_val = IntBits::<BITS>::vn_val(vn, n);
         let mut qhat = qhat_in;
         let mut rhat = rhat_in;
         let mut big = big_in;
@@ -2114,7 +2114,7 @@ extend<const BITS: usize> IntBits<BITS> {
         while !big
             invariant r_ext >= 0 && qhat as int * vtop as int + r_ext == u2 as int * b64() + u1 as int
             invariant big == r_ext >= b64() && (!big ==> r_ext == rhat as int)
-            invariant (qhat as int + 1) * V > U
+            invariant (qhat as int + 1) * v_val > u_val
             invariant qhat_le ==> !big && qhat as int * vnext as int <= r_ext * b64() + u0 as int
             decreases qhat
         {
@@ -2129,7 +2129,7 @@ extend<const BITS: usize> IntBits<BITS> {
                 break;
             }
             IntBits::<BITS>::knuth_qhat_gt_int(qhat, vnext, ph, pl, rhat, u0);
-            assert qhat > 0 && qhat as int * V > U && (qhat as int - 1) * vtop as int + (rhat as int + vtop as int) == u2 as int * b64() + u1 as int by {
+            assert qhat > 0 && qhat as int * v_val > u_val && (qhat as int - 1) * vtop as int + (rhat as int + vtop as int) == u2 as int * b64() + u1 as int by {
                 IntBits::<BITS>::un_val_top3(un, j, n);
                 IntBits::<BITS>::un_val_bounds(un, j, n - 2);
                 IntBits::<BITS>::vn_val_top2(vn, n);
@@ -2144,8 +2144,8 @@ extend<const BITS: usize> IntBits<BITS> {
                     IntBits::<BITS>::vn_val(vn, n - 2),
                     qhat as int,
                     rhat as int,
-                    U,
-                    V,
+                    u_val,
+                    v_val,
                     n as int,
                 );
             };
@@ -2155,7 +2155,7 @@ extend<const BITS: usize> IntBits<BITS> {
             rhat = r2;
             ghost r_ext = r_ext + vtop as int;
         }
-        assert qhat as int * V < U + V by {
+        assert qhat as int * v_val < u_val + v_val by {
             IntBits::<BITS>::un_val_top3(un, j, n);
             IntBits::<BITS>::un_val_bounds(un, j, n - 2);
             IntBits::<BITS>::vn_val_top2(vn, n);
@@ -2170,8 +2170,8 @@ extend<const BITS: usize> IntBits<BITS> {
                 IntBits::<BITS>::vn_val(vn, n - 2),
                 qhat as int,
                 r_ext,
-                U,
-                V,
+                u_val,
+                v_val,
                 n as int,
                 big,
             );
@@ -2201,8 +2201,8 @@ extend<const BITS: usize> IntBits<BITS> {
     {
         let u2 = un[j + n];
         let u1 = un[j + n - 1];
-        ghost let U = IntBits::<BITS>::un_val(un, j, n + 1);
-        ghost let V = IntBits::<BITS>::vn_val(vn, n);
+        ghost let u_val = IntBits::<BITS>::un_val(un, j, n + 1);
+        ghost let v_val = IntBits::<BITS>::vn_val(vn, n);
         let mut qhat: u64 = 0;
         let mut rhat: u64 = 0;
         let mut big = false;
@@ -2215,7 +2215,7 @@ extend<const BITS: usize> IntBits<BITS> {
         }
         ghost let r_ext: int = u2 as int * b64() + u1 as int - qhat as int * vtop as int;
         assert u2 >= vtop ==> u2 == vtop && qhat as int == b64() - 1 && r_ext == u1 as int + vtop as int && rhat as int + (rhat < u1) as int * b64() == u1 as int + vtop as int by {};
-        assert r_ext >= 0 && big == r_ext >= b64() && (!big ==> r_ext == rhat as int) && (qhat as int + 1) * V > U by {
+        assert r_ext >= 0 && big == r_ext >= b64() && (!big ==> r_ext == rhat as int) && (qhat as int + 1) * v_val > u_val by {
             IntBits::<BITS>::un_val_top3(un, j, n);
             IntBits::<BITS>::un_val_bounds(un, j, n - 1);
             IntBits::<BITS>::vn_val_top2(vn, n);
@@ -2228,8 +2228,8 @@ extend<const BITS: usize> IntBits<BITS> {
                 IntBits::<BITS>::vn_val(vn, n - 1),
                 qhat as int,
                 r_ext,
-                U,
-                V,
+                u_val,
+                v_val,
                 n as int,
             );
         };
@@ -2405,7 +2405,7 @@ extend<const BITS: usize> IntBits<BITS> {
             n + 1,
         ) * base64(j as int)
     {
-        let V = IntBits::<BITS>::vn_val(vn, n);
+        let v_val = IntBits::<BITS>::vn_val(vn, n);
         IntBits::<BITS>::un_val_split(un, 0, j, j + n + 1);
         IntBits::<BITS>::un_val_split(un, j, 1, n + 1);
         IntBits::<BITS>::un_val_bounds(un, j, 1);
@@ -2413,9 +2413,9 @@ extend<const BITS: usize> IntBits<BITS> {
         let uhi = IntBits::<BITS>::un_val(un, j + 1, n);
         IntBits::<BITS>::un_val_bounds(un, j + 1, n);
         mul_eq_r(base64(1), b64(), uhi);
-        mul_le_nn(uhi + 1, V, b64(), b64());
+        mul_le_nn(uhi + 1, v_val, b64(), b64());
         assert (uhi + 1) * b64() == uhi * b64() + b64() by {};
-        mul_comm(b64(), V);
+        mul_comm(b64(), v_val);
         IntBits::<BITS>::un_val_step(un, j + 1, n - 1);
         IntBits::<BITS>::un_val_bounds(un, j + 1, n - 1);
         IntBits::<BITS>::vn_val_step(vn, n - 1);
@@ -2433,15 +2433,15 @@ extend<const BITS: usize> IntBits<BITS> {
         un: &[u64; (BITS + 127) / 64],
         n: usize,
         s: u64,
-        V: int,
+        v_val: int,
     )
         requires self.valid() && divisor.valid() && q.valid() && 2 <= n && n <= IntBits::<BITS>::nlimbs() && s < 64
-        requires V == divisor.uval() * pow_int(2, s as int)
-        requires IntBits::<BITS>::un_val(un, 0, n) + q.limbs_val_hi(0) * base64(0) * V == self.uval() * pow_int(
+        requires v_val == divisor.uval() * pow_int(2, s as int)
+        requires IntBits::<BITS>::un_val(un, 0, n) + q.limbs_val_hi(0) * base64(0) * v_val == self.uval() * pow_int(
             2,
             s as int,
         )
-        requires IntBits::<BITS>::un_val(un, 0, n) < V
+        requires IntBits::<BITS>::un_val(un, 0, n) < v_val
         ensures IntBits::<BITS>::un_val(un, 0, n) == (self.uval() - q.uval() * divisor.uval()) * pow_int(2, s as int)
         ensures IntBits::<BITS>::un_val(un, 0, n) < pow_int(2, BITS as int) * pow_int(2, s as int)
         ensures s != 0 ==> (un[0] & (1u64 << s) - 1) == 0
@@ -2453,8 +2453,8 @@ extend<const BITS: usize> IntBits<BITS> {
         mul_le_nn(divisor.uval(), pow_int(2, BITS as int), ps, ps);
         q.limbs_val_hi_0();
         mul_eq_r(base64(0), 1, q.limbs_val_hi(0));
-        mul_eq_r(q.limbs_val_hi(0) * base64(0), q.uval(), V);
-        mul_eq_r(V, divisor.uval() * ps, q.uval());
+        mul_eq_r(q.limbs_val_hi(0) * base64(0), q.uval(), v_val);
+        mul_eq_r(v_val, divisor.uval() * ps, q.uval());
         mul_assoc(q.uval(), divisor.uval(), ps);
         sub_mul_r(self.uval(), q.uval() * divisor.uval(), ps);
         if s != 0 {
@@ -2544,17 +2544,17 @@ extend<const BITS: usize> IntBits<BITS> {
         n: usize,
         qhat: u64,
         u_pref: int,
-        U: int,
-        V: int,
+        u_val: int,
+        v_val: int,
         target: int,
     )
         requires prev_q.valid() && q.valid() && 2 <= n && n <= IntBits::<BITS>::nlimbs() && j < IntBits::<BITS>::nlimbs() - n + 1
         requires prev_q.limbs[j] == 0 && prev_q.limbs_val(j) == 0 && q.limbs[j] == qhat
         requires forall k in 0..IntBits::<BITS>::nlimbs() { k == j || q.limbs[k] == prev_q.limbs[k] }
-        requires IntBits::<BITS>::un_val(un, 0, j) == u_pref && IntBits::<BITS>::un_val(un, j, n) + qhat as int * V == U
-        requires u_pref + U * base64(j as int) + prev_q.limbs_val_hi(j + 1) * base64((j + 1) as int) * V == target
+        requires IntBits::<BITS>::un_val(un, 0, j) == u_pref && IntBits::<BITS>::un_val(un, j, n) + qhat as int * v_val == u_val
+        requires u_pref + u_val * base64(j as int) + prev_q.limbs_val_hi(j + 1) * base64((j + 1) as int) * v_val == target
         ensures q.limbs_val(j) == 0
-        ensures IntBits::<BITS>::un_val(un, 0, j + n) + q.limbs_val_hi(j) * base64(j as int) * V == target
+        ensures IntBits::<BITS>::un_val(un, 0, j + n) + q.limbs_val_hi(j) * base64(j as int) * v_val == target
     {
         q.limbs_val_unchanged(prev_q, j, j);
         q.limbs_val_hi_set_zero_slot(prev_q, j);
@@ -2564,15 +2564,15 @@ extend<const BITS: usize> IntBits<BITS> {
         mul_eq_r(
             prev_q.limbs_val_hi(j + 1) * base64((j + 1) as int),
             prev_q.limbs_val_hi(j + 1) * base64(j as int + 1),
-            V,
+            v_val,
         );
         IntBits::<BITS>::knuth_outer_finish_int(
             u_pref,
-            U,
+            u_val,
             IntBits::<BITS>::un_val(un, j, n),
             prev_q.limbs_val_hi(j + 1),
             qhat as int,
-            V,
+            v_val,
             target,
             j as int,
         );
@@ -2580,7 +2580,7 @@ extend<const BITS: usize> IntBits<BITS> {
         mul_eq_r(
             q.limbs_val_hi(j) * base64(j as int),
             (prev_q.limbs_val_hi(j + 1) * b64() + qhat as int) * base64(j as int),
-            V,
+            v_val,
         );
     }
 
@@ -2638,16 +2638,16 @@ extend<const BITS: usize> IntBits<BITS> {
     {
         let nl = IntBits::<BITS>::nlimbs();
         ghost let ps = pow_int(2, s as int);
-        ghost let V = IntBits::<BITS>::vn_val(vn, n);
+        ghost let v_val = IntBits::<BITS>::vn_val(vn, n);
         let mut j = m - n + 1;
         while j > 0
             invariant 0 <= j && j <= m - n + 1 && 2 <= n && n <= m && m <= nl && nl == IntBits::<BITS>::nlimbs()
-            invariant V == IntBits::<BITS>::vn_val(vn, n) && V == divisor.uval() * ps && vtop == vn[n - 1] && vnext == vn[n - 2] && vtop >= 0x8000000000000000u64 && recip_ok(
+            invariant v_val == IntBits::<BITS>::vn_val(vn, n) && v_val == divisor.uval() * ps && vtop == vn[n - 1] && vnext == vn[n - 2] && vtop >= 0x8000000000000000u64 && recip_ok(
                 vtop,
                 vinv,
             )
-            invariant IntBits::<BITS>::un_val(un, 0, j + n) + q.limbs_val_hi(j) * base64(j as int) * V == self.uval() * ps
-            invariant IntBits::<BITS>::un_val(un, j, n) < V
+            invariant IntBits::<BITS>::un_val(un, 0, j + n) + q.limbs_val_hi(j) * base64(j as int) * v_val == self.uval() * ps
+            invariant IntBits::<BITS>::un_val(un, j, n) < v_val
             invariant q.limbs_val(j) == 0 && q.valid()
             invariant j == 0 ==> un[n] == 0
             decreases j
@@ -2658,12 +2658,12 @@ extend<const BITS: usize> IntBits<BITS> {
 
             assert j + 1 == j_old && j + n + 1 == j_old + n && base64((j + 1) as int) == base64(j_old as int) && q.limbs_val_hi(
                 j + 1,
-            ) == q_hi_old && IntBits::<BITS>::un_val(un, 0, j + n + 1) + q.limbs_val_hi(j + 1) * base64((j + 1) as int) * V == self.uval() * ps by {
+            ) == q_hi_old && IntBits::<BITS>::un_val(un, 0, j + n + 1) + q.limbs_val_hi(j + 1) * base64((j + 1) as int) * v_val == self.uval() * ps by {
                 mul_eq_r(q.limbs_val_hi(j + 1), q_hi_old, base64(j_old as int));
                 mul_eq_r(base64((j + 1) as int), base64(j_old as int), q.limbs_val_hi(j + 1));
-                mul_eq_r(q.limbs_val_hi(j + 1) * base64((j + 1) as int), q_hi_old * base64(j_old as int), V);
+                mul_eq_r(q.limbs_val_hi(j + 1) * base64((j + 1) as int), q_hi_old * base64(j_old as int), v_val);
             };
-            ghost let U = IntBits::<BITS>::un_val(un, j, n + 1);
+            ghost let u_val = IntBits::<BITS>::un_val(un, j, n + 1);
             ghost let u_pref = IntBits::<BITS>::un_val(un, 0, j);
             IntBits::<BITS>::divmod_knuth_step_prep(un, vn, j, n, vtop);
             let mut qhat = IntBits::<BITS>::knuth_qhat_est(un, vn, j, n, vtop, vnext, vinv);
@@ -2673,10 +2673,21 @@ extend<const BITS: usize> IntBits<BITS> {
             q.set_limb_raw(j, qhat);
             IntBits::<BITS>::divmod_knuth_q_slot_ok(&prev_q, q, j, qhat);
 
-            assert prev_q.limbs_val_hi(j + 1) == q_hi_old && u_pref + U * base64(j as int) + prev_q.limbs_val_hi(j + 1) * base64(
-                (j + 1) as int,
-            ) * V == self.uval() * ps by {};
-            IntBits::<BITS>::divmod_knuth_step_finish(&prev_q, q, un, j, n, qhat, u_pref, U, V, self.uval() * ps);
+            assert prev_q.limbs_val_hi(j + 1) == q_hi_old && u_pref + u_val * base64(j as int) + prev_q.limbs_val_hi(
+                j + 1,
+            ) * base64((j + 1) as int) * v_val == self.uval() * ps by {};
+            IntBits::<BITS>::divmod_knuth_step_finish(
+                &prev_q,
+                q,
+                un,
+                j,
+                n,
+                qhat,
+                u_pref,
+                u_val,
+                v_val,
+                self.uval() * ps,
+            );
         }
 
         assert j == 0 && j + n == n && base64(j as int) == base64(0) && q.limbs_val_hi(j) == q.limbs_val_hi(0) && IntBits::<
@@ -2684,7 +2695,7 @@ extend<const BITS: usize> IntBits<BITS> {
         >::un_val(un, 0, n) == IntBits::<BITS>::un_val(un, j, n) by {};
         mul_eq_r(q.limbs_val_hi(j), q.limbs_val_hi(0), base64(j as int));
         mul_eq_r(base64(j as int), base64(0), q.limbs_val_hi(0));
-        mul_eq_r(q.limbs_val_hi(j) * base64(j as int), q.limbs_val_hi(0) * base64(0), V);
+        mul_eq_r(q.limbs_val_hi(j) * base64(j as int), q.limbs_val_hi(0) * base64(0), v_val);
     }
 
     pub(package) fn divmod_knuth(
@@ -2712,12 +2723,12 @@ extend<const BITS: usize> IntBits<BITS> {
         IntBits::<BITS>::knuth_norm_v(divisor, &mut vn, n, s);
         self.knuth_norm_u(&mut un, m, s);
         let vtop = vn[n - 1];
-        ghost let V = IntBits::<BITS>::vn_val(&vn, n);
+        ghost let v_val = IntBits::<BITS>::vn_val(&vn, n);
         self.divmod_knuth_init_ok(&q, &un, &vn, m, n, s);
         let vinv = reciprocal(vtop);
         let vnext = vn[n - 2];
         self.divmod_knuth_loop(divisor, &mut q, &mut un, &vn, m, n, s, vtop, vnext, vinv);
-        self.divmod_knuth_post_prep(divisor, &q, &un, n, s, V);
+        self.divmod_knuth_post_prep(divisor, &q, &un, n, s, v_val);
         let r = IntBits::<BITS>::knuth_unshift(&un, n, s);
         IntBits::<BITS>::divmod_knuth_post_done(
             self.uval(),

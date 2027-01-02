@@ -575,6 +575,7 @@ fn stamp_opt_line(
     disp: str,
     bootstrap: bool,
     lint: bool,
+    deny_warnings: bool,
     ccount: u64,
     root_dir: str,
     std_dir: str,
@@ -589,7 +590,7 @@ fn stamp_opt_line(
     out.format_into("\t{}.{}.{}.{}\t", feats.w[0], feats.w[1], width, disp);
     out.push_u64(bootstrap as u64);
     out.push_str("\t");
-    out.push_u64(lint as u64);
+    out.push_u64(lint as u64 | deny_warnings as u64 << 1);
     out.push_str("\t");
     out.push_u64(ccount);
     out.push_str("\t");
@@ -639,6 +640,7 @@ fn stamp_write(
     target: i32,
     bootstrap: bool,
     lint: bool,
+    deny_warnings: bool,
     ccount: u64,
     cid: u64,
     sl: &StampLoad,
@@ -658,6 +660,7 @@ fn stamp_write(
         &p.simd_dispatch,
         bootstrap,
         lint,
+        deny_warnings,
         ccount,
         root_dir,
         std_dir,
@@ -723,6 +726,7 @@ fn stamp_fresh(
     disp: str,
     bootstrap: bool,
     lint: bool,
+    deny_warnings: bool,
     gen: str,
     cid: u64,
     ntc: &Vector<String>,
@@ -781,6 +785,7 @@ fn stamp_fresh(
                 disp,
                 bootstrap,
                 lint,
+                deny_warnings,
                 ccount,
                 root_dir,
                 std_dir,
@@ -904,6 +909,7 @@ pub(package) struct BuildCtx<'a> {
     pub(package) target: i32,
     pub(package) bootstrap_tags: bool,
     pub(package) lint: bool,
+    pub(package) deny_warnings: bool,
     pub(package) transpiler: str<'a>,
     pub(package) target_features: str<'a>,
     pub(package) simd_width: u32,
@@ -1064,6 +1070,7 @@ fn emit_closure(
                     cx.target,
                     cx.bootstrap_tags,
                     cx.lint,
+                    cx.deny_warnings,
                     p.unit_files,
                     cid,
                     &sl,
@@ -1170,6 +1177,7 @@ fn emit_closure(
             cx.target,
             cx.bootstrap_tags,
             cx.lint,
+            cx.deny_warnings,
             p.unit_files,
             cid,
             &sl,
@@ -1312,6 +1320,9 @@ fn run_transpiler(m: &mf::Manifest, prof_name: str, root: str, sub: str, cx: &Bu
     }
     if !cx.lint {
         push_arg(&mut args, "--no-lint");
+    }
+    if cx.deny_warnings {
+        push_arg(&mut args, "--deny-warnings");
     }
     if cx.ce_steps != 0 {
         args.push(format("--const-eval-steps={}", cx.ce_steps));
@@ -1457,6 +1468,7 @@ pub(package) fn transpile_step(
         dispatch_for(m, prof_name, simd_dispatch(m, cx)),
         cx.bootstrap_tags,
         cx.lint,
+        cx.deny_warnings,
         &srcgen,
         cid,
         &m.no_trusted_code,
@@ -2705,12 +2717,43 @@ pub(package) fn manifest_test(m: &mf::Manifest, profile: str, cx: &BuildCtx, top
             0
         }
     } else if profile.len() == 0 && filter.len() != 0 {
-        build_into_profile(m, "debug", &nolint, &mut binp)
+        build_into_profile(
+            m,
+            "debug",
+            if cx.deny_warnings {
+                cx
+            } else {
+                &nolint
+            },
+            &mut binp,
+        )
     } else if profile.len() == 0 {
         let leaf = exe_name(loader::basename_of(&m.bin), cx.target);
-        target_build(m, "test", &m.root, "-bin", &leaf, 0, &nolint, &mut binp)
+        target_build(
+            m,
+            "test",
+            &m.root,
+            "-bin",
+            &leaf,
+            0,
+            if cx.deny_warnings {
+                cx
+            } else {
+                &nolint
+            },
+            &mut binp,
+        )
     } else {
-        build_into_profile(m, profile, &nolint, &mut binp)
+        build_into_profile(
+            m,
+            profile,
+            if cx.deny_warnings {
+                cx
+            } else {
+                &nolint
+            },
+            &mut binp,
+        )
     };
     if rc != 0 {
         return rc;

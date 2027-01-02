@@ -596,8 +596,15 @@ pub(package) const DOC_PRIVATE_ITEM: u16 = 590;
 pub(package) const DOC_BROKEN_LINK: u16 = 591;
 pub(package) const DOC_MISSING_MODULE_HEADER: u16 = 592;
 pub(package) const PARFOR_WRITE_NOT_DISJOINT: u16 = 593;
+pub(package) const STYLE_FILE_TOO_LONG: u16 = 594;
+pub(package) const STYLE_CONST_NAMING: u16 = 595;
+pub(package) const STYLE_FN_NAMING: u16 = 596;
+pub(package) const STYLE_PARAM_NAMING: u16 = 597;
+pub(package) const STYLE_VAR_NAMING: u16 = 598;
+pub(package) const STYLE_MODULE_NAMING: u16 = 599;
+pub(package) const STYLE_TYPE_NAMING: u16 = 600;
 
-pub(package) const COUNT: u16 = 594;
+pub(package) const COUNT: u16 = 601;
 
 /// Return the stable snake_case name of `code`, or empty for `NONE` or unknown codes.
 pub(package) const fn name(code: u16) str<'static> {
@@ -1194,6 +1201,13 @@ pub(package) const fn name(code: u16) str<'static> {
         591 => "doc_broken_link",
         592 => "doc_missing_module_header",
         593 => "parfor_write_not_disjoint",
+        594 => "style_file_too_long",
+        595 => "style_const_naming",
+        596 => "style_fn_naming",
+        597 => "style_param_naming",
+        598 => "style_var_naming",
+        599 => "style_module_naming",
+        600 => "style_type_naming",
         _ => "",
     };
 }

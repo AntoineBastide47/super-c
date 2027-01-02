@@ -470,6 +470,7 @@ const fn context<'a>(m: &mf::Manifest, req: &'a Request) bsys::BuildCtx<'a> {
         target: m.target,
         bootstrap_tags: false,
         lint: false,
+        deny_warnings: false,
         transpiler: "",
         target_features: "",
         simd_width: 0,

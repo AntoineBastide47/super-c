@@ -91,7 +91,7 @@ fn fmt_missing_file_errors() {
 @test
 fn fmt_unparseable_file_is_not_rewritten() {
     let p = cli::proj_new();
-    let BAD: str = "fn main( { return }\n";
+    const BAD: str = "fn main( { return }\n";
     p.mkfile("bad.spc", BAD);
     let root = p.dir();
     let mut args = String::from_str("fmt \"");
