@@ -1334,6 +1334,7 @@ pub(package) struct Inliner {
     pub(package) trace: bool,
     pub(package) pgo_hot: u64, // hot block-count threshold (0 -> default 64)
     pub(package) shape_why: *const Vector<str<'static>>, // immutable per-body ineligibility reasons
+    pub(package) skip_wait: *const Vector<bool>, // immutable lower-level callees omitted from DAG waits
     pub(package) events: Vector<InlEvent>,
     pub(package) spare: Body, // recycled destination body swapped with caller
     args: Vector<Value>,
@@ -1779,7 +1780,9 @@ extend Inliner {
                     rd.call(c.syms[t.a as usize]);
                 }
                 let site_noinline = t.op == O_CALL && (c.pool[t.b as usize + 1] & SIG_NOINLINE) != 0;
-                if callee == NONE || site_noinline || self.only.len() != 0 && !self.only[i as usize] || level[callee as usize] >= level[ci as usize] || (rd.facts(
+                // Safety: `self.skip_wait` is either null or points to `Run.skip_wait`, which is immutable during jobs.
+                let skip_c = callee != NONE && self.skip_wait != null && unsafe (*self.skip_wait)[callee as usize];
+                if callee == NONE || site_noinline || self.only.len() != 0 && !self.only[i as usize] || level[callee as usize] >= level[ci as usize] || skip_c || (rd.facts(
                     callee,
                 ) & IL_OK) == 0 || unit[callee as usize] != NONE && unit[callee as usize] != unit[ci as usize] {
                     if self.trace && callee != NONE && (self.only.len() == 0 || self.only[i as usize]) {

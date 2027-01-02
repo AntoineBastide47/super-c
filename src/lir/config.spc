@@ -348,7 +348,7 @@ pub(package) fn optimize_package(
         lopt::internalize_and_prune(pkg, &held_ref, false);
     }
     lopt::outline_cold_jobs(pkg, nworkers);
-    lopt::outline_cold_args(pkg);
+    lopt::outline_cold_args_jobs(pkg, nworkers);
     if whole_program {
         lopt::merge_funcs_jobs(pkg, &held_ref, false, nworkers);
     }

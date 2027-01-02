@@ -568,6 +568,11 @@ pub(package) struct Cache {
     place: UnsafeCell<Vector<Place>>,
 }
 
+// Safety: `Cache` owns all buffers and file handles exclusively when moved across threads
+// (e.g. to the background commit thread after optimizer workers join); OS file handles (`fd` /
+// Win32 `HANDLE`) are process-wide and safe to access and close from any thread.
+unsafe extend Cache as Send {}
+
 const FLUSH: usize = 1 << 20;
 const COMPACT_FLOOR: u64 = 4 << 20;
 

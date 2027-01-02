@@ -16,40 +16,34 @@ new instruction set.
 ## Per-Body Pipeline
 
 1. **Analysis (`Live::run` = `analyze` + `relayout`)**:
-   - Backend sets `Live.fold_ops` (`FOLD_*` fusion flags), then runs `Live::analyze`: RPO,
-     predecessors, loop nesting, static block frequencies (LLVM-style, rare edge 1/16, loop
-     header 8x), rare blocks (`BLOCK_RARE`, skipped under `Live::in_place` for wasm),
-     instruction folds, and exact per-value liveness.
-   - `Live::relayout` orders blocks (Ext-TSP layout over static or PGO counts, contiguous loops,
-     rare/late-frame blocks last) and records folded use lists (`uses_of`) and next-use cursors
-     (`Live::advance` after each instruction; eviction prefers clean registers, then farthest next use).
+   - Sets `Live.fold_ops` (`FOLD_*`), then runs `Live::analyze`: RPO, predecessors, loop nesting,
+     static frequencies (rare edge 1/16, loop header 8x), rare blocks (`BLOCK_RARE`, skipped
+     under `Live::in_place` for wasm), folds, and per-value liveness.
+   - `Live::relayout` orders blocks (Ext-TSP over static/PGO counts, contiguous loops, rare/late
+     blocks last) and records `uses_of` and `Live::advance` cursors. On arm64 (`a64gen`),
+     `Live::layout_only` skips `ranges()`/`next` because greedy RA builds its own MIR intervals.
 2. **Frame layout (`Live::place_slots`)**:
-   - Outgoing stack arguments, LIR slots (small slots `<= 64` B placed before large slots so small
-     locals stay in short `[sp, #imm]` range; non-escaping slots with disjoint single-block or
-     multi-block CFG live ranges share bytes), spill slots, then callee-saved registers and
-     frame pointer.
-3. **Virtual-register MIR and Greedy RA (`a64vmir` / `x64mir` + `greedy_ra::solve`)**:
-   - Lowers LIR blocks in layout order into target virtual-register MIR (`a64vmir_isel/` or
-     `x64mir_isel/`/`x64mir_simd.spc`), runs pre-RA peepholes and shrink-wrap splitting, and
-     exports a target-agnostic `RaFunc` to `codegen::greedy_ra::solve` (up to 64 physical
-     registers via `RaConfig.fp_base`).
-   - `greedy_ra::solve` performs copy coalescing (respecting `RAF_NO_COALESCE` and `vreg_no_csr`),
-     rematerialization, spill folding, live-range splitting, eviction, and CSR cost accounting,
-     with CFG lattice verification under `SC_CG_VERIFY`.
+   - Outgoing stack args, LIR slots (`<= 64` B before large slots for short `[sp, #imm]` range;
+     disjoint non-escaping slots share bytes), spill slots, callee-saved regs, and frame pointer.
+3. **Virtual-register MIR and Greedy RA (`a64vmir` / `x64mir` + `greedy_ra::solve_with`)**:
+   - Lowers blocks in layout order to target MIR (`a64vmir_isel/`, `x64mir_isel/`/`x64mir_simd.spc`),
+     runs pre-RA peepholes and shrink-wrap splitting, and exports `RaFunc` to `greedy_ra::solve_with`
+     with reusable `RaScratch` (up to 64 regs via `RaConfig.fp_base`).
+   - `solve_with` tries the acyclic linear-scan fast path (`fast.spc`) before full greedy RA
+     (coalescing, `RAF_NO_COALESCE`/`vreg_no_csr`, remat, spill fold, splitting, eviction, CSR
+     cost), verified under `SC_CG_VERIFY`.
 4. **Post-RA lowering and emission (`a64vmir_emit` / `x64mir_emit`)**:
-   - Applies RA edits, runs post-RA MIR peepholes (copy/const/symaddr CSE, store-to-load
-     forwarding, dead spill-store elimination, spill-frame compaction, branch threading), and
-     emits machine bytes.
-   - Calls in rare blocks preserve live values via `greedy_ra` splitting/spilling or `preserve_most`
-     cold conventions; safepoint ticks use register-preserving thunks (`place::tick_calls`,
-     choosing GP-only thunks when no vector register is live and fusing paired ticks even when
-     both return values are used).
-   - At `opt >= 2`, arm64 additionally runs the flat-array machine-word pass (`a64mir/`) for
-     `ldp`/`stp` pairing, pre/post-index folding, local list scheduling, and cold-only outlining.
+   - Applies RA edits, runs post-RA peepholes (copy/const/symaddr CSE, store-to-load forwarding,
+     dead spill-store elim, spill-frame compaction, branch threading), and emits machine bytes.
+   - Rare-block calls preserve live values via `greedy_ra` or `preserve_most`; safepoint ticks
+     use register-preserving thunks (`place::tick_calls`, GP-only when no vector reg is live,
+     fusing paired ticks). At `opt >= 2`, arm64 runs `a64mir/` (`ldp`/`stp`, pre/post-index,
+     local scheduling, cold outlining).
 5. **`finish` and retries**:
-   - Resolve branch fixups, emit relocations, call-frame unwind rows (`OFrame`), and DWARF line
-     rows (`OLine`). arm64 retries out-of-range conditional branches; failed shrink-wrap tries
-     retry with a normal frame, reusing `Live::analyze` via `Live::relayout`.
+   - Resolves branch fixups and emits relocations, `OFrame`, and `OLine`. arm64 retries
+     out-of-range branches; shrink-wrap `after` updates partition `Live.order` via
+     `place::partition_after` without re-running `layout`, and failed shrink-wrap tries fall
+     back to an entry frame reusing `Live::analyze`.
 
 **Refusal rule:** any unsupported LIR form must call `refuse` with a reason naming the
 function. Never emit wrong machine code.

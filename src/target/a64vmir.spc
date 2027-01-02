@@ -434,11 +434,17 @@ pub(package) struct MirState {
     pub(package) mf: MirFn,
     pub(package) ra_fn: gra::RaFunc,
     pub(package) ra_res: gra::RaResult,
+    pub(package) ra_sc: gra::RaScratch,
 }
 
 extend MirState {
     pub(package) fn new() Self {
-        return Self { mf: MirFn::new(), ra_fn: gra::RaFunc::new(), ra_res: gra::RaResult::new() };
+        return Self {
+            mf: MirFn::new(),
+            ra_fn: gra::RaFunc::new(),
+            ra_res: gra::RaResult::new(),
+            ra_sc: gra::RaScratch::new(),
+        };
     }
 }
 

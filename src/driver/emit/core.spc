@@ -1896,6 +1896,8 @@ pub(package) struct CemitOut {
     pub(package) tuc_keys: Vector<u64>,
     pub(package) tuc_hit: Vector<bool>,
     pub(package) tuc_force_miss: Vector<bool>,
+    pub(package) tuc_bg: tuc::BgFlush,
+    pub(package) oc_bg: tuc::BgFlush,
     pub(package) nat_rec: Map<String, u64>,
     pub(package) pr: prb::Probe,
     pub(package) lir: Option<Box<lw::Lower>>,
@@ -1911,7 +1913,13 @@ pub(package) struct CemitOut {
 
 extend CemitOut {
     pub(package) fn new(n: usize) CemitOut {
-        let mut o = CemitOut { pr: prb::Probe::new(false, false), lir: None, tuc: None };
+        let mut o = CemitOut {
+            pr: prb::Probe::new(false, false),
+            lir: None,
+            tuc: None,
+            tuc_bg: tuc::BgFlush::none(),
+            oc_bg: tuc::BgFlush::none(),
+        };
         o.protos_h.resize_default(n);
         o.tu_incs.resize_default(n);
         o.tus.resize_default(n);

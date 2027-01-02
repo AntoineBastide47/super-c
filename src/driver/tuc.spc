@@ -22,6 +22,8 @@ import graph::instances as ig;
 import graph::items as gitems;
 import lir::ocache as oc;
 import utils::par as par;
+import std::parallel::thread as pthread;
+import std::parallel::channel as pchan;
 
 const TUC_MAGIC: u32 = 0x53435455; // "SCTU" little-endian
 // Format version; bump whenever the on-disk `.tu_cache` layout changes.
@@ -925,6 +927,168 @@ fn reach_mix(p: &loader::Package, g: &ig::InstGraph, roots: &Vector<DefId>, sk: 
     return out;
 }
 
+/// Owning join handle for a background `.tu_cache` or `.opt_cache` flush thread; joins on drop.
+pub(package) struct BgFlush {
+    h: Option<pthread::JoinHandle<bool>>,
+}
+
+extend BgFlush {
+    pub(package) fn none() BgFlush {
+        return BgFlush { h: None };
+    }
+
+    pub(package) fn from(h: pthread::JoinHandle<bool>) BgFlush {
+        return BgFlush { h: Some(h) };
+    }
+
+    pub(package) fn join(self: &mut Self) Option<bool> {
+        if let Some(h) = replace(&mut self.h, Option::<pthread::JoinHandle<bool>>::None) {
+            return Some(h.join());
+        }
+        return None;
+    }
+}
+
+extend BgFlush as Free {
+    pub fn free(self: &mut Self) {
+        let _ = self.join();
+    }
+}
+
+/// One batch of serialized held records sent to the background `.tu_cache` writer thread.
+pub(package) struct ImgBatch {
+    pub(package) m0: usize,
+    pub(package) m1: usize,
+    pub(package) recs: Vector<String>,
+}
+
+struct ImgState {
+    tmp: String,
+    out: String,
+    keys: Vector<u64>,
+    hit: Vector<bool>,
+    nks: Vector<u64>,
+    hraw: String,
+    hoff: Vector<u64>,
+    hlen: Vector<u64>,
+    hnat: Vector<u64>,
+}
+
+fn img_state(t: &mut Tuc, nks: &Vector<u64>) ImgState {
+    return ImgState {
+        tmp: tmp_of(&t.path),
+        out: replace(&mut t.out, String::new()),
+        keys: t.keys.clone(),
+        hit: t.hit.clone(),
+        nks: nks.clone(),
+        hraw: replace(&mut t.hraw, String::new()),
+        hoff: replace(&mut t.hoff, Vector::<u64>::new()),
+        hlen: replace(&mut t.hlen, Vector::<u64>::new()),
+        hnat: replace(&mut t.hnat, Vector::<u64>::new()),
+    };
+}
+
+fn write_held_head(key: u64, w: &mut Writer, nat: u64, len: usize) {
+    let mut h = String::with_capacity(HELD_HEAD + 15);
+    w64(&mut h, key);
+    w64(&mut h, nat);
+    w32(&mut h, len as u32);
+    while (w.len() + h.len()) % 16 != 0 {
+        h.push_byte(0);
+    }
+    w.bytes(h.as_str().ptr(), h.len());
+}
+
+const fn held_slice<'a>(
+    hraw: &'a String,
+    hoff: &Vector<u64>,
+    hlen: &Vector<u64>,
+    hnat: &Vector<u64>,
+    m: usize,
+    nat: u64,
+) str<'a> {
+    if hlen.len() <= m || hlen[m] == 0 || (hnat[m] & ~3u64) != (nat & ~3u64) {
+        return "";
+    }
+    return hraw.as_str().slice(hoff[m] as usize, (hoff[m] + hlen[m]) as usize);
+}
+
+fn write_held_old(st: &ImgState, w: &mut Writer, m: usize, nat: u64) {
+    let rec = if st.hit[m] {
+        held_slice(&st.hraw, &st.hoff, &st.hlen, &st.hnat, m, nat)
+    } else {
+        ""
+    };
+    write_held_head(st.keys[m], w, nat, rec.len());
+    w.bytes(rec.ptr(), rec.len());
+}
+
+fn img_writer_loop(st: &mut ImgState, rx: &pchan::Receiver<ImgBatch>) bool {
+    let f = stdio::fopen(&st.tmp, "wb");
+    if f == null {
+        while let Some(_) = rx.recv() {}
+        return false;
+    }
+    let mut w = Writer::to_file(f);
+    w.bytes(st.out.as_str().ptr(), st.out.len());
+    st.out = String::new();
+    while let Some(batch) = rx.recv() {
+        let mut b: usize = 0;
+        for m in batch.m0..batch.m1 {
+            if st.hit[m] {
+                write_held_old(st, &mut w, m, st.nks[m]);
+                continue;
+            }
+            let rec = batch.recs.at(b).as_str();
+            b += 1;
+            write_held_head(st.keys[m], &mut w, st.nks[m], rec.len());
+            w.bytes(rec.ptr(), rec.len());
+        }
+    }
+    return w.finish();
+}
+
+/// Spawn a background OS thread to write `t.out` and streamed held-record batches to `tmp_of(t.path)`.
+pub(package) fn image_async_begin(t: &mut Tuc, nks: &Vector<u64>) (pchan::Sender<ImgBatch>, BgFlush) {
+    let mut st = img_state(t, nks);
+    let ch = pchan::Channel::<ImgBatch>::unbounded();
+    let tx = ch.sender();
+    let rx = ch.receiver();
+    let jh = pthread::spawn(
+        fn() bool {
+            return img_writer_loop(&mut st, &rx);
+        },
+    );
+    return (tx, BgFlush::from(jh));
+}
+
+/// Spawn a background OS thread to write `t.out` and pre-built `recs` to `tmp_of(t.path)`.
+pub(package) fn image_write_async(t: &mut Tuc, nks: &Vector<u64>, recs: Vector<String>) BgFlush {
+    let mut st = img_state(t, nks);
+    let jh = pthread::spawn(
+        fn() bool {
+            let f = stdio::fopen(&st.tmp, "wb");
+            if f == null {
+                return false;
+            }
+            let mut w = Writer::to_file(f);
+            w.bytes(st.out.as_str().ptr(), st.out.len());
+            st.out = String::new();
+            for m in 0..st.keys.len() {
+                if st.hit[m] || recs.len() == 0 {
+                    write_held_old(&st, &mut w, m, st.nks[m]);
+                    continue;
+                }
+                let rec = recs.at(m).as_str();
+                write_held_head(st.keys[m], &mut w, st.nks[m], rec.len());
+                w.bytes(rec.ptr(), rec.len());
+            }
+            return w.finish();
+        },
+    );
+    return BgFlush::from(jh);
+}
+
 /// Open the next cache image's temp file with `t.out` sections written; caller appends held
 /// records in module order via `held_head`/`held_old` and calls `Writer::finish`.
 pub(package) fn image_begin(t: &mut Tuc) Option<Writer> {
@@ -1175,14 +1339,7 @@ fn body_hash_sid(p: &loader::Package, key: u64, s: u64) u64 {
 
 /// Write module `m`'s held-record header into `w`, zero-padding to 16-byte alignment for payload reads.
 pub(package) fn held_head(t: &Tuc, w: &mut Writer, m: usize, nat: u64, len: usize) {
-    let mut h = String::with_capacity(HELD_HEAD + 15);
-    w64(&mut h, t.keys[m]);
-    w64(&mut h, nat);
-    w32(&mut h, len as u32);
-    while (w.len() + h.len()) % 16 != 0 {
-        h.push_byte(0);
-    }
-    w.bytes(h.as_str().ptr(), h.len());
+    write_held_head(t.keys[m], w, nat, len);
 }
 
 pub(package) fn held_old(t: &Tuc, w: &mut Writer, m: usize, nat: u64) {
@@ -1191,7 +1348,7 @@ pub(package) fn held_old(t: &Tuc, w: &mut Writer, m: usize, nat: u64) {
     } else {
         ""
     };
-    held_head(t, w, m, nat, rec.len());
+    write_held_head(t.keys[m], w, nat, rec.len());
     w.bytes(rec.ptr(), rec.len());
 }
 
@@ -1200,10 +1357,7 @@ const HELD_HEAD: usize = 20;
 /// Return module `m`'s held record from the previous image when its native key matches `nat`
 /// (ignoring the low two flag bits), or `""` on miss.
 pub(package) const fn held_of(t: &Tuc, m: usize, nat: u64) str {
-    if t.hlen.len() <= m || t.hlen[m] == 0 || (t.hnat[m] & ~3u64) != (nat & ~3u64) {
-        return "";
-    }
-    return t.hraw.as_str().slice(t.hoff[m] as usize, (t.hoff[m] + t.hlen[m]) as usize);
+    return held_slice(&t.hraw, &t.hoff, &t.hlen, &t.hnat, m, nat);
 }
 
 /// Fingerprint all live modules, validate the previous `.tu_cache` image in `gen_root`, and

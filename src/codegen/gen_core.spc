@@ -2508,10 +2508,12 @@ pub(package) fn func_reset_phase<G: RegGen + NativeGen>(g: &mut G, nregs: usize)
         }
         cr.reset_body(nregs);
     }
-    let ni = g.cr_ref().b().insts.len();
-    for k in 0..ni {
-        if g.remat_inst(k as u32) {
-            g.cr_mut().va.index_mut(k).home = H_REMAT;
+    if g.cr_ref().va.len() != 0 {
+        let ni = g.cr_ref().b().insts.len();
+        for k in 0..ni {
+            if g.remat_inst(k as u32) {
+                g.cr_mut().va.index_mut(k).home = H_REMAT;
+            }
         }
     }
 }

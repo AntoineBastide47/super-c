@@ -21,6 +21,10 @@ extend Opt {
         if b.naked || self.cl_places == self.ep {
             return false;
         }
+        if self.known_acyclic() {
+            self.cl_places = self.ep;
+            return false;
+        }
         self.tables(pk, b, K_NEST);
         if self.lbs.len() == 0 {
             self.cl_places = self.ep;
@@ -340,6 +344,9 @@ extend Opt {
     /// dependence height (breaking loop-carried accumulator chains into balanced trees and grouping
     /// constants/invariants). Preserves exact wrapping and trap semantics.
     pub(package) fn reassociate(self: &mut Self, pk: &Package, b: &mut Body) {
+        if (self.kept & KB_INSTS) != 0 && (self.body_ext & BX_REASSOC) == 0 {
+            return;
+        }
         let mut any_chain = false;
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];
@@ -1941,6 +1948,7 @@ extend Opt {
             }
             let fl = self.operands_of(b, next);
             self.body_ops |= fl;
+            self.body_ext |= inst_ext_flags(b.insts[next]);
             let bk = self.blk_of[next];
             if bk != NONE && bk as usize < self.blk_ops.len() {
                 self.blk_ops[bk as usize] |= fl;
@@ -1953,6 +1961,7 @@ extend Opt {
         for j in ni0..b.insts.len() {
             let fl = self.operands_of(b, j);
             self.body_ops |= fl;
+            self.body_ext |= inst_ext_flags(b.insts[j]);
             let bk = self.blk_of[j];
             if bk != NONE && bk as usize < self.blk_ops.len() {
                 self.blk_ops[bk as usize] |= fl;
@@ -2245,12 +2254,6 @@ extend Opt {
             args.push(b.edge_arg(e, q));
         }
         return b.edge(x, &args);
-    }
-
-    pub(module) fn graph_rest(self: &mut Self, b: &Body) {
-        self.pred_lists(b.blocks.len());
-        self.block_map(b);
-        self.operands(b);
     }
 }
 

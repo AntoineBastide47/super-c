@@ -964,6 +964,10 @@ pub(package) fn inspect_package(
     }
 
     lir_stage(p, &mut co);
+    let _ = co.oc_bg.join();
+    if let Some(ok) = co.tuc_bg.join() {
+        co.tuc_ok = ok;
+    }
     if co.tuc_path.len() != 0 {
         let tmp = tmp_of(&co.tuc_path);
         let ok_tuc = p.ok && co.skips == 0 && co.tuc_ok;
@@ -2307,7 +2311,11 @@ pub(package) fn run_package_ws(
         co.pr.report(&mut rep9);
         rep9.eprint();
     }
-    // Publish `.tu_cache` atomically only after a clean emission so torn or failed builds never persist.
+    // Publish `.tu_cache` atomically only after `.opt_cache` commits and emission finishes cleanly.
+    let _ = co.oc_bg.join();
+    if let Some(ok) = co.tuc_bg.join() {
+        co.tuc_ok = ok;
+    }
     if co.tuc_path.len() != 0 {
         let tmp = tmp_of(&co.tuc_path);
         if settle(&tmp, &co.tuc_path, !err && co.skips == 0 && co.tuc_ok) {
@@ -2363,6 +2371,7 @@ pub(package) fn run_package_ws(
     }
     let ws_skips = co.skips;
     let mut opr = replace(&mut co.pr, prb::Probe::new(false, false));
+    let _oc_bg = replace(&mut co.oc_bg, tuc::BgFlush::none());
     co = CemitOut::new(0);
     syntax_stats_report(p, "emit");
     let mut rc: i32 = err as i32;

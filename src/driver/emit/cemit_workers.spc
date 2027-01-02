@@ -2603,9 +2603,10 @@ extend DropCtx {
             }
         }
         let mut bst = bce::BceStats::new();
-        let _ = bce::run(&mut lw.body, lw.p(), &mut self.bce, &mut bst, false);
+        let mut doms_ready = false;
+        let _ = bce::run_track(&mut lw.body, lw.p(), &mut self.bce, &mut bst, false, &mut doms_ready);
         if self.core_ir {
-            let be = bce::run(&mut lw.body, lw.p(), &mut self.bce, &mut bst, true);
+            let be = bce::run_track(&mut lw.body, lw.p(), &mut self.bce, &mut bst, true, &mut doms_ready);
             if be.len() != 0 {
                 eprintln("SC_CORE_IR: {}", be);
             }
@@ -2618,7 +2619,7 @@ extend DropCtx {
             line.free();
         }
         if allow_inline && !self.inl.off {
-            let h2s_n = ir_h2s::run(lw, &mut self.ow, &mut self.h2s);
+            let h2s_n = ir_h2s::run_with_fx(lw, &mut self.ow, &mut self.h2s, &mut self.bce.fx, doms_ready);
             if h2s_n != 0 && self.core_ir {
                 let tp10 = lw.p().module_ast_const(lw.body.module).type_bound();
                 let iv10 = irv::verify(&lw.body, tp10, lw.pkg);

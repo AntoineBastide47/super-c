@@ -369,7 +369,7 @@ extend Opt {
     // targets without `pk.cmp_bits` (e.g., AArch64 NEON). Skips any mask whose value escapes to
     // an unsupported consumer or mixes `O_CLZ` with LSB-masked `x & (x - 1)` iteration.
     pub(module) fn fold_mask_bitscans(self: &mut Self, pk: &Package, b: &mut Body) bool {
-        if pk.cmp_bits {
+        if pk.cmp_bits || (self.kept & KB_INSTS) != 0 && ((self.body_ext & BX_BITSCAN) == 0 || (self.body_ops & OF_VOP) == 0) {
             return false;
         }
         let mut has_scan = false;

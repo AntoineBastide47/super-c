@@ -636,7 +636,8 @@ extend Lower {
                         ok = true;
                     }
                 } else {
-                    let umax = mask_of(w);
+                    let is_bool = fa1.mty == T_I8 && Lower::builtin(c, fa1.m, fa1.t) == BuiltinType::BT_BOOL;
+                    let umax = ast::pick(is_bool, 1u64, mask_of(w));
                     let uv = ff.val & umax;
                     if op == tt::TokenType::EqualEqual {
                         lo = uv;
@@ -658,9 +659,13 @@ extend Lower {
                         lo = uv;
                         hi = umax;
                         ok = true;
-                    } else if op == tt::TokenType::BangEqual && uv == 0 {
+                    } else if op == tt::TokenType::BangEqual && uv == 0 && umax > 0 {
                         lo = 1;
                         hi = umax;
+                        ok = true;
+                    } else if op == tt::TokenType::BangEqual && uv == umax && umax > 0 {
+                        lo = 0;
+                        hi = umax - 1;
                         ok = true;
                     }
                 }

@@ -1531,8 +1531,28 @@ extend Core {
     pub(package) fn load_in_place(self: &mut Self, i: u32, off: i64) bool {
         let b = self.b();
         let k = self.lv.def_blk[i as usize];
-        if !lv::wide_vec(b.insts[i as usize].ty) || k == NONE || self.lv.pos[k as usize] == NONE || self.lv.end[i as usize] != self.lv.pos[k as usize] {
+        if !lv::wide_vec(b.insts[i as usize].ty) || k == NONE || self.lv.pos[k as usize] == NONE {
             return false;
+        }
+        if self.lv.end.len() != 0 {
+            if self.lv.end[i as usize] != self.lv.pos[k as usize] {
+                return false;
+            }
+        } else {
+            // `layout_only` mode: verify every use of `i` lies in defining block `k`.
+            let bk = b.blocks[k as usize];
+            let mut in_blk: u32 = 0;
+            let mut out = replace(&mut self.uses, Vector::<Value>::new());
+            for j in i + 1..bk.start + bk.len {
+                self.lv.uses_at(b, j, &mut out);
+                for u in 0..out.len() {
+                    in_blk += (out[u] == i) as u32;
+                }
+            }
+            self.uses = out;
+            if in_blk != self.lv.uses[i as usize] {
+                return false;
+            }
         }
         let ta = b.insts[i as usize].a;
         let s = ast::pick(
@@ -1550,8 +1570,10 @@ extend Core {
             }
         }
         let x = self.vx(i);
-        self.va.index_mut(x as usize).home = H_SLOT;
-        self.va.index_mut(x as usize).off = off as i32;
+        if x as usize < self.va.len() {
+            self.va.index_mut(x as usize).home = H_SLOT;
+            self.va.index_mut(x as usize).off = off as i32;
+        }
         self.shared.push(x);
         return true;
     }
@@ -3653,6 +3675,61 @@ pub(package) fn shrink_eval(
         shrink_close_after(cr);
     }
     return (true, false);
+}
+
+/// Stable-partition `cr.lv.order` so `!after` blocks precede `after` blocks when shrink-wrapping
+/// changes block placement, updating `pos`/`lend` and clearing `late`/`end` without re-running `layout`.
+pub(package) fn partition_after(cr: &mut Core) {
+    let b = cr.b();
+    let nb = b.blocks.len();
+    let n = cr.lv.order.len();
+    if cr.lv.after.len() != nb || n <= 1 {
+        return;
+    }
+    let mut seen_after = false;
+    let mut need = false;
+    for i in 0..n {
+        if cr.lv.after[cr.lv.order[i] as usize] {
+            seen_after = true;
+        } else if seen_after {
+            need = true;
+            break;
+        }
+    }
+    if !need {
+        return;
+    }
+    let mut out = Vector::<u32>::with_capacity(n);
+    for i in 0..n {
+        let k = cr.lv.order[i];
+        if !cr.lv.after[k as usize] {
+            out.push(k);
+        }
+    }
+    for i in 0..n {
+        let k = cr.lv.order[i];
+        if cr.lv.after[k as usize] {
+            out.push(k);
+        }
+    }
+    cr.lv.order = out;
+    fill(&mut cr.lv.pos, nb, NONE);
+    for i in 0..n {
+        cr.lv.pos[cr.lv.order[i] as usize] = i as u32;
+    }
+    fill(&mut cr.lv.lend, nb, 0);
+    for i in 0..n {
+        let k = cr.lv.order[i];
+        let mut h = cr.lv.inner[k as usize];
+        while h != NONE {
+            if cr.lv.lend[h as usize] < i as u32 {
+                cr.lv.lend[h as usize] = i as u32;
+            }
+            h = cr.lv.parent[h as usize];
+        }
+    }
+    cr.lv.late.truncate(0);
+    cr.lv.end.truncate(0);
 }
 
 pub(package) const fn next_ret_reg(cr: &Core, v: Value, fv: bool, vv: bool, v0: u8) u8 {

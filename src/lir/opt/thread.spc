@@ -888,7 +888,7 @@ extend Opt {
     // `sret` or `O_STORE` tag+payload + `O_RET`) that share the same instruction template up to
     // 2 differing scalar/pointer operands, passing the differing operands as block parameters.
     pub(module) fn merge_cold_rets(self: &mut Self, pk: &Package, b: &mut Body) bool {
-        if b.naked || b.blocks.len() < 4 {
+        if b.naked || b.blocks.len() < 4 || (self.kept & KB_INSTS) != 0 && (self.body_ext & BX_RET) == 0 {
             return false;
         }
         self.tables(pk, b, K_NEST);

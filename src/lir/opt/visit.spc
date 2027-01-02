@@ -1270,6 +1270,7 @@ extend Opt {
                     t.b = c.b;
                     t.aux |= MEM_OVERLAP;
                     b.insts[i as usize] = t;
+                    self.his_ready = false;
                     fwd = true;
                 }
             }
@@ -1289,6 +1290,7 @@ extend Opt {
                             t.b = src;
                             t.aux |= MEM_OVERLAP;
                             b.insts[i as usize] = t;
+                            self.his_ready = false;
                         }
                     }
                 }
@@ -2307,6 +2309,14 @@ extend Opt {
                 }
             }
         }
+        if unlikely(self.his_ready) && (t.a != t0.a || t.b != t0.b) && (t.op == O_LOAD || t.op == O_STORE || t.op == O_MEMCPY || t.op == O_MEMSET || t.op == O_ALOAD || t.op == O_ASTORE || t.op == O_ARMW || t.op == O_ACAS) {
+            if self.der_slot(b, t.a) != self.der_slot(b, t0.a) || t.op == O_MEMCPY && self.der_slot(b, t.b) != self.der_slot(
+                b,
+                t0.b,
+            ) {
+                self.his_ready = false;
+            }
+        }
         // Pre-simplification: alignment strengthening, `O_PTRADD` folding, and `O_ICMP` bit/range rules.
         if (fl & OF_VISIT_PRE) == 0 {
             b.insts[i as usize] = t;
@@ -2906,6 +2916,7 @@ extend Opt {
                                             b: VNONE,
                                             c: off as u32,
                                         };
+                                        self.his_ready = false;
                                         if w.op == O_LOAD && self.icount[wa as usize] > 0 {
                                             self.icount[wa as usize] -= 1;
                                         }
@@ -3312,6 +3323,7 @@ extend Opt {
                     t.a = a;
                     t.c = c;
                     b.insts[i as usize] = t;
+                    self.his_ready = false;
                     p = self.private_load(pk, b, k, i, t);
                 }
             }
@@ -3335,6 +3347,7 @@ extend Opt {
                                 t.a = src;
                                 t.aux = t.aux & ~(MEM_TBAA | 15);
                                 b.insts[i as usize] = t;
+                                self.his_ready = false;
                                 self.rewrote = true;
                                 p = PRIV_REWRITTEN;
                             }

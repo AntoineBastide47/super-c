@@ -12,6 +12,7 @@ import ir::lower as irl;
 import lexer::token as tok;
 import lexer::token_type as tt;
 import module::loader as loader;
+import std::mem::ptr;
 
 const H2S_CORE_MAX_ONE: u64 = 256;
 const H2S_CORE_MAX_TOTAL: u64 = 1024;
@@ -2623,6 +2624,27 @@ fn is_empty_vec_agg(b: &ir::CoreBody, pkg: &loader::Package, rv: &ir::Rvalue, de
 /// Promote qualifying non-escaping `Box`, `Vector`, and `String` locals in `lw.body` to stack storage.
 /// Returns the number of promoted locals; never rewrites `std::box`, `std::vector`, or `std::string` itself.
 pub(package) fn run(lw: &mut irl::Lowerer, ow: &mut bfx::Owner, z: &mut H2s) u32 {
+    return run_impl(lw, ow, z, null);
+}
+
+/// Variant of `run` that reuses `shared_fx`'s CFG and dominator state when `doms_ready` is true
+/// (swapping pooled `Facts` buffers in O(1) without copying, and restoring them on return).
+pub(package) fn run_with_fx(
+    lw: &mut irl::Lowerer,
+    ow: &mut bfx::Owner,
+    z: &mut H2s,
+    shared_fx: &mut fx::Facts,
+    doms_ready: bool,
+) u32 {
+    let fx_ptr = if doms_ready {
+        shared_fx as *mut fx::Facts
+    } else {
+        null
+    };
+    return run_impl(lw, ow, z, fx_ptr);
+}
+
+fn run_impl(lw: &mut irl::Lowerer, ow: &mut bfx::Owner, z: &mut H2s, shared_fx: *mut fx::Facts) u32 {
     let pkg = lw.p();
     if lw.body.is_generic || lw.body.blocks_len() == 0 || lw.body.blocks_len() > MAX_BLOCKS || lw.body.locals_len() == 0 {
         return 0;
@@ -2657,11 +2679,15 @@ pub(package) fn run(lw: &mut irl::Lowerer, ow: &mut bfx::Owner, z: &mut H2s) u32
     }; MAX_CANDS];
     let mut ncands: usize = 0;
     let mid = lw.body.module;
+    let ma = pkg.module_ast_const(mid);
     for l in start_l..nl {
         if ncands >= MAX_CANDS {
             break;
         }
         let ty = lw.body.local(l as u32).ty;
+        if ty == TYPE_NONE || ma.type_at(ty).kind != TypeKind::TYPE_INSTANCE {
+            continue;
+        }
         let (k, et, at) = z.classify_local(pkg, mid, ty);
         if k == CK_NONE {
             continue;
@@ -2699,46 +2725,226 @@ pub(package) fn run(lw: &mut irl::Lowerer, ow: &mut bfx::Owner, z: &mut H2s) u32
         }
     }
 
-    z.fx.begin(&lw.body, pkg);
-    z.fx.build_doms(&lw.body);
-    if !z.fx.dom_ok {
-        return 0;
-    }
-    z.fx.solve(&lw.body);
-    z.build_loops(&lw.body, pkg);
-
-    let mut total_bytes: u64 = 0;
-    let mut promoted: u32 = 0;
-    for ci in 0..ncands {
-        let mut c = cands[ci];
-        z.analyze_cand(&lw.body, pkg, &mut c);
-        if !c.ok {
-            continue;
-        }
-        let bytes = sat_mul(c.max_cap, c.elem_sz);
-        if total_bytes + bytes > H2S_CORE_MAX_TOTAL {
-            continue;
-        }
-        total_bytes += bytes;
-        if c.kind == CK_BOX {
-            z.rewrite_box(lw, pkg, &c);
-            promoted += 1;
-        } else if c.kind == CK_VEC {
-            z.rewrite_vec(lw, pkg, ow, &c);
-            promoted += 1;
-        } else if c.kind == CK_STR {
-            z.rewrite_str(lw, pkg, &c);
-            promoted += 1;
-        }
-        if ci + 1 < ncands {
-            z.fx.begin(&lw.body, pkg);
-            z.fx.build_doms(&lw.body);
-            if !z.fx.dom_ok {
-                break;
+    // Fast reachable-block pre-filter: reject candidates that lack a valid init or obviously escape
+    // by value before running full CFG/dominator/escape/loop analysis.
+    if lw.body.blocks_len() <= 2048 && ncands <= 32 {
+        let b = &lw.body;
+        let nb = b.blocks_len();
+        let mut vis: [u64; 32] = [0u64; 32];
+        let mut stk = Vector::<u32>::with_capacity(nb.min(64));
+        vis[0] = 1u64;
+        stk.push(0u32);
+        let full_mask: u64 = (1u64 << ncands as u64) - 1u64;
+        let mut alive: u64 = full_mask;
+        let mut has_init: u64 = 0u64;
+        while stk.len() != 0 && alive != 0 {
+            let bi = stk.pop().unwrap();
+            let bk = b.block(bi);
+            let tm = bk.term;
+            if tm.kind == ir::TM_GOTO || tm.kind == ir::TM_DROP || tm.kind == ir::TM_CALL || tm.kind == ir::TM_ASSERT {
+                let t0 = tm.t0 as usize;
+                if t0 < nb && (vis[t0 >> 6] >> (t0 & 63) as u64 & 1) == 0 {
+                    vis[t0 >> 6] |= 1u64 << (t0 & 63) as u64;
+                    stk.push(t0 as u32);
+                }
+            } else if tm.kind == ir::TM_SWITCH {
+                let t0 = tm.t0 as usize;
+                if t0 < nb && (vis[t0 >> 6] >> (t0 & 63) as u64 & 1) == 0 {
+                    vis[t0 >> 6] |= 1u64 << (t0 & 63) as u64;
+                    stk.push(t0 as u32);
+                }
+                for si in 0..tm.sw_len {
+                    let tg = (b.switch_pair((tm.sw_start + si) as usize) & 0xFFFFFFFFu64) as usize;
+                    if tg < nb && (vis[tg >> 6] >> (tg & 63) as u64 & 1) == 0 {
+                        vis[tg >> 6] |= 1u64 << (tg & 63) as u64;
+                        stk.push(tg as u32);
+                    }
+                }
             }
-            z.fx.solve(&lw.body);
-            z.build_loops(&lw.body, pkg);
+            for s in 0..bk.stmt_len {
+                let st = b.stmt(bk.stmt_start + s);
+                if st.kind != ir::ST_ASSIGN {
+                    continue;
+                }
+                let dpl = b.place(st.place);
+                let rv = b.rvalue(st.rvalue);
+                if dpl.proj_len == 0 {
+                    let mut m = alive;
+                    while m != 0 {
+                        let ci = m.trailing_zeros();
+                        m &= m - 1;
+                        if dpl.base == cands[ci].local {
+                            if cands[ci].kind == CK_VEC && rv.kind == ir::RV_AGGREGATE {
+                                has_init |= 1u64 << ci as u64;
+                            } else {
+                                alive &= ~(1u64 << ci as u64);
+                            }
+                        }
+                    }
+                }
+                if rv.kind == ir::RV_USE || rv.kind == ir::RV_CAST {
+                    let op = b.operand(rv.a);
+                    if op.kind != ir::OP_CONST {
+                        let spl = b.place(op.data);
+                        if spl.proj_len == 0 {
+                            let mut m = alive;
+                            while m != 0 {
+                                let ci = m.trailing_zeros();
+                                m &= m - 1;
+                                if spl.base == cands[ci].local {
+                                    alive &= ~(1u64 << ci as u64);
+                                }
+                            }
+                        }
+                    }
+                } else if rv.kind == ir::RV_ADDR || rv.kind == ir::RV_SLICE || rv.kind == ir::RV_LEN || rv.kind == ir::RV_DISCRIMINANT {
+                    let spl = b.place(rv.a);
+                    if spl.proj_len == 0 {
+                        let mut m = alive;
+                        while m != 0 {
+                            let ci = m.trailing_zeros();
+                            m &= m - 1;
+                            if spl.base == cands[ci].local {
+                                alive &= ~(1u64 << ci as u64);
+                            }
+                        }
+                    }
+                } else if rv.kind == ir::RV_AGGREGATE {
+                    for oi in 0..rv.b {
+                        let opid = b.oper_arg((rv.a + oi) as usize);
+                        if opid == ir::IR_NONE {
+                            continue;
+                        }
+                        let op = b.operand(opid);
+                        if op.kind == ir::OP_CONST {
+                            continue;
+                        }
+                        let spl = b.place(op.data);
+                        if spl.proj_len == 0 {
+                            let mut m = alive;
+                            while m != 0 {
+                                let ci = m.trailing_zeros();
+                                m &= m - 1;
+                                if spl.base == cands[ci].local {
+                                    alive &= ~(1u64 << ci as u64);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if tm.kind == ir::TM_CALL && alive != 0 {
+                for di in 0..tm.dests_len {
+                    let dpl = b.place(b.dest_arg((tm.dests_start + di) as usize));
+                    let mut m = alive;
+                    while m != 0 {
+                        let ci = m.trailing_zeros();
+                        m &= m - 1;
+                        if dpl.base == cands[ci].local {
+                            if dpl.proj_len != 0 || tm.dests_len != 1 {
+                                alive &= ~(1u64 << ci as u64);
+                            } else {
+                                let mname = z.callee_method(pkg, tm.callee, cands[ci].kind);
+                                let ok_init = if cands[ci].kind == CK_BOX {
+                                    mname == "new" && tm.args_len == 1 || mname == "new_in" && tm.args_len == 2
+                                } else {
+                                    mname == "new" && tm.args_len == 0 || mname == "new_in" && tm.args_len == 1 || mname == "with_capacity" && tm.args_len == 1 || mname == "with_capacity_in" && tm.args_len == 2
+                                };
+                                if ok_init {
+                                    has_init |= 1u64 << ci as u64;
+                                } else {
+                                    alive &= ~(1u64 << ci as u64);
+                                }
+                            }
+                        }
+                    }
+                }
+                for ai in 0..tm.args_len {
+                    let op = b.operand(b.oper_arg((tm.args_start + ai) as usize));
+                    if op.kind == ir::OP_CONST {
+                        continue;
+                    }
+                    let spl = b.place(op.data);
+                    if spl.proj_len == 0 {
+                        let mut m = alive;
+                        while m != 0 {
+                            let ci = m.trailing_zeros();
+                            m &= m - 1;
+                            if spl.base == cands[ci].local && elided_ref_kind(pkg, &tm, ai) == 0 {
+                                alive &= ~(1u64 << ci as u64);
+                            }
+                        }
+                    }
+                }
+            }
         }
+        alive &= has_init;
+        if alive == 0 {
+            return 0;
+        }
+        if alive != full_mask {
+            let mut w: usize = 0;
+            for ci in 0..ncands {
+                if (alive >> ci as u64 & 1) != 0 {
+                    cands[w] = cands[ci];
+                    w += 1;
+                }
+            }
+            ncands = w;
+        }
+    }
+
+    let swapped = shared_fx != null;
+    if swapped {
+        unsafe ptr::swap(&mut z.fx, shared_fx);
+        // Clear any BCE-only interval/guard marks so `solve` behaves identically to a fresh `begin`.
+        z.fx.gcount = 0;
+        z.fx.ion = false;
+        z.fx.ilimited = false;
+    } else {
+        z.fx.begin(&lw.body, pkg);
+    }
+    z.fx.build_doms(&lw.body);
+    let mut promoted: u32 = 0;
+    if z.fx.dom_ok {
+        z.fx.solve(&lw.body);
+        z.build_loops(&lw.body, pkg);
+
+        let mut total_bytes: u64 = 0;
+        for ci in 0..ncands {
+            let mut c = cands[ci];
+            z.analyze_cand(&lw.body, pkg, &mut c);
+            if !c.ok {
+                continue;
+            }
+            let bytes = sat_mul(c.max_cap, c.elem_sz);
+            if total_bytes + bytes > H2S_CORE_MAX_TOTAL {
+                continue;
+            }
+            total_bytes += bytes;
+            if c.kind == CK_BOX {
+                z.rewrite_box(lw, pkg, &c);
+                promoted += 1;
+            } else if c.kind == CK_VEC {
+                z.rewrite_vec(lw, pkg, ow, &c);
+                promoted += 1;
+            } else if c.kind == CK_STR {
+                z.rewrite_str(lw, pkg, &c);
+                promoted += 1;
+            }
+            if ci + 1 < ncands {
+                z.fx.begin(&lw.body, pkg);
+                z.fx.build_doms(&lw.body);
+                if !z.fx.dom_ok {
+                    break;
+                }
+                z.fx.solve(&lw.body);
+                z.build_loops(&lw.body, pkg);
+            }
+        }
+    }
+    if swapped {
+        unsafe ptr::swap(&mut z.fx, shared_fx);
     }
     return promoted;
 }

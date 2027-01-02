@@ -1335,3 +1335,129 @@ fn greedy_ra_arm64_64_phys_regs_zero_spills_and_high_pressure() {
     assert_eq(gra::verify_code(&f2, &res2, &cfg), 0u32);
     assert(res2.spills > 0 && res2.num_slots > 0);
 }
+
+@test
+fn greedy_ra_scratch_reuse_and_fast_path_invariants() {
+    let mut sc = gra::RaScratch::new();
+    let cfg = sysv_cfg();
+
+    // 1. Pollute `sc` with a high-pressure spilling function (slow path).
+    let mut f_spill = gra::RaFunc::new();
+    let mut vs: [u32; 20] = [0; 20];
+    for i in 0usize..20usize {
+        vs[i] = add_vreg(&mut f_spill, false, false);
+    }
+    for i in 0usize..20usize {
+        push_def(&mut f_spill, vs[i], 0);
+    }
+    for i in 0usize..20usize {
+        push_use1(&mut f_spill, vs[i], -1);
+    }
+    f_spill.blocks.push(
+        gra::RaBlock {
+            lo: 0,
+            hi: f_spill.insts.len() as u32,
+            succ0: gra::NO_REG,
+            succ1: gra::NO_REG,
+            freq: 1,
+            loop_depth: 0,
+            flags: 0,
+        },
+    );
+    let mut res_spill = gra::RaResult::new();
+    assert(gra::solve_with(&mut f_spill, &cfg, &mut res_spill, &mut sc));
+    assert_eq(gra::verify_code(&f_spill, &res_spill, &cfg), 0u32);
+    assert(res_spill.spills > 0);
+
+    // 2. Acyclic diamond with multi-def phi copies across both arms, reusing `sc` (fast path).
+    let mut f_dia1 = gra::RaFunc::new();
+    let v_a = add_vreg(&mut f_dia1, false, false);
+    let v_b = add_vreg(&mut f_dia1, false, false);
+    let v_phi = add_vreg(&mut f_dia1, false, false);
+    // B0: entry branch
+    let b0_lo = f_dia1.insts.len() as u32;
+    let mut br = mk_inst();
+    br.fl = gra::RAF_BRANCH;
+    f_dia1.insts.push(br);
+    let b0_hi = f_dia1.insts.len() as u32;
+    // B1: v_a = def; v_phi = copy v_a
+    let b1_lo = f_dia1.insts.len() as u32;
+    push_def(&mut f_dia1, v_a, 0);
+    let cp1 = push_copy(&mut f_dia1, v_phi, v_a, false);
+    let b1_hi = f_dia1.insts.len() as u32;
+    // B2: v_b = def; v_phi = copy v_b
+    let b2_lo = f_dia1.insts.len() as u32;
+    push_def(&mut f_dia1, v_b, 0);
+    let cp2 = push_copy(&mut f_dia1, v_phi, v_b, false);
+    let b2_hi = f_dia1.insts.len() as u32;
+    // B3: rax(0) = copy v_phi; ret
+    let b3_lo = f_dia1.insts.len() as u32;
+    let cp_ret = push_copy(&mut f_dia1, 0, v_phi, false);
+    let mut ret_i = mk_inst();
+    ret_i.rd[0] = 0;
+    ret_i.nrd = 1;
+    f_dia1.insts.push(ret_i);
+    let b3_hi = f_dia1.insts.len() as u32;
+
+    f_dia1.blocks.push(gra::RaBlock { lo: b0_lo, hi: b0_hi, succ0: 1, succ1: 2, freq: 10, loop_depth: 0, flags: 0 });
+    f_dia1.blocks.push(
+        gra::RaBlock { lo: b1_lo, hi: b1_hi, succ0: 3, succ1: gra::NO_REG, freq: 5, loop_depth: 0, flags: 0 },
+    );
+    f_dia1.blocks.push(
+        gra::RaBlock { lo: b2_lo, hi: b2_hi, succ0: 3, succ1: gra::NO_REG, freq: 5, loop_depth: 0, flags: 0 },
+    );
+    f_dia1.blocks.push(
+        gra::RaBlock { lo: b3_lo, hi: b3_hi, succ0: gra::NO_REG, succ1: gra::NO_REG, freq: 10, loop_depth: 0, flags: 0 },
+    );
+
+    // Clone for fresh `solve` comparison to prove `RaScratch` reuse is 100% deterministic.
+    let mut f_dia2 = gra::RaFunc::new();
+    for i in 0..f_dia1.insts.len() {
+        f_dia2.insts.push(f_dia1.insts[i]);
+    }
+    for b in 0..f_dia1.blocks.len() {
+        f_dia2.blocks.push(f_dia1.blocks[b]);
+    }
+    f_dia2.nvregs = f_dia1.nvregs;
+    for v in 0..f_dia1.nvregs as usize {
+        f_dia2.vreg_fp.push(f_dia1.vreg_fp[v]);
+        f_dia2.vreg_remat.push(f_dia1.vreg_remat[v]);
+        f_dia2.vreg_def.push(f_dia1.vreg_def[v]);
+    }
+
+    let mut res_reused = gra::RaResult::new();
+    let mut res_fresh = gra::RaResult::new();
+    assert(gra::solve_with(&mut f_dia1, &cfg, &mut res_reused, &mut sc));
+    assert(gra::solve(&mut f_dia2, &cfg, &mut res_fresh));
+    assert_eq(gra::verify_code(&f_dia1, &res_reused, &cfg), 0u32);
+    assert_eq(gra::verify_code(&f_dia2, &res_fresh, &cfg), 0u32);
+    assert_eq(res_reused.used_csr, 0u64);
+    assert_eq(res_reused.num_slots, 0u32);
+    assert_eq(res_reused.used_regs, res_fresh.used_regs);
+    assert_eq(res_reused.coalesced, res_fresh.coalesced);
+    assert_eq(res_reused.edits.len(), res_fresh.edits.len());
+    // All 3 copies (both phi arms + return copy) must be coalesced into rax(0).
+    let mut del_mask: u32 = 0;
+    for ei in 0..res_reused.edits.len() {
+        let e = res_reused.edits[ei];
+        assert_eq(e.inst, res_fresh.edits[ei].inst);
+        assert_eq(e.kind, res_fresh.edits[ei].kind);
+        if e.kind == gra::EDIT_DEL_COPY {
+            if e.inst == cp1 {
+                del_mask |= 1;
+            } else if e.inst == cp2 {
+                del_mask |= 2;
+            } else if e.inst == cp_ret {
+                del_mask |= 4;
+            }
+        }
+    }
+    assert_eq(del_mask, 7u32);
+
+    // 3. Explicit `sc.clear()` followed by another solve works cleanly.
+    sc.clear();
+    let mut res_after_clear = gra::RaResult::new();
+    assert(gra::solve_with(&mut f_dia1, &cfg, &mut res_after_clear, &mut sc));
+    assert_eq(gra::verify_code(&f_dia1, &res_after_clear, &cfg), 0u32);
+    assert_eq(res_after_clear.used_regs, res_fresh.used_regs);
+}

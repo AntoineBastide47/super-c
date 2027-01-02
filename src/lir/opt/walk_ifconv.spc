@@ -22,8 +22,11 @@ extend Opt {
     pub(module) fn walk(self: &mut Self, pk: &Package, b: &mut Body) bool {
         let body_ops = self.body_ops;
         let nb = b.blocks.len();
+        self.his_ready = false;
+        self.his_pre_end = 0;
+        self.his_pre_slot.truncate(0);
         self.fresh(b);
-        self.kept = K_NONE;
+        self.kept &= KB_CFG | KB_PREDS | KB_DOM | KB_NEST;
         self.wuse_ok = false;
         self.made.clear_keeping(KEEP_SLOTS);
         self.selected = false;
@@ -812,7 +815,9 @@ extend Opt {
     pub(package) fn results_in_place(self: &mut Self, pk: &Package, b: &mut Body) bool {
         let ni = b.insts.len();
         let ns = b.slots.len();
-        if b.naked || ns == 0 || !whole_slot_copy(b) {
+        if b.naked || ns == 0 || (self.kept & KB_INSTS) != 0 && ((self.body_ops & OF_SLOTADDR) == 0 || (self.body_ops & OF_MEMBLOCK) == 0 && (self.body_ops & (OF_LOAD | OF_STORE)) != (OF_LOAD | OF_STORE)) || !whole_slot_copy(
+            b,
+        ) {
             return false;
         }
         self.tables(pk, b, K_NEST);

@@ -43,7 +43,7 @@ single-call helpers.
 
 | Fact | Producer | Stored in | Valid until |
 |---|---|---|---|
-| Core CFG, RPO, idom, flat stdlib `SBK_*` table (BCE) | `ir::facts::build_cfg`, `Bce::init_sbk` / `sbk_of` | `Facts` per body; `Bce.sbk_mod_off` / `sbk_mod_len` / `sbk_flat` per worker | BCE folds an edge (`sbk_*`: package) |
+| Core CFG, RPO, idom, flat stdlib `SBK_*` table (shared by BCE and H2S) | `ir::facts::build_cfg`, `bce::run_track`, `h2s::run_with_fx`, `Bce::init_sbk` / `sbk_of` | `Facts` per body (handed off from BCE to H2S when CFG is unchanged); `Bce.sbk_mod_off` / `sbk_mod_len` / `sbk_flat` per worker | BCE folds an edge (`sbk_*`: package) |
 | Parameter capture / return alias / returned view-length summaries (refs, pointers, and prelude views `Slice`/`SliceMut`/`str`) | `ir::capture::CaptureStore::build` | `Package.cap_store` | end of `cemit_package` |
 | C control-flow shape (RPO, idom, postdom, loops) | `emit::cflow::build_into` | `CEmit.cf_ext` (C backend only) | next body |
 | Training profile counts (`SC_PROFILE_USE`) | `lir::ir::profile_parse` | `Lower.prof` -> `lir::run::profile_use` | whole build |
@@ -64,20 +64,24 @@ Per-package facts (`Run::new`, chunk-parallel collection with serial effect fixp
 | Call sites, identical instance body classes (`duplicates`), Tarjan SCC call-graph levels/job edges | `calls_of`, `duplicates`, `levels` | `Calls`, `Run.dup`, `Run.level`/`edges`/`order` | end of run / build |
 | Interprocedural memory effects, escaping parameters, and post-opt return summaries (`BodySum`) | `effects`, `own_effects`, `own_escapes`, `Opt::compute_summary` | `Sym.fx`, `Sym.esc`, `Run.wargs`, `Package.sums` / `Reads::summary` | end of build (`dead_args` updates `wargs`) |
 | Whole-package internal/rare-callee flags and top-down scalar/length arg facts | `internalize_and_prune`, `prop_top_down`, `mark_rare_callees` | `Sym.pkg_internal`, `Sym.rare_callee`, `Held.pm_calls`, entry `O_ASSUME` | end of build |
-| Inliner shape and finished body facts | `Run::new`, `il::facts` | `Run.shape`, `Run.ok` | end of build |
+| Inliner shape, finished body facts, and precomputed loop symbol tags | `Run::new`, `il::facts` | `Run.shape`, `Run.ok`, `Run.sym_vec` / `sym_vfn` / `preempt_sym` / `cancel_sym` | end of build |
+| Body-to-symbol owner table | `Package::body_owners` (`src/lir/ir.spc`) | `Vector<u32>` shared across `Run::finish` (`*_with_owners`) and `native.spc` | symbol/body detach |
 | Optimizer cache symbol/body/output hashes | `lir::ocache::Cache` | `Run.oc`, `.opt_cache/pack` and `index` | next optimizing build |
 
-Per-body `Opt` hierarchy (`Opt::tables(pk, b, want)` computes missing levels lazily; any body
-mutation calls `forget`/`bump_ep`, resetting `kept = K_NONE` and advancing `ep` unless noted; a
-pass returning `false` leaves the body unchanged and stamps its `cl_*` epoch):
+Per-body `Opt` bitmask hierarchy (`Opt::tables(pk, b, want)` computes missing bits lazily; `kept`
+uses `KB_CFG`/`KB_PREDS`/`KB_INSTS`/`KB_DOM`/`KB_NEST`/`KB_MEM`/`KB_SLOTS`; CFG mutations call
+`forget`/`bump_ep` resetting `kept = K_NONE`, while instruction-only passes and CFG-preserving
+`rebuild_with` call `forget_insts` to keep `KB_CFG | KB_PREDS | KB_DOM | KB_NEST` live;
+`run_dirty`/`run_light`/`post_cfg_tail` gate post-walk phases by dirty kind; a pass returning
+`false` leaves the body unchanged and stamps its `cl_*` epoch):
 
 | Level / Fact | Producer | Stored in | Valid until |
 |---|---|---|---|
 | Body mutation epoch and per-pass no-op stamps | `Opt::bump_ep`, `forget`, `save_tables`/`restore_tables` | `Opt` (`ep`, `saved_ep`, `cl_prom`, `cl_places`, `cl_thread`, `cl_dedup`) | next body mutation (`bump_ep` / `forget`) |
-| `K_CFG`: CFG successors, RPO order, exact cycle flag (`cfg_cyclic`) | `Opt::cfg` | `Opt` (`succ_at`, `succs`, `order`, `rpo`, `cfg_cyclic`); reused by `estimate`, `graph`, `narrow_ints`, `split_pairs`, `split_wide`, `Inliner::plan` (`known_acyclic()`), `compute_summary` | any change (`thread` preserves on no-op) |
-| `K_GRAPH`: predecessors, block map, operand CSR, reader counts | `Opt::graph` (`graph_rest`), `Opt::readers` | `Opt` (`pred_at`, `preds`, `blk_of`, `ops*`, `icount`); reused by `narrow_ints` | any change (`thread` updates in place) |
-| `K_DOM`: dominator tree pre/post numbers and `idom` | `Opt::dominators` | `Opt` (`dpre`, `dpost`, `idom`); reused by `narrow_ints` | any change (`post_loop_cleanup` reuses) |
-| `K_NEST`: loop nesting, preheaders, loop blocks | `Opt::nest` | `Opt` (`inner`, `lparent`, `preh`, `lb_at`, `lbs`); reused by `narrow_ints` | any change (`preheaders` preserves) |
+| `K_CFG` (`KB_CFG`): CFG successors, RPO order, exact cycle flag (`cfg_cyclic`) | `Opt::cfg` | `Opt` (`succ_at`, `succs`, `order`, `rpo`, `cfg_cyclic`); reused by `estimate`, `graph`, `narrow_ints`, `split_pairs`, `split_wide`, `Inliner::plan` (`known_acyclic()`), `compute_summary` | CFG change (`forget_insts`, `walk`, CFG-preserving `rebuild_with`, and no-op `thread` keep live) |
+| `K_GRAPH` (`KB_PREDS \| KB_INSTS`): predecessors, block map, operand CSR, reader counts, body op/ext bitmasks | `Opt::pred_lists`, `block_map`, `operands`, `Opt::readers` | `Opt` (`pred_at`, `preds`, `blk_of`, `ops*`, `icount`, `body_ops`, `body_ext`); reused by `narrow_ints` and O(1) pass pre-filters | instruction change (`KB_PREDS` survives `forget_insts`; `thread` updates in place) |
+| `K_DOM` (`KB_DOM`): dominator tree pre/post numbers and `idom` | `Opt::dominators` | `Opt` (`dpre`, `dpost`, `idom`); reused by `narrow_ints` | CFG change (`forget_insts` and `post_loop_cleanup` keep live) |
+| `K_NEST` (`KB_NEST`): loop nesting, preheaders, loop blocks | `Opt::nest` | `Opt` (`inner`, `lparent`, `preh`, `lb_at`, `lbs`); reused by `narrow_ints` | CFG change (`forget_insts` and `preheaders` keep live) |
 | `K_MEM`: private slots, alias classes, `@owned`/scope roots, block/loop writes & tags, per-inst slot escape events (`sl_ev_*`) | `Opt::memory`, `Opt::privates` | `Opt` (`pder`, `sclass`, `okeys`, `obits`, `bw`, `bt`, `sl_ev_*`, ...) | any change (`rebuild_with` keeps across `live_walk`) |
 | `K_SLOTS`: slot base, offset, escape (`slot_escapes` reuses `sl_ev_*`), copy writes | `Opt::slot_writes` | `Opt` (`sbase`, `soff`, `sl_*`; reused by `slot_read_val` during `live_walk`) | any change |
 | Rare blocks and loop weights | `Opt::estimate`, `Opt::weigh` | `BLOCK_RARE` on body, `Opt` | block/edge change |
@@ -91,11 +95,11 @@ pass returning `false` leaves the body unchanged and stamps its `cl_*` epoch):
 | Fact | Producer | Stored in | Valid until |
 |---|---|---|---|
 | RPO, predecessors (CSR), loop nesting, frequencies, rare blocks, folds (`FOLD_VIEW`, `FOLD_ADC`, `FOLD_PAIR`, `FOLD_TRUNC_ONCE`), use counts | `Live::analyze` (`src/codegen/live/core.spc`) | `Live` | end of function (survives retries) |
-| Block layout, live ranges, next-use cursors, folded operand CSR | `Live::relayout` (`layout`, `ranges`) | `Live` (`pos`, `end`, `ua`/`un`/`uv`, `next`) | layout change (`after`) |
+| Block layout, live ranges, next-use cursors, folded operand CSR | `Live::relayout` (`layout`, `ranges`), `Live::layout_only` (`a64gen` before greedy RA, skips `ranges`), `place::partition_after` (shrink-wrap `after` retry without re-running `layout`) | `Live` (`pos`, `end`, `ua`/`un`/`uv`, `next`) | layout change (`after`) |
 | Frame slot live spans and shared offsets | `Live::place_slots` | `Live.spans`, generator `slot_off` | body |
 | Top-down call-register pressure & hotness avoidance masks (`ipra_avoid`) | `codegen::reggraph::compute` (`src/codegen/reggraph.spc`) | `Package.ipra_avoid`, copied into `Live.avoid` | module emission |
 | Post-RA CFG physical-register liveness, spill forwarding/CSE, dead spill-store elim, const/symaddr CSE (`cse_mats`), partial spill-frame compaction (`plan_spill_compact`), dead pure copy elim, `used_regs`/`live_slots` summary | `codegen::postreg::solve`, `solve_with_new_csr`, `plan_spill_compact` (`src/codegen/postreg.spc`), called by `a64mir` | `PostBuf` (`l_in`/`l_out`, `sp_in`/`sp_out`, `act`, `used_regs`, `live_slots`) | before `finish` |
-| Instruction-granular 64-register virtual-register Greedy RA (coalescing, splitting, remat, spill folding, eviction) and CFG lattice verification | `codegen::greedy_ra::solve`, `verify` (`src/codegen/greedy_ra/solve.spc`), called by `a64gen` (`a64vmir`) and `x64gen` (`x64mir`) | `RaFunc`, `RaResult` (`inst_rd`/`inst_wr`, `edits`, `slot_off`, `used_csr`) | before `a64vmir_emit::apply_ra` / `x64mir_emit::apply_ra` |
+| Instruction-granular 64-register virtual-register Greedy RA (coalescing, splitting, remat, spill folding, eviction), acyclic hint-aware linear-scan fast path, and CFG lattice verification | `codegen::greedy_ra::solve`, `solve_with` + reusable `RaScratch` (`src/codegen/greedy_ra/solve.spc`, `fast.spc`), `verify`, called by `a64gen` (`a64vmir`) and `x64gen` (`x64mir`) | `RaFunc`, `RaResult` (`inst_rd`/`inst_wr`, `edits`, `slot_off`, `used_csr`), `RaScratch` | before `a64vmir_emit::apply_ra` / `x64mir_emit::apply_ra` |
 | Post-emission CFG branch threading, trace block ordering, and tail-merge bucketing | `codegen::postcfg` (`resolve_fwd`, `plan_order`, `tail_bkey`/`tail_push` in `src/codegen/postcfg.spc`), called by `a64gen` and `x64gen` | ISA branch/tail buffers | end of `finish` |
 | Narrow zero-extension CFG fixpoint (`clean_z`) | `place::Core::plan_clean_z` (`src/codegen/place.spc`) | `Core.clean_z` | body |
 | Special op flags, stack canary, ABI call layouts, intrinsic templates, object symbols | `lv::op_flags`, `lver::protected`, `cc::classify`, `intrin::of_symbols`, `osym_of` | `Gen` (`place::Osyms` pooled per object) | body / object |

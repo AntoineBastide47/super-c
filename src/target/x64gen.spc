@@ -1231,7 +1231,7 @@ extend Gen {
         self.cr.tail_ok = tail_cand && !self.cr.prot && !self.cr.self_lay.unknown;
         self.cr.shrink = !self.pm && !self.cr.no_shrink && self.shrinkable();
         if self.cr.shrink {
-            self.cr.lv.layout_only(b);
+            place::partition_after(&mut self.cr);
         }
         self.cr.shrink_bad = false;
         self.cr.eat.truncate(0);
@@ -1304,7 +1304,7 @@ extend Gen {
         xisel::build_ra_func(&self.mir.mf, &mut self.mir.ra_fn);
         let ra_cfg = xmir::build_ra_config(&self.mir.mf, &mcfg);
         self.mir.ra_res.clear();
-        if !gra::solve(&mut self.mir.ra_fn, &ra_cfg, &mut self.mir.ra_res) {
+        if !gra::solve_with(&mut self.mir.ra_fn, &ra_cfg, &mut self.mir.ra_res, &mut self.mir.ra_sc) {
             return self.cr.refuse("x64mir greedy_ra failed");
         }
         if mcfg.verify {

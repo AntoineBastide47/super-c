@@ -987,7 +987,11 @@ extend Prover {
                         let yi = self.simd_lane(y, i, fw, false);
                         lanes.push(self.float_binary(cb, op, xi, yi, fw, fw, false));
                     }
-                    return self.tm.pool(T_AGG, &lanes, Num::zero());
+                    let r = self.tm.pool(T_AGG, &lanes, Num::zero());
+                    if own && self.facts_on && !self.cost_on && !self.in_ghost && self.chain_depth == 0 && rid < 0x00FFFFFF {
+                        self.note_simd_float_facts(cm, xty, ir::FACT_FLOAT_RV, rid, pc, r);
+                    }
+                    return r;
                 }
                 if self.fmath() == 0 {
                     let mut xs = self.take_u32();

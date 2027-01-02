@@ -14,6 +14,9 @@ import module::loader as loader;
 import target::table as tgt;
 import std::parallel::runtime as prt;
 import std::parallel::sync as psync;
+import std::parallel::thread as pthread;
+import std::parallel::channel as pchan;
+import utils::persist as persist;
 import ir::interp as iri;
 import ir::layout as lay;
 import ir::cpu_features as cf;
@@ -90,7 +93,7 @@ fn ct_object(p: &loader::Package, pk: &mut lir_ir::Package, out: &mut Vector<u8>
 // object files via `native_plan` or feed back post-optimization summaries and WASM artifacts.
 pub(module) fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
     let mut tuc = replace(&mut o.tuc, Option::<tuc::Tuc>::None).unwrap();
-    let held = replace(&mut o.held, Vector::<Option<lhold::Rec>>::new());
+    let mut held = replace(&mut o.held, Vector::<Option<lhold::Rec>>::new());
     let mut nks = Vector::<u64>::new();
     let mut img_ok = false;
     let mut img_done = false;
@@ -164,7 +167,7 @@ pub(module) fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             );
             p.ok = false;
         }
-        let prof = replace(&mut l.deref_mut().prof, Map::<u64, Vector<u64>>::new());
+        let mut prof = replace(&mut l.deref_mut().prof, Map::<u64, Vector<u64>>::new());
         let pkg = &mut l.deref_mut().pkg;
         pkg.unit_open = unit_open;
         for m in 0..held.len() {
@@ -177,6 +180,7 @@ pub(module) fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
                 lhold::add(pkg, m as u32, h);
             }
         }
+        held = Vector::<Option<lhold::Rec>>::new();
         let whole = !p.lib_build || p.lib_exports_c;
         let whole_exe = whole && p.native && o.refused.len() == 0 && o.skips == 0;
         if whole_exe {
@@ -185,83 +189,121 @@ pub(module) fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         if prof.len() != 0 {
             let _ = lrun::profile_use(pkg, &prof);
         }
-        let mut r = lrun::Run::new(
-            pkg,
-            &sealed,
-            lopt::Config {
-                inline: lcfg::inline_budget(p.arch, p.opt, p.cg),
-                loops: lcfg::loop_budgets(p.build_target, p.arch, p.opt, p.cg),
-                jobs: p.jobs,
-            },
-        );
-        if p.opt_rep != null {
-            r.set_opt_report(p.opt_rep);
-        }
-        if tuc.on {
-            r.use_cache(&tuc.opt, ch::splitmix(nat_base(p) ^ tuc_id()));
-        }
-        let mut g = sch::Jobs::from_edges(r.order.len(), &r.edges, replace(&mut r.order, Vector::<u32>::new()));
-        g.level.reserve(g.n);
-        for j in 0..g.n {
-            g.cost.set(j, r.cost(j as u32));
-            g.level.push(r.level[j]);
-        }
-        g.sort_cost = true;
-        sch::run_jobs_workers(&mut g, p.jobs, lrun::job_w, &mut r, null);
-        r.finish(pkg);
-        let dead_own = if whole_exe {
-            lopt::find_dead_own_internal(pkg, r.finals_ref(), cbe::lir_requested(p))
-        } else {
-            Vector::<bool>::new()
-        };
-        if tuc.on && stdlib::getenv("SC_NATIVE_STATS") != null {
-            let (nj, nr) = r.reuse();
-            eprint("optimizer: {} bodies, {} of them reused\n", nj, nr);
-        }
-        if tuc.on {
-            img_done = true;
-            if let Some(mut w) = tuc::image_begin(&mut tuc) {
+        prof = Map::<u64, Vector<u64>>::new();
+        let mut dead_own = Vector::<bool>::new();
+        {
+            let mut r = lrun::Run::new(
+                pkg,
+                &sealed,
+                lopt::Config {
+                    inline: lcfg::inline_budget(p.arch, p.opt, p.cg),
+                    loops: lcfg::loop_budgets(p.build_target, p.arch, p.opt, p.cg),
+                    jobs: p.jobs,
+                },
+            );
+            if p.opt_rep != null {
+                r.set_opt_report(p.opt_rep);
+            }
+            if tuc.on {
+                r.use_cache(&tuc.opt, ch::splitmix(nat_base(p) ^ tuc_id()));
+            }
+            let mut g = sch::Jobs::from_edges(r.order.len(), &r.edges, replace(&mut r.order, Vector::<u32>::new()));
+            g.level.reserve(g.n);
+            for j in 0..g.n {
+                g.cost.set(j, r.cost(j as u32));
+                g.level.push(r.level[j]);
+            }
+            g.sort_cost = true;
+            g.pause_rank = &r.fin_waiters;
+            sch::run_jobs_workers(&mut g, p.jobs, lrun::job_w, &mut r, null);
+            r.finish(pkg);
+            if whole_exe {
+                dead_own = lopt::find_dead_own_internal(pkg, r.finals_ref(), cbe::lir_requested(p));
+            }
+            if tuc.on && stdlib::getenv("SC_NATIVE_STATS") != null {
+                let (nj, nr) = r.reuse();
+                eprint("optimizer: {} bodies, {} of them reused\n", nj, nr);
+            }
+            if tuc.on {
+                img_done = true;
                 let n = p.modules.len();
-                let mut want = Vector::<bool>::with_capacity(n);
-                for m in 0..n {
-                    want.push(!tuc.hit[m]);
-                }
-                let us = lhold::units(pkg, &want);
-                let win = if p.jobs == 1 {
-                    1
+                let mut w_sync = Option::<persist::Writer>::None;
+                let mut img_tx = Option::<pchan::Sender<tuc::ImgBatch>>::None;
+                if p.jobs == 1 {
+                    w_sync = tuc::image_begin(&mut tuc);
                 } else {
-                    2 * prt::worker_count()
-                };
-                let mut batch = Vector::<u32>::with_capacity(win);
-                let mut recs = Vector::<String>::new();
-                let mut m0: usize = 0;
-                while m0 < n {
-                    batch.truncate(0);
-                    let mut m1 = m0;
-                    while m1 < n && batch.len() < win {
-                        if !tuc.hit[m1] {
-                            batch.push(m1 as u32);
-                        }
-                        m1 += 1;
-                    }
-                    lhold::records(pkg, &mut r, &us, &dead_own, &batch, &mut recs, p.jobs);
-                    let mut b: usize = 0;
-                    for m in m0..m1 {
-                        if tuc.hit[m] {
-                            tuc::held_old(&tuc, &mut w, m, nks[m]);
-                            continue;
-                        }
-                        let rec = recs.at(b).as_str();
-                        b += 1;
-                        tuc::held_head(&tuc, &mut w, m, nks[m], rec.len());
-                        w.bytes(rec.ptr(), rec.len());
-                    }
-                    m0 = m1;
+                    let (tx, bg) = tuc::image_async_begin(&mut tuc, &nks);
+                    img_tx = Some(tx);
+                    o.tuc_bg = bg;
                 }
-                img_ok = w.finish();
+                if w_sync.is_some() || img_tx.is_some() {
+                    let mut want = Vector::<bool>::with_capacity(n);
+                    for m in 0..n {
+                        want.push(!tuc.hit[m]);
+                    }
+                    let us = lhold::units(pkg, &want);
+                    let win = if p.jobs == 1 {
+                        1
+                    } else {
+                        2 * prt::worker_count()
+                    };
+                    let mut batch = Vector::<u32>::with_capacity(win);
+                    let mut recs = Vector::<String>::new();
+                    let mut m0: usize = 0;
+                    while m0 < n {
+                        batch.truncate(0);
+                        let mut m1 = m0;
+                        while m1 < n && batch.len() < win {
+                            if !tuc.hit[m1] {
+                                batch.push(m1 as u32);
+                            }
+                            m1 += 1;
+                        }
+                        lhold::records(pkg, &mut r, &us, &dead_own, &batch, &mut recs, p.jobs);
+                        if let Some(w) = &mut w_sync {
+                            let mut b: usize = 0;
+                            for m in m0..m1 {
+                                if tuc.hit[m] {
+                                    tuc::held_old(&tuc, w, m, nks[m]);
+                                    continue;
+                                }
+                                let rec = recs.at(b).as_str();
+                                b += 1;
+                                tuc::held_head(&tuc, w, m, nks[m], rec.len());
+                                w.bytes(rec.ptr(), rec.len());
+                            }
+                        } else if let Some(tx) = &img_tx {
+                            let _ = tx.send(
+                                tuc::ImgBatch { m0: m0, m1: m1, recs: replace(&mut recs, Vector::<String>::new()) },
+                            );
+                        }
+                        m0 = m1;
+                    }
+                    if let Some(mut w) = w_sync {
+                        img_ok = w.finish();
+                    }
+                    if let Some(tx) = img_tx {
+                        tx.close();
+                    }
+                }
+            }
+            if let Some(mut oc_box) = r.take_oc() {
+                if p.jobs == 1 {
+                    oc_box.deref_mut().commit();
+                } else {
+                    o.oc_bg = tuc::BgFlush::from(
+                        pthread::spawn(
+                            fn() bool {
+                                oc_box.deref_mut().commit();
+                                return true;
+                            },
+                        ),
+                    );
+                }
             }
         }
         lopt::detach_own_internal(pkg, &dead_own);
+        dead_own = Vector::<bool>::new();
         let mut held_ref = Vector::<bool>::new();
         if whole_exe {
             held_ref.resize_default(pkg.syms.len());
@@ -300,10 +342,26 @@ pub(module) fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             lopt::internalize_and_prune(pkg, &held_ref, cbe::lir_requested(p));
         }
         lopt::outline_cold_jobs(pkg, p.jobs);
-        lopt::outline_cold_args(pkg);
+        let mut owner = pkg.body_owners();
+        let old_ns = pkg.syms.len();
+        lopt::outline_cold_args_jobs_with_owners(pkg, p.jobs, &owner);
         if whole_exe {
-            lopt::merge_funcs_jobs(pkg, &held_ref, cbe::lir_requested(p), p.jobs);
+            if owner.len() < pkg.bodies.len() {
+                let old_nb = owner.len();
+                owner.reserve(pkg.bodies.len() - old_nb);
+                for _ in old_nb..pkg.bodies.len() {
+                    owner.push(lir_ir::NONE);
+                }
+                for s in old_ns..pkg.syms.len() {
+                    let y = pkg.syms[s];
+                    if y.kind == lir_ir::SK_FUNC && y.def != lir_ir::NONE {
+                        owner.set(y.def as usize, s as u32);
+                    }
+                }
+            }
+            lopt::merge_funcs_jobs_with_owners(pkg, &held_ref, cbe::lir_requested(p), p.jobs, &owner);
         }
+        held_ref = Vector::<bool>::new();
         o.lir = Some(l);
     } else if o.lir.is_some() {
         let mut l = replace(&mut o.lir, Option::<Box<lw::Lower>>::None).unwrap();
@@ -332,16 +390,20 @@ pub(module) fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             lhold::defs(pkg, &want, &mut recs);
             o.lir = Some(l);
         }
-        if let Some(mut w) = tuc::image_begin(&mut tuc) {
-            for m in 0..n {
-                if tuc.hit[m] || recs.len() == 0 {
-                    tuc::held_old(&tuc, &mut w, m, nks[m]);
-                    continue;
+        if p.jobs == 1 {
+            if let Some(mut w) = tuc::image_begin(&mut tuc) {
+                for m in 0..n {
+                    if tuc.hit[m] || recs.len() == 0 {
+                        tuc::held_old(&tuc, &mut w, m, nks[m]);
+                        continue;
+                    }
+                    tuc::held_head(&tuc, &mut w, m, nks[m], recs.at(m).len());
+                    w.bytes(recs.at(m).as_str().ptr(), recs.at(m).len());
                 }
-                tuc::held_head(&tuc, &mut w, m, nks[m], recs.at(m).len());
-                w.bytes(recs.at(m).as_str().ptr(), recs.at(m).len());
+                img_ok = w.finish();
             }
-            img_ok = w.finish();
+        } else {
+            o.tuc_bg = tuc::image_write_async(&mut tuc, &nks, recs);
         }
     }
     if tuc.on {
@@ -406,6 +468,7 @@ pub(module) fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             unsafe stdio::fclose(f);
         }
     }
+    Global::trim();
     bst::mark(bst::B_RENDER);
     ts_phase("render");
 }
@@ -2876,6 +2939,14 @@ pub(module) fn native_plan(
             }
         }
     }
+    funcs = Vector::<Vector<u32>>::new();
+    datas = Vector::<Vector<u32>>::new();
+    tf = Vector::<Vector<u32>>::new();
+    td = Vector::<Vector<u32>>::new();
+    key = Vector::<u128>::new();
+    ord_edges = Vector::<u32>::new();
+    chk_off = Vector::<usize>::new();
+    chk_ok = Vector::<bool>::new();
     let np = ppart.len();
     let mut bytes = Vector::<Vector<u8>>::new();
     bytes.resize_default(np);
@@ -2922,6 +2993,7 @@ pub(module) fn native_plan(
     let none = String::new();
     let ipra_path = build_out_path(root, NAT_IPRA, "");
     let mut ipra_prev = Map::<String, (u64, String)>::new();
+    let mut ipra_seen = Vector::<u32>::new();
     if use_ipra {
         if tuc_on {
             ipra_prev = nat_ipra_read(&ipra_path);
@@ -2970,7 +3042,11 @@ pub(module) fn native_plan(
         }
         let mut padj_at = Vector::<u32>::with_capacity(np + 1);
         let mut padj = Vector::<u32>::new();
-        let mut pseen = Set::<u64>::new();
+        ipra_seen.truncate(0);
+        ipra_seen.reserve(np);
+        for _ in 0..np {
+            ipra_seen.push(lir_ir::NONE);
+        }
         for q in 0..np {
             padj_at.push(padj.len() as u32);
             let qpt = ppart[q];
@@ -2990,12 +3066,9 @@ pub(module) fn native_plan(
                     if ow == lir_ir::NONE || ow == q as u32 {
                         continue;
                     }
-                    if ppart[ow as usize] == qpt {
-                        let e = q as u64 << 32 | ow as u64;
-                        if !pseen.contains(&e) {
-                            pseen.insert(e);
-                            padj.push(ow);
-                        }
+                    if ppart[ow as usize] == qpt && ipra_seen[ow as usize] != q as u32 {
+                        ipra_seen.set(ow as usize, q as u32);
+                        padj.push(ow);
                     }
                 }
             }
@@ -3186,9 +3259,11 @@ pub(module) fn native_plan(
             order.push((sk[i] & 0xFFFFFFFF) as u32);
         }
         let mut edges = Vector::<u64>::new();
-        let mut seen_e = Set::<u64>::new();
         for q in 0..np {
             let qscc = l.pkg.ipra_scc[n + q];
+            let qmod = qscc >> 16;
+            let qpart = ppart[q];
+            let mark = (np + q) as u32;
             let fs = pfs.at(q);
             for i in 0..fs.len() {
                 let d = l.pkg.syms[fs[i] as usize].def;
@@ -3199,18 +3274,14 @@ pub(module) fn native_plan(
                 for j in 0..b.syms.len() {
                     let cs = b.syms[j] as usize;
                     let ow = l.pkg.ipra_owner[cs];
-                    if ow == lir_ir::NONE || ow == q as u32 {
+                    if ow == lir_ir::NONE || ow == q as u32 || ipra_seen[ow as usize] == mark {
                         continue;
                     }
                     let oscc = l.pkg.ipra_scc[n + ow as usize];
                     let omod = oscc >> 16;
-                    let qmod = qscc >> 16;
-                    if omod < qmod || omod == qmod && ppart[ow as usize] == ppart[q] && oscc < qscc {
-                        let e = ow as u64 << 32 | q as u64;
-                        if !seen_e.contains(&e) {
-                            seen_e.insert(e);
-                            edges.push(e);
-                        }
+                    if omod < qmod || omod == qmod && ppart[ow as usize] == qpart && oscc < qscc {
+                        ipra_seen.set(ow as usize, mark);
+                        edges.push(ow as u64 << 32 | q as u64);
                     }
                 }
             }
@@ -3224,18 +3295,14 @@ pub(module) fn native_plan(
                 for r in dd.relocs..dd.relocs + dd.nrelocs {
                     let cs = l.pkg.relocs[r as usize].sym as usize;
                     let ow = l.pkg.ipra_owner[cs];
-                    if ow == lir_ir::NONE || ow == q as u32 {
+                    if ow == lir_ir::NONE || ow == q as u32 || ipra_seen[ow as usize] == mark {
                         continue;
                     }
                     let oscc = l.pkg.ipra_scc[n + ow as usize];
                     let omod = oscc >> 16;
-                    let qmod = qscc >> 16;
-                    if omod < qmod || omod == qmod && ppart[ow as usize] == ppart[q] && oscc < qscc {
-                        let e = ow as u64 << 32 | q as u64;
-                        if !seen_e.contains(&e) {
-                            seen_e.insert(e);
-                            edges.push(e);
-                        }
+                    if omod < qmod || omod == qmod && ppart[ow as usize] == qpart && oscc < qscc {
+                        ipra_seen.set(ow as usize, mark);
+                        edges.push(ow as u64 << 32 | q as u64);
                     }
                 }
             }
@@ -3294,6 +3361,8 @@ pub(module) fn native_plan(
         let mut ctx = NatJobCtx { tasks: tasks.as_ptr(), syms: &syms };
         sch::run_jobs_workers(&mut g, p.jobs, nat_job_w, &mut ctx, null);
     }
+    ipra_prev = Map::<String, (u64, String)>::new();
+    Global::trim();
     let mut first = Vector::<u32>::with_capacity(2 * n);
     for _ in 0..2 * n {
         first.push(lir_ir::NONE);

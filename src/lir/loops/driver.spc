@@ -108,18 +108,14 @@ extend LoopOpt {
                 return true;
             }
             let nb_out = b.blocks.len();
+            fill(&mut self.ot_has_inner, nb_out, false);
+            for k_i in 0..nb_out {
+                if lparent[k_i] != NONE {
+                    self.ot_has_inner[lparent[k_i] as usize] = true;
+                }
+            }
             for h_i in 0..nb_out {
-                if inner[h_i] != h_i as u32 || preh[h_i] == NONE {
-                    continue;
-                }
-                let mut has_child = false;
-                for k_i in 0..nb_out {
-                    if lparent[k_i] == h_i as u32 {
-                        has_child = true;
-                        break;
-                    }
-                }
-                if !has_child {
+                if inner[h_i] != h_i as u32 || preh[h_i] == NONE || !self.ot_has_inner[h_i] {
                     continue;
                 }
                 let r = lb_at[h_i];

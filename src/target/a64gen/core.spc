@@ -2969,7 +2969,8 @@ extend Gen as gc::NativeGen {
     fn sib_extra_ok_x(self: &Self, _i: u32, t: Inst, k: u32, v: Value, mine: bool) bool {
         let kd = self.cr.lay.locs[k as usize].kind;
         if (self.cr.b().pool[(t.b + 3 + k) as usize] & AGG) != 0 {
-            return self.cr.va[self.cr.vx(v) as usize].home == H_PASSED || kd == ab::L_REF_REG && !mine;
+            let vx = self.cr.vx(v) as usize;
+            return vx < self.cr.va.len() && self.cr.va[vx].home == H_PASSED || kd == ab::L_REF_REG && !mine;
         }
         return kd == ab::L_REG;
     }
@@ -3213,7 +3214,8 @@ extend Gen {
                 b,
             ) && !lver::frame_escapes(self.cr.p(), b, &self.cr.pheld);
         }
-        self.laid = false;
+        self.cr.lv.layout_only(b);
+        self.laid = true;
         self.cr.shrink = if self.shrink_preset {
             true
         } else {
@@ -3221,8 +3223,8 @@ extend Gen {
         };
         self.warm_sp = false;
         self.ecode.truncate(0);
-        if !self.laid {
-            self.cr.lv.relayout(b);
+        if self.cr.shrink {
+            place::partition_after(&mut self.cr);
         }
         self.sink_cold_blocks(b);
         self.cr.pos = self.cr.lv.pos[0];
@@ -3252,6 +3254,9 @@ extend Gen {
                 return self.cr.refuse("a naked function cannot be cold preserve-most");
             }
             return gc::naked(self, s);
+        }
+        if self.cr.lv.end.len() == 0 {
+            self.fill_flag_uses(b);
         }
         self.frame_layout();
         if self.cr.shrink && self.cr.max_align > 16 {
@@ -3310,7 +3315,7 @@ extend Gen {
         aisel::build_ra_func(&self.mir.mf, &mut self.mir.ra_fn);
         let ra_cfg = amir::build_ra_config(&self.mir.mf, &mcfg);
         self.mir.ra_res.clear();
-        if !gra::solve(&mut self.mir.ra_fn, &ra_cfg, &mut self.mir.ra_res) {
+        if !gra::solve_with(&mut self.mir.ra_fn, &ra_cfg, &mut self.mir.ra_res, &mut self.mir.ra_sc) {
             return self.cr.refuse("a64vmir greedy_ra failed");
         }
         if mcfg.verify {
@@ -3489,7 +3494,7 @@ extend Gen {
         if self.dit_on() {
             return false;
         }
-        let (ok, laid) = gc::shrinkable(self, 2, true, true);
+        let (ok, laid) = gc::shrinkable(self, 2, false, true);
         if laid {
             self.laid = true;
         }
@@ -3612,7 +3617,56 @@ extend Gen {
             }
         }
         self.cr.lv.late.truncate(0);
-        self.cr.lv.ranges(b);
+        self.cr.lv.end.truncate(0);
+    }
+
+    // Populate `cr.lv.flag_of` and `VFLAG` entries in `cr.lv.uses` when `ranges(b)` did not run.
+    fn fill_flag_uses(self: &mut Self, b: &Body) {
+        let ni = b.insts.len();
+        fill(&mut self.cr.lv.flag_of, ni, NONE);
+        let mut has_ovf = false;
+        for k in 0..ni {
+            if op_form(b.insts[k].op) == F_OVF {
+                has_ovf = true;
+                break;
+            }
+        }
+        if !has_ovf {
+            return;
+        }
+        let nv = ni + b.params.len();
+        self.cr.lv.uses.truncate(nv);
+        let mut nf: u32 = 0;
+        let mut us = Vector::<Value>::new();
+        for k in 0..ni {
+            lv::each_use(b, b.insts[k], &mut us);
+            for u in 0..us.len() {
+                let v = us[u];
+                if (v & (VPARAM | VFLAG)) == VFLAG && self.cr.lv.flag_of[(v & ~VFLAG) as usize] == NONE {
+                    self.cr.lv.flag_of[(v & ~VFLAG) as usize] = nv as u32 + nf;
+                    self.cr.lv.uses.push(0);
+                    nf += 1;
+                }
+            }
+        }
+        if nf == 0 {
+            return;
+        }
+        for p in 0..self.cr.lv.order.len() {
+            let bk = b.blocks[self.cr.lv.order[p] as usize];
+            for i in bk.start..bk.start + bk.len {
+                self.cr.lv.uses_at(b, i, &mut us);
+                for u in 0..us.len() {
+                    let v = us[u];
+                    if (v & (VPARAM | VFLAG)) == VFLAG {
+                        let f = self.cr.lv.flag_of[(v & ~VFLAG) as usize];
+                        if f != NONE {
+                            self.cr.lv.uses[f as usize] += 1;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub(module) const fn frame_use(self: &mut Self, base: u32) {

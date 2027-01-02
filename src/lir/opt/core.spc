@@ -239,23 +239,37 @@ pub(module) const CCMP_DEPTH: u32 = 8;
 pub(module) const IMPLY_FAN: u32 = 4;
 pub(module) const RECENT_MAX: usize = 16;
 pub(module) const RECENT_FP_MAX: usize = 48;
+pub(module) const KB_CFG: u8 = 1 << 0;
+pub(module) const KB_PREDS: u8 = 1 << 1;
+pub(module) const KB_INSTS: u8 = 1 << 2;
+pub(module) const KB_DOM: u8 = 1 << 3;
+pub(module) const KB_NEST: u8 = 1 << 4;
+pub(module) const KB_MEM: u8 = 1 << 5;
+pub(module) const KB_SLOTS: u8 = 1 << 6;
+
 pub(module) const K_NONE: u8 = 0;
-pub(module) const K_CFG: u8 = 1;
-pub(module) const K_GRAPH: u8 = 2;
-pub(module) const K_DOM: u8 = 3;
-pub(module) const K_NEST: u8 = 4;
-pub(module) const K_MEM: u8 = 5;
-pub(module) const K_SLOTS: u8 = 6;
+pub(module) const K_CFG: u8 = KB_CFG;
+pub(module) const K_GRAPH: u8 = KB_CFG | KB_PREDS | KB_INSTS;
+pub(module) const K_DOM: u8 = K_GRAPH | KB_DOM;
+pub(module) const K_NEST: u8 = K_DOM | KB_NEST;
+pub(module) const K_MEM: u8 = K_NEST | KB_MEM;
+pub(module) const K_SLOTS: u8 = K_MEM | KB_SLOTS;
+
+pub(package) const DIRTY_VAL: u8 = 1 << 0;
+pub(package) const DIRTY_MEM: u8 = 1 << 1;
+pub(package) const DIRTY_SLOT: u8 = 1 << 2;
+pub(package) const DIRTY_CFG: u8 = 1 << 3;
+pub(package) const DIRTY_ALL: u8 = DIRTY_VAL | DIRTY_MEM | DIRTY_SLOT | DIRTY_CFG;
 
 pub(module) const OF_SLOTADDR: u32 = 1u32 << 0;
 pub(module) const OF_LOAD: u32 = 1u32 << 1;
 pub(module) const OF_STORE: u32 = 1u32 << 2;
 pub(module) const OF_MEMBLOCK: u32 = 1u32 << 3;
 pub(module) const OF_CALL: u32 = 1u32 << 4;
-const OF_VOP: u32 = 1u32 << 5;
+pub(module) const OF_VOP: u32 = 1u32 << 5;
 pub(module) const OF_PTRADD: u32 = 1u32 << 6;
 pub(module) const OF_SELECT: u32 = 1u32 << 7;
-const OF_ICMP: u32 = 1u32 << 8;
+pub(module) const OF_ICMP: u32 = 1u32 << 8;
 pub(module) const OF_SWITCH: u32 = 1u32 << 9;
 pub(module) const OF_BR: u32 = 1u32 << 10;
 const OF_PTRTOINT: u32 = 1u32 << 11;
@@ -391,6 +405,136 @@ const fn op_flags_table() [u32; 256] {
 @always_inline
 pub(module) const fn op_flags(op: u8) u32 {
     return OP_FLAGS[op as usize];
+}
+
+pub(module) const BX_DCALL: u32 = 1u32 << 0;
+pub(module) const BX_CALLIND: u32 = 1u32 << 1;
+pub(module) const BX_ASSUME: u32 = 1u32 << 2;
+pub(module) const BX_TRUNC: u32 = 1u32 << 3;
+pub(module) const BX_BITSCAN: u32 = 1u32 << 4;
+pub(module) const BX_SYS_CPUID: u32 = 1u32 << 5;
+pub(module) const BX_SYS: u32 = 1u32 << 6;
+pub(module) const BX_PTR_SELECT: u32 = 1u32 << 7;
+pub(module) const BX_VEC_MINMAX: u32 = 1u32 << 8;
+pub(module) const BX_I128: u32 = 1u32 << 9;
+pub(module) const BX_VEC: u32 = 1u32 << 10;
+pub(module) const BX_VEC_GT16: u32 = 1u32 << 11;
+pub(module) const BX_VEC_GT32: u32 = 1u32 << 12;
+pub(module) const BX_RET: u32 = 1u32 << 13;
+pub(module) const BX_REASSOC: u32 = 1u32 << 14;
+pub(module) const BX_IDX_PTRADD: u32 = 1u32 << 15;
+pub(module) const BX_INT16_128: u32 = 1u32 << 16;
+pub(module) const BX_VINSERT: u32 = 1u32 << 17;
+pub(module) const BX_SLP_RED: u32 = 1u32 << 18;
+const BX_SPECIAL: u32 = 1u32 << 31;
+
+const EXT_OP_FLAGS: [u32; 256] = ext_op_flags_table();
+const EXT_TY_FLAGS: [u32; 256] = ext_ty_flags_table();
+
+const fn ext_op_flags_table() [u32; 256] {
+    let mut t = [0u32; 256];
+    for k in 0..256u32 {
+        let op = k as u8;
+        let mut f: u32 = 0;
+        if op == O_CALL {
+            f |= BX_DCALL;
+        }
+        if op == O_CALLIND {
+            f |= BX_CALLIND;
+        }
+        if op == O_ASSUME {
+            f |= BX_ASSUME;
+        }
+        if op == O_TRUNC {
+            f |= BX_TRUNC;
+        }
+        if op == O_CTZ || op == O_CLZ || op == O_POPCNT {
+            f |= BX_BITSCAN;
+        }
+        if op == O_SYS {
+            f |= BX_SYS | BX_SPECIAL;
+        }
+        if op == O_VSEL {
+            f |= BX_VEC_MINMAX;
+        }
+        if op == O_RET {
+            f |= BX_RET;
+        }
+        if op == O_VINSERT {
+            f |= BX_VINSERT;
+        }
+        if op == O_ADD || op == O_SUB || op == O_AND || op == O_OR || op == O_XOR || op == O_MUL || op == O_FADD || op == O_FSUB || op == O_FMUL || op == O_SELECT {
+            f |= BX_SLP_RED;
+        }
+        if op == O_SELECT || op == O_AND || op == O_ADD || op == O_MUL || op == O_XOR || op == O_OR || op == O_PTRADD {
+            f |= BX_SPECIAL;
+        }
+        t[k as usize] = f;
+    }
+    return t;
+}
+
+const fn ext_ty_flags_table() [u32; 256] {
+    let mut t = [0u32; 256];
+    for k in 0..256u32 {
+        let ty = k as u8;
+        let mut f: u32 = 0;
+        if ty >= T_I16 && ty <= T_I128 {
+            f |= BX_INT16_128;
+        }
+        if ty == T_I128 {
+            f |= BX_I128;
+        }
+        if is_vec(ty) {
+            f |= BX_VEC;
+            let nb = type_bytes(ty, 8);
+            if nb > 16 {
+                f |= BX_VEC_GT16;
+            }
+            if nb > 32 {
+                f |= BX_VEC_GT32;
+            }
+        }
+        t[k as usize] = f;
+    }
+    return t;
+}
+
+@always_inline
+pub(module) const fn ty_ext_flags(ty: u8) u32 {
+    return EXT_TY_FLAGS[ty as usize];
+}
+
+@always_inline
+pub(module) const fn inst_ext_flags(t: Inst) u32 {
+    let ef = EXT_OP_FLAGS[t.op as usize];
+    let mut f = ef & ~BX_SPECIAL | EXT_TY_FLAGS[t.ty as usize];
+    if (ef & BX_SPECIAL) != 0 {
+        if t.op == O_SELECT {
+            if t.ty == T_PTR {
+                f |= BX_PTR_SELECT;
+            } else if is_int(t.ty) && t.ty != T_I128 && !is_vec(t.ty) {
+                f |= BX_REASSOC;
+            }
+        } else if t.op == O_AND {
+            if is_vec(t.ty) {
+                f |= BX_VEC_MINMAX;
+            } else if is_int(t.ty) && t.ty != T_I128 && t.ty != T_I8 {
+                f |= BX_REASSOC;
+            }
+        } else if t.op == O_ADD || t.op == O_MUL || t.op == O_XOR || t.op == O_OR {
+            if is_int(t.ty) && t.ty != T_I128 && !is_vec(t.ty) && !(t.op == O_OR && t.ty == T_I8) {
+                f |= BX_REASSOC;
+            }
+        } else if t.op == O_PTRADD {
+            if t.b != VNONE && (t.b & VPARAM) != 0 {
+                f |= BX_IDX_PTRADD;
+            }
+        } else if t.op == O_SYS && t.aux == SYS_CPUID {
+            f |= BX_SYS_CPUID;
+        }
+    }
+    return f;
 }
 
 pub(module) const VP_SOP: u8 = 1 << 0;
@@ -860,6 +1004,8 @@ pub(package) struct Opt {
     pub(module) cl_thread: u32,
     pub(module) cl_dedup: u32,
     pub(module) body_ops: u32,
+    pub(module) body_ext: u32,
+    pub(package) last_post_changed: bool,
     pub(module) blk_ops: Vector<u32>,
     pub(module) saved_nb: u32,
     pub(module) tterm_i: Vector<u32>,
@@ -916,9 +1062,22 @@ pub(package) struct Opt {
     pub(module) dse_sbit: Vector<u8>,
     pub(module) dse_in: Vector<u64>,
     pub(module) dse_out: Vector<u64>,
+    pub(module) dse_gen: Vector<u64>,
+    pub(module) dse_kill: Vector<u64>,
+    pub(module) his_ready: bool,
+    pub(module) his_at: Vector<u32>,
+    pub(module) his_inst: Vector<u32>,
+    pub(module) his_blk: Vector<u32>,
+    pub(module) his_pre_end: usize,
+    pub(module) his_pre_slot: Vector<bool>,
     pub(module) dedup: DedupScratch,
     pub(module) ll: lu::LoopLatches,
     pub(module) ll_cnt: Vector<u32>,
+    pub(package) pkg_sym_vec: *const u8,
+    pub(package) pkg_sym_vfn: *const u8,
+    pub(package) pkg_sym_n: usize,
+    pub(package) pkg_preempt_sym: u32,
+    pub(package) pkg_cancel_sym: u32,
 }
 
 // Reusable scratch tables for tail/block deduplication (`dedup_tails`), trampoline folding, and param-slot forwarding.
@@ -1092,6 +1251,11 @@ extend Opt {
             dedup: DedupScratch::new(),
             ll: lu::LoopLatches::new(),
             ll_cnt: Vector::<u32>::new(),
+            pkg_sym_vec: null,
+            pkg_sym_vfn: null,
+            pkg_sym_n: 0,
+            pkg_preempt_sym: NONE,
+            pkg_cancel_sym: NONE,
         };
     }
 
@@ -1099,21 +1263,33 @@ extend Opt {
         if t.a as usize < self.has_csum.len() && self.has_csum[t.a as usize] {
             return self.csums[t.a as usize].fx;
         }
-        return pk.syms[b.syms[t.a as usize] as usize].fx;
+        let s = b.syms[t.a as usize];
+        if s >= 0x80000000u32 {
+            return FX_READ | FX_WRITE | FX_STALL | FX_PREEMPT;
+        }
+        return pk.syms[s as usize].fx;
     }
 
     pub(package) const fn call_esc(self: &Self, pk: &Package, b: &Body, t: Inst) u64 {
         if t.a as usize < self.has_csum.len() && self.has_csum[t.a as usize] {
             return self.csums[t.a as usize].esc;
         }
-        return pk.syms[b.syms[t.a as usize] as usize].esc;
+        let s = b.syms[t.a as usize];
+        if s >= 0x80000000u32 {
+            return ~0u64;
+        }
+        return pk.syms[s as usize].esc;
     }
 
     pub(package) const fn call_wargs(self: &Self, pk: &Package, b: &Body, t: Inst) u64 {
         if t.a as usize < self.has_csum.len() && self.has_csum[t.a as usize] {
             return self.csums[t.a as usize].wargs;
         }
-        return pk.syms[b.syms[t.a as usize] as usize].wargs;
+        let s = b.syms[t.a as usize];
+        if s >= 0x80000000u32 {
+            return ~0u64;
+        }
+        return pk.syms[s as usize].wargs;
     }
 
     pub(module) const fn call_no_escape(self: &Self, pk: &Package, b: &Body, t: Inst, v: Value) bool {
@@ -1181,7 +1357,7 @@ extend Opt {
     }
     /// Return whether `cfg` is live on the current body and proved it acyclic.
     pub(package) const fn known_acyclic(self: &Self) bool {
-        return self.kept >= K_CFG && !self.cfg_cyclic;
+        return (self.kept & KB_CFG) != 0 && !self.cfg_cyclic;
     }
 
     pub(module) const fn bump_ep(self: &mut Self) {
@@ -1196,16 +1372,28 @@ extend Opt {
         }
     }
 
-    /// Invalidate all cached per-body analyses before switching bodies or after external IR mutations.
+    /// Invalidate all cached per-body analyses before switching bodies or after CFG mutations.
     pub(package) const fn forget(self: &mut Self) {
         self.kept = K_NONE;
         self.wuse_ok = false;
+        self.counted = false;
+        self.his_ready = false;
         self.bump_ep();
     }
 
-    /// Return whether `b` contains `O_FDIV` or `O_FSQRT` (O(1) when `K_GRAPH` is live).
+    /// Invalidate instruction/memory/slot tables while keeping CFG, predecessor lists, dominators,
+    /// and loop nest live. Sound only when block count, edge targets, and terminator opcodes did not change.
+    pub(package) const fn forget_insts(self: &mut Self) {
+        self.kept &= KB_CFG | KB_PREDS | KB_DOM | KB_NEST;
+        self.wuse_ok = false;
+        self.counted = false;
+        self.his_ready = false;
+        self.bump_ep();
+    }
+
+    /// Return whether `b` contains `O_FDIV` or `O_FSQRT` (O(1) when `KB_INSTS` is live).
     pub(package) const fn has_fdiv_sqrt(self: &Self, b: &Body) bool {
-        if self.kept >= K_GRAPH {
+        if (self.kept & KB_INSTS) != 0 {
             return (self.body_ops & OF_FDIV_SQRT) != 0;
         }
         for i in 0..b.insts.len() {
@@ -1217,8 +1405,79 @@ extend Opt {
         return false;
     }
 
+    /// O(1) exact pre-filter for `O_SWITCH` (or pointer `O_SELECT` when `tables` is true) when `KB_INSTS` is live.
+    pub(package) const fn has_switch_work(self: &Self, tables: bool) bool {
+        if (self.kept & KB_INSTS) == 0 {
+            return true;
+        }
+        return (self.body_ops & OF_SWITCH) != 0 || tables && (self.body_ext & BX_PTR_SELECT) != 0;
+    }
+
+    /// O(1) exact pre-filter for `O_ASSUME` when `KB_INSTS` is live.
+    pub(package) const fn has_assume(self: &Self) bool {
+        return (self.kept & KB_INSTS) == 0 || (self.body_ext & BX_ASSUME) != 0;
+    }
+
+    /// O(1) exact pre-filter for `vec_minmaxes` (`O_VSEL` or vector `O_AND`) when `KB_INSTS` is live.
+    pub(package) const fn has_vec_minmax(self: &Self) bool {
+        return (self.kept & KB_INSTS) == 0 || (self.body_ext & BX_VEC_MINMAX) != 0;
+    }
+
+    /// O(1) exact pre-filter for direct `O_CALL` when `KB_INSTS` is live.
+    pub(package) const fn has_dcall(self: &Self) bool {
+        return (self.kept & KB_INSTS) == 0 || (self.body_ext & BX_DCALL) != 0;
+    }
+
+    /// O(1) exact pre-filter for indirect `O_CALLIND` when `KB_INSTS` is live.
+    pub(package) const fn has_callind(self: &Self) bool {
+        return (self.kept & KB_INSTS) == 0 || (self.body_ext & BX_CALLIND) != 0;
+    }
+
+    /// O(1) exact pre-filter for `O_BR` when `KB_INSTS` is live.
+    pub(package) const fn has_br(self: &Self) bool {
+        return (self.kept & KB_INSTS) == 0 || (self.body_ops & OF_BR) != 0;
+    }
+
+    /// Return whether `b` may have a direct self-call to body `j` (O(1) when no `O_CALL`).
+    pub(package) const fn may_self_call(self: &Self, pk: &Package, b: &Body, j: u32) bool {
+        if (self.kept & KB_INSTS) != 0 && (self.body_ext & BX_DCALL) == 0 {
+            return false;
+        }
+        for s in 0..b.syms.len() {
+            let sy = pk.syms[b.syms[s] as usize];
+            if sy.kind == SK_FUNC && sy.def == j {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Return whether `b` contains any `T_I128` param or instruction (O(1) when `KB_INSTS` is live).
+    pub(package) const fn has_i128(self: &Self, b: &Body) bool {
+        if (self.kept & KB_INSTS) != 0 {
+            return (self.body_ext & BX_I128) != 0;
+        }
+        return pa::has_i128(b);
+    }
+
+    /// Return whether `b` contains any vector wider than `rb` bytes (O(1) fast-out when `KB_INSTS` is live).
+    pub(package) const fn has_wide(self: &Self, b: &Body, rb: u32) bool {
+        if (self.kept & KB_INSTS) != 0 {
+            if (self.body_ext & BX_VEC) == 0 {
+                return false;
+            }
+            if rb >= 32 && (self.body_ext & BX_VEC_GT32) == 0 {
+                return false;
+            }
+            if rb >= 16 && (self.body_ext & BX_VEC_GT16) == 0 {
+                return false;
+            }
+        }
+        return wd::has_wide(b, rb);
+    }
+
     fn ptr_params(self: &mut Self, pk: &Package, b: &mut Body) bool {
-        if self.kept >= K_GRAPH && (self.body_ops & OF_PTRTOINT) == 0 {
+        if (self.kept & KB_INSTS) != 0 && (self.body_ops & OF_PTRTOINT) == 0 {
             return false;
         }
         let np = b.params.len();
@@ -1312,7 +1571,7 @@ extend Opt {
     }
 
     pub(package) fn unnest(self: &mut Self, pk: &Package, b: &mut Body) bool {
-        if b.naked {
+        if b.naked || self.known_acyclic() {
             return false;
         }
         let mut any = false;
@@ -1445,7 +1704,7 @@ extend Opt {
     }
 
     pub(package) fn merge_heads(self: &mut Self, pk: &Package, b: &mut Body) bool {
-        if b.naked {
+        if b.naked || self.known_acyclic() {
             return false;
         }
         self.tables(pk, b, K_NEST);
@@ -1473,7 +1732,7 @@ extend Opt {
     /// into dominated single-predecessor successor blocks where all uses reside, reducing work on
     /// untaken branches and loop exit paths across up to 3 fixpoint passes.
     pub(package) fn sink_heads(self: &mut Self, pk: &Package, b: &mut Body) bool {
-        if b.naked || b.blocks.len() < 3 {
+        if b.naked || b.blocks.len() < 3 || (self.kept & KB_INSTS) != 0 && (self.body_ops & OF_BR) == 0 {
             return false;
         }
         let mut hdr_any = false;
@@ -1663,7 +1922,7 @@ extend Opt {
     }
 
     pub(package) fn sink_cold_ptradds(self: &mut Self, pk: &Package, b: &mut Body) bool {
-        if b.naked || b.blocks.len() < 3 {
+        if b.naked || b.blocks.len() < 3 || (self.kept & KB_INSTS) != 0 && (self.body_ops & OF_PTRADD) == 0 {
             return false;
         }
         let nb = b.blocks.len();
@@ -1813,7 +2072,7 @@ extend Opt {
     }
 
     pub(package) fn hoist_large_offsets(self: &mut Self, pk: &Package, b: &mut Body) bool {
-        if b.naked || b.blocks.len() < 2 || !pk.postinc {
+        if b.naked || b.blocks.len() < 2 || !pk.postinc || self.known_acyclic() {
             return false;
         }
         self.tables(pk, b, K_NEST);
@@ -2022,7 +2281,7 @@ extend Opt {
     }
 
     pub(package) fn fold_eq_edge_args(self: &mut Self, b: &mut Body) bool {
-        if b.naked || b.blocks.len() < 2 {
+        if b.naked || b.blocks.len() < 2 || (self.kept & KB_INSTS) != 0 && (self.body_ops & (OF_BR | OF_ICMP)) != (OF_BR | OF_ICMP) {
             return false;
         }
         let mut changed = false;
@@ -2090,7 +2349,7 @@ extend Opt {
     }
 
     pub(package) fn split_or_br(self: &mut Self, pk: &Package, b: &mut Body) bool {
-        if b.naked || b.blocks.len() < 3 {
+        if b.naked || b.blocks.len() < 3 || (self.kept & KB_INSTS) != 0 && (self.body_ops & (OF_BR | OF_OR)) != (OF_BR | OF_OR) {
             return false;
         }
         let nb0 = b.blocks.len();
@@ -2236,6 +2495,9 @@ extend Opt {
     }
 
     pub(package) fn pointer_ivs(self: &mut Self, pk: &Package, b: &mut Body) bool {
+        if self.known_acyclic() || (self.kept & KB_INSTS) != 0 && (self.body_ext & BX_IDX_PTRADD) == 0 {
+            return false;
+        }
         let mut indexed = false;
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];
@@ -2259,7 +2521,7 @@ extend Opt {
     }
 
     pub(package) fn clone_checks(self: &mut Self, pk: &Package, b: &mut Body) bool {
-        if b.naked {
+        if b.naked || b.blocks.len() < CLONE_CHECKS || (self.kept & KB_INSTS) != 0 && (self.body_ops & OF_BR) == 0 {
             return false;
         }
         let mut checks: usize = 0;
@@ -2500,7 +2762,7 @@ extend Opt {
     }
 
     pub(package) fn wide_ivs(self: &mut Self, pk: &Package, b: &mut Body) bool {
-        if b.naked || !pk.wide_ivs {
+        if b.naked || !pk.wide_ivs || self.known_acyclic() {
             return false;
         }
         self.tables(pk, b, K_NEST);
@@ -2515,7 +2777,7 @@ extend Opt {
     }
 
     pub(package) fn down_counts(self: &mut Self, pk: &Package, b: &mut Body) bool {
-        if b.naked {
+        if b.naked || self.known_acyclic() {
             return false;
         }
         self.tables(pk, b, K_NEST);
@@ -2539,7 +2801,7 @@ extend Opt {
     }
 
     pub(package) fn pointer_counts(self: &mut Self, pk: &Package, b: &mut Body) bool {
-        if b.naked {
+        if b.naked || self.known_acyclic() {
             return false;
         }
         self.tables(pk, b, K_GRAPH);
@@ -2558,51 +2820,80 @@ extend Opt {
         self.forget();
     }
 
+    /// Renumber and compact `b` after an instruction-only pass, keeping CFG/dom/nest live if `rebuild` preserves CFG.
+    pub(module) fn renumber_insts(self: &mut Self, pk: &Package, b: &mut Body) {
+        self.forget_insts();
+        self.tables(pk, b, K_GRAPH);
+        self.fresh(b);
+        self.rebuild(pk, b);
+    }
+
     pub(module) fn tables(self: &mut Self, pk: &Package, b: &Body, want: u8) {
         let have = self.kept;
-        if have >= want {
+        if (have & want) == want {
             return;
         }
-        if have < K_CFG && want >= K_CFG {
+        let miss = want & ~have;
+        if (miss & KB_CFG) != 0 {
             self.cfg(b);
         }
-        if have < K_GRAPH && want >= K_GRAPH {
-            self.graph_rest(b);
+        if (miss & KB_PREDS) != 0 {
+            self.pred_lists(b.blocks.len());
         }
-        if have < K_DOM && want >= K_DOM {
+        if (miss & KB_INSTS) != 0 {
+            self.block_map(b);
+            self.operands(b);
+        }
+        if (miss & KB_DOM) != 0 {
             self.dominators(b);
         }
-        if have < K_NEST && want >= K_NEST {
+        if (miss & KB_NEST) != 0 {
             self.nest(b);
         }
-        if have < K_MEM && want >= K_MEM {
+        if (miss & KB_MEM) != 0 {
             self.memory(pk, b);
         }
-        if want >= K_SLOTS {
+        if (miss & KB_SLOTS) != 0 {
             self.slot_writes(pk, b);
         }
-        self.kept = want;
+        self.kept = have | want;
     }
 
     /// Optimize `b` in place; when `force` is true, rebuild even if no rewrite fired (required after inlining).
     pub(package) fn run(self: &mut Self, pk: &Package, b: &mut Body, force: bool) bool {
-        return self.run_as(pk, b, force, false);
+        return self.run_dirty(pk, b, force, DIRTY_ALL);
+    }
+
+    /// Lightweight value/scalar cleanup (`walk` + `rebuild` + `param_slots` + `rewalk` + `settle`),
+    /// skipping threading, SROA, DSE, switch-chain folding, tail dedup, and cold-return merging.
+    pub(package) fn run_light(self: &mut Self, pk: &Package, b: &mut Body, force: bool) bool {
+        return self.run_dirty(pk, b, force, DIRTY_VAL);
     }
 
     fn run_as(self: &mut Self, pk: &Package, b: &mut Body, force: bool, light: bool) bool {
+        return self.run_dirty(pk, b, force, ast::pick(light, DIRTY_VAL, DIRTY_ALL));
+    }
+
+    /// Dirty-kind-gated optimizer pass: runs only the post-walk phases unlocked by `dirty`.
+    pub(package) fn run_dirty(self: &mut Self, pk: &Package, b: &mut Body, force: bool, dirty: u8) bool {
+        self.last_post_changed = false;
         if b.naked {
             return false;
         }
+        let run_cfg = (dirty & DIRTY_CFG) != 0;
+        let run_slot = (dirty & DIRTY_SLOT) != 0;
+        let run_mem = (dirty & (DIRTY_MEM | DIRTY_SLOT)) != 0;
+        let light = !run_cfg && !run_mem && !run_slot;
         self.merged = false;
         self.rethru = false;
         if self.ptr_params(pk, b) {
-            self.forget();
+            self.forget_insts();
         }
-        let threaded = !light && self.thread(pk, b);
+        let threaded = run_cfg && self.thread(pk, b);
         self.tables(pk, b, K_NEST);
         let entered = self.preheaders(b, false);
         self.tables(pk, b, K_SLOTS);
-        self.wait_copies = !light && self.promote && b.slots.len() != 0;
+        self.wait_copies = run_slot && self.promote && b.slots.len() != 0;
         self.waited = false;
         let ni = b.insts.len();
         let mut changed = self.walk(pk, b) || force || threaded || entered || self.unused_call(b);
@@ -2622,7 +2913,7 @@ extend Opt {
         }
         if self.param_slots(pk, b) {
             self.tables(pk, b, K_SLOTS);
-            self.wait_copies = !light && self.promote;
+            self.wait_copies = run_slot && self.promote;
             let _ = self.walk(pk, b);
             self.rebuild(pk, b);
             changed = true;
@@ -2633,13 +2924,15 @@ extend Opt {
             let w = self.rewalk(pk, b);
             return self.settle(pk, b) || w || changed;
         }
-        if b.slots.len() == 0 || !self.promote || self.cl_prom == self.ep {
-            return self.post_walk_tail(pk, b, changed, b.slots.len() != 0 && self.promote);
+        let has_slots = b.slots.len() != 0 && self.promote;
+        if !run_slot || !has_slots || self.cl_prom == self.ep {
+            return self.post_walk_tail_dirty(pk, b, changed, run_mem && has_slots, run_cfg);
         }
-        if self.run_promote_step(pk, b, &mut changed, true) {
+        if self.run_promote_step(pk, b, &mut changed, run_cfg) {
+            self.last_post_changed = true;
             return true;
         }
-        return self.post_walk_tail(pk, b, changed, true);
+        return self.post_walk_tail_dirty(pk, b, changed, run_mem, run_cfg);
     }
 
     fn revert_walk(self: &mut Self, b: &mut Body, ni: usize) {
@@ -2656,8 +2949,9 @@ extend Opt {
         self.kept = K_SLOTS;
     }
 
-    fn post_walk_tail(self: &mut Self, pk: &Package, b: &mut Body, changed: bool, run_dse: bool) bool {
-        let r = changed && self.thread_rounds(pk, b) || changed;
+    fn post_walk_tail_dirty(self: &mut Self, pk: &Package, b: &mut Body, changed: bool, run_dse: bool, run_cfg: bool) bool {
+        let th = (run_cfg || self.merged) && changed && self.thread_rounds(pk, b);
+        let r = th || changed;
         let w = self.rewalk(pk, b);
         let s = self.settle(pk, b);
         let d = if run_dse {
@@ -2666,7 +2960,7 @@ extend Opt {
             false
         };
         let ns = if self.narrow_trunc_shifts(pk, b) {
-            self.forget();
+            self.forget_insts();
             let _ = self.rewalk(pk, b);
             let _ = self.settle(pk, b);
             true
@@ -2674,7 +2968,48 @@ extend Opt {
             false
         };
         let cs = if run_dse && self.cse_det_sys(pk, b) {
-            self.forget();
+            self.forget_insts();
+            let _ = self.rewalk(pk, b);
+            let _ = self.settle(pk, b);
+            true
+        } else {
+            false
+        };
+        let mb = if run_cfg {
+            self.fold_mask_bitscans(pk, b)
+        } else {
+            false
+        };
+        let fc = if run_cfg {
+            self.fold_switch_chains(pk, b)
+        } else {
+            false
+        };
+        let dt = if run_cfg {
+            self.dedup_tails(pk, b)
+        } else {
+            false
+        };
+        let mr = if run_cfg && self.merge_cold_rets(pk, b) {
+            let _ = self.thread_rounds(pk, b);
+            true
+        } else {
+            false
+        };
+        self.last_post_changed = mr || dt || fc || mb || cs || ns || d || s || w || th;
+        return self.last_post_changed || r;
+    }
+
+    /// Run CFG-level tail cleanup once at a phase boundary after batched CFG-mutating passes.
+    pub(package) fn post_cfg_tail(self: &mut Self, pk: &Package, b: &mut Body) bool {
+        if b.naked {
+            return false;
+        }
+        let th = self.thread_rounds(pk, b);
+        let w = self.rewalk(pk, b);
+        let s = self.settle(pk, b);
+        let ns = if self.narrow_trunc_shifts(pk, b) {
+            self.forget_insts();
             let _ = self.rewalk(pk, b);
             let _ = self.settle(pk, b);
             true
@@ -2690,7 +3025,7 @@ extend Opt {
         } else {
             false
         };
-        return mr || dt || fc || mb || cs || ns || d || s || w || r;
+        return mr || dt || fc || mb || ns || s || w || th;
     }
 
     fn run_promote_step(self: &mut Self, pk: &Package, b: &mut Body, changed: &mut bool, run_fold: bool) bool {
@@ -2715,7 +3050,7 @@ extend Opt {
             self.pbody = replace(b, nb);
             self.block_map(b);
             self.operands(b);
-            self.kept = K_DOM;
+            self.kept = self.kept & (KB_CFG | KB_PREDS | KB_DOM | KB_NEST) | KB_INSTS;
             self.bump_ep();
             *changed = true;
             split = true;
@@ -2756,7 +3091,7 @@ extend Opt {
             self.pbody = replace(b, nb);
             self.block_map(b);
             self.operands(b);
-            self.kept = K_DOM;
+            self.kept = self.kept & (KB_CFG | KB_PREDS | KB_DOM | KB_NEST) | KB_INSTS;
             self.bump_ep();
         } else {
             self.cl_prom = self.ep;
@@ -2770,15 +3105,15 @@ extend Opt {
         let _ = self.settle(pk, b);
         let _ = self.dse_slots(pk, b);
         if self.narrow_trunc_shifts(pk, b) {
-            self.forget();
+            self.forget_insts();
             let _ = self.rewalk(pk, b);
             let _ = self.settle(pk, b);
         }
         if run_fold {
             let _ = self.fold_mask_bitscans(pk, b);
             let _ = self.fold_switch_chains(pk, b);
+            let _ = self.dedup_tails(pk, b);
         }
-        let _ = self.dedup_tails(pk, b);
         return true;
     }
 
@@ -2801,11 +3136,19 @@ extend Opt {
         if !self.ptr_params(pk, b) {
             return false;
         }
-        self.forget();
-        for _ in 0..2 {
-            self.tables(pk, b, K_SLOTS);
-            let _ = self.walk(pk, b);
+        self.forget_insts();
+        self.tables(pk, b, K_SLOTS);
+        let w0 = self.walk(pk, b);
+        self.rebuild(pk, b);
+        if !w0 {
+            return true;
+        }
+        self.tables(pk, b, K_SLOTS);
+        let ni1 = b.insts.len();
+        if self.walk(pk, b) {
             self.rebuild(pk, b);
+        } else {
+            self.revert_walk(b, ni1);
         }
         return true;
     }
@@ -2859,14 +3202,16 @@ extend Opt {
 
     /// Return whether `b` has no loops, deferred loop quotients, 128-bit values, or vectorized `memcmp` sites (allowing loop passes to be skipped).
     pub(package) fn straight(self: &mut Self, pk: &Package, b: &Body) bool {
-        if self.deferred || pk.pairs && pa::has_i128(b) {
+        if self.deferred || pk.pairs && self.has_i128(b) {
             return false;
         }
-        self.tables(pk, b, K_NEST);
-        if self.lbs.len() != 0 {
-            return false;
+        if !self.known_acyclic() {
+            self.tables(pk, b, K_NEST);
+            if self.lbs.len() != 0 {
+                return false;
+            }
         }
-        if pk.cpu_of(b).vector < 16 {
+        if pk.cpu_of(b).vector < 16 || (self.kept & KB_INSTS) != 0 && (self.body_ext & BX_DCALL) == 0 {
             return true;
         }
         for i in 0..b.insts.len() {
@@ -2886,7 +3231,14 @@ extend Opt {
 
     /// Pack isomorphic scalar trees in `b` into vectors via `lir::slp`; returns the pre-packing `Body` if kept, else `None`.
     pub(package) fn slp(self: &mut Self, pk: &Package, b: &mut Body) Option<Body> {
-        if b.naked || pk.cpu_of(b).vector < 16 {
+        let vb = pk.cpu_of(b).vector.min(64);
+        if b.naked || vb < 16 {
+            return None;
+        }
+        if (self.kept & KB_INSTS) != 0 && (self.body_ops & (OF_STORE | OF_FDIV_SQRT)) == 0 && (self.body_ext & (BX_VINSERT | BX_SLP_RED)) == 0 && b.blocks.len() != 0 && b.params.len() == b.blocks[0].param_len as usize {
+            return None;
+        }
+        if !sl::has_any_seed(b, pk.ptr_bytes, vb) {
             return None;
         }
         let before = self.weigh(pk, b);
@@ -2940,7 +3292,7 @@ extend Opt {
         let mut saved = replace(&mut self.snap, Body::empty());
         b.copy_into(&mut saved);
         let ni = b.insts.len();
-        self.forget();
+        self.forget_insts();
         self.fresh(b);
         self.slp.emit(b);
         for x in 0..b.insts.len() - ni {
@@ -2994,9 +3346,9 @@ extend Opt {
         if b.naked {
             return;
         }
-        if self.kept < K_CFG {
+        if (self.kept & KB_CFG) == 0 {
             self.cfg(b);
-            self.kept = K_CFG;
+            self.kept |= KB_CFG;
         }
         let nb = b.blocks.len();
         let mut any_slow = false;
@@ -3227,7 +3579,7 @@ extend Opt {
     }
 
     pub(package) fn rotate(self: &mut Self, pk: &Package, b: &mut Body, max: u32) bool {
-        if b.naked {
+        if b.naked || self.known_acyclic() {
             return false;
         }
         self.tables(pk, b, K_NEST);
@@ -3256,7 +3608,7 @@ extend Opt {
     }
 
     pub(package) fn loop_opts(self: &mut Self, pk: &Package, b: &mut Body, bu: lu::Budgets) bool {
-        if b.naked {
+        if b.naked || self.known_acyclic() {
             return false;
         }
         self.tables(pk, b, K_NEST);
@@ -3311,38 +3663,55 @@ extend Opt {
         self.unr.alloc_fresh_mask = 0;
         self.unr.alloc_free_mask = 0;
         for s in 0..b.syms.len() {
-            let sy = pk.syms[b.syms[s] as usize];
+            let ps = b.syms[s];
+            let sy = pk.syms[ps as usize];
             if sy.alloc == ALLOC_FRESH && s < 64 {
                 self.unr.alloc_fresh_mask |= 1u64 << s as u64;
             } else if sy.alloc == ALLOC_FREE && s < 64 {
                 self.unr.alloc_free_mask |= 1u64 << s as u64;
             }
-            let mut vs: u8 = lu::VSYM_NONE;
-            if sy.kind == SK_FUNC {
-                let nm = pk.spell(sy.name);
-                if nm == "__sc_preempt_check" {
+            if ps as usize < self.pkg_sym_n {
+                let vs = unsafe *(self.pkg_sym_vec + ps as usize);
+                if vs == lu::VSYM_GROW_FOR {
+                    self.unr.has_grow_sym = true;
+                }
+                if ps == self.pkg_preempt_sym {
                     self.unr.preempt_sym = s as u32;
-                } else if nm == "__sc_cancel_tick" {
+                } else if ps == self.pkg_cancel_sym {
                     self.unr.cancel_sym = s as u32;
-                } else if nm.len() >= 15 && nm.contains("Vector__") {
-                    if nm.ends_with("__grow_for") {
-                        vs = lu::VSYM_GROW_FOR;
-                        self.unr.has_grow_sym = true;
-                    } else if nm.ends_with("__reserve") || nm.ends_with("__reserve_exact") {
-                        vs = lu::VSYM_RESERVE;
-                    } else if nm.ends_with("__with_capacity") || nm.ends_with("__with_capacity_in") {
-                        vs = lu::VSYM_WITH_CAP;
+                }
+                self.unr.vec_sym.push(vs);
+                let f = unsafe *(self.pkg_sym_vfn + ps as usize);
+                let round = f == core::SIMD_FLOOR || f == core::SIMD_CEIL || f == core::SIMD_TRUNC || f == lu::ROUND_AWAY;
+                self.unr.vfn.push(ast::pick(round && !cpu.vround || f == core::SIMD_FMA && !cpu.fma, 0u8, f));
+            } else {
+                let mut vs: u8 = lu::VSYM_NONE;
+                if sy.kind == SK_FUNC {
+                    let nm = pk.spell(sy.name);
+                    if nm == "__sc_preempt_check" {
+                        self.unr.preempt_sym = s as u32;
+                    } else if nm == "__sc_cancel_tick" {
+                        self.unr.cancel_sym = s as u32;
+                    } else if nm.len() >= 15 && nm.contains("Vector__") {
+                        if nm.ends_with("__grow_for") {
+                            vs = lu::VSYM_GROW_FOR;
+                            self.unr.has_grow_sym = true;
+                        } else if nm.ends_with("__reserve") || nm.ends_with("__reserve_exact") {
+                            vs = lu::VSYM_RESERVE;
+                        } else if nm.ends_with("__with_capacity") || nm.ends_with("__with_capacity_in") {
+                            vs = lu::VSYM_WITH_CAP;
+                        }
                     }
                 }
+                self.unr.vec_sym.push(vs);
+                let f = if pk.vfloat && sy.kind == SK_FUNC && sy.def == NONE {
+                    lu::lane_fn(pk.spell(sy.name))
+                } else {
+                    0u8
+                };
+                let round = f == core::SIMD_FLOOR || f == core::SIMD_CEIL || f == core::SIMD_TRUNC || f == lu::ROUND_AWAY;
+                self.unr.vfn.push(ast::pick(round && !cpu.vround || f == core::SIMD_FMA && !cpu.fma, 0u8, f));
             }
-            self.unr.vec_sym.push(vs);
-            let f = if pk.vfloat && sy.kind == SK_FUNC && sy.def == NONE {
-                lu::lane_fn(pk.spell(sy.name))
-            } else {
-                0u8
-            };
-            let round = f == core::SIMD_FLOOR || f == core::SIMD_CEIL || f == core::SIMD_TRUNC || f == lu::ROUND_AWAY;
-            self.unr.vfn.push(ast::pick(round && !cpu.vround || f == core::SIMD_FMA && !cpu.fma, 0u8, f));
         }
         let none_u8: []u8 = [];
         let none_u32: []u32 = [];
@@ -3394,7 +3763,7 @@ extend Opt {
     }
 
     pub(package) fn unroll_slp_loops(self: &mut Self, pk: &Package, b: &mut Body, budget: u32) bool {
-        if b.naked || budget == 0 {
+        if b.naked || budget == 0 || self.known_acyclic() {
             return false;
         }
         self.tables(pk, b, K_NEST);
@@ -3481,7 +3850,13 @@ extend Opt {
             return false;
         }
         let deduped = self.dedup_tails(pk, b);
+        if self.known_acyclic() {
+            return deduped;
+        }
         self.tables(pk, b, K_NEST);
+        if self.lbs.len() == 0 {
+            return deduped;
+        }
         let none: []u8 = [];
         let noargs: []Value = [];
         let nb = b.blocks.len();
@@ -3968,12 +4343,13 @@ pub(package) const fn recycle(sc: &mut Box<Scratch>, done: Body) {
 /// Per-worker scratch buffers used when recording optimized bodies into the object cache (`hold`/`ocache`).
 pub(package) struct RecScratch {
     pub(package) syms: Vector<u32>,
-    pub(package) seen: Set<u32>,
-    pub(package) took: Set<u32>,
+    pub(package) seen_st: Vector<u32>,
+    pub(package) took_st: Vector<u32>,
     pub(package) calls: Vector<u32>,
-    pub(package) cseen: Set<u32>,
+    pub(package) cseen_st: Vector<u32>,
     pub(package) reads: Vector<u32>,
-    pub(package) rseen: Set<u32>,
+    pub(package) rseen_st: Vector<u32>,
+    pub(package) stamp: u32,
     pub(package) hash_refs: Vector<u32>,
     pub(package) sig_buf: Body,
     pub(package) sig_map: Vector<u64>,
@@ -3984,12 +4360,13 @@ extend RecScratch {
     pub(package) fn new() RecScratch {
         return RecScratch {
             syms: Vector::<u32>::new(),
-            seen: Set::<u32>::new(),
-            took: Set::<u32>::new(),
+            seen_st: Vector::<u32>::new(),
+            took_st: Vector::<u32>::new(),
             calls: Vector::<u32>::new(),
-            cseen: Set::<u32>::new(),
+            cseen_st: Vector::<u32>::new(),
             reads: Vector::<u32>::new(),
-            rseen: Set::<u32>::new(),
+            rseen_st: Vector::<u32>::new(),
+            stamp: 0,
             hash_refs: Vector::<u32>::new(),
             sig_buf: Body::empty(),
             sig_map: Vector::<u64>::new(),

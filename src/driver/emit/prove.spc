@@ -1427,12 +1427,29 @@ pub(module) fn prove_cached(
     let n = p.modules.len();
     let mut skip = Vector::<bool>::with_capacity(n);
     skip.resize_default(n);
-    let bundled = bundled_prove_dir(p);
-    let tree_cache = p.gen_root.len() != 0 && prover_id() != 0;
-    let shared_wr = p.prove_dir.len() != 0 && prover_id() != 0;
-    let cache = tree_cache || shared_wr || bundled.len() != 0 && prover_id() != 0;
+    let no_cache_env = stdlib::getenv("SC_NO_CACHE");
+    let no_cache = no_cache_env != null && unsafe *no_cache_env != 0 as char;
+    let pid = if no_cache {
+        0u64
+    } else {
+        prover_id()
+    };
+    let bundled = if no_cache {
+        String::new()
+    } else {
+        bundled_prove_dir(p)
+    };
+    let tree_cache = p.gen_root.len() != 0 && pid != 0;
+    let shared_wr = p.prove_dir.len() != 0 && pid != 0;
+    let cache = tree_cache || shared_wr || bundled.len() != 0 && pid != 0;
     let full_std_only = loader::full_std_active();
-    let omi = prv::omi_set_of(p, keep);
+    let mut omi = Map::<u64, bool>::new();
+    let omi_opt = if cache {
+        omi = prv::omi_set_of(p, keep);
+        Some(&omi)
+    } else {
+        Option::<&Map<u64, bool>>::None
+    };
     let mut mnames = Vector::<String>::with_capacity(n);
     let mut mh_id = Vector::<u64>::with_capacity(n);
     let mut by_file = Map::<u64, usize>::new();
@@ -2076,13 +2093,34 @@ pub(module) fn prove_cached(
         let mut sym_to_def = Map::<u64, u64>::new();
         let mut sym_rev_built = false;
         let mut cfh_memo = Map::<u64, u64>::new();
+        let mut i_paths = Vector::<String>::new();
+        for m in 0..n {
+            if !skip[m] {
+                i_paths.push(prove_items_mod_path(&p.gen_root, mh_id[m]));
+            }
+        }
+        let mut i_ok = Vector::<bool>::new();
+        let mut i_data = Vector::<Vector<u8>>::new();
+        let i_batched = i_paths.len() >= 32 && bfs::read_files(&i_paths, &mut i_ok, &mut i_data);
+        let mut i_pos: usize = 0;
         for m in 0..n {
             if skip[m] {
                 continue;
             }
-            let mpath = prove_items_mod_path(&p.gen_root, mh_id[m]);
-            let old_items_raw = loader::read_file(&mpath).unwrap_or(String::new());
-            if let Some(old_items) = verify_record(&old_items_raw) {
+            let cur_pos = i_pos;
+            i_pos += 1;
+            let mut held_raw = String::new();
+            let raw_slice = if i_batched {
+                if !i_ok[cur_pos] {
+                    continue;
+                }
+                let d = i_data.at(cur_pos);
+                unsafe str::from_raw(d.as_ptr(), d.len())
+            } else {
+                held_raw = loader::read_file(i_paths.at(cur_pos).as_str()).unwrap_or(String::new());
+                held_raw.as_str()
+            };
+            if let Some(old_items) = verify_record(raw_slice) {
                 if !k1_built {
                     k1_built = true;
                     for k in 0..nk {
@@ -2264,7 +2302,7 @@ pub(module) fn prove_cached(
         comp,
         &skip,
         sb_slice,
-        Some(&omi),
+        omi_opt,
         &mut held,
         &mut fresh,
         &mut walked,

@@ -1050,11 +1050,18 @@ extend Prover {
             let op = rv.b as u8;
             let fw = self.float_w(cm, cb.operand(rv.a).ty);
             if fw != 0 {
-                return if op == tt::TokenType::Minus as u8 {
-                    self.tm.fneg(x, fw)
-                } else {
-                    self.tm.var(w, sg)
-                };
+                if op == tt::TokenType::Minus as u8 {
+                    let r = self.tm.fneg(x, fw);
+                    let own = !all && cb as *const ir::CoreBody == self.b;
+                    if own && self.facts_on && !self.cost_on && !self.in_ghost && self.chain_depth == 0 && self.float_w(
+                        cm,
+                        rv.target,
+                    ) == fw && rid < 0x00FFFFFF {
+                        self.note_float_facts(ir::FACT_FLOAT_RV, rid, pc, r, fw);
+                    }
+                    return r;
+                }
+                return self.tm.var(w, sg);
             }
             if op == tt::TokenType::Bang as u8 && self.tm.is_bool(x) {
                 return self.tm.not(x);

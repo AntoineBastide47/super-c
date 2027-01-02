@@ -37,6 +37,7 @@ pub(package) struct Jobs {
     pub(package) level: Vector<u32>,
     pub(package) group: Vector<u32>,
     pub(package) sort_cost: bool,
+    pub(package) pause_rank: *const atm::Atomic<u32>,
 }
 
 extend Jobs {
@@ -90,6 +91,7 @@ extend Jobs {
             level: Vector::<u32>::new(),
             group: Vector::<u32>::new(),
             sort_cost: false,
+            pause_rank: null,
         };
         j.pending.resize_default(n);
         j.succ_off.resize_default(n + 1);
@@ -283,18 +285,29 @@ fn run_indep_worker(w: IndepWorker) {
     }
 }
 
-// Level-bucketed DAG state: `lvl_head` and `lvl_tail` are strided by `LVL_STRIDE` to isolate
-// levels on distinct cache lines; workers drain bottom-up from `floor` to prevent deadlocks.
+// Level-bucketed + rank-lane DAG state: `lvl_head`/`lvl_tail` and `rhead`/`rtail` are strided by
+// `LVL_STRIDE` to isolate buckets on distinct cache lines. When `use_rank` is true, worker 0 drains
+// strictly bottom-up from `floor` (guaranteeing deadlock freedom when jobs await lower levels),
+// while workers `1..nworkers-1` pull highest critical-path `rank` globally across all levels.
 @ordered
 struct DagState {
     g: *const Jobs,
     pend: Vector<atm::Atomic<u32>>,
+    claimed: Vector<atm::Atomic<u32>>,
     buf: Vector<atm::Atomic<u32>>,
+    job_lvl: Vector<u32>,
     lvl_off: Vector<usize>,
     lvl_head: Vector<atm::Atomic<usize>>,
     lvl_tail: Vector<atm::Atomic<usize>>,
     nlevels: usize,
-    has_levels: bool,
+    use_rank: bool,
+    nranks: usize,
+    pause_rank: *const atm::Atomic<u32>,
+    rbuf: Vector<atm::Atomic<u32>>,
+    rank_lvl: Vector<u32>,
+    roff: Vector<usize>,
+    rhead: Vector<atm::Atomic<usize>>,
+    rtail: Vector<atm::Atomic<usize>>,
     run: fn(*mut void, u32, usize) void,
     ctx: *mut void,
     ctl: *const tctl::Ctl,
@@ -338,11 +351,14 @@ fn dag_finish_job(st: &DagState, g: &Jobs, j: u32) bool {
         let s = g.succ[k];
         let left = st.pend.at(s as usize).fetch_sub(1, atm::MemoryOrder::AcqRel);
         if left == 1 {
-            let sl = if st.has_levels {
-                g.level[s as usize] as usize
-            } else {
-                0
-            };
+            if st.use_rank {
+                let rl = st.rank_lvl[s as usize];
+                if rl != EMPTY_JOB {
+                    let rpos = st.rtail.at(rl as usize * LVL_STRIDE).fetch_add(1, atm::MemoryOrder::Relaxed);
+                    st.rbuf.at(rpos).store(s, atm::MemoryOrder::SeqCst);
+                }
+            }
+            let sl = st.job_lvl[s as usize] as usize;
             let pos = st.lvl_tail.at(sl * LVL_STRIDE).fetch_add(1, atm::MemoryOrder::Relaxed);
             st.buf.at(pos).store(s, atm::MemoryOrder::SeqCst);
             pushed += 1;
@@ -372,45 +388,79 @@ fn run_dag_worker(w: DagWorker) {
     let g = unsafe &*st.g;
     let n = g.n;
     let run = st.run;
+    let can_rank = st.use_rank && w.wid != 0;
     loop {
         let mut j = EMPTY_JOB;
-        let mut f = st.floor.get().load(atm::MemoryOrder::Relaxed);
         let mut saw_inflight = false;
-        let mut l = f;
-        while l < st.nlevels {
-            let end = st.lvl_off[l + 1];
-            let h = st.lvl_head.at(l * LVL_STRIDE).load(atm::MemoryOrder::Relaxed);
-            if h >= end {
-                if l == f {
-                    let _ = st.floor.get().compare_exchange_weak(
-                        f,
-                        f + 1,
+        if can_rank && (st.pause_rank == null || (unsafe &*st.pause_rank).load(atm::MemoryOrder::Relaxed) == 0) {
+            let mut r: usize = 0;
+            while r < st.nranks {
+                let end = st.roff[r + 1];
+                let h = st.rhead.at(r * LVL_STRIDE).load(atm::MemoryOrder::Relaxed);
+                if h >= end {
+                    r += 1;
+                    continue;
+                }
+                let v = st.rbuf.at(h).load(atm::MemoryOrder::Acquire);
+                if v != EMPTY_JOB {
+                    if st.rhead.at(r * LVL_STRIDE).compare_exchange_weak(
+                        h,
+                        h + 1,
+                        atm::MemoryOrder::Acquire,
                         atm::MemoryOrder::Relaxed,
+                    ) {
+                        if st.claimed.at(v as usize).swap(1u32, atm::MemoryOrder::Relaxed) == 0 {
+                            j = v;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if h < st.rtail.at(r * LVL_STRIDE).load(atm::MemoryOrder::Relaxed) {
+                    saw_inflight = true;
+                }
+                r += 1;
+            }
+        }
+        if j == EMPTY_JOB {
+            let mut f = st.floor.get().load(atm::MemoryOrder::Relaxed);
+            let mut l = f;
+            while l < st.nlevels {
+                let end = st.lvl_off[l + 1];
+                let h = st.lvl_head.at(l * LVL_STRIDE).load(atm::MemoryOrder::Relaxed);
+                if h >= end {
+                    if l == f {
+                        let _ = st.floor.get().compare_exchange_weak(
+                            f,
+                            f + 1,
+                            atm::MemoryOrder::Relaxed,
+                            atm::MemoryOrder::Relaxed,
+                        );
+                        f += 1;
+                    }
+                    l += 1;
+                    continue;
+                }
+                let v = st.buf.at(h).load(atm::MemoryOrder::Acquire);
+                if v != EMPTY_JOB {
+                    if st.lvl_head.at(l * LVL_STRIDE).compare_exchange_weak(
+                        h,
+                        h + 1,
+                        atm::MemoryOrder::Acquire,
                         atm::MemoryOrder::Relaxed,
-                    );
-                    f += 1;
+                    ) {
+                        if !st.use_rank || st.claimed.at(v as usize).swap(1u32, atm::MemoryOrder::Relaxed) == 0 {
+                            j = v;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if h < st.lvl_tail.at(l * LVL_STRIDE).load(atm::MemoryOrder::Relaxed) {
+                    saw_inflight = true;
                 }
                 l += 1;
-                continue;
             }
-            let v = st.buf.at(h).load(atm::MemoryOrder::Acquire);
-            if v != EMPTY_JOB {
-                if st.lvl_head.at(l * LVL_STRIDE).compare_exchange_weak(
-                    h,
-                    h + 1,
-                    atm::MemoryOrder::Acquire,
-                    atm::MemoryOrder::Relaxed,
-                ) {
-                    j = v;
-                    break;
-                }
-                continue;
-            }
-            if h < st.lvl_tail.at(l * LVL_STRIDE).load(atm::MemoryOrder::Relaxed) {
-                saw_inflight = true;
-                break;
-            }
-            l += 1;
         }
         if j == EMPTY_JOB {
             if st.done.get().load(atm::MemoryOrder::Acquire) >= n {
@@ -870,7 +920,7 @@ pub(package) fn run_jobs_workers(
     }
 
     let has_levels = g.level.len() == g.n;
-    let mut nlevels: usize = 1;
+    let mut base_nlevels: usize = 1;
     if has_levels {
         let mut ml: u32 = 0;
         for j in 0..g.n {
@@ -878,20 +928,134 @@ pub(package) fn run_jobs_workers(
                 ml = g.level[j];
             }
         }
-        nlevels = ml as usize + 1;
+        base_nlevels = ml as usize + 1;
+    }
+    let use_rank = has_levels && g.sort_cost && g.n >= 32 && base_nlevels > 1 && nworkers >= 2;
+    let nranks: usize = if use_rank {
+        2
+    } else {
+        0
+    };
+    // Subdivide each level into descending rank tiers so unlocked heavy jobs drain ahead of light jobs.
+    let tiers: usize = if !g.sort_cost || g.n < 32 {
+        1
+    } else if base_nlevels == 1 {
+        8
+    } else if base_nlevels <= 128 {
+        4
+    } else if base_nlevels <= 256 {
+        2
+    } else {
+        1
+    };
+    let nlevels = base_nlevels * tiers;
+    let mut job_lvl = Vector::<u32>::with_capacity(g.n);
+    let mut rank_lvl = Vector::<u32>::new();
+    if use_rank || tiers > 1 {
+        let mut by_rank = Vector::<u32>::with_capacity(g.n);
+        for j in 0..g.n {
+            by_rank.push(j as u32);
+        }
+        sort_desc_u32(&mut by_rank, &rank);
+        let mut tier_of = Vector::<u32>::new();
+        tier_of.resize_default(g.n);
+        for i in 0..g.n {
+            tier_of.set(by_rank[i] as usize, (i * tiers / g.n) as u32);
+        }
+        if use_rank {
+            rank_lvl.reserve_exact(g.n);
+            for _ in 0..g.n {
+                rank_lvl.push(EMPTY_JOB);
+            }
+            // Bucket 0: top 128 heaviest bodies by `g.cost` so multi-hundred-ms giants start immediately
+            // when their dependencies finish instead of waiting behind `floor`.
+            let mut by_cost = Vector::<u32>::with_capacity(g.n);
+            for j in 0..g.n {
+                by_cost.push(j as u32);
+            }
+            sort_desc_u64(&mut by_cost, &g.cost);
+            let cost_cap = g.n.min(128);
+            for i in 0..cost_cap {
+                rank_lvl.set(by_cost[i] as usize, 0u32);
+            }
+            // Bucket 1: top 512 upper-level jobs (level >= 16) by critical-path `rank` so the high-level
+            // call-graph spine drains early without stalling `floor`.
+            let mut upper_cnt: usize = 0;
+            for i in 0..g.n {
+                let j = by_rank[i] as usize;
+                if rank_lvl[j] == EMPTY_JOB && g.level[j] >= 16 {
+                    rank_lvl.set(j, 1u32);
+                    upper_cnt += 1;
+                    if upper_cnt >= 512 {
+                        break;
+                    }
+                }
+            }
+        }
+        for j in 0..g.n {
+            let bl = if has_levels {
+                g.level[j]
+            } else {
+                0u32
+            };
+            job_lvl.push(bl * tiers as u32 + tier_of[j]);
+        }
+    } else {
+        for j in 0..g.n {
+            job_lvl.push(
+                if has_levels {
+                    g.level[j]
+                } else {
+                    0u32
+                },
+            );
+        }
     }
     let mut lvl_off = Vector::<usize>::new();
     lvl_off.resize_default(nlevels + 1);
-    if has_levels {
+    for j in 0..g.n {
+        let l = job_lvl[j] as usize;
+        lvl_off.set(l + 1, lvl_off[l + 1] + 1);
+    }
+    for l in 0..nlevels {
+        lvl_off.set(l + 1, lvl_off[l + 1] + lvl_off[l]);
+    }
+
+    let mut roff = Vector::<usize>::new();
+    let mut rbuf = Vector::<atm::Atomic<u32>>::new();
+    let mut rhead = Vector::<atm::Atomic<usize>>::new();
+    let mut rtail = Vector::<atm::Atomic<usize>>::new();
+    let mut claimed = Vector::<atm::Atomic<u32>>::new();
+    if use_rank {
+        roff.resize_default(nranks + 1);
         for j in 0..g.n {
-            let l = g.level[j] as usize;
-            lvl_off.set(l + 1, lvl_off[l + 1] + 1);
+            let rl = rank_lvl[j];
+            if rl != EMPTY_JOB {
+                roff.set(rl as usize + 1, roff[rl as usize + 1] + 1);
+            }
         }
-        for l in 0..nlevels {
-            lvl_off.set(l + 1, lvl_off[l + 1] + lvl_off[l]);
+        for r in 0..nranks {
+            roff.set(r + 1, roff[r + 1] + roff[r]);
         }
-    } else {
-        lvl_off.set(1, g.n);
+        let rtotal = roff[nranks];
+        rbuf.reserve_exact(rtotal);
+        for _ in 0..rtotal {
+            rbuf.push(atm::Atomic::<u32>::new(EMPTY_JOB));
+        }
+        claimed.reserve_exact(g.n);
+        for _ in 0..g.n {
+            claimed.push(atm::Atomic::<u32>::new(0u32));
+        }
+        rhead.reserve_exact(nranks * LVL_STRIDE);
+        rtail.reserve_exact(nranks * LVL_STRIDE);
+        for r in 0..nranks {
+            rhead.push(atm::Atomic::<usize>::new(roff[r]));
+            rtail.push(atm::Atomic::<usize>::new(roff[r]));
+            for _ in 1..LVL_STRIDE {
+                rhead.push(atm::Atomic::<usize>::new(0));
+                rtail.push(atm::Atomic::<usize>::new(0));
+            }
+        }
     }
 
     let mut buf = Vector::<atm::Atomic<u32>>::with_capacity(g.n);
@@ -923,33 +1087,29 @@ pub(package) fn run_jobs_workers(
         sort_desc_u32(&mut ready, &rank);
         for i in 0..ready.len() {
             let j = ready[i];
-            let sl = if has_levels {
-                g.level[j as usize] as usize
-            } else {
-                0
-            };
+            let sl = job_lvl[j as usize] as usize;
             let pos = lvl_tail.at(sl * LVL_STRIDE).load(atm::MemoryOrder::Relaxed);
             buf.at(pos).store(j, atm::MemoryOrder::Relaxed);
             lvl_tail.at(sl * LVL_STRIDE).store(pos + 1, atm::MemoryOrder::Relaxed);
+            if use_rank {
+                let rl = rank_lvl[j as usize];
+                if rl != EMPTY_JOB {
+                    let rpos = rtail.at(rl as usize * LVL_STRIDE).load(atm::MemoryOrder::Relaxed);
+                    rbuf.at(rpos).store(j, atm::MemoryOrder::Relaxed);
+                    rtail.at(rl as usize * LVL_STRIDE).store(rpos + 1, atm::MemoryOrder::Relaxed);
+                }
+            }
         }
     } else if ready.len() > 0 {
         let j0 = ready[top];
-        let sl0 = if has_levels {
-            g.level[j0 as usize] as usize
-        } else {
-            0
-        };
+        let sl0 = job_lvl[j0 as usize] as usize;
         let p0 = lvl_tail.at(sl0 * LVL_STRIDE).load(atm::MemoryOrder::Relaxed);
         buf.at(p0).store(j0, atm::MemoryOrder::Relaxed);
         lvl_tail.at(sl0 * LVL_STRIDE).store(p0 + 1, atm::MemoryOrder::Relaxed);
         for i in 0..ready.len() {
             if i != top {
                 let j = ready[i];
-                let sl = if has_levels {
-                    g.level[j as usize] as usize
-                } else {
-                    0
-                };
+                let sl = job_lvl[j as usize] as usize;
                 let pos = lvl_tail.at(sl * LVL_STRIDE).load(atm::MemoryOrder::Relaxed);
                 buf.at(pos).store(j, atm::MemoryOrder::Relaxed);
                 lvl_tail.at(sl * LVL_STRIDE).store(pos + 1, atm::MemoryOrder::Relaxed);
@@ -969,12 +1129,21 @@ pub(package) fn run_jobs_workers(
     let st = DagState {
         g: g,
         pend: pend,
+        claimed: claimed,
         buf: buf,
+        job_lvl: job_lvl,
         lvl_off: lvl_off,
         lvl_head: lvl_head,
         lvl_tail: lvl_tail,
         nlevels: nlevels,
-        has_levels: has_levels,
+        use_rank: use_rank,
+        nranks: nranks,
+        pause_rank: g.pause_rank,
+        rbuf: rbuf,
+        rank_lvl: rank_lvl,
+        roff: roff,
+        rhead: rhead,
+        rtail: rtail,
         run: run,
         ctx: ctx,
         ctl: ctl,

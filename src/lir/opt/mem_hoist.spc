@@ -521,6 +521,7 @@ extend Opt {
             u.a = src;
             u.c = rel as u32;
             b.insts[i as usize] = u;
+            self.his_ready = false;
             self.rewrote = true;
             return PRIV_REWRITTEN;
         }
@@ -3994,6 +3995,79 @@ extend Opt {
         return true;
     }
 
+    fn build_his_index(self: &mut Self, b: &Body) {
+        let nsl = b.slots.len();
+        fill(&mut self.his_at, nsl + 1, 0u32);
+        let nb = b.blocks.len();
+        for ob in 0..nb {
+            if self.rpo[ob] == NONE {
+                continue;
+            }
+            let bk = b.blocks[ob];
+            if bk.len <= 1 {
+                continue;
+            }
+            for j in bk.start..bk.start + bk.len - 1 {
+                let u = b.insts[j as usize];
+                let op = u.op;
+                if op == O_STORE || op == O_LOAD || op == O_MEMCPY || op == O_MEMSET || op == O_ALOAD || op == O_ASTORE || op == O_ARMW || op == O_ACAS {
+                    let sa = self.der_slot(b, u.a);
+                    if sa != NONE && sa as usize < nsl && !self.pesc[sa as usize] {
+                        self.his_at[sa as usize + 1] += 1;
+                    }
+                    if op == O_MEMCPY {
+                        let sb = self.der_slot(b, u.b);
+                        if sb != NONE && sb != sa && sb as usize < nsl && !self.pesc[sb as usize] {
+                            self.his_at[sb as usize + 1] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for s in 0..nsl {
+            self.his_at[s + 1] += self.his_at[s];
+        }
+        let tot = self.his_at[nsl] as usize;
+        if self.his_inst.len() < tot {
+            self.his_inst.resize_default(tot);
+            self.his_blk.resize_default(tot);
+        }
+        let mut cur = Vector::<u32>::with_capacity(nsl);
+        cur.extend_from_slice(self.his_at.as_slice()[0..nsl]);
+        for ob in 0..nb {
+            if self.rpo[ob] == NONE {
+                continue;
+            }
+            let bk = b.blocks[ob];
+            if bk.len <= 1 {
+                continue;
+            }
+            for j in bk.start..bk.start + bk.len - 1 {
+                let u = b.insts[j as usize];
+                let op = u.op;
+                if op == O_STORE || op == O_LOAD || op == O_MEMCPY || op == O_MEMSET || op == O_ALOAD || op == O_ASTORE || op == O_ARMW || op == O_ACAS {
+                    let sa = self.der_slot(b, u.a);
+                    if sa != NONE && sa as usize < nsl && !self.pesc[sa as usize] {
+                        let at = cur[sa as usize] as usize;
+                        self.his_inst[at] = j;
+                        self.his_blk[at] = ob as u32;
+                        cur[sa as usize] = (at + 1) as u32;
+                    }
+                    if op == O_MEMCPY {
+                        let sb = self.der_slot(b, u.b);
+                        if sb != NONE && sb != sa && sb as usize < nsl && !self.pesc[sb as usize] {
+                            let at = cur[sb as usize] as usize;
+                            self.his_inst[at] = j;
+                            self.his_blk[at] = ob as u32;
+                            cur[sb as usize] = (at + 1) as u32;
+                        }
+                    }
+                }
+            }
+        }
+        self.his_ready = true;
+    }
+
     // Hoist a non-volatile loop-invariant `O_STORE` into a non-escaping private stack slot `s`
     // out of loop `h` into its preheader when no other write in `h` aliases the written byte
     // range `[lo, hi)`, every read of `[lo, hi)` inside `h` is dominated by `i`, and either
@@ -4003,6 +4077,10 @@ extend Opt {
     pub(module) fn hoist_inv_store(self: &mut Self, pk: &Package, b: &Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if t.op != O_STORE || (t.aux & MEM_VOLATILE) != 0 {
+            return false;
+        }
+        let h0 = self.inner[k as usize];
+        if h0 == NONE || self.preh[h0 as usize] == NONE || !self.invariant(b, t, h0) {
             return false;
         }
         let (s, off_base) = self.slot_base_off(b, t.a);
@@ -4015,85 +4093,94 @@ extend Opt {
         if lo < 0 || hi > b.slots[s as usize].size as i64 {
             return false;
         }
+        if !self.his_ready {
+            self.build_his_index(b);
+        }
+        let nsl = b.slots.len();
+        if self.his_pre_end < self.pre.len() {
+            if self.his_pre_slot.len() < nsl {
+                fill(&mut self.his_pre_slot, nsl, false);
+            }
+            for pe in self.his_pre_end..self.pre.len() {
+                let pj = self.pre[pe] as u32;
+                let pu = b.insts[pj as usize];
+                if pu.op == O_STORE || pu.op == O_MEMCPY || pu.op == O_MEMSET || pu.op == O_ASTORE || pu.op == O_ARMW || pu.op == O_ACAS {
+                    let ps = self.der_slot(b, pu.a);
+                    if ps != NONE && ps as usize < nsl {
+                        self.his_pre_slot[ps as usize] = true;
+                    }
+                }
+            }
+            self.his_pre_end = self.pre.len();
+        }
+        if s as usize < self.his_pre_slot.len() && self.his_pre_slot[s as usize] {
+            return false;
+        }
+        let p0 = self.his_at[s as usize] as usize;
+        let p1 = self.his_at[s as usize + 1] as usize;
         let mut target = k;
         loop {
             let h = self.inner[target as usize];
             if h == NONE || self.preh[h as usize] == NONE || !self.invariant(b, t, h) {
                 break;
             }
-            let r = self.lb_at[h as usize];
             let mut ok = true;
-            for q in (r >> 32) as u32..r as u32 {
-                let lb = self.lbs[q as usize];
-                let bk = b.blocks[lb as usize];
-                for j in bk.start..bk.start + bk.len - 1 {
-                    if j == i || self.repl[j as usize] != VNONE {
-                        continue;
-                    }
-                    let u = b.insts[j as usize];
-                    let op = u.op;
-                    if op == O_STORE {
-                        if self.der_slot(b, u.a) == s {
-                            let (su, uo) = self.slot_base_off(b, u.a);
-                            if su != s {
-                                ok = false;
-                                break;
-                            }
-                            let ulo = uo + (u.c as i32) as i64;
-                            let uhi = ulo + type_bytes(b.type_of(u.b), pk.ptr_bytes) as i64;
-                            if !(uhi <= lo || ulo >= hi) {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    } else if op == O_MEMCPY || op == O_MEMSET || op == O_ASTORE || op == O_ARMW || op == O_ACAS {
-                        if self.der_slot(b, u.a) == s {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if self.moved[j as usize] {
-                        continue;
-                    }
-                    let mut reads_s = false;
-                    if op == O_LOAD && self.der_slot(b, u.a) == s {
+            for p in p0..p1 {
+                let lb = self.his_blk[p];
+                if !self.in_loop(h, lb) {
+                    continue;
+                }
+                let j = self.his_inst[p];
+                if j == i || self.repl[j as usize] != VNONE {
+                    continue;
+                }
+                let u = b.insts[j as usize];
+                let op = u.op;
+                if op == O_STORE {
+                    if self.der_slot(b, u.a) == s {
                         let (su, uo) = self.slot_base_off(b, u.a);
                         if su != s {
-                            reads_s = true;
-                        } else {
-                            let rlo = uo + (u.c as i32) as i64;
-                            let rhi = rlo + type_bytes(u.ty, pk.ptr_bytes) as i64;
-                            reads_s = !(rhi <= lo || rlo >= hi);
+                            ok = false;
+                            break;
                         }
-                    } else if op == O_MEMCPY && self.der_slot(b, u.b) == s {
-                        reads_s = true;
-                    } else if (op == O_ALOAD || op == O_ARMW || op == O_ACAS) && self.der_slot(b, u.a) == s {
-                        reads_s = true;
-                    }
-                    if reads_s {
-                        if target == lb {
-                            if target != k || j < i {
-                                ok = false;
-                                break;
-                            }
-                        } else if !self.dominates(target, lb) {
+                        let ulo = uo + (u.c as i32) as i64;
+                        let uhi = ulo + type_bytes(b.type_of(u.b), pk.ptr_bytes) as i64;
+                        if !(uhi <= lo || ulo >= hi) {
                             ok = false;
                             break;
                         }
                     }
+                } else if op == O_MEMCPY || op == O_MEMSET || op == O_ASTORE || op == O_ARMW || op == O_ACAS {
+                    if self.der_slot(b, u.a) == s {
+                        ok = false;
+                        break;
+                    }
                 }
-                if !ok {
-                    break;
+                if self.moved[j as usize] {
+                    continue;
                 }
-            }
-            if ok {
-                for pe in 0..self.pre.len() {
-                    let pj = self.pre[pe] as u32;
-                    let pu = b.insts[pj as usize];
-                    if (pu.op == O_STORE || pu.op == O_MEMCPY || pu.op == O_MEMSET || pu.op == O_ASTORE || pu.op == O_ARMW || pu.op == O_ACAS) && self.der_slot(
-                        b,
-                        pu.a,
-                    ) == s {
+                let mut reads_s = false;
+                if op == O_LOAD && self.der_slot(b, u.a) == s {
+                    let (su, uo) = self.slot_base_off(b, u.a);
+                    if su != s {
+                        reads_s = true;
+                    } else {
+                        let rlo = uo + (u.c as i32) as i64;
+                        let rhi = rlo + type_bytes(u.ty, pk.ptr_bytes) as i64;
+                        reads_s = !(rhi <= lo || rlo >= hi);
+                    }
+                } else if op == O_MEMCPY && self.der_slot(b, u.b) == s {
+                    reads_s = true;
+                } else if (op == O_ALOAD || op == O_ARMW || op == O_ACAS) && self.der_slot(b, u.a) == s {
+                    reads_s = true;
+                }
+                if reads_s {
+                    if target == lb {
+                        if target != k || j < i {
+                            ok = false;
+                            break;
+                        }
+                    } else if !self.dominates(target, lb) {
                         ok = false;
                         break;
                     }
@@ -4106,38 +4193,34 @@ extend Opt {
             let mut dead_out = runs_entry;
             if !dead_out {
                 dead_out = true;
-                for ob in 0..b.blocks.len() {
-                    if self.rpo[ob] == NONE || self.in_loop(h, ob as u32) {
+                for p in p0..p1 {
+                    let ob = self.his_blk[p];
+                    if self.in_loop(h, ob) {
                         continue;
                     }
-                    let bk = b.blocks[ob];
-                    for j in bk.start..bk.start + bk.len - 1 {
-                        if self.repl[j as usize] != VNONE {
-                            continue;
-                        }
-                        let u = b.insts[j as usize];
-                        let op = u.op;
-                        if op == O_LOAD && self.der_slot(b, u.a) == s {
-                            let (su, uo) = self.slot_base_off(b, u.a);
-                            if su != s {
-                                dead_out = false;
-                                break;
-                            }
-                            let rlo = uo + (u.c as i32) as i64;
-                            let rhi = rlo + type_bytes(u.ty, pk.ptr_bytes) as i64;
-                            if !(rhi <= lo || rlo >= hi) {
-                                dead_out = false;
-                                break;
-                            }
-                        } else if op == O_MEMCPY && self.der_slot(b, u.b) == s {
-                            dead_out = false;
-                            break;
-                        } else if (op == O_ALOAD || op == O_ARMW || op == O_ACAS) && self.der_slot(b, u.a) == s {
-                            dead_out = false;
-                            break;
-                        }
+                    let j = self.his_inst[p];
+                    if self.repl[j as usize] != VNONE {
+                        continue;
                     }
-                    if !dead_out {
+                    let u = b.insts[j as usize];
+                    let op = u.op;
+                    if op == O_LOAD && self.der_slot(b, u.a) == s {
+                        let (su, uo) = self.slot_base_off(b, u.a);
+                        if su != s {
+                            dead_out = false;
+                            break;
+                        }
+                        let rlo = uo + (u.c as i32) as i64;
+                        let rhi = rlo + type_bytes(u.ty, pk.ptr_bytes) as i64;
+                        if !(rhi <= lo || rlo >= hi) {
+                            dead_out = false;
+                            break;
+                        }
+                    } else if op == O_MEMCPY && self.der_slot(b, u.b) == s {
+                        dead_out = false;
+                        break;
+                    } else if (op == O_ALOAD || op == O_ARMW || op == O_ACAS) && self.der_slot(b, u.a) == s {
+                        dead_out = false;
                         break;
                     }
                 }

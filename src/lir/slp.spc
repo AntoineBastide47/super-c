@@ -135,6 +135,11 @@ extend Slp {
         aobj: []u32,
         scoped: u64,
     ) bool {
+        if !has_any_seed(b, ptr, vb) {
+            self.wants = false;
+            self.paid = 0;
+            return false;
+        }
         self.ptr = ptr;
         self.vb = vb;
         self.assoc = assoc;
@@ -554,11 +559,7 @@ extend Slp {
     }
 
     const fn lane_count(self: &Self, ty: u8) u32 {
-        return if ty == T_I8 || ty == T_I16 || ty == T_I32 || ty == T_F32 || ty == T_I64 || ty == T_F64 {
-            self.vb / type_bytes(ty, 8)
-        } else {
-            0u32
-        };
+        return scalar_lane_count(ty, self.vb);
     }
 
     // Discover horizontal reduction trees (`add`/`sub`/`mul`/`and`/`or`/`xor`/`fadd`/`fsub`
@@ -2864,6 +2865,184 @@ const fn unary(op: u8) bool {
 
 const fn slp_comm_op(op: u8, assoc: bool) bool {
     return op == O_ADD || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR || (op == O_FADD || op == O_FMUL) && assoc;
+}
+
+const fn scalar_lane_count(ty: u8, vb: u32) u32 {
+    return if ty == T_I8 || ty == T_I16 || ty == T_I32 || ty == T_F32 || ty == T_I64 || ty == T_F64 {
+        vb / type_bytes(ty, 8)
+    } else {
+        0u32
+    };
+}
+
+const fn has_edge_seed(b: &Body, bk: Block) bool {
+    let na = bk.param_len as u32;
+    if na < 2 || na > ARGS_MAX {
+        return false;
+    }
+    let mut pc1: u32 = 0;
+    let mut pc2: u32 = 0;
+    let mut pc4_i: u32 = 0;
+    let mut pc4_f: u32 = 0;
+    let mut pc8_i: u32 = 0;
+    let mut pc8_f: u32 = 0;
+    for q in 0..na {
+        let ty = b.params[(bk.param_start + q) as usize];
+        if ty == T_I8 {
+            pc1 += 1;
+        } else if ty == T_I16 {
+            pc2 += 1;
+        } else if ty == T_I32 {
+            pc4_i += 1;
+        } else if ty == T_F32 {
+            pc4_f += 1;
+        } else if ty == T_I64 {
+            pc8_i += 1;
+        } else if ty == T_F64 {
+            pc8_f += 1;
+        }
+    }
+    return pc1 >= VBYTES || pc2 >= VBYTES / 2 || pc4_i >= VBYTES / 4 || pc4_f >= VBYTES / 4 || pc8_i >= VBYTES / 8 || pc8_f >= VBYTES / 8;
+}
+
+const fn has_red_seed_at(b: &Body, bk: Block, i: u32, t: Inst, vb: u32) bool {
+    let end = bk.start + bk.len - 1;
+    if red_op_ok(t.op, t.ty, true, b.ct) && scalar_lane_count(t.ty, vb) != 0 {
+        let eb = type_bytes(t.ty, 8);
+        if bk.len < VBYTES / eb {
+            return false;
+        }
+        let base = red_base_op(t.op);
+        for v in [t.a, t.b] {
+            if v != VNONE && (v & (VPARAM | VFLAG)) == 0 && v >= bk.start && v < end {
+                let x = b.insts[v as usize];
+                if red_base_op(x.op) == base && x.ty == t.ty {
+                    return true;
+                }
+            }
+        }
+        return eb == 8 && (t.a & (VPARAM | VFLAG)) == 0 && (t.b & (VPARAM | VFLAG)) == 0 && t.a != VNONE && t.b != VNONE && b.insts[t.a as usize].op == b.insts[t.b as usize].op;
+    }
+    if t.op == O_SELECT && red_minmax_ok(t.ty, vb, b.ct) {
+        let eb = type_bytes(t.ty, 8);
+        if bk.len < 2 * (VBYTES / eb) - 1 {
+            return false;
+        }
+        let (rk, ma, mb) = minmax_of(b, i);
+        if rk == RK_OP {
+            return false;
+        }
+        for v in [ma, mb] {
+            if v != VNONE && (v & (VPARAM | VFLAG)) == 0 && v >= bk.start && v < end {
+                if minmax_of(b, v).0 == rk && b.insts[v as usize].ty == t.ty {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// Fast O(N), zero-allocation pre-gate: returns true iff any block could yield an SLP seed.
+pub(package) const fn has_any_seed(b: &Body, ptr: u32, vb: u32) bool {
+    if vb < VBYTES {
+        return false;
+    }
+    let nb = b.blocks.len();
+    for k in 0..nb {
+        let bk = b.blocks[k];
+        if k > 0 && has_edge_seed(b, bk) {
+            return true;
+        }
+        if bk.len <= 1 {
+            continue;
+        }
+        let end = bk.start + bk.len - 1;
+        let can_red_fdiv = bk.len >= 4;
+        let mut sc1: u32 = 0;
+        let mut sc2: u32 = 0;
+        let mut sc4_i: u32 = 0;
+        let mut sc4_f: u32 = 0;
+        let mut sc8_i: u32 = 0;
+        let mut sc8_f: u32 = 0;
+        let mut fdiv64: u32 = 0;
+        let mut fdiv32: u32 = 0;
+        let mut fsqrt64: u32 = 0;
+        let mut fsqrt32: u32 = 0;
+        for i in bk.start..end {
+            let t = b.insts[i as usize];
+            if t.op == O_VINSERT {
+                let ty = lane_type(t.ty);
+                let n = lanes(t.ty);
+                if n >= 2 && n == scalar_lane_count(ty, vb) && type_bytes(t.ty, ptr) == n * type_bytes(ty, ptr) {
+                    return true;
+                }
+            } else if t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 {
+                let ty = b.type_of(t.b);
+                if ty == T_I8 {
+                    sc1 += 1;
+                    if sc1 >= VBYTES {
+                        return true;
+                    }
+                } else if ty == T_I16 {
+                    sc2 += 1;
+                    if sc2 >= VBYTES / 2 {
+                        return true;
+                    }
+                } else if ty == T_I32 {
+                    sc4_i += 1;
+                    if sc4_i >= VBYTES / 4 {
+                        return true;
+                    }
+                } else if ty == T_F32 {
+                    sc4_f += 1;
+                    if sc4_f >= VBYTES / 4 {
+                        return true;
+                    }
+                } else if ty == T_I64 {
+                    sc8_i += 1;
+                    if sc8_i >= VBYTES / 8 {
+                        return true;
+                    }
+                } else if ty == T_F64 {
+                    sc8_f += 1;
+                    if sc8_f >= VBYTES / 8 {
+                        return true;
+                    }
+                }
+            } else if can_red_fdiv {
+                if has_red_seed_at(b, bk, i, t, vb) {
+                    return true;
+                }
+                if t.op == O_FDIV {
+                    if t.ty == T_F64 {
+                        fdiv64 += 1;
+                        if fdiv64 >= 2 {
+                            return true;
+                        }
+                    } else if t.ty == T_F32 {
+                        fdiv32 += 1;
+                        if fdiv32 >= 4 {
+                            return true;
+                        }
+                    }
+                } else if t.op == O_FSQRT {
+                    if t.ty == T_F64 {
+                        fsqrt64 += 1;
+                        if fsqrt64 >= 2 {
+                            return true;
+                        }
+                    } else if t.ty == T_F32 {
+                        fsqrt32 += 1;
+                        if fsqrt32 >= 4 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
 }
 
 const fn red_base_op(op: u8) u8 {

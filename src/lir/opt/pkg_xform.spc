@@ -1,4 +1,5 @@
 // LIR package-level devirtualization, cold outlining, specialization, pruning, and merging.
+import std::parallel::atomics as atm;
 import lir::opt::core as *;
 import lir::opt::dce_dedup as *;
 import lir::opt::promote as *;
@@ -112,10 +113,23 @@ pub(module) const fn body_pure_for_checked_acc(pk: &Package, b: &Body, j: u32, t
     return true;
 }
 
-/// Rewrite indirect calls through known function addresses into direct calls before level ordering and inlining.
-pub(package) fn direct_calls(pk: &mut Package) {
-    let mut fix = Vector::<(u32, u32, u32)>::new();
-    for k in 0..pk.bodies.len() {
+struct DcChunk {
+    lo: usize,
+    hi: usize,
+    fix: Vector<(u32, u32, u32)>,
+}
+
+struct DcCtx {
+    pk: *const Package,
+    chunks: *mut DcChunk,
+}
+
+fn dc_chunk(raw: *mut void, c: usize) {
+    // Safety: `raw` outlives `par::chunks`, `pk` is read-only, and chunk `c` owns `cx.chunks + c`.
+    let cx = unsafe &*(raw as *const DcCtx);
+    let pk = unsafe &*cx.pk;
+    let ch = unsafe &mut *(cx.chunks + c);
+    for k in ch.lo..ch.hi {
         let b = &pk.bodies[k];
         for i in 0..b.insts.len() {
             let t = b.insts[i];
@@ -128,15 +142,36 @@ pub(package) fn direct_calls(pk: &mut Package) {
             }
             let sy = pk.syms[b.syms[f.a as usize] as usize];
             if sy.kind == SK_FUNC && sy.def != NONE && lv::call_fits(&pk.bodies[sy.def as usize], b, t.b) {
-                fix.push((k as u32, i as u32, f.a));
+                ch.fix.push((k as u32, i as u32, f.a));
             }
         }
     }
-    for q in 0..fix.len() {
-        let (k, i, s) = fix[q];
-        let t = pk.bodies.index_mut(k as usize).insts.index_mut(i as usize);
-        t.op = O_CALL;
-        t.a = s;
+}
+
+/// Rewrite indirect calls through known function addresses into direct calls before level ordering and inlining,
+/// scanning bodies across `jobs` workers and applying in deterministic body order.
+pub(package) fn direct_calls_jobs(pk: &mut Package, jobs: u32) {
+    let nb = pk.bodies.len();
+    if nb == 0 {
+        return;
+    }
+    let nc = (nb + CS_CHUNK - 1) / CS_CHUNK;
+    let mut chunks = Vector::<DcChunk>::with_capacity(nc);
+    for c in 0..nc {
+        let lo = c * CS_CHUNK;
+        let hi = (lo + CS_CHUNK).min(nb);
+        chunks.push(DcChunk { lo: lo, hi: hi, fix: Vector::<(u32, u32, u32)>::new() });
+    }
+    let mut cx = DcCtx { pk: pk, chunks: chunks.as_mut_ptr() };
+    par::chunks(nc, jobs, dc_chunk, &mut cx);
+    for c in 0..nc {
+        let fix = &chunks[c].fix;
+        for q in 0..fix.len() {
+            let (k, i, s) = (*fix)[q];
+            let t = pk.bodies.index_mut(k as usize).insts.index_mut(i as usize);
+            t.op = O_CALL;
+            t.a = s;
+        }
     }
 }
 
@@ -144,29 +179,55 @@ const OUTLINE_MIN: u32 = 12;
 const OUTLINE_ARGS: usize = 6;
 const OUTLINE_MAX: u32 = 16;
 
-// Parallel scan context locating bodies with single-entry cold regions eligible for outlining.
-struct OcScanCtx {
-    pk: *const Package,
-    fn_of: *const u32,
-    cand: *mut bool,
-    nb: usize,
+const OC_PLACEHOLDER: u32 = 0x80000000u32;
+
+// One cold helper extracted in parallel for body `body` (iteration `k`).
+struct OcItem {
+    body: u32,
+    k: u32,
+    no_pm: bool,
+    cold: Body,
 }
 
-fn oc_scan_chunk(raw: *mut void, c: usize) {
-    // Safety: `raw` outlives `par::chunks`, `pk`/`fn_of` are read-only, and chunk `c` writes disjoint indices `lo..hi` of `cand`.
-    let cx = unsafe &*(raw as *const OcScanCtx);
+// Dynamic work-stealing outlining context: `nw` workers pull descending-size bodies one at a time
+// (reusing one `Opt` + `ColdRegion` per worker, eliminating straggler bundling).
+struct OcWorkCtx {
+    pk: *const Package,
+    bodies: *mut Body,
+    fn_of: *const u32,
+    todo: *const u32,
+    ntodo: usize,
+    next: atm::Atomic<usize>,
+    out: *mut Vector<OcItem>,
+}
+
+fn oc_work_chunk(raw: *mut void, wid: usize) {
+    // Safety: `raw` outlives `par::chunks`, `pk`/`fn_of`/`todo` are read-only, atomic `next` hands each
+    // body index `j` to at most one worker, and worker `wid` exclusively owns `out[wid]`.
+    let cx = unsafe &*(raw as *const OcWorkCtx);
     let pk = unsafe &*cx.pk;
-    let lo = c * CS_CHUNK;
-    let hi = (lo + CS_CHUNK).min(cx.nb);
+    let bucket = unsafe &mut *(cx.out + wid);
     let mut o = Opt::new();
     let mut rg = ColdRegion::new();
-    for j in lo..hi {
-        let s = unsafe *(cx.fn_of + j);
-        if s == NONE || pk.syms[s as usize].cold || pk.bodies[j].naked || pk.bodies[j].ct || pk.bodies[j].tail_call {
-            continue;
+    loop {
+        let ti = cx.next.fetch_add(1, atm::MemoryOrder::Relaxed);
+        if ti >= cx.ntodo {
+            return;
         }
-        if o.cold_region(&pk.bodies[j], &mut rg) {
-            unsafe *(cx.cand + j) = true;
+        let j = (unsafe *(cx.todo + ti)) as usize;
+        let s = unsafe *(cx.fn_of + j);
+        let bp = unsafe &mut *(cx.bodies + j);
+        for k in 0..OUTLINE_MAX {
+            if !o.cold_region(bp, &mut rg) {
+                break;
+            }
+            let name = format("{}.cold{}", pk.spell(pk.syms[s as usize].name), k);
+            if pk.find_symbol(&name) != NONE {
+                break;
+            }
+            let mut cb = o.cold_body(pk, bp, &rg);
+            o.cold_call(pk, bp, &rg, OC_PLACEHOLDER | k);
+            bucket.push(OcItem { body: j as u32, k: k, no_pm: rg.no_pm, cold: cb.take_compact() });
         }
     }
 }
@@ -178,6 +239,9 @@ pub(package) fn outline_cold(pk: &mut Package) {
 /// Outline cold single-entry regions into dedicated `SL_LOCAL` cold helpers across `jobs` workers.
 pub(package) fn outline_cold_jobs(pk: &mut Package, jobs: u32) {
     let nb = pk.bodies.len();
+    if nb == 0 {
+        return;
+    }
     let mut fn_of = Vector::<u32>::new();
     fill(&mut fn_of, nb, NONE);
     for s in 0..pk.syms.len() {
@@ -186,55 +250,103 @@ pub(package) fn outline_cold_jobs(pk: &mut Package, jobs: u32) {
             fn_of[y.def as usize] = s as u32;
         }
     }
-    let mut cand = Vector::<bool>::new();
-    fill(&mut cand, nb, false);
-    if nb != 0 {
-        let nc = (nb + CS_CHUNK - 1) / CS_CHUNK;
-        let mut cx = OcScanCtx { pk: pk, fn_of: fn_of.as_ptr(), cand: cand.as_mut_ptr(), nb: nb };
-        par::chunks(nc, jobs, oc_scan_chunk, &mut cx);
-    }
-    let mut o = Opt::new();
-    let mut rg = ColdRegion::new();
-    let mut added = Vector::<Body>::new();
+    let mut keys = Vector::<u64>::new();
     for j in 0..nb {
-        if !cand[j] {
+        let s = fn_of[j];
+        let b = &pk.bodies[j];
+        if s == NONE || pk.syms[s as usize].cold || b.naked || b.ct || b.tail_call || b.blocks.len() < 2 {
             continue;
         }
-        let s = fn_of[j];
-        for k in 0..OUTLINE_MAX {
-            let mut b = replace(pk.bodies.index_mut(j), Body::empty());
-            let mut moved = false;
-            if o.cold_region(&b, &mut rg) {
-                let name = format("{}.cold{}", pk.spell(pk.syms[s as usize].name), k);
-                if pk.find_symbol(&name) == NONE {
-                    moved = true;
-                    let cs = pk.add_symbol(&name, SK_FUNC, SL_LOCAL);
-                    let mut c = o.cold_body(pk, &b, &rg);
-                    o.cold_call(pk, &mut b, &rg, cs);
-                    pk.syms.index_mut(cs as usize).def = (nb + added.len()) as u32;
-                    added.push(c.take_compact());
-                    let y = pk.syms[s as usize];
-                    let z = pk.syms.index_mut(cs as usize);
-                    z.unit = y.unit;
-                    z.own = y.own;
-                    z.cold = true;
-                    z.no_pm = rg.no_pm;
-                    z.noinline = true;
-                    z.internal = true;
-                }
-            }
-            pk.bodies.set(j, b);
-            if !moved {
-                break;
-            }
+        let sz = b.blocks.len() as u64;
+        keys.push(~sz << 32 | j as u64);
+    }
+    if keys.len() == 0 {
+        return;
+    }
+    keys.sort();
+    let mut todo = Vector::<u32>::with_capacity(keys.len());
+    for i in 0..keys.len() {
+        todo.push((keys[i] & 0xFFFFFFFFu64) as u32);
+    }
+    let nc = (jobs.max(1) as usize).min(todo.len());
+    let mut chunks = Vector::<Vector<OcItem>>::with_capacity(nc);
+    for _ in 0..nc {
+        chunks.push(Vector::<OcItem>::new());
+    }
+    let bodies_ptr = pk.bodies.as_mut_ptr();
+    let mut cx = OcWorkCtx {
+        pk: pk,
+        bodies: bodies_ptr,
+        fn_of: fn_of.as_ptr(),
+        todo: todo.as_ptr(),
+        ntodo: todo.len(),
+        next: atm::Atomic::<usize>::new(0usize),
+        out: chunks.as_mut_ptr(),
+    };
+    par::chunks(nc, jobs, oc_work_chunk, &mut cx);
+    let mut total: usize = 0;
+    for c in 0..nc {
+        total += chunks.at(c).len();
+    }
+    if total == 0 {
+        return;
+    }
+    // Sort extracted items deterministically by ascending `(body, k)` before creating symbols.
+    let mut order = Vector::<u64>::with_capacity(total);
+    for c in 0..nc {
+        let ch = chunks.at(c);
+        for idx in 0..ch.len() {
+            let it = ch.at(idx);
+            order.push(it.body as u64 << 40 | it.k as u64 << 32 | c as u64 << 16 | idx as u64);
         }
     }
-    if added.len() != 0 {
-        pk.bodies.reserve_exact(added.len());
-        added.reverse();
-        while let Some(cb) = added.pop() {
-            pk.bodies.push(cb);
+    order.sort();
+    pk.bodies.reserve_exact(total);
+    let mut mapped: [u32; 16] = [NONE; 16];
+    let mut oi: usize = 0;
+    while oi < order.len() {
+        let j = (order[oi] >> 40) as usize;
+        let s = fn_of[j];
+        let first_added = pk.bodies.len();
+        let mut end_oi = oi;
+        while end_oi < order.len() && (order[end_oi] >> 40) as usize == j {
+            let c = (order[end_oi] >> 16 & 0xFFFFu64) as usize;
+            let idx = (order[end_oi] & 0xFFFFu64) as usize;
+            let it = chunks.index_mut(c).index_mut(idx);
+            let k = it.k as usize;
+            let name = format("{}.cold{}", pk.spell(pk.syms[s as usize].name), k);
+            let cs = pk.add_symbol(&name, SK_FUNC, SL_LOCAL);
+            let cold_b = replace(&mut it.cold, Body::empty());
+            pk.syms.index_mut(cs as usize).def = pk.bodies.len() as u32;
+            let y = pk.syms[s as usize];
+            let z = pk.syms.index_mut(cs as usize);
+            z.unit = y.unit;
+            z.own = y.own;
+            z.cold = true;
+            z.no_pm = it.no_pm;
+            z.noinline = true;
+            z.internal = true;
+            mapped[k] = cs;
+            pk.bodies.push(cold_b);
+            end_oi += 1;
         }
+        let bp = pk.bodies.index_mut(j);
+        for q in 0..bp.syms.len() {
+            let sv = bp.syms[q];
+            if sv >= OC_PLACEHOLDER {
+                bp.syms.set(q, mapped[(sv & 0x7FFFFFFFu32) as usize]);
+            }
+        }
+        for ab in first_added..pk.bodies.len() {
+            let cp = pk.bodies.index_mut(ab);
+            for q in 0..cp.syms.len() {
+                let sv = cp.syms[q];
+                if sv >= OC_PLACEHOLDER {
+                    cp.syms.set(q, mapped[(sv & 0x7FFFFFFFu32) as usize]);
+                }
+            }
+        }
+        oi = end_oi;
     }
 }
 
@@ -1638,20 +1750,149 @@ const fn dae_scan_body(
     }
 }
 
-/// Eliminate unused parameters from non-address-taken internal functions and rewrite all direct call sites.
+struct DaeScanOut {
+    inelig: Vector<u32>,
+    called: Vector<u32>,
+}
+
+struct DaeScanCtx {
+    pk: *const Package,
+    finals: *const Option<Box<Body>>,
+    nfin: usize,
+    owner: *const u32,
+    sig_nps: *const u32,
+    agg_rets: *const bool,
+    inelig_in: *const bool,
+    held: usize,
+    out: *mut DaeScanOut,
+}
+
+fn dae_scan_body_par(
+    pk: &Package,
+    b: &Body,
+    owner: u32,
+    sig_nps: *const u32,
+    agg_rets: *const bool,
+    inelig_in: *const bool,
+    out: &mut DaeScanOut,
+) {
+    let mut has_asm = false;
+    let caller_own = owner != NONE && pk.syms[owner as usize].own;
+    for i in 0..b.insts.len() {
+        let t = b.insts[i];
+        if t.op == O_SYMADDR {
+            let s = b.syms[t.a as usize];
+            if !unsafe *(inelig_in + s as usize) {
+                out.inelig.push(s);
+            }
+        } else if t.op == O_CALL {
+            let s = b.syms[t.a as usize];
+            if unsafe *(inelig_in + s as usize) {
+                continue;
+            }
+            let snp = unsafe *(sig_nps + s as usize);
+            let want_aux = snp + (unsafe *(agg_rets + s as usize)) as u32;
+            if caller_own || (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 || b.pool[t.b as usize] != snp || t.aux as u32 != want_aux {
+                out.inelig.push(s);
+            } else {
+                out.called.push(s);
+            }
+        } else if t.op == O_ASM {
+            has_asm = true;
+        }
+    }
+    if has_asm {
+        for x in 0..b.syms.len() {
+            let s = b.syms[x];
+            if !unsafe *(inelig_in + s as usize) {
+                out.inelig.push(s);
+            }
+        }
+    }
+}
+
+fn dae_scan_chunk(raw: *mut void, c: usize) {
+    // Safety: `raw` outlives `par::chunks`, inputs are read-only, chunk `c` owns `out[c]`.
+    let cx = unsafe &*(raw as *const DaeScanCtx);
+    let pk = unsafe &*cx.pk;
+    let lo = c * CS_CHUNK;
+    let hi = (lo + CS_CHUNK).min(cx.held);
+    let out = unsafe &mut *(cx.out + c);
+    for k in lo..hi {
+        let ow = unsafe *(cx.owner + k);
+        dae_scan_body_par(pk, &pk.bodies[k], ow, cx.sig_nps, cx.agg_rets, cx.inelig_in, out);
+        if k < cx.nfin {
+            if let Some(fb) = unsafe &*(cx.finals + k) {
+                dae_scan_body_par(pk, fb.deref(), ow, cx.sig_nps, cx.agg_rets, cx.inelig_in, out);
+            }
+        }
+    }
+}
+
+struct DaeRetargetCtx {
+    bodies: *mut Body,
+    finals: *mut Option<Box<Body>>,
+    nfin: usize,
+    drops: *const u64,
+    hit: *mut u8,
+    held: usize,
+}
+
+fn dae_retarget_chunk(raw: *mut void, c: usize) {
+    // Safety: `raw` outlives `par::chunks`, `drops` is read-only, chunk `c` owns `lo..hi`.
+    let cx = unsafe &*(raw as *const DaeRetargetCtx);
+    let lo = c * CS_CHUNK;
+    let hi = (lo + CS_CHUNK).min(cx.held);
+    for k in lo..hi {
+        let mut mask: u8 = 0;
+        let b = unsafe &mut *(cx.bodies + k);
+        for i in 0..b.insts.len() {
+            let t = b.insts[i];
+            if t.op == O_CALL {
+                let m = unsafe *(cx.drops + b.syms[t.a as usize] as usize);
+                if m != 0 {
+                    retarget_dae(b, i as u32, m);
+                    mask |= 1;
+                }
+            }
+        }
+        if k < cx.nfin {
+            if let Some(fb) = unsafe &mut *(cx.finals + k) {
+                let f = fb.deref_mut();
+                for i in 0..f.insts.len() {
+                    let t = f.insts[i];
+                    if t.op == O_CALL {
+                        let m = unsafe *(cx.drops + f.syms[t.a as usize] as usize);
+                        if m != 0 {
+                            retarget_dae(f, i as u32, m);
+                            mask |= 2;
+                        }
+                    }
+                }
+            }
+        }
+        if mask != 0 {
+            unsafe *(cx.hit + k) = mask;
+        }
+    }
+}
+
+/// Eliminate unused parameters from non-address-taken internal functions and rewrite all direct
+/// call sites across `jobs` workers.
 ///
 /// Must run post-inlining (`Run::finish`) so clean builds and TUC-replayed builds see identical `own` references.
-pub(package) fn dead_args(
+pub(package) fn dead_args_jobs_with_owners(
     pk: &mut Package,
     finals: &mut Vector<Option<Box<Body>>>,
     held: usize,
     touched: &mut Vector<u32>,
+    jobs: u32,
+    owner: &Vector<u32>,
 ) {
     let ns = pk.syms.len();
     if ns == 0 || held == 0 {
         return;
     }
-    let owner = pk.body_owners();
     let mut inelig = Vector::<bool>::new();
     fill(&mut inelig, ns, false);
     let mut sig_nps = Vector::<u32>::new();
@@ -1720,11 +1961,40 @@ pub(package) fn dead_args(
     for q in 0..pk.held.pm_calls.len() {
         inelig[pk.held.pm_calls[q] as usize] = true;
     }
-    for k in 0..held {
-        dae_scan_body(pk, &pk.bodies[k], owner[k], &sig_nps, &agg_rets, &mut inelig, &mut ncalls);
-        if k < finals.len() {
-            if let Some(fb) = &finals[k] {
-                dae_scan_body(pk, fb.deref(), owner[k], &sig_nps, &agg_rets, &mut inelig, &mut ncalls);
+    if jobs <= 1 || held < CS_CHUNK * 2 {
+        for k in 0..held {
+            dae_scan_body(pk, &pk.bodies[k], owner[k], &sig_nps, &agg_rets, &mut inelig, &mut ncalls);
+            if k < finals.len() {
+                if let Some(fb) = &finals[k] {
+                    dae_scan_body(pk, fb.deref(), owner[k], &sig_nps, &agg_rets, &mut inelig, &mut ncalls);
+                }
+            }
+        }
+    } else {
+        let nc = (held + CS_CHUNK - 1) / CS_CHUNK;
+        let mut outs = Vector::<DaeScanOut>::with_capacity(nc);
+        for _ in 0..nc {
+            outs.push(DaeScanOut { inelig: Vector::<u32>::new(), called: Vector::<u32>::new() });
+        }
+        let mut scx = DaeScanCtx {
+            pk: pk,
+            finals: finals.as_ptr(),
+            nfin: finals.len(),
+            owner: owner.as_ptr(),
+            sig_nps: sig_nps.as_ptr(),
+            agg_rets: agg_rets.as_ptr(),
+            inelig_in: inelig.as_ptr(),
+            held: held,
+            out: outs.as_mut_ptr(),
+        };
+        par::chunks(nc, jobs, dae_scan_chunk, &mut scx);
+        for c in 0..nc {
+            let o = outs.at(c);
+            for q in 0..o.inelig.len() {
+                inelig[o.inelig[q] as usize] = true;
+            }
+            for q in 0..o.called.len() {
+                ncalls[o.called[q] as usize] = 1;
             }
         }
     }
@@ -1759,37 +2029,58 @@ pub(package) fn dead_args(
         return;
     }
     // Phase 2: Retarget callers, strip dead params from bodies/finals, and remap `wargs`/`esc`/`span`.
-    for k in 0..held {
-        let mut hit_main = false;
-        let b = pk.bodies.index_mut(k);
-        for i in 0..b.insts.len() {
-            let t = b.insts[i];
-            if t.op == O_CALL {
-                let m = drops[b.syms[t.a as usize] as usize];
-                if m != 0 {
-                    retarget_dae(b, i as u32, m);
-                    hit_main = true;
+    if jobs <= 1 || held < CS_CHUNK * 2 {
+        for k in 0..held {
+            let mut hit_main = false;
+            let b = pk.bodies.index_mut(k);
+            for i in 0..b.insts.len() {
+                let t = b.insts[i];
+                if t.op == O_CALL {
+                    let m = drops[b.syms[t.a as usize] as usize];
+                    if m != 0 {
+                        retarget_dae(b, i as u32, m);
+                        hit_main = true;
+                    }
                 }
             }
-        }
-        let mut hit_fin = false;
-        if k < finals.len() {
-            if let Some(fb) = finals.index_mut(k) {
-                let f = fb.deref_mut();
-                for i in 0..f.insts.len() {
-                    let t = f.insts[i];
-                    if t.op == O_CALL {
-                        let m = drops[f.syms[t.a as usize] as usize];
-                        if m != 0 {
-                            retarget_dae(f, i as u32, m);
-                            hit_fin = true;
+            let mut hit_fin = false;
+            if k < finals.len() {
+                if let Some(fb) = finals.index_mut(k) {
+                    let f = fb.deref_mut();
+                    for i in 0..f.insts.len() {
+                        let t = f.insts[i];
+                        if t.op == O_CALL {
+                            let m = drops[f.syms[t.a as usize] as usize];
+                            if m != 0 {
+                                retarget_dae(f, i as u32, m);
+                                hit_fin = true;
+                            }
                         }
                     }
                 }
             }
+            if hit_main || hit_fin {
+                touched.push(k as u32 | ast::pick(hit_fin, 0x80000000u32, 0u32));
+            }
         }
-        if hit_main || hit_fin {
-            touched.push(k as u32 | ast::pick(hit_fin, 0x80000000u32, 0u32));
+    } else {
+        let nc = (held + CS_CHUNK - 1) / CS_CHUNK;
+        let mut hit = Vector::<u8>::new();
+        fill(&mut hit, held, 0u8);
+        let mut rcx = DaeRetargetCtx {
+            bodies: pk.bodies.as_mut_ptr(),
+            finals: finals.as_mut_ptr(),
+            nfin: finals.len(),
+            drops: drops.as_ptr(),
+            hit: hit.as_mut_ptr(),
+            held: held,
+        };
+        par::chunks(nc, jobs, dae_retarget_chunk, &mut rcx);
+        for k in 0..held {
+            let m = hit[k];
+            if m != 0 {
+                touched.push(k as u32 | ast::pick((m & 2) != 0, 0x80000000u32, 0u32));
+            }
         }
     }
     for s in 0..ns {
@@ -2210,11 +2501,16 @@ struct DupHashCtx {
     bodies: *const Vector<Body>,
     owner: *const u32,
     out: *mut u128,
+    unit_indep: *mut bool,
     held: usize,
 }
 
+const fn dup_sym_pub(y: Sym) bool {
+    return !y.internal && y.linkage != SL_LOCAL || y.used || y.ext || y.sect != NONE;
+}
+
 const fn dup_hash_chunk(raw: *mut void, c: usize) {
-    // Safety: `raw` outlives `par::chunks`, `p`/`bodies`/`owner` are read-only, and chunk `c` writes disjoint indices `lo..hi` of `out`.
+    // Safety: `raw` outlives `par::chunks`, `p`/`bodies`/`owner` are read-only, and chunk `c` writes disjoint indices `lo..hi` of `out` and `unit_indep`.
     let cx = unsafe &*(raw as *const DupHashCtx);
     let p = unsafe &*cx.p;
     let bodies = unsafe &*cx.bodies;
@@ -2230,17 +2526,39 @@ const fn dup_hash_chunk(raw: *mut void, c: usize) {
         if y.own || b.naked || b.tail_call || b.insts.len() == 0 {
             continue;
         }
+        let nm = p.spell(y.name);
+        if nm == "__sc_preempt_check" || nm == "__sc_cancel_tick" {
+            continue;
+        }
+        let mut has_inl_or_ro_local = false;
         let mut h = mix(mix(b.insts.len() as u64, b.blocks.len() as u64), b.sig);
         for i in 0..b.insts.len() {
             let t = b.insts[i];
+            if !has_inl_or_ro_local && (t.op == O_CALLIND || t.op == O_CALL && p.syms[b.syms[t.a as usize] as usize].def != NONE) {
+                has_inl_or_ro_local = true;
+            }
             h = mix(
                 mix(h, t.op as u64 | t.ty as u64 << 8 | t.aux as u64 << 16 | t.a as u64 << 32),
                 t.b as u64 | t.c as u64 << 32,
             );
         }
         for i in 0..b.syms.len() {
-            h = mix(h, b.syms[i]);
+            let s = b.syms[i];
+            h = mix(h, s);
+            if !has_inl_or_ro_local {
+                let sy = p.syms[s as usize];
+                if sy.kind == SK_DATA && sy.def != NONE && p.data[sy.def as usize].readonly {
+                    let d = p.data[sy.def as usize];
+                    for r in d.relocs..d.relocs + d.nrelocs {
+                        if p.syms[p.relocs[r as usize].sym as usize].linkage != SL_GLOBAL {
+                            has_inl_or_ro_local = true;
+                            break;
+                        }
+                    }
+                }
+            }
         }
+        unsafe *(cx.unit_indep + k) = !has_inl_or_ro_local;
         // Store `k + 1` in the low 32 bits so `0` unambiguously marks skipped bodies.
         unsafe *(cx.out + k) = h as u128 << 32 | k as u64 + 1;
     }
@@ -2254,6 +2572,7 @@ pub(package) fn duplicates(
     shape: &Vector<bool>,
     always: &Vector<bool>,
     sole: &Vector<bool>,
+    has_caller: &Vector<bool>,
     bunit: &Vector<u32>,
     unit: &Vector<u32>,
     level: &Vector<u32>,
@@ -2263,11 +2582,20 @@ pub(package) fn duplicates(
     fill(&mut dup, bodies.len(), NONE);
     let mut keys = Vector::<u128>::new();
     let nh = held as usize;
+    let mut unit_indep = Vector::<bool>::new();
     if nh != 0 {
         let mut hashes = Vector::<u128>::new();
         hashes.resize_default(nh);
+        unit_indep.resize_default(nh);
         let nc = (nh + CS_CHUNK - 1) / CS_CHUNK;
-        let mut cx = DupHashCtx { p: p, bodies: bodies, owner: owner.as_ptr(), out: hashes.as_mut_ptr(), held: nh };
+        let mut cx = DupHashCtx {
+            p: p,
+            bodies: bodies,
+            owner: owner.as_ptr(),
+            out: hashes.as_mut_ptr(),
+            unit_indep: unit_indep.as_mut_ptr(),
+            held: nh,
+        };
         par::chunks(nc, jobs, dup_hash_chunk, &mut cx);
         keys.reserve(nh);
         for k in 0..nh {
@@ -2289,9 +2617,14 @@ pub(package) fn duplicates(
         for f in firsts.iter() {
             let c = (*f) as usize;
             let o = p.syms[owner[c] as usize];
-            if level[c] == level[k] && shape[c] == shape[k] && always[c] == always[k] && sole[c] == sole[k] && bunit[c] == bunit[k] && unit[c] == unit[k] && o.linkage == a.linkage && o.sect == a.sect && o.used == a.used && o.no_retain == a.no_retain && o.noinline == a.noinline && o.inline_hint == a.inline_hint && o.cold == a.cold && o.no_pm == a.no_pm && o.sec == a.sec && o.internal == a.internal && o.pkg_internal == a.pkg_internal && o.ext == a.ext && bodies[c].same(
-                &bodies[k],
-            ) {
+            // Unsealed bodies only read `bunit` inside `fold_ptr`; drop `bunit` equality when `fold_ptr` cannot depend on `unit`.
+            // Owner attributes not read on the caller during `Run::job` (`cold`, `no_pm`, `sec`, `no_retain`, `inline_hint`, `pkg_internal`,
+            // and `noinline` once `shape` matches) or only read via `sym_pub` are relaxed via `dup_sym_pub(o) == dup_sym_pub(a)`.
+            let same_bunit = bunit[c] == bunit[k] || unit[c] == NONE && unit[k] == NONE && unit_indep[c];
+            let same_snap_vis = (o.internal || o.linkage == SL_LOCAL) == (a.internal || a.linkage == SL_LOCAL);
+            if level[c] == level[k] && shape[c] == shape[k] && always[c] == always[k] && sole[c] == sole[k] && has_caller[c] == has_caller[k] && unit[c] == unit[k] && same_bunit && same_snap_vis && dup_sym_pub(
+                o,
+            ) == dup_sym_pub(a) && bodies[c].same(&bodies[k]) {
                 d = c as u32;
                 break;
             }
@@ -2755,25 +3088,156 @@ pub(package) fn dedup_dispatch(pk: &mut Package, finals: &mut Vector<Option<Box<
     }
 }
 
+/// Mark callees whose post-opt body/facts/summary can never be read or differ from `seed_sums`,
+/// allowing callers to omit DAG wait edges without races or codegen changes.
+pub(package) fn compute_skip_waits(
+    bodies: &Vector<Body>,
+    held: u32,
+    call_at: &Vector<u32>,
+    calls: &Vector<u32>,
+    live: &Vector<bool>,
+    shape: &Vector<bool>,
+    fx: &Vector<u8>,
+    wargs: &Vector<u64>,
+    esc: &Vector<u64>,
+    out: &mut Vector<bool>,
+) {
+    let n = bodies.len();
+    fill(out, n, false);
+    let nh = (held as usize).min(n);
+    let mut addr_taken = Vector::<bool>::new();
+    fill(&mut addr_taken, nh, false);
+    for k in 0..nh {
+        for q in call_at[k]..call_at[k + 1] {
+            let c = calls[q as usize] as usize;
+            if !live[q as usize] && c < nh {
+                addr_taken[c] = true;
+            }
+        }
+    }
+    for c in 0..nh {
+        if shape[c] || addr_taken[c] {
+            continue;
+        }
+        let b = &bodies[c];
+        if b.blocks.len() == 0 {
+            continue;
+        }
+        let rty_void = b.sig == NONE || (b.pool[b.sig as usize + 2] & 0xFF) == T_NONE as u32 && (b.pool[b.sig as usize + 2] & AGG) == 0;
+        if b.naked {
+            let mut has_live_call = false;
+            for q in call_at[c]..call_at[c + 1] {
+                if live[q as usize] {
+                    has_live_call = true;
+                    break;
+                }
+            }
+            if !has_live_call && rty_void {
+                out[c] = true;
+            }
+            continue;
+        }
+        let np = (b.blocks[0].param_len as u64).min(64);
+        let pmask = if np == 64 {
+            ~0u64
+        } else {
+            (1u64 << np) - 1
+        };
+        if !(np == 0 || wargs[c] == 0 && (esc[c] & pmask) == 0) {
+            continue;
+        }
+        let b0 = b.blocks[0];
+        if b0.len != 0 {
+            let end_op = b.insts[(b0.start + b0.len - 1) as usize].op;
+            if (end_op == O_PANIC || end_op == O_UNREACHABLE) && (b.pflags & PF_TOTAL) == 0 && b0.len <= 160 && (fx[c] & FX_SLOW) != 0 && (fx[c] & ~(FX_STALL | FX_SLOW)) == 0 {
+                out[c] = true;
+                continue;
+            }
+        }
+        if !rty_void {
+            continue;
+        }
+        let mut has_b0_asm = false;
+        if b0.len != 0 {
+            for i in b0.start..b0.start + b0.len {
+                if b.insts[i as usize].op == O_ASM {
+                    has_b0_asm = true;
+                    break;
+                }
+            }
+        }
+        let f = fx[c];
+        let is_pure = f == 0;
+        let is_asm_all = has_b0_asm && (f & (FX_READ | FX_WRITE | FX_STALL | FX_PREEMPT | FX_SLOW)) == (FX_READ | FX_WRITE | FX_STALL | FX_PREEMPT);
+        if !is_pure && !is_asm_all {
+            continue;
+        }
+        let mut risk = false;
+        for k in 0..b.blocks.len() {
+            let bk = b.blocks[k];
+            if bk.len == 0 {
+                continue;
+            }
+            let end_op = b.insts[(bk.start + bk.len - 1) as usize].op;
+            if end_op == O_PANIC || end_op == O_UNREACHABLE {
+                risk = true;
+                break;
+            }
+            for i in bk.start..bk.start + bk.len {
+                let op = b.insts[i as usize].op;
+                if op == O_CALL || op == O_CALLIND || is_pure && op == O_LOAD || op >= O_SDIV && op <= O_UREM {
+                    risk = true;
+                    break;
+                }
+            }
+            if risk {
+                break;
+            }
+        }
+        if !risk {
+            out[c] = true;
+        }
+    }
+}
+
 pub(package) fn waits(
+    p: &Package,
+    bodies: &Vector<Body>,
     n: usize,
+    held: usize,
     call_at: &Vector<u32>,
     calls: &Vector<u32>,
     level: &Vector<u32>,
+    skip_wait: &Vector<bool>,
     seen: &mut Vector<u32>,
     edges: &mut Vector<u64>,
     list: bool,
 ) usize {
     fill(seen, n, NONE);
     let mut ne: usize = 0;
-    for k in 0..n {
+    for k in 0..held {
+        let lk = level[k];
         for q in call_at[k]..call_at[k + 1] {
             let c = calls[q as usize];
-            if level[c as usize] < level[k] && seen[c as usize] != k as u32 {
+            if !skip_wait[c as usize] && level[c as usize] < lk && seen[c as usize] != k as u32 {
                 seen[c as usize] = k as u32;
                 ne += 1;
                 if list {
                     edges.push(c as u64 << 32 | k as u64);
+                }
+            }
+        }
+        let b = &bodies[k];
+        for ls in 0..b.syms.len() {
+            let sy = p.syms[b.syms[ls] as usize];
+            if sy.kind == SK_FUNC && sy.def != NONE {
+                let c = sy.def;
+                if !skip_wait[c as usize] && level[c as usize] < lk && seen[c as usize] != k as u32 {
+                    seen[c as usize] = k as u32;
+                    ne += 1;
+                    if list {
+                        edges.push(c as u64 << 32 | k as u64);
+                    }
                 }
             }
         }
@@ -3182,11 +3646,25 @@ const fn mf_hash_chunk(raw: *mut void, c: usize) {
 ///
 /// Note: decisions are TUC-invariant so clean and cached builds emit byte-identical objects.
 pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep_dead_units: bool, jobs: u32) {
+    if pk.syms.len() < 2 {
+        return;
+    }
+    let owner = pk.body_owners();
+    merge_funcs_jobs_with_owners(pk, held_ref, keep_dead_units, jobs, &owner);
+}
+
+/// Variant of [`merge_funcs_jobs`] reusing a precomputed `pk.body_owners()` map.
+pub(package) fn merge_funcs_jobs_with_owners(
+    pk: &mut Package,
+    held_ref: &Vector<bool>,
+    keep_dead_units: bool,
+    jobs: u32,
+    owner: &Vector<u32>,
+) {
     let ns = pk.syms.len();
     if ns < 2 {
         return;
     }
-    let owner = pk.body_owners();
     let mut addr_taken = Vector::<bool>::new();
     let mut vtbl_ref = Vector::<bool>::new();
     let mut vtbl_data = Vector::<bool>::new();
@@ -3666,15 +4144,25 @@ const fn same_cold_arg_key(a: &ColdArgSite, b: &ColdArgSite) bool {
     return true;
 }
 
-/// Share one `SL_LOCAL` cold wrapper when `>= 3` `BLOCK_RARE` direct calls in a piece pass the same `>= 2` constants.
-pub(package) fn outline_cold_args(pk: &mut Package) {
-    let nb = pk.bodies.len();
-    if nb == 0 {
-        return;
-    }
-    let owner = pk.body_owners();
-    let mut sites = Vector::<ColdArgSite>::with_capacity(nb.min(2048));
-    for bi in 0..nb {
+struct OcArgChunk {
+    lo: usize,
+    hi: usize,
+    sites: Vector<ColdArgSite>,
+}
+
+struct OcArgCtx {
+    pk: *const Package,
+    owner: *const Vector<u32>,
+    chunks: *mut OcArgChunk,
+}
+
+fn oc_arg_scan_chunk(raw: *mut void, c: usize) {
+    // Safety: `raw` outlives `par::chunks`, `pk`/`owner` are read-only, and chunk `c` owns `cx.chunks + c`.
+    let cx = unsafe &*(raw as *const OcArgCtx);
+    let pk = unsafe &*cx.pk;
+    let owner = unsafe &*cx.owner;
+    let ch = unsafe &mut *(cx.chunks + c);
+    for bi in ch.lo..ch.hi {
         let cs = if bi < owner.len() {
             owner[bi]
         } else {
@@ -3752,7 +4240,7 @@ pub(package) fn outline_cold_args(pk: &mut Package) {
                         h = mix_str(mix(h, cval[q] >> 32), pk.spell(pk.syms[(cval[q] & 0xFFFFFFFF) as usize].name));
                     }
                 }
-                sites.push(
+                ch.sites.push(
                     ColdArgSite {
                         hash: h,
                         unit: cy.unit,
@@ -3773,8 +4261,47 @@ pub(package) fn outline_cold_args(pk: &mut Package) {
             }
         }
     }
-    if sites.len() < 3 {
+}
+
+/// Share one `SL_LOCAL` cold wrapper when `>= 3` `BLOCK_RARE` direct calls in a piece pass the same `>= 2` constants.
+pub(package) fn outline_cold_args(pk: &mut Package) {
+    outline_cold_args_jobs(pk, 1);
+}
+
+/// Parallel scan variant of [`outline_cold_args`] scanning candidate sites across `jobs` workers before deterministic wrapper creation.
+pub(package) fn outline_cold_args_jobs(pk: &mut Package, jobs: u32) {
+    if pk.bodies.len() == 0 {
         return;
+    }
+    let owner = pk.body_owners();
+    outline_cold_args_jobs_with_owners(pk, jobs, &owner);
+}
+
+/// Variant of [`outline_cold_args_jobs`] reusing a precomputed `pk.body_owners()` map.
+pub(package) fn outline_cold_args_jobs_with_owners(pk: &mut Package, jobs: u32, owner: &Vector<u32>) {
+    let nb = pk.bodies.len();
+    if nb == 0 {
+        return;
+    }
+    let nc = (nb + CS_CHUNK - 1) / CS_CHUNK;
+    let mut chunks = Vector::<OcArgChunk>::with_capacity(nc);
+    for c in 0..nc {
+        let lo = c * CS_CHUNK;
+        let hi = (lo + CS_CHUNK).min(nb);
+        chunks.push(OcArgChunk { lo: lo, hi: hi, sites: Vector::<ColdArgSite>::new() });
+    }
+    let mut cx = OcArgCtx { pk: pk, owner: owner, chunks: chunks.as_mut_ptr() };
+    par::chunks(nc, jobs, oc_arg_scan_chunk, &mut cx);
+    let mut total_sites: usize = 0;
+    for c in 0..nc {
+        total_sites += chunks[c].sites.len();
+    }
+    if total_sites < 3 {
+        return;
+    }
+    let mut sites = Vector::<ColdArgSite>::with_capacity(total_sites);
+    for c in 0..nc {
+        sites.extend_copy(&chunks[c].sites);
     }
     sites.sort_by(
         |a: &ColdArgSite, b: &ColdArgSite| {
@@ -3802,6 +4329,9 @@ pub(package) fn outline_cold_args(pk: &mut Package) {
                 if c != 0 {
                     return c;
                 }
+            }
+            if a.body != b.body {
+                return a.body.cmp(&b.body);
             }
             return a.inst.cmp(&b.inst);
         },

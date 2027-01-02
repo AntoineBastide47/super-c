@@ -3348,7 +3348,12 @@ extend Isel {
                 } else if !agg && is_mem_ty(vty) && loc.kind == ab::L_REF_REG {
                     let vx = self.vx(v) as usize;
                     let soff = self.vslot[vx];
-                    if soff >= 0 && cr.lv.pos[lir_blk as usize] != NONE && cr.lv.end[vx] == cr.lv.pos[lir_blk as usize] && !cr.lv.reads_after(
+                    let dead_here = if cr.lv.end.len() != 0 {
+                        cr.lv.end[vx] == cr.lv.pos[lir_blk as usize]
+                    } else {
+                        cr.lv.def_blk[vx] == lir_blk && cr.lv.uses[vx] == 1
+                    };
+                    if soff >= 0 && cr.lv.pos[lir_blk as usize] != NONE && dead_here && !cr.lv.reads_after(
                         b,
                         lir_blk,
                         i,

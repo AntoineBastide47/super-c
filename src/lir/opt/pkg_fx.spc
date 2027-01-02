@@ -714,7 +714,11 @@ pub(package) fn effects(
         rp_at[c + 1] += rp_at[c];
     }
     fill(&mut rc, rc_at[n] as usize, 0);
+    let mut rc_site = Vector::<u32>::new();
+    fill(&mut rc_site, rc_at[n] as usize, 0);
     fill(&mut rp, rp_at[n] as usize, 0);
+    let mut rp_edge = Vector::<u32>::new();
+    fill(&mut rp_edge, rp_at[n] as usize, 0);
     let mut put = Vector::<u32>::new();
     put.extend_copy(&rc_at);
     let mut putp = Vector::<u32>::new();
@@ -723,14 +727,18 @@ pub(package) fn effects(
         for x in cs.at[k]..cs.at[k + 1] {
             if cs.live[x as usize] {
                 let c = cs.callee[x as usize] as usize;
-                rc[put[c] as usize] = k as u32;
-                put[c] += 1;
+                let idx = put[c] as usize;
+                rc[idx] = k as u32;
+                rc_site[idx] = x;
+                put[c] = (idx + 1) as u32;
             }
         }
         for x in at[k]..at[k + 1] {
             let c = (pass[x as usize] >> 32) as usize;
-            rp[putp[c] as usize] = k as u32;
-            putp[c] += 1;
+            let idx = putp[c] as usize;
+            rp[idx] = k as u32;
+            rp_edge[idx] = x;
+            putp[c] = (idx + 1) as u32;
         }
     }
     let pre_s = p.find_symbol("__sc_preempt_check");
@@ -755,21 +763,20 @@ pub(package) fn effects(
         wargs[can_b as usize] = 0;
         esc[can_b as usize] = 0;
     }
-    // Phase 2: Bounded worklist fixpoint over call and arg-pass edges, then stall/slow/span passes.
+    // Phase 2: Push-from-callee worklist fixpoint over call and arg-pass edges, then stall/slow/span passes.
     let mut queued = Vector::<bool>::new();
     fill(&mut queued, n, false);
-    let mut work = Vector::<u32>::with_capacity(held);
-    for k in 0..held {
-        let bk = (held - 1 - k) as u32;
-        if bk == pre_b || bk == can_b {
-            continue;
+    let mut work = Vector::<u32>::with_capacity(n);
+    for k in 0..n {
+        if (fx[k] & ~(FX_ARG | FX_SLOW)) != 0 || wargs[k] != 0 || esc[k] != 0 {
+            queued[k] = true;
+            work.push(k as u32);
         }
-        queued[bk as usize] = true;
-        work.push(bk);
     }
-    let bound = held + 134 * (rc.len() + rp.len()) + 1;
+    let mut qhead: usize = 0;
+    let bound = n + 134 * held + 1;
     for _ in 0..bound {
-        if work.len() == 0 {
+        if qhead >= work.len() {
             stalls(&mut fx, bodies, cs, &rc_at, &rc, held);
             if pre_b != NONE {
                 fx[pre_b as usize] = FX_PREEMPT;
@@ -777,61 +784,66 @@ pub(package) fn effects(
             if can_b != NONE {
                 fx[can_b as usize] = FX_READ | FX_PREEMPT;
             }
-            infer_slow_fx(p, bodies, &mut fx, &rc_at, &rc, held, pre_b, can_b);
+            infer_slow_fx(p, bodies, &mut fx, &rc_at, &rc, held, pre_b, can_b, jobs);
             spans(sp, sp_at, esc, &pass, &poff, &at, held);
             return fx;
         }
-        let k = work.pop().unwrap() as usize;
-        queued[k] = false;
-        if k as u32 == pre_b || k as u32 == can_b {
-            continue;
-        }
-        let mut f = fx[k];
-        let mut w = wargs[k];
-        let mut s = esc[k];
-        for x in at[k]..at[k + 1] {
-            let e = pass[x as usize];
-            if (esc[(e >> 32) as usize] >> (e >> 8 & 0xFF) & 1) != 0 {
-                s |= 1u64 << (e & 0xFF);
-            }
-        }
-        for x in cs.at[k]..cs.at[k + 1] {
-            let c = cs.callee[x as usize] as usize;
-            let (a0, a1) = (cs.arg_at[x as usize], cs.arg_at[x as usize + 1]);
-            if !cs.live[x as usize] {
-                continue;
-            }
-            f |= fx[c] & ~(FX_ARG | FX_SLOW);
-            for y in a0..a1 {
-                let q = cs.arg[y as usize] & 0xFF;
-                if (wargs[c] >> q as u64 & 1) == 0 {
+        let c = work[qhead] as usize;
+        qhead += 1;
+        queued[c] = false;
+        let fc = fx[c] & ~(FX_ARG | FX_SLOW);
+        let wc = wargs[c];
+        if fc != 0 || wc != 0 {
+            for y in rc_at[c]..rc_at[c + 1] {
+                let d = rc[y as usize] as usize;
+                if d as u32 == pre_b || d as u32 == can_b {
                     continue;
                 }
-                let r = (cs.arg[y as usize] >> 8) as u8;
-                if r == ROOT_ARGS {
-                    w |= cs.bits[y as usize];
-                    f |= FX_ARG;
-                } else if r == ROOT_ANY {
-                    f |= FX_WRITE;
+                let mut f = fx[d] | fc;
+                let mut w = wargs[d];
+                if wc != 0 {
+                    let x = rc_site[y as usize] as usize;
+                    for ay in cs.arg_at[x]..cs.arg_at[x + 1] {
+                        let q = cs.arg[ay as usize] & 0xFF;
+                        if (wc >> q as u64 & 1) == 0 {
+                            continue;
+                        }
+                        let r = (cs.arg[ay as usize] >> 8) as u8;
+                        if r == ROOT_ARGS {
+                            w |= cs.bits[ay as usize];
+                            f |= FX_ARG;
+                        } else if r == ROOT_ANY {
+                            f |= FX_WRITE;
+                        }
+                    }
+                }
+                if f != fx[d] || w != wargs[d] {
+                    fx[d] = f;
+                    wargs[d] = w;
+                    if !queued[d] {
+                        queued[d] = true;
+                        work.push(d as u32);
+                    }
                 }
             }
         }
-        if f != fx[k] || w != wargs[k] || s != esc[k] {
-            fx[k] = f;
-            wargs[k] = w;
-            esc[k] = s;
-            for y in rc_at[k]..rc_at[k + 1] {
-                let d = rc[y as usize] as usize;
-                if !queued[d] {
-                    queued[d] = true;
-                    work.push(d as u32);
-                }
-            }
-            for y in rp_at[k]..rp_at[k + 1] {
+        let sc = esc[c];
+        if sc != 0 {
+            for y in rp_at[c]..rp_at[c + 1] {
                 let d = rp[y as usize] as usize;
-                if !queued[d] {
-                    queued[d] = true;
-                    work.push(d as u32);
+                if d as u32 == pre_b || d as u32 == can_b {
+                    continue;
+                }
+                let e = pass[rp_edge[y as usize] as usize];
+                if (sc >> (e >> 8 & 0xFF) & 1) != 0 {
+                    let ns = esc[d] | 1u64 << (e & 0xFF);
+                    if ns != esc[d] {
+                        esc[d] = ns;
+                        if !queued[d] {
+                            queued[d] = true;
+                            work.push(d as u32);
+                        }
+                    }
                 }
             }
         }

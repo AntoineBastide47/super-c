@@ -29,7 +29,7 @@ pub(package) struct Run {
     pub(package) edges: Vector<u64>,
     pub(package) order: Vector<u32>,
     fin: UnsafeCell<Vector<u8>>,
-    fin_waiters: atm::Atomic<u32>,
+    pub(package) fin_waiters: atm::Atomic<u32>,
     fin_mu: psync::Mutex<u32>,
     fin_cv: psync::Condvar,
     pk: *const Package,
@@ -42,10 +42,12 @@ pub(package) struct Run {
     pre_insts: Vector<u32>,
     always: Vector<bool>,
     sole: Vector<bool>,
+    has_caller: Vector<bool>,
     unit: Vector<u32>,
     bunit: Vector<u32>,
     bsym: Vector<u32>,
     pub(package) level: Vector<u32>,
+    skip_wait: Vector<bool>,
     dup: Vector<u32>,
     ok: UnsafeCell<Vector<u8>>,
     sums: UnsafeCell<Vector<BodySum>>,
@@ -70,6 +72,10 @@ pub(package) struct Run {
     lines: bool,
     keep_meta: bool,
     pgo_hot: u64,
+    sym_vec: Vector<u8>,
+    sym_vfn: Vector<u8>,
+    preempt_sym: u32,
+    cancel_sym: u32,
 }
 
 // `Run::use_cache` hashes every optimizer-relevant setting on `Package`; update it if size changes.
@@ -90,7 +96,7 @@ extend Run {
     /// Build the optimization DAG and move `pk.bodies` into `Run` until [`finish`].
     /// Bodies of `sealed` units only inline within their own unit.
     pub(package) fn new(pk: &mut Package, sealed: &Vector<bool>, cf: Config) Run {
-        direct_calls(pk);
+        direct_calls_jobs(pk, cf.jobs);
         specialize(pk);
         let mut bodies = replace(&mut pk.bodies, Vector::<Body>::new());
         if bodies.capacity() - bodies.len() > bodies.len() / 2 {
@@ -269,6 +275,26 @@ extend Run {
                 }
             }
         }
+        let mut has_caller = Vector::<bool>::new();
+        fill(&mut has_caller, n, false);
+        for d in 0..p.data.len() {
+            let dd = p.data[d];
+            for q in dd.relocs..dd.relocs + dd.nrelocs {
+                let sy = p.syms[p.relocs[q as usize].sym as usize];
+                if sy.kind == SK_FUNC && sy.def != NONE {
+                    has_caller[sy.def as usize] = true;
+                }
+            }
+        }
+        for caller in 0..n {
+            let cu = unit[caller];
+            for q in call_at[caller]..call_at[caller + 1] {
+                let callee = calls[q as usize] as usize;
+                if callee != caller && (unit[callee] == NONE || unit[callee] == cu) {
+                    has_caller[callee] = true;
+                }
+            }
+        }
         let mut pre_insts = Vector::<u32>::with_capacity(n);
         for k in 0..held as usize {
             pre_insts.push(bodies[k].insts.len() as u32);
@@ -303,18 +329,33 @@ extend Run {
             order[at[level[i] as usize] as usize] = i as u32;
             at[level[i] as usize] += 1;
         }
+        let mut skip_wait = Vector::<bool>::new();
+        compute_skip_waits(&bodies, held, &call_at, &calls, &cs.live, &shape, &fx, &wargs, &esc, &mut skip_wait);
         let mut seen = Vector::<u32>::new();
         let mut edges = Vector::<u64>::new();
-        let ne = waits(n, &call_at, &calls, &level, &mut seen, &mut edges, false);
+        let ne = waits(p, &bodies, n, held as usize, &call_at, &calls, &level, &skip_wait, &mut seen, &mut edges, false);
         edges.reserve_exact(ne);
-        let _ = waits(n, &call_at, &calls, &level, &mut seen, &mut edges, true);
+        let _ = waits(p, &bodies, n, held as usize, &call_at, &calls, &level, &skip_wait, &mut seen, &mut edges, true);
         let mut bsym = owner;
         for k in held as usize..n {
             bsym.push(hd.syms[k - held as usize]);
         }
         // Phase 3: run top-down interprocedural facts, duplicate-body dedup, and initialize worker scratch/summaries.
         prop_top_down(p, &mut bodies, held, &bsym);
-        let dup = duplicates(p, &bodies, held, &bsym, &shape, &always, &sole, &bunit, &unit, &level, cf.jobs);
+        let dup = duplicates(
+            p,
+            &bodies,
+            held,
+            &bsym,
+            &shape,
+            &always,
+            &sole,
+            &has_caller,
+            &bunit,
+            &unit,
+            &level,
+            cf.jobs,
+        );
         for k in 0..held as usize {
             if dup[k] != NONE {
                 edges.push(dup[k] as u64 << 32 | k as u64);
@@ -372,6 +413,37 @@ extend Run {
                 }
             }
         }
+        let nsyms = p.syms.len();
+        let mut sym_vec = Vector::<u8>::with_capacity(nsyms);
+        let mut sym_vfn = Vector::<u8>::with_capacity(nsyms);
+        let mut preempt_sym = NONE;
+        let mut cancel_sym = NONE;
+        for s in 0..nsyms {
+            let sy = p.syms[s];
+            let mut vs: u8 = lu::VSYM_NONE;
+            let mut f: u8 = 0;
+            if sy.kind == SK_FUNC {
+                let nm = p.spell(sy.name);
+                if nm == "__sc_preempt_check" {
+                    preempt_sym = s as u32;
+                } else if nm == "__sc_cancel_tick" {
+                    cancel_sym = s as u32;
+                } else if nm.len() >= 15 && nm.contains("Vector__") {
+                    if nm.ends_with("__grow_for") {
+                        vs = lu::VSYM_GROW_FOR;
+                    } else if nm.ends_with("__reserve") || nm.ends_with("__reserve_exact") {
+                        vs = lu::VSYM_RESERVE;
+                    } else if nm.ends_with("__with_capacity") || nm.ends_with("__with_capacity_in") {
+                        vs = lu::VSYM_WITH_CAP;
+                    }
+                }
+                if p.vfloat && sy.def == NONE {
+                    f = lu::lane_fn(nm);
+                }
+            }
+            sym_vec.push(vs);
+            sym_vfn.push(f);
+        }
         return Run {
             edges: edges,
             order: order,
@@ -387,9 +459,11 @@ extend Run {
             unit: unit,
             always: always,
             sole: sole,
+            has_caller: has_caller,
             bunit: bunit,
             bsym: bsym,
             level: level,
+            skip_wait: skip_wait,
             dup: dup,
             ok: UnsafeCell::<Vector<u8>>::new(ok),
             sums: UnsafeCell::<Vector<BodySum>>::new(sums),
@@ -416,6 +490,10 @@ extend Run {
             lines: keep_lines,
             keep_meta: keep_meta,
             pgo_hot: pgo_hot,
+            sym_vec: sym_vec,
+            sym_vfn: sym_vfn,
+            preempt_sym: preempt_sym,
+            cancel_sym: cancel_sym,
         };
     }
 
@@ -628,7 +706,7 @@ extend Run {
             sc.o.forget();
         }
         let _ = sc.o.run(p, b, inlined || lowered || fwd0);
-        let warm = r.inline && warm_copies(b, &mut sc.il.only);
+        let warm = r.inline && sc.o.has_dcall() && warm_copies(b, &mut sc.il.only);
         if warm {
             r.await_marked(p, j, b, &sc.il.only);
             let acyc2 = sc.o.known_acyclic();
@@ -642,12 +720,13 @@ extend Run {
                 r.load_sums(p, j, b, &rd, &mut sc.o);
                 sc.o.forget();
                 let _ = sc.o.run(p, b, true);
-                let _ = sc.o.run(p, b, false);
+                if sc.o.last_post_changed {
+                    let _ = sc.o.run(p, b, false);
+                }
             }
         }
-        if r.inline && r.direct_known(p, j, b, &mut sc.il.only, &rd) {
+        if r.inline && sc.o.has_callind() && r.direct_known(p, j, b, &mut sc.il.only, &rd) {
             let known_acyc = sc.o.known_acyclic();
-            sc.o.forget();
             let more = sc.il.run(p, &rd, &r.level, &r.unit, j, r.sole[j as usize], c_always, known_acyc, inl_bu, b);
             if rep_on {
                 drain_inline(p, fn_name, &mut sc.il.events, &mut rep_batch);
@@ -656,46 +735,60 @@ extend Run {
             r.await_lower_syms(p, j, b);
             r.load_sums(p, j, b, &rd, &mut sc.o);
             if more {
+                sc.o.forget();
                 let _ = sc.o.run(p, b, true);
+            } else {
+                sc.o.forget_insts();
             }
         }
+        let mut p2_cfg_dirty = false;
         let sw_nb2 = b.blocks.len();
-        if p.switch_tree && sws::lower(b, p.ptr_bytes, p.switch_tables) {
+        if p.switch_tree && sc.o.has_switch_work(p.switch_tables) && sws::lower(b, p.ptr_bytes, p.switch_tables) {
             sync_switch_counts(b, sw_nb2);
             sc.o.forget();
-            let _ = sc.o.run(p, b, true);
+            let _ = sc.o.run_light(p, b, true);
+            p2_cfg_dirty = true;
         }
         if sc.o.dead_allocs(p, b) {
-            let _ = sc.o.run(p, b, true);
+            let _ = sc.o.run_dirty(p, b, true, DIRTY_VAL | DIRTY_MEM | DIRTY_SLOT);
         }
         let returned = sc.o.return_slot(p, b);
         if returned {
-            let _ = sc.o.run(p, b, true);
+            let _ = sc.o.run_dirty(p, b, true, DIRTY_VAL | DIRTY_MEM);
         }
         if sc.o.results_in_place(p, b) {
-            let _ = sc.o.run(p, b, false);
+            let _ = sc.o.run_dirty(p, b, false, DIRTY_VAL | DIRTY_MEM | DIRTY_SLOT);
         }
         if sc.o.forward_tail_enum(p, b) {
-            let _ = sc.o.run(p, b, true);
+            let _ = sc.o.run_light(p, b, true);
+            p2_cfg_dirty = true;
         }
         if sc.o.tail_self(p, b, j) {
-            let _ = sc.o.run(p, b, true);
+            let _ = sc.o.run_light(p, b, true);
+            p2_cfg_dirty = true;
         }
-        if r.inline && b.insts.len() as u32 <= il::SELF_PEEL_INIT && sc.il.peel_self(p, j, inl_bu, b) {
+        if r.inline && b.insts.len() as u32 <= il::SELF_PEEL_INIT && sc.o.may_self_call(p, b, j) && sc.il.peel_self(
+            p,
+            j,
+            inl_bu,
+            b,
+        ) {
             sc.o.forget();
-            let _ = sc.o.run(p, b, true);
+            let _ = sc.o.run_light(p, b, true);
+            p2_cfg_dirty = true;
         }
         let bu = r.cf.loops;
         if sc.o.narrow_ints(p, b, bu.vector != 0) {
-            let _ = sc.o.run(p, b, true);
+            let _ = sc.o.run_light(p, b, true);
         }
         if sc.o.split_pairs(p, b) {
-            let _ = sc.o.run(p, b, true);
+            let _ = sc.o.run_light(p, b, true);
         }
+        let can_snap = r.can_snap(p, j);
         let vec = p.cpu_of(b).vector;
         let mut wpre = Option::<Body>::None;
         let can_inline_size = il::bounded(b, r.cf.inline) || r.pgo_hot != 0 && il::bounded_pgo(b, r.cf.inline);
-        if vec != 0 && r.inline && r.shape[j as usize] && !b.naked && (can_inline_size || r.always[j as usize]) && wd::has_wide(
+        if vec != 0 && r.inline && r.shape[j as usize] && can_snap && !b.naked && (can_inline_size || r.always[j as usize]) && sc.o.has_wide(
             b,
             vec,
         ) {
@@ -703,26 +796,33 @@ extend Run {
             b.copy_into(&mut s);
             wpre = Some(s);
         }
+        let sw_slots0 = b.slots.len();
         if sc.o.split_wide(p, b) {
-            let _ = sc.o.run(p, b, true);
+            let wd_dirty = ast::pick(b.slots.len() != sw_slots0, DIRTY_VAL | DIRTY_SLOT, DIRTY_VAL);
+            let _ = sc.o.run_dirty(p, b, true, wd_dirty);
         }
         if sc.o.promote_places(p, b, false) {
-            let _ = sc.o.run(p, b, true);
+            let _ = sc.o.run_dirty(p, b, true, DIRTY_VAL | DIRTY_SLOT | DIRTY_CFG);
         }
         if bu.vector != 0 && sc.o.unnest(p, b) {
-            let _ = sc.o.run(p, b, true);
+            let _ = sc.o.run_light(p, b, true);
+            p2_cfg_dirty = true;
         }
         if bu.vector != 0 && sc.o.merge_heads(p, b) {
-            let _ = sc.o.run(p, b, true);
+            let _ = sc.o.run_light(p, b, true);
+            p2_cfg_dirty = true;
         }
         if bu.vector != 0 && sc.o.sink_heads(p, b) {
-            let _ = sc.o.run(p, b, true);
+            let _ = sc.o.run_light(p, b, true);
         }
         if bu.vector != 0 && sc.o.pointer_counts(p, b) {
-            let _ = sc.o.run(p, b, true);
+            let _ = sc.o.run_light(p, b, true);
+        }
+        if p2_cfg_dirty {
+            let _ = sc.o.post_cfg_tail(p, b);
         }
         // Phase 3: loop normalization, iterative loop optimization/vectorization rounds, rotation, and SLP vectorization.
-        let snap = r.inline && r.shape[j as usize] && bu.vector != 0 && !packed(b);
+        let snap = r.inline && r.shape[j as usize] && can_snap && bu.vector != 0 && !packed(b);
         let want = snap && (il::bounded(b, r.cf.inline) || r.pgo_hot != 0 && il::bounded_pgo(b, r.cf.inline) || r.always[j as usize]);
         let straight = want && sc.o.straight(p, b);
         let mut pre = if want && !straight {
@@ -770,7 +870,7 @@ extend Run {
         } else if exposed_any {
             let _ = sc.o.post_loop_cleanup(p, b);
         }
-        if exposed_any && r.inline && warm_copies(b, &mut sc.il.only) {
+        if exposed_any && r.inline && sc.o.has_dcall() && warm_copies(b, &mut sc.il.only) {
             r.await_marked(p, j, b, &sc.il.only);
             let acyc3 = sc.o.known_acyclic();
             let more = sc.il.run(p, &rd, &r.level, &r.unit, j, r.sole[j as usize], c_always, acyc3, inl_bu, b);
@@ -783,7 +883,9 @@ extend Run {
                 r.load_sums(p, j, b, &rd, &mut sc.o);
                 sc.o.forget();
                 let _ = sc.o.run(p, b, true);
-                let _ = sc.o.run(p, b, false);
+                if sc.o.last_post_changed {
+                    let _ = sc.o.run(p, b, false);
+                }
             }
         }
         let rotated = bu.rotate != 0 && sc.o.rotate(p, b, bu.rotate);
@@ -805,10 +907,12 @@ extend Run {
             );
         }
         if sc.o.split_pairs(p, b) {
-            let _ = sc.o.run(p, b, true);
+            let _ = sc.o.run_light(p, b, true);
         }
+        let sw_slots1 = b.slots.len();
         if sc.o.unr.wide && sc.o.split_wide(p, b) {
-            let _ = sc.o.run(p, b, true);
+            let wd_dirty = ast::pick(b.slots.len() != sw_slots1, DIRTY_VAL | DIRTY_SLOT, DIRTY_VAL);
+            let _ = sc.o.run_dirty(p, b, true, wd_dirty);
         }
         if r.report && sc.o.unr.rejected.len() != 0 {
             r.vec_report(p, &sc.o.unr.rejected);
@@ -821,7 +925,7 @@ extend Run {
         }
         let has_fdiv = (bu.vector != 0 || bu.peel != 0 || bu.partial != 0) && sc.o.has_fdiv_sqrt(b);
         if has_fdiv && schedule_fp_chains(b, p.ptr_bytes) {
-            sc.o.forget();
+            sc.o.forget_insts();
         }
         if bu.vector != 0 {
             let form = sc.o.slp(p, b);
@@ -835,7 +939,7 @@ extend Run {
                 recycle(&mut sc, s);
             }
             if slped && bu.partial != 0 && sc.o.unroll_slp_loops(p, b, bu.partial) {
-                let _ = sc.o.run(p, b, true);
+                let _ = sc.o.run_dirty(p, b, true, DIRTY_VAL | DIRTY_CFG);
             }
         }
         if rep_on {
@@ -845,35 +949,53 @@ extend Run {
             }
         }
         // Phase 4: post-vector cleanup, late switch/IV/reassoc/FP-chain passes, optional TV check, summary & cache publication.
-        let stripped = strip_assumes(b);
+        let stripped = sc.o.has_assume() && strip_assumes(b);
         if stripped {
-            sc.o.forget();
+            sc.o.forget_insts();
         }
         let placed = sc.o.promote_places(p, b, true);
         let vector = p.cpu_of(b).vector;
-        let minmax = vector != 0 && p.vops != 0 && vec_minmaxes(
+        let minmax = vector != 0 && p.vops != 0 && sc.o.has_vec_minmax() && vec_minmaxes(
             b,
             vector,
             p.vec_absd,
             ast::pick(p.vops != VOPS_ALL && vector >= 32, 8u32, 4u32),
         );
         if minmax {
-            sc.o.forget();
+            sc.o.forget_insts();
         }
         let cloned = sc.o.clone_checks(p, b);
-        if sc.o.dead_allocs(p, b) || placed || minmax || cloned {
-            let _ = sc.o.run(p, b, true);
+        let da = sc.o.dead_allocs(p, b);
+        let mut d4: u8 = 0;
+        if da {
+            d4 |= DIRTY_VAL | DIRTY_MEM | DIRTY_SLOT;
+        }
+        if placed {
+            d4 |= DIRTY_VAL | DIRTY_SLOT | DIRTY_CFG;
+        }
+        if minmax {
+            d4 |= DIRTY_VAL;
+        }
+        if cloned {
+            d4 |= DIRTY_VAL | DIRTY_CFG;
+        }
+        if d4 != 0 {
+            let _ = sc.o.run_dirty(p, b, true, d4);
         }
         if !returned && sc.o.return_slot(p, b) {
-            let _ = sc.o.run(p, b, true);
+            let _ = sc.o.run_dirty(p, b, true, DIRTY_VAL | DIRTY_MEM);
         }
         let sw_nb3 = b.blocks.len();
-        let sw_late = p.switch_tree && sws::lower(b, p.ptr_bytes, p.switch_tables);
-        let sel_late = p.switch_tree && p.switch_tables && sws::select_ptradd_chains(b, p.ptr_bytes, p.switch_tables);
+        let sw_late = p.switch_tree && sc.o.has_switch_work(p.switch_tables) && sws::lower(
+            b,
+            p.ptr_bytes,
+            p.switch_tables,
+        );
+        let sel_late = sw_late && p.switch_tables && sws::select_ptradd_chains(b, p.ptr_bytes, p.switch_tables);
         if sw_late || sel_late {
             sync_switch_counts(b, sw_nb3);
             sc.o.forget();
-            let _ = sc.o.run(p, b, true);
+            let _ = sc.o.run_dirty(p, b, true, DIRTY_VAL | DIRTY_CFG);
         }
         if p.postinc {
             let _ = sc.o.pointer_ivs(p, b);
@@ -888,12 +1010,12 @@ extend Run {
             let _ = sc.o.hoist_large_offsets(p, b);
         }
         let so = &mut sc.o;
-        if ret_edges(b, &mut so.mark, &mut so.edges) {
+        if b.blocks.len() >= 2 && so.has_br() && ret_edges(b, &mut so.mark, &mut so.edges) {
             so.forget();
         }
         let _ = param_twins(b, p.ptr_bytes);
         if has_fdiv && schedule_fp_chains(b, p.ptr_bytes) {
-            sc.o.forget();
+            sc.o.forget_insts();
         }
         sc.o.estimate(p, b);
         let _ = sc.o.fold_eq_edge_args(b);
@@ -958,7 +1080,7 @@ extend Run {
                 recycle(&mut sc, w);
             }
         }
-        let mut fits = r.inline && r.shape[j as usize];
+        let mut fits = r.inline && r.shape[j as usize] && can_snap;
         let keep = snap && (packed(b) || rotated);
         let mut form = Option::<Body>::None;
         switch pre {
@@ -1057,9 +1179,31 @@ extend Run {
         let _ = self.fin_waiters.fetch_sub(1, atm::MemoryOrder::SeqCst);
     }
 
+    const fn can_snap(self: &Self, p: &Package, j: u32) bool {
+        if self.has_caller[j as usize] {
+            return true;
+        }
+        if self.unit[j as usize] != NONE {
+            return false;
+        }
+        let s = self.bsym[j as usize];
+        if s != NONE {
+            let sy = p.syms[s as usize];
+            if sy.internal || sy.linkage == SL_LOCAL {
+                return false;
+            }
+        }
+        return true;
+    }
+
     fn key_of(self: &Self, p: &Package, j: u32, b: &Body, ins: &mut Vector<u32>) u128 {
         let mut h = ch::Hash128 { a: (self.oc.cfg >> 64) as u64, b: self.oc.cfg as u64 };
-        h.w(self.shape[j as usize] as u64 | self.always[j as usize] as u64 << 1 | self.sole[j as usize] as u64 << 2);
+        h.w(
+            self.shape[j as usize] as u64 | self.always[j as usize] as u64 << 1 | self.sole[j as usize] as u64 << 2 | self.can_snap(
+                p,
+                j,
+            ) as u64 << 3,
+        );
         ch::body_hash(&mut h, p, b, false, self.lines, ins);
         return h.key();
     }
@@ -1102,21 +1246,27 @@ extend Run {
         }
         let c = y.def as usize;
         let lower = self.level[c] < self.level[j as usize];
+        let skipped = lower && self.skip_wait[c];
         let sealed = self.unit[c] != NONE && self.unit[c] != self.unit[j as usize];
-        h.w(1 | lower as u64 << 1 | sealed as u64 << 2);
-        if !lower && c < self.seed_sums.len() {
+        h.w(1 | lower as u64 << 1 | sealed as u64 << 2 | skipped as u64 << 3);
+        if (!lower || skipped) && c < self.seed_sums.len() {
             let ss = self.seed_sums[c];
             h.w(ss.ret_flags as u64 | ss.ret_rel as u64 << 16);
             h.w(ss.ret_lo as u64);
             h.w(ss.ret_hi as u64);
             h.w(ss.rel0);
             h.w(ss.rel1);
+            if skipped {
+                h.w(ss.fx);
+                h.w(ss.wargs);
+                h.w(ss.esc);
+            }
         }
     }
 
     fn result_read(self: &Self, h: &mut ch::Hash128, p: &Package, j: u32, s: u32, wait: bool) {
         let y = p.syms[s as usize];
-        if y.kind != SK_FUNC || y.def == NONE || self.level[y.def as usize] >= self.level[j as usize] {
+        if y.kind != SK_FUNC || y.def == NONE || self.level[y.def as usize] >= self.level[j as usize] || self.skip_wait[y.def as usize] {
             h.w(0);
             return;
         }
@@ -1224,6 +1374,16 @@ extend Run {
         }
     }
 
+    @always_inline
+    const fn stamp_first(st: &mut Vector<u32>, id: u32, gen: u32) bool {
+        let idx = id as usize;
+        if st[idx] == gen {
+            return false;
+        }
+        st[idx] = gen;
+        return true;
+    }
+
     fn record(
         self: &Self,
         p: &Package,
@@ -1236,25 +1396,43 @@ extend Run {
         rc: &mut RecScratch,
     ) {
         let base = unsafe (*self.bodies.get()).as_mut_ptr();
-        rc.syms.truncate(0);
-        rc.seen.clear();
+        let nsyms = p.syms.len();
+        let nbodies = self.bsym.len();
+        if rc.seen_st.len() < nsyms {
+            rc.seen_st.resize_default(nsyms);
+        }
+        if rc.cseen_st.len() < nsyms {
+            rc.cseen_st.resize_default(nsyms);
+        }
+        if rc.took_st.len() < nbodies {
+            rc.took_st.resize_default(nbodies);
+        }
+        if rc.rseen_st.len() < nbodies {
+            rc.rseen_st.resize_default(nbodies);
+        }
+        rc.stamp = rc.stamp.wrapping_add(1);
+        if rc.stamp == 0 {
+            rc.stamp = 1;
+            rc.seen_st.assign_fill(rc.seen_st.len(), 0);
+            rc.cseen_st.assign_fill(rc.cseen_st.len(), 0);
+            rc.took_st.assign_fill(rc.took_st.len(), 0);
+            rc.rseen_st.assign_fill(rc.rseen_st.len(), 0);
+        }
+        let gen = rc.stamp;
+        rc.syms.truncate_copy(0);
         for q in 0..ins.len() {
-            if !rc.seen.contains(&ins[q]) {
-                rc.seen.insert(ins[q]);
+            if Run::stamp_first(&mut rc.seen_st, ins[q], gen) {
                 rc.syms.push(ins[q]);
             }
         }
-        rc.took.clear();
         let copies = rd.took();
         for q in 0..copies.len() {
-            if rc.took.contains(&copies[q]) {
+            if !Run::stamp_first(&mut rc.took_st, copies[q], gen) {
                 continue;
             }
-            rc.took.insert(copies[q]);
             let c = rd.body(copies[q]);
             for i in 0..c.syms.len() {
-                if !rc.seen.contains(&c.syms[i]) {
-                    rc.seen.insert(c.syms[i]);
+                if Run::stamp_first(&mut rc.seen_st, c.syms[i], gen) {
                     rc.syms.push(c.syms[i]);
                 }
             }
@@ -1269,29 +1447,24 @@ extend Run {
             let d = p.data[y.def as usize];
             for r in d.relocs..d.relocs + d.nrelocs {
                 let t = p.relocs[r as usize].sym;
-                if !rc.seen.contains(&t) {
-                    rc.seen.insert(t);
+                if Run::stamp_first(&mut rc.seen_st, t, gen) {
                     rc.syms.push(t);
                 }
             }
         }
         let cl = rd.calls();
-        rc.calls.truncate(0);
-        rc.cseen.clear();
+        rc.calls.truncate_copy(0);
         for q in 0..cl.len() {
-            if !rc.cseen.contains(&cl[q]) {
-                rc.cseen.insert(cl[q]);
+            if Run::stamp_first(&mut rc.cseen_st, cl[q], gen) {
                 rc.calls.push(cl[q]);
             }
         }
         let rl = rd.read();
-        rc.reads.truncate(0);
-        rc.rseen.clear();
+        rc.reads.truncate_copy(0);
         for q in 0..rl.len() {
-            if rc.rseen.contains(&rl[q]) {
+            if !Run::stamp_first(&mut rc.rseen_st, rl[q], gen) {
                 continue;
             }
-            rc.rseen.insert(rl[q]);
             let s = self.bsym[rl[q] as usize];
             if s == NONE {
                 return;
@@ -1312,6 +1485,11 @@ extend Run {
 
     const fn ready(self: &Self, p: &Package, j: u32, sc: &mut Box<Scratch>) {
         sc.o.forget();
+        sc.o.pkg_sym_vec = self.sym_vec.as_ptr();
+        sc.o.pkg_sym_vfn = self.sym_vfn.as_ptr();
+        sc.o.pkg_sym_n = self.sym_vec.len();
+        sc.o.pkg_preempt_sym = self.preempt_sym;
+        sc.o.pkg_cancel_sym = self.cancel_sym;
         sc.o.has_csum.truncate(0);
         sc.o.csums.truncate(0);
         sc.o.shared = &self.pools;
@@ -1320,13 +1498,14 @@ extend Run {
         sc.o.defer_div = self.cf.loops.vector != 0 && p.cpu.vector != 0;
         sc.o.deferred = false;
         sc.il.pgo_hot = self.pgo_hot;
+        sc.il.skip_wait = &self.skip_wait;
     }
 
     fn await_lower_syms(self: &Self, p: &Package, j: u32, b: &Body) {
         let lj = self.level[j as usize];
         for ls in 0..b.syms.len() {
             let sy = p.syms[b.syms[ls] as usize];
-            if sy.kind == SK_FUNC && sy.def != NONE && self.level[sy.def as usize] < lj {
+            if sy.kind == SK_FUNC && sy.def != NONE && !self.skip_wait[sy.def as usize] && self.level[sy.def as usize] < lj {
                 self.await_done(sy.def);
             }
         }
@@ -1354,7 +1533,11 @@ extend Run {
                 rd.call(s);
                 if self.level[sy.def as usize] < lj {
                     o.has_csum.push(true);
-                    o.csums.push(rd.summary(sy.def));
+                    if self.skip_wait[sy.def as usize] {
+                        o.csums.push(self.seed_sums[sy.def as usize]);
+                    } else {
+                        o.csums.push(rd.summary(sy.def));
+                    }
                     continue;
                 }
                 let ss = self.seed_sums[sy.def as usize];
@@ -1382,7 +1565,7 @@ extend Run {
     fn await_marked(self: &Self, p: &Package, j: u32, b: &Body, only: &Vector<bool>) {
         for i in 0..only.len() {
             let c = self.marked_callee(p, j, b, only, i);
-            if c != NONE {
+            if c != NONE && !self.skip_wait[c as usize] {
                 self.await_done(c);
             }
         }
@@ -1443,7 +1626,7 @@ extend Run {
     }
 
     /// Move final optimized bodies back into `pk`, run post-inlining DAE/const-slot/zero-fill
-    /// passes, mark `Sym.rare_callee`, and commit `.opt_cache` if enabled.
+    /// passes, mark `Sym.rare_callee`, and retain held `.opt_cache` entries (caller commits via [`take_oc`]).
     pub(package) fn finish(self: &mut Self, pk: &mut Package) {
         let mut sc = {
             let ws = self.worker_sc.get_mut();
@@ -1488,23 +1671,23 @@ extend Run {
             for k in self.held as usize..pk.bodies.len() {
                 self.oc.keep_key(k as u32, pk.held.keys[k - self.held as usize]);
             }
-            self.oc.commit();
         }
         sc.o.has_csum.truncate(0);
         sc.o.csums.truncate(0);
-        eval_const_loops(pk, finals, &mut sc.o);
-        const_slots(pk, finals, self.cf.jobs);
-        fold_string_builders(pk, finals, &mut sc.o);
-        fold_print_bufs(pk, finals, &mut sc.o);
-        symbol_tables(pk, finals);
-        zero_fill_bodies(pk, finals, &mut sc.o, self.cf.jobs);
-        direct_calls(pk);
+        let owner = pk.body_owners();
+        eval_const_loops_jobs_with_owners(pk, finals, &mut sc.o, self.cf.jobs, &owner);
+        const_slots_with_owners(pk, finals, self.cf.jobs, &owner);
+        fold_string_builders_jobs_with_owners(pk, finals, &mut sc.o, self.cf.jobs, &owner);
+        fold_print_bufs_jobs_with_owners(pk, finals, &mut sc.o, self.cf.jobs, &owner);
+        symbol_tables_with_owners(pk, finals, &owner);
+        zero_fill_bodies_with_owners(pk, finals, &mut sc.o, self.cf.jobs, &owner);
+        direct_calls_jobs(pk, self.cf.jobs);
         dedup_dispatch(pk, finals, self.held, &mut sc.o);
         let mut dae_touched = Vector::<u32>::new();
         let mut dae_pass = Vector::<u32>::new();
         for _ in 0..4 {
             dae_pass.truncate(0);
-            dead_args(pk, finals, self.held as usize, &mut dae_pass);
+            dead_args_jobs_with_owners(pk, finals, self.held as usize, &mut dae_pass, self.cf.jobs, &owner);
             if dae_pass.len() == 0 {
                 break;
             }
@@ -1515,21 +1698,41 @@ extend Run {
             let mut seen_f = Vector::<bool>::new();
             seen_m.resize_default(pk.bodies.len());
             seen_f.resize_default(finals.len());
+            let mut todo = Vector::<u32>::with_capacity(dae_touched.len() * 2);
             for q in 0..dae_touched.len() {
                 let tag = dae_touched[q];
                 let k = (tag & 0x7FFFFFFFu32) as usize;
                 if k < pk.bodies.len() && !seen_m[k] {
                     seen_m[k] = true;
-                    let mut body = replace(pk.bodies.index_mut(k), Body::empty());
-                    sc.o.renumber(pk, &mut body);
-                    *pk.bodies.index_mut(k) = body;
+                    todo.push(k as u32);
                 }
-                if (tag & 0x80000000u32) != 0 && k < finals.len() && !seen_f[k] {
+                if (tag & 0x80000000u32) != 0 && k < finals.len() && !seen_f[k] && finals[k].is_some() {
                     seen_f[k] = true;
-                    if let Some(fb) = finals.index_mut(k) {
+                    todo.push(k as u32 | 0x80000000u32);
+                }
+            }
+            if todo.len() <= 16 || self.cf.jobs <= 1 {
+                for qi in 0..todo.len() {
+                    let item = todo[qi];
+                    let k = (item & 0x7FFFFFFFu32) as usize;
+                    if (item & 0x80000000u32) == 0 {
+                        let mut body = replace(pk.bodies.index_mut(k), Body::empty());
+                        sc.o.renumber(pk, &mut body);
+                        *pk.bodies.index_mut(k) = body;
+                    } else if let Some(fb) = finals.index_mut(k) {
                         sc.o.renumber(pk, fb.deref_mut());
                     }
                 }
+            } else {
+                let nc = (todo.len() + DAE_RENUM_CHUNK - 1) / DAE_RENUM_CHUNK;
+                let mut rcx = DaeRenumCtx {
+                    pk: pk,
+                    bodies: pk.bodies.as_mut_ptr(),
+                    finals: finals.as_mut_ptr(),
+                    todo: &todo,
+                    ntodo: todo.len(),
+                };
+                par::chunks(nc, self.cf.jobs, dae_renum_chunk, &mut rcx);
             }
         }
         for s in 0..pk.syms.len() {
@@ -1538,8 +1741,17 @@ extend Run {
                 self.wargs[y.def as usize] = y.wargs;
             }
         }
-        mark_rare_callees(pk, self.held);
+        mark_rare_callees(pk, self.held, self.cf.jobs);
         self.pools.free.give(sc);
+    }
+
+    /// Move the active `.opt_cache` handle out of `Run` so `commit()` can run asynchronously
+    /// after `lhold::records` finishes reading `entry_of` / `main_unchanged`.
+    pub(package) fn take_oc(self: &mut Self) Option<Box<oc::Cache>> {
+        if !self.oc.on {
+            return None;
+        }
+        return Some(Box::new(replace(&mut self.oc, oc::Cache::off())));
     }
 
     /// Read-only view of pre-final inlinable bodies (`finals`) still referenced by `lhold::record`
@@ -1732,6 +1944,35 @@ fn out_hash_with(
         ch::body_hash(&mut h, p, b, false, lines, refs);
     }
     return h.key();
+}
+
+const DAE_RENUM_CHUNK: usize = 8;
+
+struct DaeRenumCtx {
+    pk: *const Package,
+    bodies: *mut Body,
+    finals: *mut Option<Box<Body>>,
+    todo: *const Vector<u32>,
+    ntodo: usize,
+}
+
+fn dae_renum_chunk(raw: *mut void, c: usize) {
+    // Safety: `raw` outlives `par::chunks`, `todo` holds unique `(is_final, k)` entries, and `pk` is read-only during `Opt::renumber`.
+    let cx = unsafe &*(raw as *const DaeRenumCtx);
+    let pk = unsafe &*cx.pk;
+    let todo = unsafe &*cx.todo;
+    let lo = c * DAE_RENUM_CHUNK;
+    let hi = (lo + DAE_RENUM_CHUNK).min(cx.ntodo);
+    let mut o = Opt::new();
+    for qi in lo..hi {
+        let item = todo[qi];
+        let k = (item & 0x7FFFFFFFu32) as usize;
+        if (item & 0x80000000u32) == 0 {
+            o.renumber(pk, unsafe &mut *(cx.bodies + k));
+        } else if let Some(fb) = unsafe &mut *(cx.finals + k) {
+            o.renumber(pk, fb.deref_mut());
+        }
+    }
 }
 
 fn warm_copies(b: &Body, only: &mut Vector<bool>) bool {
@@ -2384,7 +2625,47 @@ fn prop_top_down(pk: &Package, bodies: &mut Vector<Body>, held: u32, bsym: &Vect
     }
 }
 
-fn mark_rare_callees(pk: &mut Package, held: u32) {
+struct RareScanOut {
+    seen: Vector<u32>,
+    bad: Vector<u32>,
+}
+
+struct RareScanCtx {
+    bodies: *const Body,
+    nb: usize,
+    out: *mut RareScanOut,
+}
+
+const RARE_CHUNK: usize = 256;
+
+fn rare_scan_chunk(raw: *mut void, c: usize) {
+    // Safety: `raw` outlives `par::chunks`, `bodies` is read-only, chunk `c` owns `out[c]`.
+    let cx = unsafe &*(raw as *const RareScanCtx);
+    let lo = c * RARE_CHUNK;
+    let hi = (lo + RARE_CHUNK).min(cx.nb);
+    let out = unsafe &mut *(cx.out + c);
+    for bi in lo..hi {
+        let b = unsafe &*(cx.bodies + bi);
+        for k in 0..b.blocks.len() {
+            let bk = b.blocks[k];
+            let is_rare = (bk.flags & BLOCK_RARE) != 0;
+            for i in bk.start..bk.start + bk.len {
+                let t = b.insts[i as usize];
+                if t.op == O_SYMADDR {
+                    out.bad.push(b.syms[t.a as usize]);
+                } else if t.op == O_CALL {
+                    let cs = b.syms[t.a as usize];
+                    out.seen.push(cs);
+                    if !is_rare || (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
+                        out.bad.push(cs);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn mark_rare_callees(pk: &mut Package, held: u32, jobs: u32) {
     let ns = pk.syms.len();
     let mut seen_call = Vector::<bool>::new();
     let mut bad = Vector::<bool>::new();
@@ -2399,22 +2680,41 @@ fn mark_rare_callees(pk: &mut Package, held: u32) {
         }
     }
     let nb = (held as usize).min(pk.bodies.len());
-    for bi in 0..nb {
-        let b = &pk.bodies[bi];
-        for k in 0..b.blocks.len() {
-            let bk = b.blocks[k];
-            let is_rare = (bk.flags & BLOCK_RARE) != 0;
-            for i in bk.start..bk.start + bk.len {
-                let t = b.insts[i as usize];
-                if t.op == O_SYMADDR {
-                    bad[b.syms[t.a as usize] as usize] = true;
-                } else if t.op == O_CALL {
-                    let cs = b.syms[t.a as usize] as usize;
-                    seen_call[cs] = true;
-                    if !is_rare || (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
-                        bad[cs] = true;
+    if jobs <= 1 || nb < RARE_CHUNK * 2 {
+        for bi in 0..nb {
+            let b = &pk.bodies[bi];
+            for k in 0..b.blocks.len() {
+                let bk = b.blocks[k];
+                let is_rare = (bk.flags & BLOCK_RARE) != 0;
+                for i in bk.start..bk.start + bk.len {
+                    let t = b.insts[i as usize];
+                    if t.op == O_SYMADDR {
+                        bad[b.syms[t.a as usize] as usize] = true;
+                    } else if t.op == O_CALL {
+                        let cs = b.syms[t.a as usize] as usize;
+                        seen_call[cs] = true;
+                        if !is_rare || (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
+                            bad[cs] = true;
+                        }
                     }
                 }
+            }
+        }
+    } else {
+        let nc = (nb + RARE_CHUNK - 1) / RARE_CHUNK;
+        let mut outs = Vector::<RareScanOut>::with_capacity(nc);
+        for _ in 0..nc {
+            outs.push(RareScanOut { seen: Vector::<u32>::new(), bad: Vector::<u32>::new() });
+        }
+        let mut rcx = RareScanCtx { bodies: pk.bodies.as_ptr(), nb: nb, out: outs.as_mut_ptr() };
+        par::chunks(nc, jobs, rare_scan_chunk, &mut rcx);
+        for c in 0..nc {
+            let o = outs.at(c);
+            for q in 0..o.seen.len() {
+                seen_call[o.seen[q] as usize] = true;
+            }
+            for q in 0..o.bad.len() {
+                bad[o.bad[q] as usize] = true;
             }
         }
     }

@@ -22,7 +22,7 @@ import ast::ast as ast;
 
 extend Opt {
     pub(package) fn return_slot(self: &mut Self, pk: &Package, b: &mut Body) bool {
-        if b.sig == NONE || (b.pool[b.sig as usize + 2] & AGG) == 0 {
+        if b.slots.len() == 0 || b.sig == NONE || (b.pool[b.sig as usize + 2] & AGG) == 0 || (self.kept & KB_INSTS) != 0 && ((self.body_ops & OF_MEMBLOCK) == 0 || (self.body_ops & OF_SLOTADDR) == 0) {
             return false;
         }
         let np = b.pool[b.sig as usize];
@@ -107,7 +107,7 @@ extend Opt {
                 b.insts.index_mut(i).b = rp;
             }
         }
-        self.forget();
+        self.forget_insts();
         return true;
     }
 
@@ -301,7 +301,7 @@ extend Opt {
     /// to forward the temporary unchanged and `ft_rp_safe` confirms no aliasing with `rp`.
     pub(package) fn forward_tail_enum(self: &mut Self, pk: &Package, b: &mut Body) bool {
         let _ = pk;
-        if b.naked || b.sig == NONE || b.blocks.len() < 3 {
+        if b.naked || b.sig == NONE || b.blocks.len() < 3 || (self.kept & KB_INSTS) != 0 && ((self.body_ops & OF_CALL) == 0 || (self.body_ops & (OF_BR | OF_SWITCH)) == 0) {
             return false;
         }
         let ret_word = b.pool[b.sig as usize + 2];
@@ -1114,6 +1114,9 @@ extend Opt {
     /// allocations to `heap_fwd`. Disabled for `b.naked` and constant-time `b.ct` bodies on the
     /// heap-to-stack and forwarding paths; verifies every path frees once and no pointer escapes.
     pub(package) fn dead_allocs(self: &mut Self, pk: &Package, b: &mut Body) bool {
+        if (self.kept & KB_INSTS) != 0 && (self.body_ext & BX_DCALL) == 0 {
+            return false;
+        }
         let mut has_fresh_sym = false;
         for s in 0..b.syms.len() {
             if pk.syms[b.syms[s] as usize].alloc == ALLOC_FRESH {
@@ -1663,7 +1666,7 @@ extend Opt {
             }
         }
         if any {
-            self.forget();
+            self.forget_insts();
         }
         return any;
     }

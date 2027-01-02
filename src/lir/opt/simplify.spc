@@ -16,6 +16,7 @@ import lir::verify as lv;
 import ir::core as core;
 import lir::eval as le;
 import ast::ast as ast;
+import utils::par as par;
 
 pub(module) fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
     let mut t = b.insts[i as usize];
@@ -2632,6 +2633,39 @@ pub(module) fn is_slow_body(
     return true;
 }
 
+const SLOW_CHUNK: usize = 256;
+
+struct SlowInitCtx {
+    p: *const Package,
+    bodies: *const Vector<Body>,
+    fx: *const u8,
+    fx_len: usize,
+    held: usize,
+    pre_b: u32,
+    can_b: u32,
+    hit: *mut bool,
+}
+
+fn slow_init_chunk(ctx: *mut void, ci: usize) {
+    let x = unsafe &*(ctx as *const SlowInitCtx);
+    let p = unsafe &*x.p;
+    let bodies = unsafe &*x.bodies;
+    let fx = unsafe Slice::<u8> { ptr: x.fx, len: x.fx_len };
+    let empty_b: []bool = [];
+    let empty_s: []BodySum = [];
+    let mut slow_edges = Vector::<u32>::new();
+    let lo = ci * SLOW_CHUNK;
+    let hi = (lo + SLOW_CHUNK).min(x.held);
+    for k in lo..hi {
+        if k as u32 == x.pre_b || k as u32 == x.can_b || (fx[k] & FX_SLOW) != 0 {
+            continue;
+        }
+        if is_slow_body(p, &bodies[k], fx, empty_b, empty_s, &mut slow_edges) {
+            unsafe *(x.hit + k) = true;
+        }
+    }
+}
+
 pub(module) fn infer_slow_fx(
     p: &Package,
     bodies: &Vector<Body>,
@@ -2641,6 +2675,7 @@ pub(module) fn infer_slow_fx(
     held: usize,
     pre_b: u32,
     can_b: u32,
+    jobs: u32,
 ) {
     let empty_b: []bool = [];
     let empty_s: []BodySum = [];
@@ -2648,11 +2683,25 @@ pub(module) fn infer_slow_fx(
     fill(&mut queued, held, false);
     let mut work = Vector::<u32>::new();
     let mut slow_edges = Vector::<u32>::new();
-    for k in 0..held {
-        if k as u32 == pre_b || k as u32 == can_b || (fx[k] & FX_SLOW) != 0 {
-            continue;
-        }
-        if is_slow_body(p, &bodies[k], fx.as_slice(), empty_b, empty_s, &mut slow_edges) {
+    let mut hit = Vector::<bool>::new();
+    fill(&mut hit, held, false);
+    if held != 0 {
+        let nch = (held + SLOW_CHUNK - 1) / SLOW_CHUNK;
+        let mut cx = SlowInitCtx {
+            p: p,
+            bodies: bodies,
+            fx: fx.as_ptr(),
+            fx_len: fx.len(),
+            held: held,
+            pre_b: pre_b,
+            can_b: can_b,
+            hit: hit.as_mut_ptr(),
+        };
+        par::chunks(nch, jobs, slow_init_chunk, (&mut cx) as *mut SlowInitCtx);
+        for k in 0..held {
+            if !hit[k] {
+                continue;
+            }
             fx[k] |= FX_SLOW;
             for y in rc_at[k]..rc_at[k + 1] {
                 let d = rc[y as usize] as usize;

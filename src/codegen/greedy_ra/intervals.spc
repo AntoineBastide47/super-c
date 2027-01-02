@@ -224,10 +224,10 @@ pub(module) struct Segment {
 extend Segment as Copy {}
 
 // Unsorted `(reg, start, end)` interval emitted during backward liveness construction before per-reg bucketing.
-struct RawSeg {
-    reg: u32,
-    start: u32,
-    end: u32,
+pub(module) struct RawSeg {
+    pub(module) reg: u32,
+    pub(module) start: u32,
+    pub(module) end: u32,
 }
 
 extend RawSeg as Copy {}
@@ -288,10 +288,10 @@ pub(module) struct PendingFold {
 extend PendingFold as Copy {}
 
 // Spill-slot coloring sort key ordered by `(start, end, vspill)` for linear-scan slot reuse.
-struct SpillOrder {
-    vspill: u32,
-    start: u32,
-    end: u32,
+pub(module) struct SpillOrder {
+    pub(module) vspill: u32,
+    pub(module) start: u32,
+    pub(module) end: u32,
 }
 
 extend SpillOrder as Copy {}
@@ -611,13 +611,14 @@ fn color_spill_group(
     vspill_range: &Vector<Range>,
     start_color: usize,
     color_members: &mut Vector<Vector<u32>>,
+    n_colors: &mut usize,
     vspill_color: &mut Vector<u32>,
 ) {
     for i in 0..order.len() {
         let s = order[i].vspill;
         let sr = vspill_range[s as usize];
         let mut chosen_c: u32 = NO_REG;
-        for c in start_color..color_members.len() {
+        for c in start_color..*n_colors {
             let mut clash = false;
             for m in 0..color_members[c].len() {
                 let other = color_members[c][m];
@@ -632,10 +633,17 @@ fn color_spill_group(
             }
         }
         if chosen_c == NO_REG {
-            chosen_c = color_members.len() as u32;
-            let mut v_mem = Vector::<u32>::new();
-            v_mem.push(s);
-            color_members.push(v_mem);
+            let c = *n_colors;
+            *n_colors = c + 1;
+            chosen_c = c as u32;
+            if c < color_members.len() {
+                color_members[c].truncate(0);
+                color_members[c].push(s);
+            } else {
+                let mut v_mem = Vector::<u32>::new();
+                v_mem.push(s);
+                color_members.push(v_mem);
+            }
         } else {
             color_members[chosen_c as usize].push(s);
         }
@@ -964,6 +972,10 @@ pub(module) fn build_intervals(
     skip_inst: &Vector<bool>,
     seg_pool: &mut Vector<Segment>,
     reg_ranges: &mut Vector<Range>,
+    liveness: &mut Vector<u64>,
+    raw_segs: &mut Vector<RawSeg>,
+    cur_end: &mut Vector<u32>,
+    touched: &mut Vector<u32>,
 ) {
     let ni = f.insts.len();
     let nb = blocks.len();
@@ -971,170 +983,172 @@ pub(module) fn build_intervals(
     let nwords: usize = ((nregs + 63) / 64) as usize;
 
     seg_pool.truncate(0);
-    reg_ranges.truncate(0);
-    reg_ranges.resize_default(nregs as usize);
+    reg_ranges.assign_fill(nregs as usize, Range { off: 0, len: 0 });
     if ni == 0 || nb == 0 {
         return;
     }
 
     let stride = nb * nwords;
-    let mut liveness = Vector::<u64>::new();
-    liveness.resize_default(stride * 4);
-    let lv_s = liveness.as_mut_slice();
-    let (bu_s, lv_r1) = lv_s.split_at_mut(stride);
-    let (bd_s, lv_r2) = lv_r1.split_at_mut(stride);
-    let (li_s, lo_s) = lv_r2.split_at_mut(stride);
     let fi = f.insts.as_slice();
     let has_sk = skip_inst.len() == ni;
     let sk_s = skip_inst.as_slice();
     let blks_s = blocks.as_slice();
     let has_ex_tbl = f.extra_succ_len.len() == nb;
+    let single_acyclic = nb == 1 && blks_s[0].succ0 as usize >= nb && blks_s[0].succ1 as usize >= nb && (!has_ex_tbl || f.extra_succ_len[0] == 0);
 
-    // Phase 1: compute per-block upward-exposed uses (`bu_s`) and kills (`bd_s`).
-    for b in 0..nb {
-        let blk = blks_s[b];
-        let lo = blk.lo as usize;
-        let hi = if blk.hi as usize <= ni {
-            blk.hi as usize
-        } else {
-            ni
-        };
-        let base = b * nwords;
-        let bu_b = &mut bu_s[base..base + nwords];
-        let bd_b = &mut bd_s[base..base + nwords];
-        for i in lo..hi {
-            let inst = fi[i];
-            if (inst.fl & RAF_DEAD) != 0 || has_sk && sk_s[i] {
-                continue;
-            }
-            for k in 0..inst.nrd as usize {
-                let r = inst.rd[k];
-                if r < nregs {
-                    let w = (r >> 6) as usize;
-                    let bit = 1u64 << (r & 63);
-                    if (bd_b[w] & bit) == 0 {
-                        bu_b[w] |= bit;
-                    }
-                }
-            }
-            if inst.fix_rd != 0 {
-                bu_b[0] |= inst.fix_rd & PHYS_MASK & ~bd_b[0];
-            }
-            for k in 0..inst.nwr as usize {
-                let r = inst.wr[k];
-                if r < nregs {
-                    let w = (r >> 6) as usize;
-                    let bit = 1u64 << (r & 63);
-                    bd_b[w] |= bit;
-                }
-            }
-            if inst.fix_wr != 0 {
-                bd_b[0] |= inst.fix_wr & PHYS_MASK;
-            }
-            if inst.clob != 0 {
-                bd_b[0] |= inst.clob & PHYS_MASK;
-            }
-        }
-    }
-    if stride > 0 {
-        li_s.copy_from_slice(bu_s);
-    }
+    if !single_acyclic {
+        liveness.assign_fill(stride * 4, 0u64);
+        let lv_s = liveness.as_mut_slice();
+        let (bu_s, lv_r1) = lv_s.split_at_mut(stride);
+        let (bd_s, lv_r2) = lv_r1.split_at_mut(stride);
+        let (li_s, lo_s) = lv_r2.split_at_mut(stride);
 
-    // Phase 2: backward bitvector dataflow fixpoint for `live_in` (`li_s`) and `live_out` (`lo_s`).
-    let max_iters = nb * 64 + 64;
-    for _iter in 0..max_iters {
-        let mut changed = false;
-        let mut b = nb;
-        while b > 0 {
-            b -= 1;
+        // Phase 1: compute per-block upward-exposed uses (`bu_s`) and kills (`bd_s`).
+        for b in 0..nb {
             let blk = blks_s[b];
-            let s0 = blk.succ0 as usize;
-            let s1 = blk.succ1 as usize;
-            let has_ex = has_ex_tbl && f.extra_succ_len[b] != 0;
-            if !has_ex && s0 >= nb && s1 >= nb {
-                continue;
-            }
-            let base = b * nwords;
-            let bu_b = &bu_s[base..base + nwords];
-            let bd_b = &bd_s[base..base + nwords];
-            let lo_b = &mut lo_s[base..base + nwords];
-            if !has_ex && s0 < nb && s1 < nb {
-                let b0 = s0 * nwords;
-                let b1 = s1 * nwords;
-                for w in 0..nwords {
-                    let ow = li_s[b0 + w] | li_s[b1 + w];
-                    if ow != lo_b[w] {
-                        lo_b[w] = ow;
-                        let iw = bu_b[w] | ow & ~bd_b[w];
-                        if iw != li_s[base + w] {
-                            li_s[base + w] = iw;
-                            changed = true;
-                        }
-                    }
-                }
-            } else if !has_ex && s0 < nb {
-                let b0 = s0 * nwords;
-                for w in 0..nwords {
-                    let ow = li_s[b0 + w];
-                    if ow != lo_b[w] {
-                        lo_b[w] = ow;
-                        let iw = bu_b[w] | ow & ~bd_b[w];
-                        if iw != li_s[base + w] {
-                            li_s[base + w] = iw;
-                            changed = true;
-                        }
-                    }
-                }
+            let lo = blk.lo as usize;
+            let hi = if blk.hi as usize <= ni {
+                blk.hi as usize
             } else {
-                let ex_lo = if has_ex {
-                    f.extra_succ_off[b] as usize
-                } else {
-                    0usize
-                };
-                let ex_hi = if has_ex {
-                    ex_lo + f.extra_succ_len[b] as usize
-                } else {
-                    0usize
-                };
-                for w in 0..nwords {
-                    let mut ow: u64 = 0;
-                    if s0 < nb {
-                        ow |= li_s[s0 * nwords + w];
-                    }
-                    if s1 < nb {
-                        ow |= li_s[s1 * nwords + w];
-                    }
-                    for ei in ex_lo..ex_hi {
-                        let es = f.extra_succs[ei] as usize;
-                        if es < nb {
-                            ow |= li_s[es * nwords + w];
+                ni
+            };
+            let base = b * nwords;
+            let bu_b = &mut bu_s[base..base + nwords];
+            let bd_b = &mut bd_s[base..base + nwords];
+            for i in lo..hi {
+                let inst = fi[i];
+                if (inst.fl & RAF_DEAD) != 0 || has_sk && sk_s[i] {
+                    continue;
+                }
+                for k in 0..inst.nrd as usize {
+                    let r = inst.rd[k];
+                    if r < nregs {
+                        let w = (r >> 6) as usize;
+                        let bit = 1u64 << (r & 63);
+                        if (bd_b[w] & bit) == 0 {
+                            bu_b[w] |= bit;
                         }
                     }
-                    if ow != lo_b[w] {
-                        lo_b[w] = ow;
-                        let iw = bu_b[w] | ow & ~bd_b[w];
-                        if iw != li_s[base + w] {
-                            li_s[base + w] = iw;
-                            changed = true;
-                        }
+                }
+                if inst.fix_rd != 0 {
+                    bu_b[0] |= inst.fix_rd & PHYS_MASK & ~bd_b[0];
+                }
+                for k in 0..inst.nwr as usize {
+                    let r = inst.wr[k];
+                    if r < nregs {
+                        let w = (r >> 6) as usize;
+                        let bit = 1u64 << (r & 63);
+                        bd_b[w] |= bit;
                     }
+                }
+                if inst.fix_wr != 0 {
+                    bd_b[0] |= inst.fix_wr & PHYS_MASK;
+                }
+                if inst.clob != 0 {
+                    bd_b[0] |= inst.clob & PHYS_MASK;
                 }
             }
         }
-        if !changed {
-            break;
+        if stride > 0 {
+            li_s.copy_from_slice(bu_s);
+        }
+
+        // Phase 2: backward bitvector dataflow fixpoint for `live_in` (`li_s`) and `live_out` (`lo_s`).
+        let max_iters = nb * 64 + 64;
+        for _iter in 0..max_iters {
+            let mut changed = false;
+            let mut b = nb;
+            while b > 0 {
+                b -= 1;
+                let blk = blks_s[b];
+                let s0 = blk.succ0 as usize;
+                let s1 = blk.succ1 as usize;
+                let has_ex = has_ex_tbl && f.extra_succ_len[b] != 0;
+                if !has_ex && s0 >= nb && s1 >= nb {
+                    continue;
+                }
+                let base = b * nwords;
+                let bu_b = &bu_s[base..base + nwords];
+                let bd_b = &bd_s[base..base + nwords];
+                let lo_b = &mut lo_s[base..base + nwords];
+                if !has_ex && s0 < nb && s1 < nb {
+                    let b0 = s0 * nwords;
+                    let b1 = s1 * nwords;
+                    for w in 0..nwords {
+                        let ow = li_s[b0 + w] | li_s[b1 + w];
+                        if ow != lo_b[w] {
+                            lo_b[w] = ow;
+                            let iw = bu_b[w] | ow & ~bd_b[w];
+                            if iw != li_s[base + w] {
+                                li_s[base + w] = iw;
+                                changed = true;
+                            }
+                        }
+                    }
+                } else if !has_ex && s0 < nb {
+                    let b0 = s0 * nwords;
+                    for w in 0..nwords {
+                        let ow = li_s[b0 + w];
+                        if ow != lo_b[w] {
+                            lo_b[w] = ow;
+                            let iw = bu_b[w] | ow & ~bd_b[w];
+                            if iw != li_s[base + w] {
+                                li_s[base + w] = iw;
+                                changed = true;
+                            }
+                        }
+                    }
+                } else {
+                    let ex_lo = if has_ex {
+                        f.extra_succ_off[b] as usize
+                    } else {
+                        0usize
+                    };
+                    let ex_hi = if has_ex {
+                        ex_lo + f.extra_succ_len[b] as usize
+                    } else {
+                        0usize
+                    };
+                    for w in 0..nwords {
+                        let mut ow: u64 = 0;
+                        if s0 < nb {
+                            ow |= li_s[s0 * nwords + w];
+                        }
+                        if s1 < nb {
+                            ow |= li_s[s1 * nwords + w];
+                        }
+                        for ei in ex_lo..ex_hi {
+                            let es = f.extra_succs[ei] as usize;
+                            if es < nb {
+                                ow |= li_s[es * nwords + w];
+                            }
+                        }
+                        if ow != lo_b[w] {
+                            lo_b[w] = ow;
+                            let iw = bu_b[w] | ow & ~bd_b[w];
+                            if iw != li_s[base + w] {
+                                li_s[base + w] = iw;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
         }
     }
 
     // Phase 3: walk each block backwards to emit raw `[start, end)` segments per register.
-    let mut raw_segs = Vector::<RawSeg>::new();
+    raw_segs.truncate(0);
     raw_segs.reserve(ni * 2 + 32);
-    let mut cur_end = Vector::<u32>::new();
-    cur_end.resize_default(nregs as usize);
+    cur_end.assign_fill(nregs as usize, 0u32);
     let ce_s = cur_end.as_mut_slice();
-    let mut touched = Vector::<u32>::new();
+    touched.truncate(0);
     touched.reserve(64);
     let mut pending_phys: [u32; 64] = [NO_REG; 64];
+    let lv_ro = liveness.as_slice();
 
     let mut b = nb;
     while b > 0 {
@@ -1152,22 +1166,25 @@ pub(module) fn build_intervals(
         let b_start: u32 = blk.lo * 2;
         let b_end: u32 = hi as u32 * 2;
         let base = b * nwords;
-        let lo_b = &lo_s[base..base + nwords];
 
-        for w in 0..nwords {
-            let mut m = lo_b[w];
-            while m != 0 {
-                let tz = m.trailing_zeros() as u32;
-                let r: u32 = (w as u32 << 6) + tz;
-                if r < nregs {
-                    ce_s[r as usize] = b_end;
-                    touched.push(r);
+        if !single_acyclic {
+            let lo_off = stride * 3 + base;
+            for w in 0..nwords {
+                let mut m = lv_ro[lo_off + w];
+                while m != 0 {
+                    let tz = m.trailing_zeros() as u32;
+                    let r: u32 = (w as u32 << 6) + tz;
+                    if r < nregs {
+                        ce_s[r as usize] = b_end;
+                        touched.push(r);
+                    }
+                    m &= m - 1;
                 }
-                m &= m - 1;
             }
         }
 
         let mut has_call = false;
+        let mut any_phys_bd = false;
         let mut i = hi;
         while i > lo {
             i -= 1;
@@ -1186,6 +1203,9 @@ pub(module) fn build_intervals(
                 if r >= nregs {
                     continue;
                 }
+                if r < VREG_BASE {
+                    any_phys_bd = true;
+                }
                 if k == 1 && inst.wr[1] == inst.wr[0] {
                     continue;
                 }
@@ -1199,6 +1219,9 @@ pub(module) fn build_intervals(
             }
 
             let mut cm = (inst.clob | inst.fix_wr) & PHYS_MASK;
+            if cm != 0 {
+                any_phys_bd = true;
+            }
             while cm != 0 {
                 let p = cm.trailing_zeros() as u32;
                 let ce = ce_s[p as usize];
@@ -1256,7 +1279,12 @@ pub(module) fn build_intervals(
         // Keep physical registers live across explicit pre-call/pre-return setup defs up to their
         // consuming call clobber or block exit (e.g. >4 ABI call args or return values before `ret`).
         let is_exit_blk = blk.succ0 == NO_REG && blk.succ1 == NO_REG && (!has_ex_tbl || f.extra_succ_len[b] == 0);
-        if (has_call || is_exit_blk) && (bd_s[base] & PHYS_MASK) != 0 {
+        let has_phys_bd = if single_acyclic {
+            any_phys_bd
+        } else {
+            (lv_ro[stride + base] & PHYS_MASK) != 0
+        };
+        if (has_call || is_exit_blk) && has_phys_bd {
             for p in 0..64 {
                 pending_phys[p] = NO_REG;
             }
@@ -1993,12 +2021,15 @@ pub(module) fn build_split_cfg(
     preds: &mut Vector<u32>,
     has_jtbl_pred: &mut Vector<bool>,
     loop_in: &mut Vector<bool>,
+    pcnt: &mut Vector<u32>,
+    pcur: &mut Vector<u32>,
 ) {
     let nb = blocks.len();
-    let mut pcnt = Vector::<u32>::new();
-    pcnt.resize_default(nb);
-    has_jtbl_pred.resize_default(nb);
-    loop_in.resize_default(nb);
+    pred_at.truncate(0);
+    preds.truncate(0);
+    pcnt.assign_fill(nb, 0u32);
+    has_jtbl_pred.assign_fill(nb, false);
+    loop_in.assign_fill(nb, false);
     let has_extra = f.extra_succ_off.len() == nb && f.extra_succ_len.len() == nb;
     for b in 0..nb {
         let blk = blocks[b];
@@ -2027,8 +2058,9 @@ pub(module) fn build_split_cfg(
         acc += pcnt[b];
     }
     pred_at.push(acc);
-    preds.resize_default(acc as usize);
-    let mut pcur = Vector::<u32>::with_capacity(nb);
+    preds.assign_fill(acc as usize, 0u32);
+    pcur.truncate(0);
+    pcur.reserve(nb);
     for b in 0..nb {
         pcur.push(pred_at[b]);
     }
@@ -2080,27 +2112,24 @@ pub(module) fn promote_and_color_spills(
     has_no_upper: bool,
     used_csr: u64,
     vspill_color: &mut Vector<u32>,
+    sid_owner: &mut Vector<u32>,
+    sid_nonlocal: &mut Vector<u32>,
+    sid_child_head: &mut Vector<u32>,
+    sid_fold_cnt: &mut Vector<u32>,
+    child_next: &mut Vector<u32>,
+    promo_cands: &mut Vector<u64>,
+    fp_order: &mut Vector<SpillOrder>,
+    gp_order: &mut Vector<SpillOrder>,
+    color_members: &mut Vector<Vector<u32>>,
 ) {
     let nv = f.nvregs as usize;
     let n_vspills = vspill_range.len();
-    let mut sid_owner = Vector::<u32>::new();
-    let mut sid_nonlocal = Vector::<u32>::new();
-    let mut sid_child_head = Vector::<u32>::new();
-    let mut sid_fold_cnt = Vector::<u32>::new();
-    sid_owner.reserve(n_vspills);
-    sid_nonlocal.resize_default(n_vspills);
-    sid_child_head.reserve(n_vspills);
-    sid_fold_cnt.resize_default(n_vspills);
-    for _s in 0..n_vspills {
-        sid_owner.push(NO_REG);
-        sid_child_head.push(NO_REG);
-    }
+    sid_owner.assign_fill(n_vspills, NO_REG);
+    sid_nonlocal.assign_fill(n_vspills, 0u32);
+    sid_child_head.assign_fill(n_vspills, NO_REG);
+    sid_fold_cnt.assign_fill(n_vspills, 0u32);
     let n_all_v = vregs.len();
-    let mut child_next = Vector::<u32>::new();
-    child_next.reserve(n_all_v);
-    for _i in 0..n_all_v {
-        child_next.push(NO_REG);
-    }
+    child_next.assign_fill(n_all_v, NO_REG);
     for vid in 0..n_all_v {
         let v = vregs[vid];
         if v.vspill_id == NO_REG || v.vspill_id as usize >= n_vspills {
@@ -2122,7 +2151,7 @@ pub(module) fn promote_and_color_spills(
         }
     }
     // Phase 1: rank spilled single-owner vregs by descending spill cost and attempt free-reg promotion.
-    let mut promo_cands = Vector::<u64>::new();
+    promo_cands.truncate(0);
     for sid in 0..n_vspills {
         if sid_nonlocal[sid] != 1 {
             continue;
@@ -2241,9 +2270,9 @@ pub(module) fn promote_and_color_spills(
     }
 
     // Phase 2: sort active spill intervals and color FP/vector slots separately from GP slots.
-    vspill_color.resize_default(n_vspills);
-    let mut fp_order = Vector::<SpillOrder>::new();
-    let mut gp_order = Vector::<SpillOrder>::new();
+    vspill_color.assign_fill(n_vspills, 0u32);
+    fp_order.truncate(0);
+    gp_order.truncate(0);
     for s in 0..n_vspills {
         let r = vspill_range[s];
         if r.len == 0 {
@@ -2277,12 +2306,12 @@ pub(module) fn promote_and_color_spills(
         },
     );
 
-    let mut color_members = Vector::<Vector<u32>>::new();
-    color_spill_group(&fp_order, seg_pool, vspill_range, 0, &mut color_members, vspill_color);
-    let n_fp_colors = color_members.len();
-    color_spill_group(&gp_order, seg_pool, vspill_range, n_fp_colors, &mut color_members, vspill_color);
+    let mut n_colors: usize = 0;
+    color_spill_group(fp_order, seg_pool, vspill_range, 0, color_members, &mut n_colors, vspill_color);
+    let n_fp_colors = n_colors;
+    color_spill_group(gp_order, seg_pool, vspill_range, n_fp_colors, color_members, &mut n_colors, vspill_color);
 
-    let total_slots = color_members.len();
+    let total_slots = n_colors;
     out.num_slots = total_slots as u32;
     let mut cur_off: u32 = 0;
     let has_vsz = f.vreg_size.len() == f.nvregs as usize;

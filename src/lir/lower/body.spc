@@ -1207,11 +1207,19 @@ extend Lower {
             return;
         }
         let bt = y.builtin();
-        let w = bt_int_width(bt, self.pkg.ptr_bytes == 4);
+        let is_bool = bt == BuiltinType::BT_BOOL;
+        if is_bool && b.entry_ranges.len() == 0 {
+            return;
+        }
+        let w = if is_bool {
+            1u32
+        } else {
+            bt_int_width(bt, self.pkg.ptr_bytes == 4)
+        };
         if w == 0 || w > 64 {
             return;
         }
-        let sg = !bt_is_unsigned(bt);
+        let sg = !is_bool && !bt_is_unsigned(bt);
         let (mut lo, mut hi) = (i128::zero(), i128::zero());
         if sg {
             lo = i128::from_i64((~0u64 << (w - 1) as u64) as i64);
@@ -1221,7 +1229,7 @@ extend Lower {
         }
         let mut known = false;
         let (mut plo, mut phi, mut hl, mut hh) = (i128::zero(), i128::zero(), false, false);
-        if y.has_pat() && c.mg.pat_bounds(rm, y.pat(), &mut plo, &mut phi, &mut hl, &mut hh) {
+        if !is_bool && y.has_pat() && c.mg.pat_bounds(rm, y.pat(), &mut plo, &mut phi, &mut hl, &mut hh) {
             if hl && lo < plo {
                 lo = plo;
             }
@@ -1295,7 +1303,7 @@ extend Lower {
             rt = y.as_data.elem;
             idx = 1;
         }
-        if idx >= p.proj_len {
+        if idx > p.proj_len {
             self.err = err0;
             return (NONE, 0, T_NONE);
         }
@@ -1319,7 +1327,7 @@ extend Lower {
         let mut ti = TyI { cls: 0 };
         let ok = self.ty(c, rm, rt, &mut ti);
         self.err = err0;
-        if !ok || ti.cls != VC_SCALAR || !is_int(ti.mty) || ti.mty == T_I128 {
+        if !ok || ti.cls != VC_SCALAR || !(is_int(ti.mty) && ti.mty != T_I128 || ti.mty == T_PTR) {
             return (NONE, 0, T_NONE);
         }
         return (pk, off, ti.mty);

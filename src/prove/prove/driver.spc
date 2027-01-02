@@ -3082,12 +3082,7 @@ fn move_hints(dst: &mut Vector<loader::ProofHint>, src: &mut Vector<loader::Proo
     }
 }
 
-/// Return the set of struct invariants and reachable spec functions (`module << 32 | node`) that
-/// read memory through raw pointers.
-///
-/// Note: shared between incremental proof cache keys (`prove_keys`) and `check_kept`.
-pub(package) fn omi_set_of(p: &loader::Package, keep: &irl::Keep) Map<u64, bool> {
-    let mut any_inv = false;
+fn any_inv_kept(p: &loader::Package, keep: &irl::Keep) bool {
     for j in 0..keep.kept.len() {
         let d = keep.kept.at(j).body.owner;
         if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || d.module as usize >= p.modules.len() || !p.modules.at(
@@ -3101,11 +3096,18 @@ pub(package) fn omi_set_of(p: &loader::Package, keep: &irl::Keep) Map<u64, bool>
             sp.start as usize,
             sp.start as usize + 9,
         ) == "invariant" {
-            any_inv = true;
-            break;
+            return true;
         }
     }
-    if !any_inv {
+    return false;
+}
+
+/// Return the set of struct invariants and reachable spec functions (`module << 32 | node`) that
+/// read memory through raw pointers.
+///
+/// Note: shared between incremental proof cache keys (`prove_keys`) and `check_kept`.
+pub(package) fn omi_set_of(p: &loader::Package, keep: &irl::Keep) Map<u64, bool> {
+    if !any_inv_kept(p, keep) {
         return Map::<u64, bool>::new();
     }
     let mut pv = Prover::new(p, keep, p.prelude_lookup("Slice", true));
@@ -3222,13 +3224,16 @@ pub(package) fn check_kept(
     }
     let mut deps = Map::<u64, Vector<u64>>::new();
     let impure = impure_consts(p, keep, &mut deps);
-    let omi_local = switch omi_in {
-        Some(_) => Map::<u64, bool>::new(),
-        None => omi_set_of(p, keep),
-    };
+    let mut pv = Prover::new(p, keep, p.prelude_lookup("Slice", true));
+    pv.rd_on = true;
     let omi_ptr: *const Map<u64, bool> = switch omi_in {
         Some(om) => om,
-        None => &omi_local,
+        None => {
+            if any_inv_kept(p, keep) {
+                pv.omi_set();
+            }
+            &pv.omi
+        },
     };
     let mut caps_local = cap::CaptureStore::new();
     let caps_ptr: *const cap::CaptureStore = if p.cap_store != null {
@@ -3248,8 +3253,6 @@ pub(package) fn check_kept(
         iface_extends: null,
         bits_pool: BitsPool::new((p.jobs as usize / 2).min(10).max(2), (p.jobs as usize * 2 / 3).max(1)),
     };
-    let mut pv = Prover::new(p, keep, p.prelude_lookup("Slice", true));
-    pv.rd_on = true;
     let mut need_shells = false;
     for m in 0..p.modules.len() {
         if !skip[m] && p.modules.at(m).has_ast {

@@ -232,20 +232,23 @@ extend Bce {
             let ik = self.vkey(b, iop);
             if rv.item.node == ir::CHECK_VEC {
                 let mut reason: u8 = BR_UNKNOWN_INDEX;
-                let mut proven = false;
-                if wo.kind == ir::OP_CONST {
+                let prover_ok = rv.c == ir::IN_BOUNDS_GROUP_PROVEN && rv.item.module == ir::CHECK_PROVER;
+                let mut proven = prover_ok;
+                if !prover_ok && wo.kind == ir::OP_CONST {
                     let wc = b.constant(wo.data);
                     proven = wc.kind == ir::CK_INT && wc.val > 0 && self.prove_group(b, iop, lop, wc.val, &mut reason);
                 }
                 if check_only {
-                    if rv.c == ir::IN_BOUNDS_GROUP_PROVEN && !proven && rv.item.module != ir::CHECK_PROVER {
+                    if rv.c == ir::IN_BOUNDS_GROUP_PROVEN && !proven {
                         *err = "bce: unprovable IN_BOUNDS_GROUP_PROVEN";
                     }
                 } else {
                     st.total += 1;
-                    if proven || rv.c == ir::IN_BOUNDS_GROUP_PROVEN && rv.item.module == ir::CHECK_PROVER {
+                    if proven {
                         st.removed += 1;
-                        b.set_rv_c(rid as u32, ir::IN_BOUNDS_GROUP_PROVEN);
+                        if !prover_ok {
+                            b.set_rv_c(rid as u32, ir::IN_BOUNDS_GROUP_PROVEN);
+                        }
                         if self.rep != null {
                             self.report_check(b, stm.span, optr::ST_ELIMINATED, "group", "");
                         }
@@ -277,16 +280,19 @@ extend Bce {
             let iop = b.oper_arg(rv.a as usize);
             let lop = b.oper_arg((rv.a + 1) as usize);
             let mut reason: u8 = BR_UNKNOWN_INDEX;
-            let proven = self.prove_elem(b, iop, lop, &mut reason);
+            let prover_ok = rv.c == ir::IN_BOUNDS_PROVEN && rv.item.module == ir::CHECK_PROVER;
+            let proven = prover_ok || self.prove_elem(b, iop, lop, &mut reason);
             if check_only {
-                if rv.c == ir::IN_BOUNDS_PROVEN && !proven && rv.item.module != ir::CHECK_PROVER {
+                if rv.c == ir::IN_BOUNDS_PROVEN && !proven {
                     *err = "bce: unprovable IN_BOUNDS_PROVEN";
                 }
             } else {
                 st.total += 1;
-                if proven || rv.c == ir::IN_BOUNDS_PROVEN && rv.item.module == ir::CHECK_PROVER {
+                if proven {
                     st.removed += 1;
-                    b.set_rv_c(rid as u32, ir::IN_BOUNDS_PROVEN);
+                    if !prover_ok {
+                        b.set_rv_c(rid as u32, ir::IN_BOUNDS_PROVEN);
+                    }
                     if self.rep != null {
                         self.report_check(b, stm.span, optr::ST_ELIMINATED, "element", "");
                     }
@@ -315,16 +321,19 @@ extend Bce {
             let eop = b.oper_arg((rv.a + 1) as usize);
             let lop = b.oper_arg((rv.a + 2) as usize);
             let mut reason: u8 = BR_UNKNOWN_INDEX;
-            let proven = self.prove_range(b, sop, eop, lop, &mut reason);
+            let prover_ok = rv.c == ir::IN_RANGE_BOUNDS_PROVEN && rv.item.module == ir::CHECK_PROVER;
+            let proven = prover_ok || self.prove_range(b, sop, eop, lop, &mut reason);
             if check_only {
-                if rv.c == ir::IN_RANGE_BOUNDS_PROVEN && !proven && rv.item.module != ir::CHECK_PROVER {
+                if rv.c == ir::IN_RANGE_BOUNDS_PROVEN && !proven {
                     *err = "bce: unprovable IN_RANGE_BOUNDS_PROVEN";
                 }
             } else {
                 st.ranges_total += 1;
-                if proven || rv.c == ir::IN_RANGE_BOUNDS_PROVEN && rv.item.module == ir::CHECK_PROVER {
+                if proven {
                     st.ranges_removed += 1;
-                    b.set_rv_c(rid as u32, ir::IN_RANGE_BOUNDS_PROVEN);
+                    if !prover_ok {
+                        b.set_rv_c(rid as u32, ir::IN_RANGE_BOUNDS_PROVEN);
+                    }
                     if self.rep != null {
                         self.report_check(b, stm.span, optr::ST_ELIMINATED, "range", "");
                     }
@@ -663,7 +672,22 @@ pub(package) fn stats_line(st: &BceStats, out: &mut String) {
 pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st: &mut BceStats, check_only: bool) str<
     'static
 > {
+    let mut doms_ready = false;
+    return run_track(b, pkg, z, st, check_only, &mut doms_ready);
+}
+
+/// Variant of `run` that reports via `doms_ready` whether `z.fx` holds valid CFG/dominator state
+/// for the unmodified CFG topology of `b` so downstream `ir_h2s` can reuse it without rebuilding.
+pub(package) fn run_track(
+    b: &mut ir::CoreBody,
+    pkg: &loader::Package,
+    z: &mut Bce,
+    st: &mut BceStats,
+    check_only: bool,
+    doms_ready: &mut bool,
+) str<'static> {
     // Phase 1: fast pre-scan skipping bodies with no bounds intrinsics, panicking branches, or std indexing calls.
+    *doms_ready = false;
     if z.off {
         return "";
     }
@@ -677,32 +701,39 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
     z.init_sbk(pkg);
     z.traps = pkg.bc_value(BC_OVERFLOW_CHECKS) != 0;
     let mut checks = false;
+    let mut unproven_checks = false;
     let mut has_len = b.entry_ranges.len() != 0 || b.entry_rels.len() != 0;
     for i in 0..b.rvalues_len() {
         let k = b.rvalue_ref(i as u32);
         if k.kind == ir::RV_INTRINSIC && ir::is_check(k.c) {
             checks = true;
-            break;
-        }
-        if k.kind == ir::RV_LEN {
+            if !((k.c == ir::IN_BOUNDS_PROVEN || k.c == ir::IN_BOUNDS_GROUP_PROVEN || k.c == ir::IN_RANGE_BOUNDS_PROVEN) && k.item.module == ir::CHECK_PROVER) {
+                unproven_checks = true;
+                break;
+            }
+        } else if k.kind == ir::RV_LEN {
             has_len = true;
         }
     }
     let mut any_panic = false;
     let mut has_arr_sbk = false;
     let mut has_branch = false;
+    let mut has_bool_sw = false;
     let mut sbk_cnt: u32 = 0;
     let has_entry_facts = has_len;
     for i in 0..nb {
         let t = &b.block_ref(i as u32).term;
         if t.kind == ir::TM_SWITCH {
             has_branch = true;
+            if !has_bool_sw && t.sw_len == 1 && t.a != ir::IR_NONE && b.switch_pair(t.sw_start as usize) >> 32 == 1 {
+                has_bool_sw = true;
+            }
             continue;
         }
         if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE {
             continue;
         }
-        if !checks && !any_panic && z.callee_noreturn(t.callee) {
+        if !unproven_checks && !any_panic && t.proved != ir::CP_NO_PANIC && z.callee_noreturn(t.callee) {
             any_panic = true;
         }
         if t.intr == ir::CI_NONE && t.args_len >= 1 && t.args_len <= 3 && (t.args_len != 1 || !has_len) && (t.callee.node & NODE_BODY) == 0 && t.callee.module as usize < z.sbk_mod_off.len() && z.sbk_mod_off[t.callee.module as usize] != u32::MAX {
@@ -747,12 +778,32 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
     if !checks && !any_panic && !has_sbk {
         return "";
     }
+    if !check_only && !checks && !has_sbk && sbk_cnt == 0 {
+        if !has_bool_sw {
+            return "";
+        }
+        let mut any_fold = false;
+        for x in 0..nb {
+            let t = &b.block_ref(x as u32).term;
+            if t.kind == ir::TM_SWITCH && t.sw_len == 1 && t.a != ir::IR_NONE && b.switch_pair(t.sw_start as usize) >> 32 == 1 {
+                let tt9 = (b.switch_pair(t.sw_start as usize) & 0xFFFFFFFFu64) as u32;
+                if z.doom_scan(b, tt9) || z.doom_scan(b, t.t0) {
+                    any_fold = true;
+                    break;
+                }
+            }
+        }
+        if !any_fold {
+            return "";
+        }
+    }
 
     // Phase 2: initialize per-body CFG/dominator/escape state, seed guard marks for interval slicing, and trim trailing dead RPO blocks.
-    z.begin_body(b, pkg, checks || any_panic);
+    z.begin_body(b, pkg, unproven_checks || any_panic);
+    let mut cfg_changed = false;
     z.rep_fn.clear();
     z.rep_batch.truncate(0);
-    if checks || any_panic {
+    if unproven_checks || any_panic {
         for i in 0..nb {
             if z.fold_site(b, i as u32) {
                 let ck = z.fx.vkey(b, b.block(i as u32).term.a);
@@ -850,10 +901,15 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
                         z.glp = lenbind_none();
                     }
                     if dir != 0 {
+                        let folded_before = st.folded;
                         z.fold_to(b, blk as u32, &mut t, dir, st);
+                        if st.folded != folded_before {
+                            cfg_changed = true;
+                        }
                     } else if !check_only && !z.no_fold && !z.no_widen {
                         let n9 = z.try_widen(b, blk as u32, ck.l, &cb);
                         if n9 != 0 {
+                            cfg_changed = true;
                             st.coalesced += n9;
                             t = b.block(blk as u32).term;
                         }
@@ -869,7 +925,11 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
                             0u32
                         };
                         if dir != 0 {
+                            let folded_before = st.folded;
                             z.fold_to(b, blk as u32, &mut t, dir, st);
+                            if st.folded != folded_before {
+                                cfg_changed = true;
+                            }
                         }
                     }
                 }
@@ -1084,6 +1144,7 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
     if !check_only && z.rep != null && z.rep_batch.len() != 0 {
         unsafe (*z.rep).push_batch(&mut z.rep_batch);
     }
+    *doms_ready = !cfg_changed;
     return err;
 }
 

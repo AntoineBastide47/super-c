@@ -29,7 +29,7 @@ extend Lower {
 
     pub(module) fn rvalue(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, rid: u32, ti: TyI) Value {
         let rv = b.rvalue(rid);
-        if rv.kind == irc::RV_USE {
+        let res = if rv.kind == irc::RV_USE {
             let v = self.operand(c, b, rv.a);
             if v != VNONE && (v & VFLAG) == 0 && rv.target != TYPE_NONE && self.vty(v) == T_PTR {
                 let (mut rm, mut rt) = (b.module, TYPE_NONE);
@@ -40,61 +40,53 @@ extend Lower {
                     return self.nonnull_copy(v);
                 }
             }
-            if v != VNONE && (rv.pflags & 0x78) != 0 && float_like(self.vty(v)) {
-                let af = (rv.pflags >> 3 & 0xF) as u16;
-                let _ = self.inst(O_ASSUME, T_NONE, AK_FLOAT | af, v, VNONE, VNONE);
-            }
-            return v;
-        }
-        if rv.kind == irc::RV_ADDR {
-            return self.place_addr(c, b, rv.a);
-        }
-        if rv.kind == irc::RV_REF {
+            v
+        } else if rv.kind == irc::RV_ADDR {
+            self.place_addr(c, b, rv.a)
+        } else if rv.kind == irc::RV_REF {
             let n = self.b.insts.len() as u32;
             let a = self.place_addr(c, b, rv.a);
             if (a & (VPARAM | VFLAG)) == 0 && a != VNONE && a >= n && self.b.insts[a as usize].op == O_PTRADD {
                 self.b.insts.index_mut(a as usize).aux |= PTR_NONNULL;
-                return a;
+                a
+            } else if a == VNONE || (a & VFLAG) != 0 || self.vty(a) != T_PTR {
+                a
+            } else {
+                self.nonnull_copy(a)
             }
-            if a == VNONE || (a & VFLAG) != 0 || self.vty(a) != T_PTR {
-                return a;
-            }
-            return self.nonnull_copy(a);
-        }
-        if rv.kind == irc::RV_CAST {
-            return self.cast(c, b, rv, ti);
-        }
-        if rv.kind == irc::RV_UNARY {
-            return self.unary(c, b, rv, ti);
-        }
-        if rv.kind == irc::RV_BINARY {
-            return self.binary(c, b, rv, ti);
-        }
-        if rv.kind == irc::RV_LEN {
-            return self.len(c, b, rv.a, ti);
-        }
-        if rv.kind == irc::RV_DISCRIMINANT {
-            return self.discriminant(c, b, rv.a, ti);
-        }
-        if rv.kind == irc::RV_INTRINSIC {
-            return self.intrinsic(c, b, rv, ti);
-        }
-        if rv.kind == irc::RV_AGGREGATE && rv.c == irc::AGG_VARIANT {
+        } else if rv.kind == irc::RV_CAST {
+            self.cast(c, b, rv, ti)
+        } else if rv.kind == irc::RV_UNARY {
+            self.unary(c, b, rv, ti)
+        } else if rv.kind == irc::RV_BINARY {
+            self.binary(c, b, rv, ti)
+        } else if rv.kind == irc::RV_LEN {
+            self.len(c, b, rv.a, ti)
+        } else if rv.kind == irc::RV_DISCRIMINANT {
+            self.discriminant(c, b, rv.a, ti)
+        } else if rv.kind == irc::RV_INTRINSIC {
+            self.intrinsic(c, b, rv, ti)
+        } else if rv.kind == irc::RV_AGGREGATE && rv.c == irc::AGG_VARIANT {
             let mut d: i64 = 0;
             if !self.variant_value(c, rv.item.module, rv.item.node, &mut d) {
-                return VNONE;
+                VNONE
+            } else {
+                self.iconst(ti.mty, d as u64)
             }
-            return self.iconst(ti.mty, d as u64);
-        }
-        if rv.kind == irc::RV_CLOSURE && rv.b == 0 {
+        } else if rv.kind == irc::RV_CLOSURE && rv.b == 0 {
             let mut s = String::new();
             c.mg.closure_sym(rv.item.module, rv.item.node, &mut s);
-            return self.symaddr(&s, SK_FUNC);
+            self.symaddr(&s, SK_FUNC)
+        } else if rv.kind == irc::RV_SIMD {
+            self.simd(c, b, rv, ti, VNONE)
+        } else {
+            self.fail_v("rvalue")
+        };
+        if res != VNONE && (res & VFLAG) == 0 && (rv.pflags & 0x78) != 0 && float_like(self.vty(res)) {
+            let af = (rv.pflags >> 3 & 0xF) as u16;
+            let _ = self.inst(O_ASSUME, T_NONE, AK_FLOAT | af, res, VNONE, VNONE);
         }
-        if rv.kind == irc::RV_SIMD {
-            return self.simd(c, b, rv, ti, VNONE);
-        }
-        return self.fail_v("rvalue");
+        return res;
     }
 
     pub(module) fn variant_value(self: &mut Self, c: &mut cbe::CEmit, vm: ModuleId, vd: NodeId, out: &mut i64) bool {
@@ -327,7 +319,7 @@ extend Lower {
                     );
                     self.lane_check(m, "attempt to negate with overflow");
                 }
-                return self.arith(O_SUB, z, x);
+                return self.inst(O_SUB, ty, ast::pick(nsw, ARITH_NSW, 0u16), z, x, VNONE);
             }
             let z = self.zero(ty);
             let nsw = (rv.pflags & irc::RVF_NSW) != 0;
@@ -902,12 +894,7 @@ extend Lower {
                     le::float_op(op, ct, xi.b as u64 << 32 | xi.a as u64, yi.b as u64 << 32 | yi.a as u64),
                 );
             }
-            let res = self.arith(op, x, y);
-            if res != VNONE && (rv.pflags & 0x78) != 0 && float_like(self.vty(res)) {
-                let af = (rv.pflags >> 3 & 0xF) as u16;
-                let _ = self.inst(O_ASSUME, T_NONE, AK_FLOAT | af, res, VNONE, VNONE);
-            }
-            return res;
+            return self.arith(op, x, y);
         }
         x = self.int_to(x, ct, sa);
         y = self.int_to(y, ct, sb);
@@ -1276,7 +1263,12 @@ extend Lower {
             return self.fail_v("vector-float-operator");
         }
         if t == tt::TokenType::Plus || t == tt::TokenType::Minus || t == tt::TokenType::Star {
-            let safe = (rv.pflags & ast::pick(signed, irc::RVF_NSW, irc::RVF_NUW)) != 0;
+            let aflags = ast::pick((rv.pflags & irc::RVF_NUW) != 0, ARITH_NUW, 0u16) | ast::pick(
+                (rv.pflags & irc::RVF_NSW) != 0,
+                ARITH_NSW,
+                0u16,
+            );
+            let safe = (aflags & ast::pick(signed, ARITH_NSW, ARITH_NUW)) != 0;
             if !self.wrap && !safe {
                 let code = ast::pick(
                     t == tt::TokenType::Plus,
@@ -1286,10 +1278,13 @@ extend Lower {
                 let m = self.vop((irc::OP_SIMD + code as u32) as u16 | sg, mt, [x, y], VNONE);
                 self.lane_check(m, irc::lane_trap_msg(irc::RV_BINARY, t as u8, false));
             }
-            return self.arith(
+            return self.inst(
                 ast::pick(t == tt::TokenType::Plus, O_ADD, ast::pick(t == tt::TokenType::Minus, O_SUB, O_MUL)),
+                vt,
+                aflags,
                 x,
                 y,
+                VNONE,
             );
         }
         if t == tt::TokenType::Slash || t == tt::TokenType::Percent {
@@ -1315,7 +1310,8 @@ extend Lower {
             } else {
                 ast::pick(signed, O_SREM, O_UREM)
             };
-            return self.arith(op, x, y);
+            let df = ast::pick(div && (rv.pflags & irc::RVF_EXACT) != 0, DIV_EXACT, 0u16);
+            return self.inst(op, vt, df, x, y, VNONE);
         }
         let op = switch t {
             Ampersand => O_AND,

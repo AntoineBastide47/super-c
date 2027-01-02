@@ -152,6 +152,7 @@ const fn reaches_check_false(b: &CoreBody, blk: BlockId, target: BlockId, cl: u3
 fn note_block_compare(b: &mut CoreBody, blk: BlockId, cl: u32, a: &Ast, ptr32: bool, for_ret: bool) {
     let bk = b.block(blk);
     let mut src = u32::MAX;
+    let mut use_op = IR_NONE;
     for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
         let st = b.stmt(j);
         if st.kind != ST_ASSIGN || b.place(st.place).base != cl || b.place(st.place).proj_len != 0 {
@@ -162,26 +163,39 @@ fn note_block_compare(b: &mut CoreBody, blk: BlockId, cl: u32, a: &Ast, ptr32: b
             note_compare(b, blk, rv.a, rv.b, rv.c, a, ptr32, for_ret);
             return;
         }
+        if rv.kind == RV_UNARY && rv.b as u8 == tt::TokenType::Bang as u8 {
+            note_bool_op(b, blk, rv.a, false, a, ptr32, for_ret);
+            return;
+        }
         if rv.kind == RV_USE {
+            use_op = rv.a;
             let op = b.operand(rv.a);
             if (op.kind == OP_COPY || op.kind == OP_MOVE) && b.place(op.data).proj_len == 0 {
                 src = b.place(op.data).base;
+            } else {
+                src = u32::MAX;
             }
         }
     }
-    if src == u32::MAX {
-        return;
+    if src != u32::MAX {
+        for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
+            let st = b.stmt(j);
+            if st.kind != ST_ASSIGN || b.place(st.place).base != src || b.place(st.place).proj_len != 0 {
+                continue;
+            }
+            let rv = b.rvalue(st.rvalue);
+            if rv.kind == RV_BINARY {
+                note_compare(b, blk, rv.a, rv.b, rv.c, a, ptr32, for_ret);
+                return;
+            }
+            if rv.kind == RV_UNARY && rv.b as u8 == tt::TokenType::Bang as u8 {
+                note_bool_op(b, blk, rv.a, false, a, ptr32, for_ret);
+                return;
+            }
+        }
     }
-    for j in bk.stmt_start..bk.stmt_start + bk.stmt_len {
-        let st = b.stmt(j);
-        if st.kind != ST_ASSIGN || b.place(st.place).base != src || b.place(st.place).proj_len != 0 {
-            continue;
-        }
-        let rv = b.rvalue(st.rvalue);
-        if rv.kind == RV_BINARY {
-            note_compare(b, blk, rv.a, rv.b, rv.c, a, ptr32, for_ret);
-            return;
-        }
+    if use_op != IR_NONE {
+        note_bool_op(b, blk, use_op, true, a, ptr32, for_ret);
     }
 }
 
@@ -258,10 +272,16 @@ const fn is_math_int(a: &Ast, ty: TypeId) bool {
 
 const fn resolve_const_int(b: &CoreBody, blk: BlockId, x: OperandId, a: &Ast) (bool, u64, bool) {
     let o = b.operand(x);
-    if o.kind == OP_CONST && b.constant(o.data).kind == CK_INT {
-        let ct = *a.type_at(b.constant(o.data).ty);
-        let csg = ct.kind == TypeKind::TYPE_BUILTIN && !bt_is_unsigned(ct.builtin());
-        return true, b.constant(o.data).val as u64, csg;
+    if o.kind == OP_CONST {
+        let ck = b.constant(o.data).kind;
+        if ck == CK_INT {
+            let ct = *a.type_at(b.constant(o.data).ty);
+            let csg = ct.kind == TypeKind::TYPE_BUILTIN && !bt_is_unsigned(ct.builtin());
+            return true, b.constant(o.data).val as u64, csg;
+        }
+        if ck == CK_BOOL {
+            return true, b.constant(o.data).val as u64, false;
+        }
     }
     if o.kind != OP_COPY && o.kind != OP_MOVE {
         return false, 0, false;
@@ -374,7 +394,7 @@ const fn is_param_field(b: &CoreBody, pid: PlaceId, a: &Ast, for_ret: bool) bool
     } else if for_ret && b.local(pl.base).is_mutable {
         return false;
     }
-    if idx >= pl.proj_len {
+    if idx > pl.proj_len {
         return false;
     }
     for k in idx..pl.proj_len {
@@ -489,6 +509,68 @@ const fn classify_place(b: &CoreBody, pid: PlaceId, a: &Ast, for_ret: bool) (u8,
     return 0, u32::MAX, TYPE_NONE;
 }
 
+fn note_entry_range(b: &mut CoreBody, key: u64, sg: bool, lo: u64, hi: u64) {
+    let less = |a: u64, z: u64| if sg {
+        a as i64 < z as i64
+    } else {
+        a < z
+    };
+    for e in 0..b.entry_ranges.len() / 3 {
+        if b.entry_ranges[3 * e] >> 1 == key {
+            let (ol, oh) = (b.entry_ranges[3 * e + 1], b.entry_ranges[3 * e + 2]);
+            b.entry_ranges[3 * e + 1] = pick(less(ol, lo), lo, ol);
+            b.entry_ranges[3 * e + 2] = pick(less(hi, oh), hi, oh);
+            return;
+        }
+    }
+    b.entry_ranges.push(key << 1 | sg as u64);
+    b.entry_ranges.push(lo);
+    b.entry_ranges.push(hi);
+}
+
+fn note_field_range(b: &mut CoreBody, eid: PlaceId, sg: bool, lo: u64, hi: u64) {
+    let less = |a: u64, z: u64| if sg {
+        a as i64 < z as i64
+    } else {
+        a < z
+    };
+    for e in 0..b.entry_field_ranges.len() / 3 {
+        let ep = (b.entry_field_ranges[3 * e] >> 1) as PlaceId;
+        if same_place(b, ep, eid) && (b.entry_field_ranges[3 * e] & 1) == sg as u64 {
+            let (ol, oh) = (b.entry_field_ranges[3 * e + 1], b.entry_field_ranges[3 * e + 2]);
+            b.entry_field_ranges[3 * e + 1] = pick(less(ol, lo), lo, ol);
+            b.entry_field_ranges[3 * e + 2] = pick(less(hi, oh), hi, oh);
+            return;
+        }
+    }
+    b.entry_field_ranges.push(eid as u64 << 1 | sg as u64);
+    b.entry_field_ranges.push(lo);
+    b.entry_field_ranges.push(hi);
+}
+
+fn note_bool_op(b: &mut CoreBody, blk: BlockId, x: OperandId, val: bool, a: &Ast, _ptr32: bool, for_ret: bool) {
+    let rx = resolve_place(b, blk, x, a);
+    let (kx, idx, tx) = classify_place(b, rx, a, for_ret);
+    if kx == 0 || for_ret && !(kx == 1 && idx == REL_RET_LOCAL) {
+        return;
+    }
+    let ly = *a.type_at(tx);
+    if ly.kind != TypeKind::TYPE_BUILTIN || ly.builtin() != BuiltinType::BT_BOOL {
+        return;
+    }
+    let c = val as u64;
+    if kx == 1 {
+        let key = if for_ret {
+            RET_RANGE_LOCAL as u64
+        } else {
+            idx as u64
+        };
+        note_entry_range(b, key, false, c, c);
+    } else {
+        note_field_range(b, idx, false, c, c);
+    }
+}
+
 // Records one proven entry (`requires`) or return (`ensures`, `for_ret == true`) comparison `x op y`
 // into `b`'s summary tables: non-null pointer bitmask (`entry_nonnull`), pairwise parameter/field
 // relations (`entry_rels`/`entry_field_rels`), or intersected integer intervals (`entry_ranges`/`entry_field_ranges`).
@@ -499,25 +581,35 @@ fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: 
     let (cky, cvy, csgy) = resolve_const_int(b, blk, y, a);
     let (kx, idx, tx) = classify_place(b, rx, a, for_ret);
     let (ky, idy, ty) = classify_place(b, ry, a, for_ret);
-    // Pattern 1: pointer non-null check (`p != null` / `null != p`).
+    // Pattern 1: pointer non-null check (`p != null` / `null != p` / `s.ptr != null` / `*p != null`).
     if op == tt::TokenType::BangEqual as u8 {
-        if kx == 1 && cky && cvy == 0 && a.type_at(tx).kind == TypeKind::TYPE_POINTER {
-            if for_ret && idx == REL_RET_LOCAL {
-                b.entry_nonnull |= 1u64;
-                return;
-            }
-            if !for_ret && idx >= b.returns && idx - b.returns < 63 {
-                b.entry_nonnull |= 1u64 << (1 + idx - b.returns) as u64;
+        if kx != 0 && cky && cvy == 0 && a.type_at(tx).kind == TypeKind::TYPE_POINTER {
+            if kx == 1 {
+                if for_ret && idx == REL_RET_LOCAL {
+                    b.entry_nonnull |= 1u64;
+                    return;
+                }
+                if !for_ret && idx >= b.returns && idx - b.returns < 63 {
+                    b.entry_nonnull |= 1u64 << (1 + idx - b.returns) as u64;
+                    return;
+                }
+            } else if !for_ret {
+                note_field_range(b, idx, false, 1, pick(ptr32, 0xFFFFFFFFu64, u64::MAX));
                 return;
             }
         }
-        if ky == 1 && ckx && cvx == 0 && a.type_at(ty).kind == TypeKind::TYPE_POINTER {
-            if for_ret && idy == REL_RET_LOCAL {
-                b.entry_nonnull |= 1u64;
-                return;
-            }
-            if !for_ret && idy >= b.returns && idy - b.returns < 63 {
-                b.entry_nonnull |= 1u64 << (1 + idy - b.returns) as u64;
+        if ky != 0 && ckx && cvx == 0 && a.type_at(ty).kind == TypeKind::TYPE_POINTER {
+            if ky == 1 {
+                if for_ret && idy == REL_RET_LOCAL {
+                    b.entry_nonnull |= 1u64;
+                    return;
+                }
+                if !for_ret && idy >= b.returns && idy - b.returns < 63 {
+                    b.entry_nonnull |= 1u64 << (1 + idy - b.returns) as u64;
+                    return;
+                }
+            } else if !for_ret {
+                note_field_range(b, idy, false, 1, pick(ptr32, 0xFFFFFFFFu64, u64::MAX));
                 return;
             }
         }
@@ -599,11 +691,19 @@ fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: 
         return;
     }
     let bt = ly.builtin();
-    let w = bt_int_width(bt, ptr32);
+    let is_bool = bt == BuiltinType::BT_BOOL;
+    if is_bool && o != tt::TokenType::EqualEqual as u8 && o != tt::TokenType::BangEqual as u8 {
+        return;
+    }
+    let w = if is_bool {
+        1u32
+    } else {
+        bt_int_width(bt, ptr32)
+    };
     if w == 0 || w > 64 {
         return;
     }
-    let sg = !bt_is_unsigned(bt);
+    let sg = !is_bool && !bt_is_unsigned(bt);
     let mask = if w >= 64 {
         ~0u64
     } else {
@@ -625,42 +725,16 @@ fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: 
     if !ok {
         return;
     }
-    let less = |a: u64, z: u64| if sg {
-        a as i64 < z as i64
-    } else {
-        a < z
-    };
     if ek == 1 {
         let key = if for_ret {
             RET_RANGE_LOCAL as u64
         } else {
             eid as u64
         };
-        for e in 0..b.entry_ranges.len() / 3 {
-            if b.entry_ranges[3 * e] >> 1 == key {
-                let (ol, oh) = (b.entry_ranges[3 * e + 1], b.entry_ranges[3 * e + 2]);
-                b.entry_ranges[3 * e + 1] = pick(less(ol, lo), lo, ol);
-                b.entry_ranges[3 * e + 2] = pick(less(hi, oh), hi, oh);
-                return;
-            }
-        }
-        b.entry_ranges.push(key << 1 | sg as u64);
-        b.entry_ranges.push(lo);
-        b.entry_ranges.push(hi);
+        note_entry_range(b, key, sg, lo, hi);
         return;
     }
-    for e in 0..b.entry_field_ranges.len() / 3 {
-        let ep = (b.entry_field_ranges[3 * e] >> 1) as PlaceId;
-        if same_place(b, ep, eid) && (b.entry_field_ranges[3 * e] & 1) == sg as u64 {
-            let (ol, oh) = (b.entry_field_ranges[3 * e + 1], b.entry_field_ranges[3 * e + 2]);
-            b.entry_field_ranges[3 * e + 1] = pick(less(ol, lo), lo, ol);
-            b.entry_field_ranges[3 * e + 2] = pick(less(hi, oh), hi, oh);
-            return;
-        }
-    }
-    b.entry_field_ranges.push(eid as u64 << 1 | sg as u64);
-    b.entry_field_ranges.push(lo);
-    b.entry_field_ranges.push(hi);
+    note_field_range(b, eid, sg, lo, hi);
 }
 
 /// Return a block bitset of non-executed blocks in `b` (all blocks if `whole`, else skipped contract
@@ -1397,6 +1471,41 @@ pub(package) fn extract_struct_inv(
                         }
                     }
                 }
+            }
+            if cmp_loc != IR_NONE && pl.proj_len == 0 && pl.base == cmp_loc && out.len() < 16 && (r.kind == RV_USE || r.kind == RV_UNARY && r.b as u8 == tt::TokenType::Bang as u8) {
+                let (mut fx, mut f1, mut sub1) = inv_self_field(ib, cur, r.a, ia);
+                if !fx {
+                    let oa = ib.operand(r.a);
+                    if (oa.kind == OP_COPY || oa.kind == OP_MOVE) && ib.place(oa.data).proj_len == 0 {
+                        let al = ib.place(oa.data).base as usize;
+                        if al < nl && loc_f1[al] != IR_NONE {
+                            fx = true;
+                            f1 = loc_f1[al];
+                            sub1 = loc_sub1[al];
+                        }
+                    }
+                }
+                if fx {
+                    let oty = ib.operand(r.a).ty;
+                    if oty != TYPE_NONE {
+                        let oy = *ia.type_at(oty);
+                        if oy.kind == TypeKind::TYPE_BUILTIN && oy.builtin() == BuiltinType::BT_BOOL {
+                            out.push(
+                                FieldFact {
+                                    param: 0,
+                                    f1: f1,
+                                    sub1: sub1,
+                                    f2: 0,
+                                    sub2: IR_NONE,
+                                    op: tt::TokenType::EqualEqual as u8,
+                                    kind: FFK_FIELD_CMP_CONST,
+                                    val: ast::pick(r.kind == RV_USE, 1u64, 0u64),
+                                },
+                            );
+                        }
+                    }
+                }
+                continue;
             }
             if r.kind != RV_BINARY {
                 continue;

@@ -129,11 +129,16 @@ extend Opt {
         self.rcall = false;
         self.counted = false;
         let mut body_ops: u32 = 0;
+        let mut body_ext: u32 = 0;
+        for q in 0..b.params.len() {
+            body_ext |= ty_ext_flags(b.params[q]);
+        }
         let mut cur_bk = NONE;
         let mut cur_mask: u32 = 0;
         for i in 0..ni {
             let fl = self.operands_of(b, i);
             body_ops |= fl;
+            body_ext |= inst_ext_flags(b.insts[i]);
             let bk = self.blk_of[i];
             if bk == cur_bk {
                 cur_mask |= fl;
@@ -149,6 +154,7 @@ extend Opt {
             self.blk_ops[cur_bk as usize] |= cur_mask;
         }
         self.body_ops = body_ops;
+        self.body_ext = body_ext;
         self.ops_at.push(self.ops.len() as u32);
     }
 
@@ -2213,7 +2219,7 @@ extend Opt {
         fill(&mut self.prepl, b.params.len(), VNONE);
         fill(&mut self.frepl, ni, VNONE);
         fill(&mut self.moved, ni, false);
-        if self.kept >= K_GRAPH && (self.body_ops & OF_CALL) == 0 {
+        if (self.kept & KB_INSTS) != 0 && (self.body_ops & OF_CALL) == 0 {
             self.nofx.truncate(0);
         } else {
             fill(&mut self.nofx, ni, false);

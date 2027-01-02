@@ -1952,6 +1952,9 @@ extend Body {
             self.insts[i] = t;
         }
         assign(&mut self.pool, out);
+        if self.pool.capacity() > out.len() * 2 + 64 {
+            self.pool.shrink_to_fit();
+        }
         self.compact_lines(&mut s.lmap);
     }
 
@@ -1981,6 +1984,9 @@ extend Body {
             return;
         }
         self.lines.truncate(m);
+        if self.lines.capacity() > m * 2 + 64 {
+            self.lines.shrink_to_fit();
+        }
         for i in 0..self.locs.len() {
             self.locs[i] = map[self.locs[i] as usize];
         }
@@ -2869,6 +2875,18 @@ extend Package {
         self.data.truncate(self.data.len() - nd as usize);
         self.bytes.truncate(self.bytes.len() - nb as usize);
         self.relocs.truncate(self.relocs.len() - nr as usize);
+        if self.bodies.capacity() > self.bodies.len() * 2 + 64 {
+            self.bodies.shrink_to_fit();
+        }
+        if self.data.capacity() > self.data.len() * 2 + 64 {
+            self.data.shrink_to_fit();
+        }
+        if self.bytes.capacity() > self.bytes.len() * 2 + 64 {
+            self.bytes.shrink_to_fit();
+        }
+        if self.relocs.capacity() > self.relocs.len() * 2 + 64 {
+            self.relocs.shrink_to_fit();
+        }
         for s in 0..self.syms.len() {
             let y = self.syms[s];
             if y.kind != SK_FUNC && y.def != NONE && y.def >= de {

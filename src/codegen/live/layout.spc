@@ -537,6 +537,31 @@ extend Live {
         return false;
     }
 
+    /// Return the last instruction index in block `k` using wide-vector load `j` when all uses of `j`
+    /// stay inside `k` (works both with `ranges` and in `layout_only` mode), or `0` if `j` escapes `k`.
+    fn wide_load_last_in_blk(self: &Self, b: &Body, k: usize, j: u32, us: &mut Vector<Value>) u32 {
+        if j as usize < self.end.len() && j as usize < self.last.len() {
+            let l = self.last[j as usize];
+            return ast::pick(self.end[j as usize] == self.pos[k] && l != 0, l, 0);
+        }
+        if j as usize >= self.uses.len() {
+            return 0;
+        }
+        let bk = b.blocks[k];
+        let mut in_blk: u32 = 0;
+        let mut last_u: u32 = 0;
+        for u in j + 1..bk.start + bk.len {
+            self.uses_at(b, u, us);
+            for q in 0..us.len() {
+                if us[q] == j {
+                    in_blk += 1;
+                    last_u = u;
+                }
+            }
+        }
+        return ast::pick(in_blk == self.uses[j as usize] && last_u != 0, last_u, 0);
+    }
+
     /// Assign aligned stack offsets (`off`) for live LIR slots starting at `at`, reusing bytes across
     /// non-interfering non-escaped slots via single-block interval or multi-block graph coloring (`spans`).
     /// Returns the new frame top offset.
@@ -544,7 +569,7 @@ extend Live {
         let ns = b.slots.len();
         let ni = b.insts.len();
         fill(&mut self.slot_end, ns, NONE);
-        let sp = &mut self.spans;
+        let mut sp = replace(&mut self.spans, Spans {});
         sp.multi_colored = false;
         fill(off, ns, 0);
         let share = ns > 1;
@@ -658,13 +683,12 @@ extend Live {
                             sp.access(t.a, kb, p, false);
                         }
                         if wide_vec(t.ty) {
-                            let has_end = j as usize < self.end.len() && j as usize < self.last.len();
-                            let l = if has_end {
-                                self.last[j as usize]
+                            let l = if !cross {
+                                self.wide_load_last_in_blk(b, k, j, &mut sp.us)
                             } else {
                                 0
                             };
-                            if has_end && !cross && self.end[j as usize] == self.pos[k] && l != 0 {
+                            if l != 0 {
                                 sp.access(t.a, kb, sp.pos[l as usize], false);
                             } else {
                                 sp.escape(t.a);
@@ -739,6 +763,7 @@ extend Live {
                     }
                 }
                 if n_multi != 0 && n_col > 1 {
+                    self.spans = sp;
                     return self.color_multi_slots(pk, b, at, off);
                 }
             }
@@ -817,6 +842,7 @@ extend Live {
                 }
             }
         }
+        self.spans = sp;
         return top;
     }
 
@@ -827,7 +853,10 @@ extend Live {
     fn color_multi_slots(self: &mut Self, pk: &Package, b: &Body, at: u32, off: &mut Vector<u32>) u32 {
         let ns = b.slots.len();
         let nb = b.blocks.len();
-        let sp = &mut self.spans;
+        let mut sp = replace(&mut self.spans, Spans {});
+        defer {
+            self.spans = sp;
+        }
         sp.multi_colored = true;
         let mut end = at;
         fill(&mut sp.c_id, ns, NONE);
@@ -908,9 +937,9 @@ extend Live {
                         }
                     }
                     sp.note_col(t.a, k as u32, kb, p, !covered, false, false);
-                    if wide_vec(t.ty) && j as usize < self.end.len() && j as usize < self.last.len() {
-                        let l = self.last[j as usize];
-                        if self.end[j as usize] == self.pos[k] && l != 0 {
+                    if wide_vec(t.ty) {
+                        let l = self.wide_load_last_in_blk(b, k, j, &mut sp.us);
+                        if l != 0 {
                             sp.note_col(t.a, k as u32, kb, sp.pos[l as usize], !covered, false, false);
                         }
                     }
