@@ -2363,7 +2363,7 @@ extend Package {
         return false;
     }
 
-    fn simd_levels_compute(self: &mut Self, target: i32) {
+    pub(package) fn simd_levels_compute(self: &mut Self, target: i32) {
         self.simd_levels.clear();
         self.simd_hwcap.clear();
         if cf::is_empty(self.features) || self.simd_dispatch.as_str() == "off" {
@@ -2371,6 +2371,13 @@ extend Package {
         }
         if let Some(r) = tgt::target_of(target, self.arch) {
             if r.run_time.len() != 0 {
+                let mut has_hwcap = false;
+                for i in 0..8usize {
+                    if r.run_time_hwcap[i] != 0 {
+                        has_hwcap = true;
+                        break;
+                    }
+                }
                 let mut q: usize = 0;
                 for lv in r.run_time.split(";") {
                     let mut s = self.features;
@@ -2380,8 +2387,10 @@ extend Package {
                         s,
                     ) {
                         self.simd_levels.push(cf::close(s));
-                        self.simd_hwcap.push(r.run_time_hwcap[2 * q]);
-                        self.simd_hwcap.push(r.run_time_hwcap[2 * q + 1]);
+                        if has_hwcap {
+                            self.simd_hwcap.push(r.run_time_hwcap[2 * q]);
+                            self.simd_hwcap.push(r.run_time_hwcap[2 * q + 1]);
+                        }
                     }
                     q += 1;
                 }

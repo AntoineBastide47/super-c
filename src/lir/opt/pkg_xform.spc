@@ -3383,19 +3383,13 @@ pub(package) const fn cpu_differs_for_body(b: &Body, lo: Cpu, hi: Cpu) bool {
                 return true;
             }
             if op == O_VOP {
-                if sw_sse_diff {
-                    return true;
-                }
-                if vpred_diff && (t.aux & VOP_PRED) != 0 {
+                if sw_sse_diff || vpred_diff && vop_is_pred(t) {
                     return true;
                 }
                 let code = (t.aux & VOP_CODE) as u32;
                 if code >= core::OP_SIMD && code < core::OP_CMP_LANES {
                     let c = (code - core::OP_SIMD) as u8;
                     if vbits_diff && c == core::SIMD_CLZ {
-                        return true;
-                    }
-                    if vpred_diff && (c == core::SIMD_LOAD_MASKED_PTR || c == core::SIMD_STORE_MASKED_PTR || c == core::SIMD_LOAD_MASKED || c == core::SIMD_STORE_MASKED || c == core::SIMD_COMPRESS || c == core::SIMD_COMPRESS_STORE || c == core::SIMD_EXPAND) {
                         return true;
                     }
                 }
@@ -3421,16 +3415,13 @@ pub(package) const fn cpu_differs_for_body(b: &Body, lo: Cpu, hi: Cpu) bool {
                 return true;
             }
             if op == O_VOP {
-                if vpred_diff && (t.aux & VOP_PRED) != 0 {
+                if vpred_diff && vop_is_pred(t) {
                     return true;
                 }
                 let code = (t.aux & VOP_CODE) as u32;
                 if code >= core::OP_SIMD && code < core::OP_CMP_LANES {
                     let c = (code - core::OP_SIMD) as u8;
                     if vbits_diff && c == core::SIMD_CLZ {
-                        return true;
-                    }
-                    if vpred_diff && (c == core::SIMD_LOAD_MASKED_PTR || c == core::SIMD_STORE_MASKED_PTR || c == core::SIMD_LOAD_MASKED || c == core::SIMD_STORE_MASKED || c == core::SIMD_COMPRESS || c == core::SIMD_COMPRESS_STORE || c == core::SIMD_EXPAND) {
                         return true;
                     }
                     if (c == core::SIMD_MIN || c == core::SIMD_MAX || c == core::SIMD_REDUCE_MIN || c == core::SIMD_REDUCE_MAX) && is_vec(

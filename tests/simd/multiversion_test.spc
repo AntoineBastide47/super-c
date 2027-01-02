@@ -13,6 +13,14 @@ import std::cpu;
 import std::platform::fs;
 import std::cpu::detect as detect;
 import sc_cpu;
+import driver::emit as demit;
+import ir::core as core;
+import lir::ir as lir_ir;
+import lir::parse as lparse;
+import lir::opt as lopt;
+import lir::run as lrun;
+import module::loader as loader;
+import target::table as tgt;
 
 const V3: str = "import std::cpu;\n@arch(x86_64)\n@target_feature(cpu::X86_64_V3)\nfn wide(a: i32) i32 {\n    return a + 1;\n}\n";
 
@@ -831,4 +839,160 @@ fn main(args: Vector<str>) i32 {
         let r = cli::exe_env_in(&app, root, "SC_SIMD_LEVEL", format("{}", lv).as_str(), "");
         assert(r.ok(), "native forced tier run");
     }
+}
+
+@test
+fn win_a64_simd_levels_emit_is_processor_feature_present() {
+    let a64 = tgt::axis_index("aarch64", true);
+    let win = tgt::axis_index("windows", false);
+    let lin = tgt::axis_index("linux", false);
+    let mut wp = loader::Package::new();
+    wp.arch = a64;
+    wp.build_target = win;
+    wp.features = tgt::baseline(win, a64);
+    wp.simd_levels_compute(win);
+    assert(wp.simd_levels.len() == 2, "win_a64 populates two runtime tiers");
+    assert(wp.simd_hwcap.len() == 0, "win_a64 keeps simd_hwcap empty when run_time_hwcap is all zeros");
+    let zst = Vector::<u64>::new();
+    let wlir = demit::native_registry_lir(&wp, &zst, "", false);
+    assert(
+        wlir.contains("sym @IsProcessorFeaturePresent fn global ext") && wlir.contains(
+            "call.i32 @IsProcessorFeaturePresent(",
+        ),
+        "win_a64 emits IsProcessorFeaturePresent in native_registry",
+    );
+    assert(!wlir.contains("getauxval") && !wlir.contains("sc_cpu_words"), "win_a64 does not emit getauxval");
+
+    let mut lp = loader::Package::new();
+    lp.arch = a64;
+    lp.build_target = lin;
+    lp.features = tgt::baseline(lin, a64);
+    lp.simd_levels_compute(lin);
+    assert(lp.simd_levels.len() == 4 && lp.simd_hwcap.len() == 8, "linux_a64 populates simd_hwcap");
+    let llir = demit::native_registry_lir(&lp, &zst, "", false);
+    assert(
+        llir.contains("sym @getauxval fn global ext") && !llir.contains("IsProcessorFeaturePresent"),
+        "linux_a64 continues emitting getauxval",
+    );
+}
+
+@test
+fn vec_codegen_differs_covers_aligned_vector_ops() {
+    let v4i32 = lir_ir::vec_type(lir_ir::T_I32, 4);
+    let v4i64 = lir_ir::vec_type(lir_ir::T_I64, 4);
+    let mut lo = lir_ir::Cpu::none();
+    lo.vector = 16;
+    let mut hi_dot = lo;
+    hi_dot.dot_sum = true;
+    let mut hi_pred = lo;
+    hi_pred.vpred = true;
+    let mut hi_sse = lo;
+    hi_sse.sse41 = true;
+    let mut hi_wide = lo;
+    hi_wide.vector = 32;
+
+    let mut b_sumw = lir_ir::Body::empty();
+    b_sumw.insts.push(lir_ir::Inst { op: lir_ir::O_VSUMW, ty: v4i32, aux: 0, a: 0, b: 0, c: lir_ir::VNONE });
+    assert(lrun::vec_codegen_differs(&b_sumw, lo, hi_dot), "O_VSUMW under vdot_diff");
+    assert(!lrun::vec_codegen_differs(&b_sumw, lo, hi_pred), "O_VSUMW ignores unrelated vpred_diff");
+
+    let masked_ops: [u8; 7] = [
+        core::SIMD_LOAD_MASKED_PTR,
+        core::SIMD_STORE_MASKED_PTR,
+        core::SIMD_LOAD_MASKED,
+        core::SIMD_STORE_MASKED,
+        core::SIMD_COMPRESS,
+        core::SIMD_COMPRESS_STORE,
+        core::SIMD_EXPAND,
+    ];
+    for q in 0..7usize {
+        let mut b_mask = lir_ir::Body::empty();
+        let aux = (core::OP_SIMD + (unsafe masked_ops[q]) as u32) as u16;
+        b_mask.insts.push(lir_ir::Inst { op: lir_ir::O_VOP, ty: v4i32, aux: aux, a: 0, b: 0, c: lir_ir::VNONE });
+        assert(lrun::vec_codegen_differs(&b_mask, lo, hi_pred), "masked/compress/expand O_VOP under vpred_diff");
+    }
+
+    let sse_ops: [u8; 5] = [lir_ir::O_VEXTRACT, lir_ir::O_VINSERT, lir_ir::O_VUNZIP, lir_ir::O_VZIPLO, lir_ir::O_VZIPHI];
+    for q in 0..5usize {
+        let mut b_shuf = lir_ir::Body::empty();
+        b_shuf.insts.push(lir_ir::Inst { op: unsafe sse_ops[q], ty: v4i32, aux: 0, a: 0, b: 0, c: lir_ir::VNONE });
+        assert(lrun::vec_codegen_differs(&b_shuf, lo, hi_sse), "vector rearrange op under vsse_diff");
+    }
+
+    let vec_ops: [u8; 5] = [lir_ir::O_MUL, lir_ir::O_SEXT, lir_ir::O_ZEXT, lir_ir::O_TRUNC, lir_ir::O_SPLAT];
+    for q in 0..5usize {
+        let mut b_vec = lir_ir::Body::empty();
+        b_vec.insts.push(lir_ir::Inst { op: unsafe vec_ops[q], ty: v4i32, aux: 0, a: 0, b: 0, c: lir_ir::VNONE });
+        assert(lrun::vec_codegen_differs(&b_vec, lo, hi_sse), "vector-typed op under vsse_diff");
+    }
+    let mut b_scalar_mul = lir_ir::Body::empty();
+    b_scalar_mul.insts.push(lir_ir::Inst { op: lir_ir::O_MUL, ty: lir_ir::T_I32, aux: 0, a: 0, b: 0, c: lir_ir::VNONE });
+    assert(!lrun::vec_codegen_differs(&b_scalar_mul, lo, hi_sse), "scalar O_MUL does not trigger vsse_diff");
+
+    let mut b_store_wide = lir_ir::Body::empty();
+    b_store_wide.params.push(lir_ir::T_PTR);
+    b_store_wide.params.push(v4i64);
+    b_store_wide.insts.push(
+        lir_ir::Inst {
+            op: lir_ir::O_STORE,
+            ty: lir_ir::T_NONE,
+            aux: 0,
+            a: lir_ir::VPARAM,
+            b: lir_ir::VPARAM | 1,
+            c: lir_ir::VNONE,
+        },
+    );
+    assert(lrun::vec_codegen_differs(&b_store_wide, lo, hi_wide), "O_STORE of >lo.vector value differs");
+
+    let mut b_store_narrow = lir_ir::Body::empty();
+    b_store_narrow.params.push(lir_ir::T_PTR);
+    b_store_narrow.params.push(v4i32);
+    b_store_narrow.insts.push(
+        lir_ir::Inst {
+            op: lir_ir::O_STORE,
+            ty: lir_ir::T_NONE,
+            aux: 0,
+            a: lir_ir::VPARAM,
+            b: lir_ir::VPARAM | 1,
+            c: lir_ir::VNONE,
+        },
+    );
+    assert(!lrun::vec_codegen_differs(&b_store_narrow, lo, hi_wide), "O_STORE of <=lo.vector value matches");
+}
+
+@test
+fn used_function_tier_clones_clear_used_and_prune_when_deduped() {
+    // 1. Materializing a tier clone for a `@used` function must leave `cy.used == false`.
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        "@used\n@noinline\nfn used_add(dst: []mut f32, a: []f32, b: []f32) {\n    let n = dst.len().min(a.len()).min(b.len());\n    for i in 0..n {\n        dst[i] = a[i] + b[i];\n    }\n}\nfn main() i32 {\n    return 0;\n}\n",
+    );
+    let r = cli::superc_in(p.dir(), "inspect main.spc -O3 --target=linux --arch=x86_64 --opt-lir --fn=used_add");
+    assert(
+        r.ok() && r.out_has("@used_add.__vl2") && !r.out_has("@used_add.__vl2 fn local used"),
+        "used_add tier clone is not marked used",
+    );
+
+    // 2. Directly verify `dedup_dispatch` + `prune_own_internal` drops an unreferenced synth clone
+    //    when `used == false` while keeping the `@used` original alive.
+    let src = "lir ptr 8\nsym @__sc_simd_lv data global ext\nsym @orig fn local used\nsym @orig.__vl1 fn local\nfn @orig\n  sig (i32) -> i32\nb0(v0: i32):\n  v1 = symaddr @__sc_simd_lv\n  v2 = aload.i8 v1 relaxed\n  v3 = iconst.i8 1\n  v4 = icmp.uge v2, v3\n  br v4, b1, b2\nb1:\n  v5 = call.i32 @orig.__vl1(v0) : (i32) -> i32\n  ret v5\nb2:\n  v6 = iconst.i32 1\n  v7 = add.i32 v0, v6\n  ret v7\nfn @orig.__vl1\n  sig (i32) -> i32\nb0(v0: i32):\n  v1 = iconst.i32 1\n  v2 = add.i32 v0, v1\n  ret v2\n";
+    let mut err = String::new();
+    let mut pk = lparse::parse(src, &mut err).unwrap();
+    let orig_s = pk.symbol("orig", lir_ir::SK_FUNC);
+    let clone_s = pk.symbol("orig.__vl1", lir_ir::SK_FUNC);
+    pk.syms.index_mut(orig_s as usize).own = true;
+    pk.syms.index_mut(orig_s as usize).internal = true;
+    pk.syms.index_mut(clone_s as usize).own = true;
+    pk.syms.index_mut(clone_s as usize).internal = true;
+    pk.syms.index_mut(clone_s as usize).synth = true;
+    let mut finals = Vector::<Option<Box<lir_ir::Body>>>::new();
+    for _ in 0..pk.bodies.len() {
+        finals.push(Option::<Box<lir_ir::Body>>::None);
+    }
+    let mut opt = lopt::Opt::new();
+    lopt::dedup_dispatch(&mut pk, &mut finals, pk.bodies.len() as u32, &mut opt);
+    lopt::prune_own_internal(&mut pk, &finals, false);
+    assert(pk.syms[orig_s as usize].def != lir_ir::NONE, "@used original survives pruning");
+    assert(pk.syms[clone_s as usize].def == lir_ir::NONE, "deduplicated synth tier clone is pruned");
 }

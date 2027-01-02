@@ -1824,7 +1824,7 @@ extend Run {
         }
         sc.o.has_csum.truncate(0);
         sc.o.csums.truncate(0);
-        self.materialize_tiers(pk, &mut sc.o);
+        let post_held = self.materialize_tiers(pk, &mut sc.o);
         let finals = self.finals.get_mut();
         let owner = pk.body_owners();
         eval_const_loops_jobs_with_owners(pk, finals, &mut sc.o, self.cf.jobs, &owner);
@@ -1834,12 +1834,12 @@ extend Run {
         symbol_tables_with_owners(pk, finals, &owner);
         zero_fill_bodies_with_owners(pk, finals, &mut sc.o, self.cf.jobs, &owner);
         direct_calls_jobs(pk, self.cf.jobs);
-        dedup_dispatch(pk, finals, self.held, &mut sc.o);
+        dedup_dispatch(pk, finals, post_held, &mut sc.o);
         let mut dae_touched = Vector::<u32>::new();
         let mut dae_pass = Vector::<u32>::new();
         for _ in 0..4 {
             dae_pass.truncate(0);
-            dead_args_jobs_with_owners(pk, finals, self.held as usize, &mut dae_pass, self.cf.jobs, &owner);
+            dead_args_jobs_with_owners(pk, finals, post_held as usize, &mut dae_pass, self.cf.jobs, &owner);
             if dae_pass.len() == 0 {
                 break;
             }
@@ -1889,11 +1889,11 @@ extend Run {
         }
         for s in 0..pk.syms.len() {
             let y = pk.syms[s];
-            if y.kind == SK_FUNC && y.def != NONE && y.def < self.held {
+            if y.kind == SK_FUNC && y.def != NONE && y.def < post_held {
                 self.wargs[y.def as usize] = y.wargs;
             }
         }
-        mark_rare_callees(pk, self.held, self.cf.jobs);
+        mark_rare_callees(pk, post_held, self.cf.jobs);
         self.pools.free.give(sc);
     }
 
@@ -2160,7 +2160,7 @@ extend Run {
         }
     }
 
-    fn materialize_tiers(self: &mut Self, pk: &mut Package, o: &mut Opt) {
+    fn materialize_tiers(self: &mut Self, pk: &mut Package, o: &mut Opt) u32 {
         let old_held = self.held;
         let mut any = false;
         let clones_all = self.clones.get_mut();
@@ -2171,7 +2171,7 @@ extend Run {
             }
         }
         if !any {
-            return;
+            return old_held;
         }
         let lv_sym = pk.symbol("__sc_simd_lv", SK_DATA);
         if pk.syms[lv_sym as usize].def == NONE {
@@ -2226,8 +2226,8 @@ extend Run {
                 cy.synth = true;
                 cy.unit = orig.unit;
                 cy.pkg_internal = orig.pkg_internal;
-                cy.used = orig.used;
-                cy.no_retain = orig.no_retain || orig.used;
+                cy.used = false;
+                cy.no_retain = false;
                 cy.cold = orig.cold || orig.rare_callee || base_nm.as_str().ends_with("__grow_for") || base_nm.as_str().ends_with(
                     "__rehash_to",
                 );
@@ -2258,7 +2258,7 @@ extend Run {
         }
         let k0 = made.len() as u32;
         if k0 == 0 {
-            return;
+            return old_held;
         }
         let n = pk.bodies.len();
         if pk.held.body != NONE {
@@ -2307,7 +2307,7 @@ extend Run {
         while let Some(w) = hw.pop() {
             self.wargs.push(w);
         }
-        self.held = old_held + k0;
+        return old_held + k0;
     }
 
     /// Read-only view of pre-final inlinable bodies (`finals`) still referenced by `lhold::record`
@@ -4143,7 +4143,7 @@ const fn has_vec_tier(base: Cpu, tiers: &Vector<SimdTier>) bool {
     return false;
 }
 
-const fn vec_codegen_differs(b: &Body, lo: Cpu, hi: Cpu) bool {
+pub(package) const fn vec_codegen_differs(b: &Body, lo: Cpu, hi: Cpu) bool {
     if lo == hi {
         return false;
     }
@@ -4161,17 +4161,28 @@ const fn vec_codegen_differs(b: &Body, lo: Cpu, hi: Cpu) bool {
         if is_vec(t.ty) && type_bytes(t.ty, 8) > lo.vector {
             return true;
         }
-        if op == O_VDOT && vdot_diff {
+        if op == O_STORE && t.b != VNONE {
+            let st = b.type_of(t.b);
+            if is_vec(st) && type_bytes(st, 8) > lo.vector {
+                return true;
+            }
+        }
+        if (op == O_VDOT || op == O_VSUMW) && vdot_diff {
             return true;
         }
-        if op == O_VOP && (t.aux & VOP_PRED) != 0 && vpred_diff {
+        if vpred_diff && vop_is_pred(t) {
             return true;
         }
         if op == O_FMA && is_vec(t.ty) && vfma_diff {
             return true;
         }
-        if (op == O_VOP || op == O_VMULW || op == O_VSUMW || op == O_VCMP || op == O_VSEL) && vsse_diff {
-            return true;
+        if vsse_diff {
+            if op == O_VOP || op == O_VMULW || op == O_VSUMW || op == O_VCMP || op == O_VSEL || op == O_VEXTRACT || op == O_VINSERT || op == O_VUNZIP || op == O_VZIPLO || op == O_VZIPHI {
+                return true;
+            }
+            if is_vec(t.ty) && (op == O_MUL || op == O_SEXT || op == O_ZEXT || op == O_TRUNC || op == O_SPLAT) {
+                return true;
+            }
         }
     }
     return false;
