@@ -2533,3 +2533,175 @@ int main(void) {
 )";
     assert_eq(run_native(lir, drv), 0);
 }
+
+// Multi-use shift (`shl.i64 (zext.i64 x), 32`) used in two `or` blocks must not be folded by
+// `wasmgen` as a `rotate_of` when `pfold` is false: `x`'s local can be reused between the shift
+// and the later `or` blocks, so re-reading `x` would clobber the shifted upper 32 bits.
+@test
+fn wasm_multi_use_shift_not_folded_into_rotate() {
+    let lir = M"(lir ptr 8
+sym @pack_twice fn global
+fn @pack_twice
+  sig (i32, i64, i64, i64) -> i64
+b0(v0: i32, v1: i64, v2: i64, v3: i64):
+  v4 = zext.i64 v0
+  v5 = iconst.i64 32
+  v6 = shl.i64 v4, v5
+  v7 = iconst.i32 0
+  v8 = iconst.i32 4
+  jmp b1(v7, v3)
+b1(v9: i32, v10: i64):
+  v11 = icmp.ult v9, v8
+  br v11, b2, b3
+b2:
+  v12 = iconst.i32 1
+  v13 = add.i32 v9, v12
+  v14 = iconst.i64 1
+  v15 = add.i64 v10, v14
+  jmp b1(v13, v15)
+b3:
+  v16 = iconst.i64 0
+  v17 = icmp.ne v10, v16
+  br v17, b4, b5
+b4:
+  v18 = lshr.i64 v1, v5
+  v19 = or.i64 v6, v18
+  ret v19
+b5:
+  v20 = lshr.i64 v2, v5
+  v21 = or.i64 v6, v20
+  ret v21
+)";
+    let wasm_os = tgt::axis_index("wasm", false);
+    let wasm_isa = tgt::axis_index("wasm32", true);
+    let lir_w = format("lir ptr 4\n{}", lir.slice(10, lir.len()));
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(&lir_w, wasm_os, wasm_isa, 0, &mut obj), "wasm object emits");
+    // Only one `i64.shl` (0x86) should be emitted (in b0), not duplicated into b4 and b5.
+    let mut shl_count: u32 = 0;
+    for k in 0..obj.len() {
+        if obj[k] == 0x86 {
+            shl_count += 1;
+        }
+    }
+    assert(shl_count <= 1, "multi-use shift must not be re-emitted in both branches");
+    if !cli::has_cc() {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+uint64_t pack_twice(uint32_t, uint64_t, uint64_t, uint64_t);
+int main(void) {
+  uint64_t a = pack_twice(0x1234u, UINT64_C(0xABCD00000000), UINT64_C(0x567800000000), 1u);
+  uint64_t b = pack_twice(0x9876u, UINT64_C(0xABCD00000000), UINT64_C(0x567800000000), (uint64_t)-4);
+  return a != UINT64_C(0x000012340000ABCD) || b != UINT64_C(0x0000987600005678);
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}
+
+// Vector bitselect `(a & m) | (b & ~m)` folds into `v128.bitselect` (0xFD 0x52) without dead
+// `v128.and`/`v128.not` when single-use, and stays unfolded when an arm is multi-use.
+@test
+fn wasm_vec_bitselect_single_and_multi_use() {
+    let lir = M"(lir ptr 8
+sym @bsel_single fn global
+sym @bsel_multi fn global
+fn @bsel_single
+  sig (ptr, ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr, v3: ptr):
+  v4 = load.v4i32 v1 align 0
+  v5 = load.v4i32 v2 align 0
+  v6 = load.v4i32 v3 align 0
+  v7 = not.v4i32 v6
+  v8 = and.v4i32 v4, v6
+  v9 = and.v4i32 v5, v7
+  v10 = or.v4i32 v8, v9
+  store v10, v0 align 0
+  ret
+fn @bsel_multi
+  sig (ptr, ptr, ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr, v3: ptr, v4: ptr):
+  v5 = load.v4i32 v2 align 0
+  v6 = load.v4i32 v3 align 0
+  v7 = load.v4i32 v4 align 0
+  v8 = not.v4i32 v7
+  v9 = and.v4i32 v5, v7
+  v10 = and.v4i32 v6, v8
+  v11 = or.v4i32 v9, v10
+  store v11, v0 align 0
+  store v9, v1 align 0
+  ret
+)";
+    let wasm_os = tgt::axis_index("wasm", false);
+    let wasm_isa = tgt::axis_index("wasm32", true);
+    // Check single-use alone emits `v128.bitselect` (FD 52) with no dead `v128.and` (FD 4E) or `v128.not` (FD 4D).
+    let single_only = M"(lir ptr 4
+sym @bsel_single fn global
+fn @bsel_single
+  sig (ptr, ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr, v3: ptr):
+  v4 = load.v4i32 v1 align 0
+  v5 = load.v4i32 v2 align 0
+  v6 = load.v4i32 v3 align 0
+  v7 = not.v4i32 v6
+  v8 = and.v4i32 v4, v6
+  v9 = and.v4i32 v5, v7
+  v10 = or.v4i32 v8, v9
+  store v10, v0 align 0
+  ret
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(object_of(single_only, wasm_os, wasm_isa, 0, &mut obj), "wasm single bitselect emits");
+    let bitselect: [u8; 2] = [0xFD, 0x52];
+    let vand: [u8; 2] = [0xFD, 0x4E];
+    let vnot: [u8; 2] = [0xFD, 0x4D];
+    assert(holds(&obj, bitselect[0..2]), "single-use bitselect emits v128.bitselect");
+    assert(!holds(&obj, vand[0..2]), "single-use bitselect must not leave dead v128.and");
+    assert(!holds(&obj, vnot[0..2]), "single-use bitselect must not leave dead v128.not");
+
+    // Multi-use arm must NOT emit `v128.bitselect` (keeps `v128.and` alive and sound).
+    let multi_only = M"(lir ptr 4
+sym @bsel_multi fn global
+fn @bsel_multi
+  sig (ptr, ptr, ptr, ptr, ptr) -> void
+b0(v0: ptr, v1: ptr, v2: ptr, v3: ptr, v4: ptr):
+  v5 = load.v4i32 v2 align 0
+  v6 = load.v4i32 v3 align 0
+  v7 = load.v4i32 v4 align 0
+  v8 = not.v4i32 v7
+  v9 = and.v4i32 v5, v7
+  v10 = and.v4i32 v6, v8
+  v11 = or.v4i32 v9, v10
+  store v11, v0 align 0
+  store v9, v1 align 0
+  ret
+)";
+    obj.truncate(0);
+    assert(object_of(multi_only, wasm_os, wasm_isa, 0, &mut obj), "wasm multi bitselect emits");
+    assert(!holds(&obj, bitselect[0..2]), "multi-use arm must not fold into v128.bitselect");
+    assert(holds(&obj, vand[0..2]), "multi-use arm keeps v128.and");
+
+    if !cli::has_cc() {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+void bsel_single(uint32_t *, const uint32_t *, const uint32_t *, const uint32_t *);
+void bsel_multi(uint32_t *, uint32_t *, const uint32_t *, const uint32_t *, const uint32_t *);
+int main(void) {
+  uint32_t a[4] = {0x12345678u, 0x9ABCDEF0u, 0xF0F0F0F0u, 0x0F0F0F0Fu};
+  uint32_t b[4] = {0xCAFEBABEu, 0xDEADBEEFu, 0x11223344u, 0x55667788u};
+  uint32_t m[4] = {0xFFFF0000u, 0x00FF00FFu, 0xAAAAAAAAu, 0x00000000u};
+  uint32_t o1[4], o2[4], o3[4];
+  bsel_single(o1, a, b, m);
+  bsel_multi(o2, o3, a, b, m);
+  for (int i = 0; i < 4; i++) {
+    uint32_t want = (a[i] & m[i]) | (b[i] & ~m[i]);
+    if (o1[i] != want || o2[i] != want || o3[i] != (a[i] & m[i])) return 1 + i;
+  }
+  return 0;
+}
+)";
+    assert_eq(run_native(lir, drv), 0);
+    assert_eq(run_wasm(lir, drv), 0);
+}

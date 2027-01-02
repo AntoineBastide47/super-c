@@ -896,7 +896,7 @@ fn pre_ra_two_addr(mf: &mut m::MirFn) {
         if (ins.fl & m::MIF_DEAD) != 0 || (ins.fl & m::MIF_TIED) == 0 || !is_vreg(ins.dst) || ins.dst == ins.src0 {
             continue;
         }
-        let non_comm_multi = ins.op == m::MI_SHIFT_CL || ins.op == m::MI_ALU_RM || ins.op == m::MI_CMOV_RR || ins.op == m::MI_CMOV_RM || ins.op == m::MI_IMUL_RM || ins.op == m::MI_FP_ALU_RM || ins.op == m::MI_ATOMIC || ins.op == m::MI_ALU_RR && (ins.sub == x::SUB as u8 || ins.sub == x::SBB as u8) || ins.op == m::MI_FP_ALU_RR && (ins.sub == m::FP_SUB || ins.sub == m::FP_DIV);
+        let non_comm_multi = ins.op == m::MI_SHIFT_CL || ins.op == m::MI_ALU_RM || ins.op == m::MI_CMOV_RR || ins.op == m::MI_CMOV_RM || ins.op == m::MI_IMUL_RM || ins.op == m::MI_FP_ALU_RM || ins.op == m::MI_ATOMIC || ins.op == m::MI_ALU_RR && (ins.sub == x::SUB as u8 || ins.sub == x::SBB as u8) || ins.op == m::MI_FP_ALU_RR && (ins.sub == m::FP_SUB || ins.sub == m::FP_DIV || ins.sub == m::FP_ANDNPS);
         if non_comm_multi {
             need = true;
             break;
@@ -912,7 +912,7 @@ fn pre_ra_two_addr(mf: &mut m::MirFn) {
         let new_lo = out.len() as u32;
         for i in lo..hi {
             let mut ins = mf.insts[i];
-            let non_comm_multi = (ins.fl & m::MIF_DEAD) == 0 && (ins.fl & m::MIF_TIED) != 0 && is_vreg(ins.dst) && ins.dst != ins.src0 && (ins.op == m::MI_SHIFT_CL || ins.op == m::MI_ALU_RM || ins.op == m::MI_CMOV_RR || ins.op == m::MI_CMOV_RM || ins.op == m::MI_IMUL_RM || ins.op == m::MI_FP_ALU_RM || ins.op == m::MI_ATOMIC || ins.op == m::MI_ALU_RR && (ins.sub == x::SUB as u8 || ins.sub == x::SBB as u8) || ins.op == m::MI_FP_ALU_RR && (ins.sub == m::FP_SUB || ins.sub == m::FP_DIV));
+            let non_comm_multi = (ins.fl & m::MIF_DEAD) == 0 && (ins.fl & m::MIF_TIED) != 0 && is_vreg(ins.dst) && ins.dst != ins.src0 && (ins.op == m::MI_SHIFT_CL || ins.op == m::MI_ALU_RM || ins.op == m::MI_CMOV_RR || ins.op == m::MI_CMOV_RM || ins.op == m::MI_IMUL_RM || ins.op == m::MI_FP_ALU_RM || ins.op == m::MI_ATOMIC || ins.op == m::MI_ALU_RR && (ins.sub == x::SUB as u8 || ins.sub == x::SBB as u8) || ins.op == m::MI_FP_ALU_RR && (ins.sub == m::FP_SUB || ins.sub == m::FP_DIV || ins.sub == m::FP_ANDNPS));
             if non_comm_multi {
                 let mut cp = m::minit(
                     m::MI_COPY,
@@ -3609,7 +3609,7 @@ pub(package) fn build_ra_func(mf: &m::MirFn, ra: &mut gra::RaFunc) {
                         fill(&mut use_bv, nb * words, 0u64);
                         fill(&mut def_bv, nb * words, 0u64);
                         fill(&mut in_bv, nb * words, 0u64);
-                        for b in first_after..nb {
+                        for b in 0..nb {
                             let bk = mf.blocks[b];
                             let base = b * words;
                             for i in bk.lo as usize..bk.hi as usize {

@@ -2199,7 +2199,8 @@ extend Gen {
                     x as u32,
                 ));
             } else {
-                need[x] = (self.lv.uses[x] != 0 || x < (ni + b.params.len() as u32) as usize) && !(self.res_local_ok && x as u32 == e1);
+                let is_par_local = x as u32 >= e0 && x as u32 < e1 && self.par_local[(x as u32 - e0) as usize] != NONE;
+                need[x] = !is_par_local && (self.lv.uses[x] != 0 || x < (ni + b.params.len() as u32) as usize) && !(self.res_local_ok && x as u32 == e1);
             }
         }
         let mut one = Vector::<bool>::new();

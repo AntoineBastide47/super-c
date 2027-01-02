@@ -24,6 +24,7 @@
 - Fix root causes, never workarounds. A recurring symptom means the fix was wrong: trace to origin.
 - Host-specific output differences are defects where bytes are produced; never normalize them in tests.
 - Optimize hottest/slowest paths first; prefer flat predictable data, amortized allocations, and geometric container growth.
+- Make sure all files stay <= 5k lines of code
 
 ## 3. Tools and Dependencies
 

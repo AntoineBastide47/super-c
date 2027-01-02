@@ -4324,41 +4324,6 @@ const fn is_cold_trap_blk(mf: &m::MirFn, blk: u32) bool {
     return has_term;
 }
 
-/// Return true when `AI_BCC` at `bcc_idx` with condition `cc` checks an arithmetic overflow flag set by `ADDS`/`SUBS`
-/// (not a `CMP` bounds check or null check).
-const fn is_ovf_bcc(mf: &m::MirFn, blk_lo: usize, bcc_idx: usize, cc: u8) bool {
-    if cc != a::VS as u8 && cc != a::HS as u8 && cc != a::LO as u8 {
-        return false;
-    }
-    let mut k = bcc_idx;
-    while k > blk_lo {
-        k -= 1;
-        let ins = mf.insts[k];
-        if (ins.fl & m::AIF_DEAD) != 0 {
-            continue;
-        }
-        if (ins.fl & m::AIF_WFLAGS) != 0 {
-            if ins.op != m::AI_RAW || (ins.sub & m::RAW_NO_WR) != 0 {
-                return false;
-            }
-            let top = ins.imm_idx & 0x7F000000;
-            let is_adds = top == 0x2B000000 || top == 0x31000000;
-            let is_subs = top == 0x6B000000 || top == 0x71000000;
-            if cc == a::VS as u8 {
-                return is_adds || is_subs;
-            }
-            if cc == a::HS as u8 {
-                return is_adds;
-            }
-            return is_subs;
-        }
-        if ins.op == m::AI_CALL || ins.op == m::AI_TAILCALL || ins.op == m::AI_ASM || ins.op == m::AI_INTRIN || ins.op == m::AI_ATOMIC || ins.op == m::AI_SYS {
-            return false;
-        }
-    }
-    return false;
-}
-
 /// Pre-RA virtual-register optimization: loop-invariant constant/address hoisting,
 /// intra-block CSE, dead pure instruction elimination, copy propagation, and load pairing.
 pub(package) fn pre_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
@@ -4820,12 +4785,10 @@ pub(package) fn pre_ra_opt(mf: &mut m::MirFn, _cfg: &m::MirCfg) {
                 }
                 let opj = b_ins.op;
                 if opj == m::AI_BCC {
-                    let bcc_ok = b_ins.disp >= 0 && is_cold_trap_blk(mf, b_ins.disp as u32) && (a_ins.base == m::MEM_SP_SLOT || b_depth > 0 && is_ovf_bcc(
+                    let bcc_ok = b_ins.disp >= 0 && a_ins.base == m::MEM_SP_SLOT && is_cold_trap_blk(
                         mf,
-                        mf.blocks[cur_blk].lo as usize,
-                        j,
-                        b_ins.sub,
-                    ));
+                        b_ins.disp as u32,
+                    );
                     if !bcc_ok {
                         break;
                     }

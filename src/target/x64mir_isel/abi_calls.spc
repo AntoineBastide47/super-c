@@ -415,6 +415,31 @@ extend Isel {
                                 }
                             }
                             if dead_after {
+                                // Also reject if `O_SLOTADDR(s)` escaped earlier in the current block
+                                // (anything other than direct load or write-destination into `s`).
+                                for j0 in bk.start..i {
+                                    let u0 = b.insts[j0 as usize];
+                                    if u0.op == O_SLOTADDR {
+                                        continue;
+                                    }
+                                    self.tmp_uses.truncate(0);
+                                    lv::each_use(b, u0, &mut self.tmp_uses);
+                                    for ui0 in 0..self.tmp_uses.len() {
+                                        let uv0 = self.tmp_uses[ui0];
+                                        if (uv0 & (VPARAM | VFLAG)) == 0 && uv0 != VNONE && b.insts[uv0 as usize].op == O_SLOTADDR && b.insts[uv0 as usize].a as usize == s {
+                                            let safe_use = u0.op == O_LOAD && u0.a == uv0 || u0.op == O_STORE && u0.a == uv0 && u0.b != uv0 || (u0.op == O_MEMCPY || u0.op == O_MEMSET) && u0.a == uv0 && u0.b != uv0 && u0.c != uv0;
+                                            if !safe_use {
+                                                dead_after = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if !dead_after {
+                                        break;
+                                    }
+                                }
+                            }
+                            if dead_after {
                                 for q2 in 0..cr.lv.order.len() {
                                     let bk2 = b.blocks[cr.lv.order[q2] as usize];
                                     let same_bk = bk2.start == bk.start && bk2.len == bk.len;

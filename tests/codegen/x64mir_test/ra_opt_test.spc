@@ -4,6 +4,7 @@ import tests::codegen::x64mir_test::helpers as *;
 import lir::ir as *;
 import lir::parse as lparse;
 import codegen::obj as ob;
+import codegen::place as place;
 import codegen::greedy_ra as gra;
 import target::x64 as x;
 import target::x64asm as xa;
@@ -2516,4 +2517,182 @@ b2(v7: i64):
     assert(cf_sysv.mf.blocks.len() <= 4, format("got {} blocks", cf_sysv.mf.blocks.len()).as_str());
     let cf_win = compile_fn_mir(&pk, sym, true);
     assert(cf_win.mf.blocks.len() <= 4, format("got {} blocks", cf_win.mf.blocks.len()).as_str());
+}
+
+// Scalar `copysign` lowers to `FP_ANDNPS`/`FP_ANDPS`/`FP_ORPS` (3-operand VEX/EVEX under AVX,
+// 2-operand `MIF_TIED` under SSE). Both `apply_ra` (including `dst == src1` on `FP_ANDNPS` under
+// AVX) and `pre_ra_two_addr` (non-commutative `FP_ANDNPS` under SSE) must succeed and decode.
+@test
+fn test_x64_copysign_avx_and_sse_apply_ra() {
+    let src = M"(lir ptr 8
+sym @cs_f32 fn global
+sym @cs_f64 fn global
+fn @cs_f32
+  sig (f32, f32, f32, f32) -> f32
+b0(v0: f32, v1: f32, v2: f32, v3: f32):
+  v4 = fadd.f32 v0, v2
+  v5 = fsub.f32 v1, v3
+  v6 = bitcast.i32 v4
+  v7 = iconst.i32 2147483647
+  v8 = and.i32 v6, v7
+  v9 = bitcast.i32 v5
+  v10 = iconst.i32 -2147483648
+  v11 = and.i32 v9, v10
+  v12 = or.i32 v8, v11
+  v13 = bitcast.f32 v12
+  v14 = bitcast.i32 v2
+  v15 = and.i32 v14, v7
+  v16 = bitcast.i32 v0
+  v17 = and.i32 v16, v10
+  v18 = or.i32 v15, v17
+  v19 = bitcast.f32 v18
+  v20 = fadd.f32 v13, v19
+  v21 = fadd.f32 v20, v5
+  ret v21
+fn @cs_f64
+  sig (f64, f64, f64, f64) -> f64
+b0(v0: f64, v1: f64, v2: f64, v3: f64):
+  v4 = fadd.f64 v0, v2
+  v5 = fsub.f64 v1, v3
+  v6 = bitcast.i64 v4
+  v7 = iconst.i64 9223372036854775807
+  v8 = and.i64 v6, v7
+  v9 = bitcast.i64 v5
+  v10 = iconst.i64 -9223372036854775808
+  v11 = and.i64 v9, v10
+  v12 = or.i64 v8, v11
+  v13 = bitcast.f64 v12
+  v14 = bitcast.i64 v2
+  v15 = and.i64 v14, v7
+  v16 = bitcast.i64 v0
+  v17 = and.i64 v16, v10
+  v18 = or.i64 v15, v17
+  v19 = bitcast.f64 v18
+  v20 = fadd.f64 v13, v19
+  v21 = fadd.f64 v20, v5
+  ret v21
+)";
+    let mut err = String::new();
+    let pk_opt = lparse::parse(src, &mut err);
+    assert(pk_opt.is_some(), err.as_str());
+    let mut pk = pk_opt.unwrap();
+    let s32 = pk.find_symbol("cs_f32");
+    let s64 = pk.find_symbol("cs_f64");
+    for vec_w in [16u8, 32u8, 64u8] {
+        pk.cpu.vector = vec_w;
+        for win in [false, true] {
+            if vec_w == 64 && win {
+                // Win64 with AVX-512 allocates caller-saved `xmm16..31` EVEX registers (which
+                // `x64asm::disassemble` does not decode); run the full MIR + RA + verify + emit pipeline.
+                for sym in [s32, s64] {
+                    let mut obj = ob::Obj::new();
+                    let mut cr = place::Core::new(&pk, &mut obj, 48);
+                    let b = &pk.bodies[pk.syms[sym as usize].def as usize];
+                    cr.bp = b;
+                    classify_sig(true, false, false, b, b.sig, cr.ptr, cr.vregs, &mut cr.self_lay);
+                    cr.lv.fold_max = 8;
+                    cr.lv.three = true;
+                    cr.lv.two = true;
+                    cr.lv.ret_regs = 32;
+                    cr.lv.run(b);
+                    let cfg = m::MirCfg {
+                        sym: sym,
+                        win: true,
+                        sc_self: false,
+                        sc_wide_self: false,
+                        pm: false,
+                        omit_fp: true,
+                        avx: true,
+                        cpu: pk.cpu,
+                        fb: x::IN,
+                        max_align: 16,
+                        out_size: 0,
+                        tail_ok: false,
+                        opt_tail: true,
+                        verify: true,
+                    };
+                    let mut mf = m::MirFn::new();
+                    let mut ra_fn = gra::RaFunc::new();
+                    let mut ra_res = gra::RaResult::new();
+                    assert(isel::lower(&mut cr, &cfg, &mut mf), "avx512 win64 copysign lower failed");
+                    isel::pre_ra_opt(&mut mf, &cfg);
+                    isel::build_ra_func(&mf, &mut ra_fn);
+                    let ra_cfg = m::build_ra_config(&mf, &cfg);
+                    assert(gra::solve(&mut ra_fn, &ra_cfg, &mut ra_res), "avx512 win64 copysign solve failed");
+                    assert(gra::verify(&ra_fn, &ra_res, &ra_cfg), "avx512 win64 copysign verify failed");
+                    assert(emit::apply_ra(&mut mf, &ra_res, &cfg), "avx512 win64 copysign apply_ra failed");
+                    emit::post_ra_opt(&mut mf, &cfg);
+                    let mut code = x::Code::new();
+                    let mut calls = Vector::<ob::OCall>::new();
+                    let mut jt = Vector::<(u32, u32, u32, u32)>::new();
+                    let mut cjt = Vector::<(u32, u32, u32, u32, u32, u32)>::new();
+                    let mut mem_stubs: [u32; 5] = [0; 5];
+                    let mut noret_rels = Vector::<u32>::new();
+                    let mut out = m::MirOut {
+                        called: false,
+                        has_ind_call: false,
+                        uses_ymm: false,
+                        warm_fall: false,
+                        stop: NONE,
+                        used_csr: 0,
+                        warm_csr: 0,
+                        spill_top: 0,
+                        frame_bytes: 0,
+                    };
+                    assert(
+                        emit::emit(
+                            &mf,
+                            &mut cr,
+                            &mut code,
+                            &mut calls,
+                            &mut jt,
+                            &mut cjt,
+                            &mut mem_stubs,
+                            &mut noret_rels,
+                            &cfg,
+                            &mut out,
+                        ),
+                        "avx512 win64 copysign emit failed",
+                    );
+                    assert(code.b.len() > 0, "avx512 win64 copysign code empty");
+                }
+                continue;
+            }
+            let cf32 = compile_fn_mir(&pk, s32, win);
+            let cf64 = compile_fn_mir(&pk, s64, win);
+            // Verify `try_lower_copysign` actually fired (`FP_ANDNPS` present).
+            let mut saw_andnps = false;
+            for k in 0..cf32.mf.insts.len() {
+                let ins = cf32.mf.insts[k];
+                if (ins.fl & m::MIF_DEAD) == 0 && ins.op == m::MI_FP_ALU_RR && ins.sub == m::FP_ANDNPS {
+                    saw_andnps = true;
+                }
+            }
+            assert(saw_andnps, "expected FP_ANDNPS in cs_f32 MIR");
+            let mut saw_andnps64 = false;
+            for k in 0..cf64.mf.insts.len() {
+                let ins = cf64.mf.insts[k];
+                if (ins.fl & m::MIF_DEAD) == 0 && ins.op == m::MI_FP_ALU_RR && ins.sub == m::FP_ANDNPS {
+                    saw_andnps64 = true;
+                }
+            }
+            assert(saw_andnps64, "expected FP_ANDNPS in cs_f64 MIR");
+        }
+    }
+    // Also verify exact semantic equivalence against LIR eval on SSE2 (`Sim` oracle).
+    let _ = check_mir_both_abis(
+        src,
+        "cs_f32",
+        [
+            fl::f32_bits(-3.5f32) as u64,
+            fl::f32_bits(1.25f32) as u64,
+            fl::f32_bits(2.0f32) as u64,
+            fl::f32_bits(4.5f32) as u64,
+        ],
+    );
+    let _ = check_mir_both_abis(
+        src,
+        "cs_f64",
+        [fl::f64_bits(-3.5f64), fl::f64_bits(1.25f64), fl::f64_bits(2.0f64), fl::f64_bits(4.5f64)],
+    );
 }

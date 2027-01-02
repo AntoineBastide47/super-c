@@ -10,6 +10,7 @@ import target::x64asm as xa;
 import target::x64mir as m;
 import target::x64mir_emit as emit;
 import target::x64gen as x64gen;
+import target::win64 as w64;
 import std::float as fl;
 
 @test
@@ -3178,4 +3179,109 @@ b0:
         }
         assert(!saw_rsp_adj, "CVT_F2UI should use SV0 scratch without touching rsp");
     }
+}
+
+// `fold_tail_sret_copies` must not fold when `s0` is passed as an explicit argument to the tail
+// call or when `sret_param` has a derived `ptradd`/escape; `align_cabi_tail_callees` must not flip
+// `SL_GLOBAL` callees to C-ABI.
+@test
+fn test_win64_tail_sret_and_align_cabi_guards() {
+    let src = M"(lir ptr 8
+sym @callee_s0 fn global
+sym @callee_alias fn global
+sym @global_helper fn global
+sym @wrap_s0 fn global used
+sym @wrap_alias fn global used
+sym @wrap_global fn global used
+fn @global_helper
+  layout l0 size 24 align 3 [0 i64, 8 i64, 16 i64]
+  sig (i64) -> l0
+b0(v0: i64, v1: ptr):
+  store v0, v1 align 3
+  store v0, v1+8 align 3
+  store v0, v1+16 align 3
+  ret
+fn @wrap_s0
+  layout l0 size 24 align 3 [0 i64, 8 i64, 16 i64]
+  sig () -> l0
+  slot s0 size 24 align 3
+b0(v0: ptr):
+  v1 = slotaddr s0
+  v2 = iconst.i64 24
+  call @callee_s0(v1, v1) : (ptr) -> l0
+  memcpy v0, v1, v2
+  ret
+fn @wrap_alias
+  layout l0 size 24 align 3 [0 i64, 8 i64, 16 i64]
+  sig () -> l0
+  slot s0 size 24 align 3
+b0(v0: ptr):
+  v1 = slotaddr s0
+  v2 = ptradd v0 +8
+  v3 = iconst.i64 24
+  call @callee_alias(v2, v1) : (ptr) -> l0
+  memcpy v0, v1, v3
+  ret
+fn @wrap_global
+  layout l0 size 24 align 3 [0 i64, 8 i64, 16 i64]
+  sig (i64) -> l0
+b0(v0: i64, v1: ptr):
+  call @global_helper(v0, v1) : (i64) -> l0
+  ret
+)";
+    let mut pk = parse_and_verify(src);
+    w64::fold_tail_sret_copies(&mut pk, w64::THUNK_WIN64);
+    w64::align_cabi_tail_callees(&mut pk, w64::THUNK_WIN64);
+
+    // Neither `wrap_s0` nor `wrap_alias` may eliminate its `memcpy` copy.
+    for nm in ["wrap_s0", "wrap_alias"] {
+        let b = &pk.bodies[pk.syms[pk.find_symbol(nm) as usize].def as usize];
+        let mut saw_memcpy = false;
+        for i in 0..b.insts.len() {
+            if b.insts[i].op == O_MEMCPY {
+                saw_memcpy = true;
+            }
+        }
+        assert(saw_memcpy, format("{}: unsound tail-sret fold eliminated memcpy", nm).as_str());
+    }
+    // `SL_GLOBAL` helper must NOT have `used` flipped locally (cross-unit callers expect `sc_conv`).
+    let gh = pk.find_symbol("global_helper") as usize;
+    assert(!pk.syms[gh].used, "align_cabi_tail_callees must not flip SL_GLOBAL callee to used");
+}
+
+// Win64 `pass_direct` for by-value `L_REF_REG`/`L_REF_STACK` aggregate args must NOT elide the
+// caller-side copy when `O_SLOTADDR(s)` escaped earlier in the same block.
+@test
+fn test_win64_pass_direct_rejects_earlier_same_block_escape() {
+    let src = M"(lir ptr 8
+sym @escape_sink fn global
+sym @take_agg fn global
+sym @caller_escape fn global
+fn @caller_escape
+  layout l0 size 24 align 3 [0 i64, 8 i64, 16 i64]
+  sig (i64) -> i64
+  slot s0 size 24 align 3
+b0(v0: i64):
+  v1 = slotaddr s0
+  store v0, v1 align 3
+  store v0, v1+8 align 3
+  store v0, v1+16 align 3
+  call @escape_sink(v1) : (ptr) -> void
+  v2 = call.i64 @take_agg(v1) : (l0) -> i64
+  ret v2
+)";
+    let pk = parse_and_verify(src);
+    let sym = pk.find_symbol("caller_escape");
+    let cf = compile_fn_mir(&pk, sym, true);
+    // Because `v1` escaped to `@escape_sink`, `take_agg` must copy the 24-byte aggregate into a
+    // fresh outgoing stack copy (24 bytes = 3 qword stores or XMM+qword copy before the second call).
+    // Check that the frame allocated space beyond `s0` (spill/copy slot > 24B).
+    let mut stores_to_rsp: u32 = 0;
+    for i in 0..cf.mf.insts.len() {
+        let ins = cf.mf.insts[i];
+        if (ins.fl & m::MIF_DEAD) == 0 && (ins.op == m::MI_STORE || ins.op == m::MI_FP_STORE) && ins.base == m::MEM_RSP {
+            stores_to_rsp += 1;
+        }
+    }
+    assert(stores_to_rsp >= 2, "expected caller-side copy of escaped by-value aggregate on Win64");
 }

@@ -799,7 +799,11 @@ extend Gen {
         } else if op == O_MUL && k == 0 {
             self.vmul_i8x16(t.a, t.b);
         } else if op == O_OR || op == O_XOR {
-            let (mask, tv, fv) = lv::vec_bitselect_of(self.b(), t);
+            let (mask, tv, fv) = if (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE && self.lv.pfold[t.a as usize] && self.lv.pfold[t.b as usize] && !self.lv.sunk[t.a as usize] && !self.lv.sunk[t.b as usize] {
+                lv::vec_bitselect_of(self.b(), t)
+            } else {
+                (VNONE, VNONE, VNONE)
+            };
             if mask != VNONE {
                 self.vget(tv);
                 self.vget(fv);

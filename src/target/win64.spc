@@ -603,11 +603,56 @@ fn is_sret_tail_copy(
         return (false, NONE, NONE);
     }
     let s0 = b.insts[v_dst as usize].a;
-    // Reject if `sret_param` is also passed as an explicit argument of `t`.
+    // Reject if `ci` passes `s0` as an explicit argument or indirect callee, or if `sret_param`
+    // is passed/derived/escaped anywhere in the body (any use other than pure write-only sret copy).
     for q in 0..np {
-        if unwrap_ptradd0_w(b, b.pool[(t.c + q) as usize]) == sret_param {
+        let av = b.pool[(t.c + q) as usize];
+        if av != VNONE && (av & (VPARAM | VFLAG)) == 0 && b.insts[av as usize].op == O_SLOTADDR && b.insts[av as usize].a == s0 {
             return (false, NONE, NONE);
         }
+        if av == sret_param {
+            return (false, NONE, NONE);
+        }
+    }
+    if t.op == O_CALLIND && t.a != VNONE && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_SLOTADDR && b.insts[t.a as usize].a == s0 {
+        return (false, NONE, NONE);
+    }
+    for k in 0..b.insts.len() as u32 {
+        if k > ci && k < end {
+            continue;
+        }
+        let ik = b.insts[k as usize];
+        lv::each_use(b, ik, uses);
+        let mut uses_sret = false;
+        for ui in 0..uses.len() {
+            if uses[ui] == sret_param {
+                uses_sret = true;
+                break;
+            }
+        }
+        if !uses_sret {
+            continue;
+        }
+        if ik.op == O_STORE && ik.a == sret_param && ik.b != sret_param {
+            continue;
+        }
+        if (ik.op == O_MEMCPY || ik.op == O_MEMSET) && ik.a == sret_param && ik.b != sret_param && ik.c != sret_param {
+            continue;
+        }
+        if (ik.op == O_CALL || ik.op == O_CALLIND) && ik.ty == T_NONE && ik.b != NONE && (b.pool[ik.b as usize + 2] & AGG) != 0 {
+            let unp = b.pool[ik.b as usize];
+            let mut only_sret = b.pool[(ik.c + unp) as usize] == sret_param && (ik.op != O_CALLIND || ik.a != sret_param);
+            for uq in 0..unp {
+                if b.pool[(ik.c + uq) as usize] == sret_param {
+                    only_sret = false;
+                    break;
+                }
+            }
+            if only_sret {
+                continue;
+            }
+        }
+        return (false, NONE, NONE);
     }
     // Check that `ci + 1 .. end` is exclusively a byte-for-byte copy from `v_dst` to `sret_param`.
     if end == ci + 2 {
@@ -877,13 +922,13 @@ fn ret_is_sret(p: &Package, s: u32, kind: u8) bool {
     return lay.ret.kind == L_SRET;
 }
 
-const fn has_sc_caller(p: &Package, cs: u32, held: usize) bool {
+const fn has_sc_caller(p: &Package, cs: u32) bool {
     for s in 0..p.syms.len() {
         if s as u32 == cs {
             continue;
         }
         let y = p.syms[s];
-        if y.kind != SK_FUNC || y.def == NONE || y.def as usize >= held || !pl::sc_conv(p, s as u32) {
+        if y.kind != SK_FUNC || y.def == NONE || !pl::sc_conv(p, s as u32) {
             continue;
         }
         let b = &p.bodies[y.def as usize];
@@ -958,69 +1003,100 @@ fn ret_abi_differs(p: &Package, s: u32, kind: u8) bool {
 }
 
 /// Propagate C-ABI (`used = true, no_retain = true`) transitively from C-ABI callers to
-/// package-defined internal callees invoked in tail position when their aggregate return ABI
-/// differs from C-ABI under `kind` (`THUNK_*`) and no other internal (`sc_conv`) function calls them.
+/// module-private (`SL_LOCAL`) callees invoked in tail position when their aggregate return ABI
+/// differs from C-ABI under `kind` (`THUNK_*`) and no other `sc_conv` function calls them.
 pub(package) fn align_cabi_tail_callees(p: &mut Package, kind: u8) {
     if kind == THUNK_WASM {
         return;
     }
     let held = p.held_bodies();
     let ns = p.syms.len();
-    for _ in 0..ns {
-        let mut changed = false;
-        for s in 0..ns {
-            let y = p.syms[s];
-            if y.kind != SK_FUNC || y.def == NONE || y.def as usize >= held || pl::sc_conv(p, s as u32) {
-                continue;
-            }
-            let bi = y.def as usize;
-            if p.bodies[bi].naked || p.bodies[bi].sig == NONE {
-                continue;
-            }
-            let self_rt = p.bodies[bi].pool[p.bodies[bi].sig as usize + 2];
-            if (self_rt & AGG) == 0 {
-                continue;
-            }
-            let self_np = p.bodies[bi].pool[p.bodies[bi].sig as usize];
-            let sret_param = VPARAM | p.bodies[bi].blocks[0].param_start + self_np;
-            let nb = p.bodies[bi].blocks.len();
-            for k in 0..nb {
-                let bk = p.bodies[bi].blocks[k];
-                if bk.len < 2 {
-                    continue;
+    // Precompute `sc_conv` non-self call counts across all bodies (including `held`) in O(insts).
+    let mut sc_calls = Vector::<u32>::new();
+    sc_calls.resize_default(ns);
+    for s in 0..ns {
+        let y = p.syms[s];
+        if y.kind != SK_FUNC || y.def == NONE || !pl::sc_conv(p, s as u32) {
+            continue;
+        }
+        let b = &p.bodies[y.def as usize];
+        for i in 0..b.insts.len() {
+            let t = b.insts[i];
+            if t.op == O_CALL {
+                let cs = b.syms[t.a as usize];
+                if cs != s as u32 {
+                    sc_calls[cs as usize] += 1;
                 }
-                let end = bk.start + bk.len - 1;
-                let r = p.bodies[bi].insts[end as usize];
-                let t = p.bodies[bi].insts[(end - 1) as usize];
-                if r.op != O_RET || t.op != O_CALL || t.b == NONE {
-                    continue;
-                }
-                let rt = p.bodies[bi].pool[t.b as usize + 2];
-                if ((rt ^ self_rt) & ~SIG_BOOL) != 0 {
-                    continue;
-                }
-                let np = p.bodies[bi].pool[t.b as usize];
-                if r.a != VNONE || t.ty != T_NONE || unwrap_ptradd0_w(
-                    &p.bodies[bi],
-                    p.bodies[bi].pool[(t.c + np) as usize],
-                ) != sret_param {
-                    continue;
-                }
-                let cs = p.bodies[bi].syms[t.a as usize];
-                let cy = p.syms[cs as usize];
-                if cy.kind != SK_FUNC || cy.def == NONE || cy.def as usize >= held || !pl::sc_conv(p, cs) {
-                    continue;
-                }
-                if !ret_abi_differs(p, cs, kind) || has_sc_caller(p, cs, held) {
-                    continue;
-                }
-                p.syms.index_mut(cs as usize).used = true;
-                p.syms.index_mut(cs as usize).no_retain = true;
-                changed = true;
             }
         }
-        if !changed {
-            break;
+    }
+    let mut work = Vector::<u32>::new();
+    for s in 0..ns {
+        let y = p.syms[s];
+        if y.kind == SK_FUNC && y.def != NONE && y.def as usize < held && !pl::sc_conv(p, s as u32) {
+            work.push(s as u32);
+        }
+    }
+    let mut wi: usize = 0;
+    while wi < work.len() {
+        let s = work[wi] as usize;
+        wi += 1;
+        let bi = p.syms[s].def as usize;
+        if p.bodies[bi].naked || p.bodies[bi].sig == NONE {
+            continue;
+        }
+        let self_rt = p.bodies[bi].pool[p.bodies[bi].sig as usize + 2];
+        if (self_rt & AGG) == 0 {
+            continue;
+        }
+        let self_np = p.bodies[bi].pool[p.bodies[bi].sig as usize];
+        let sret_param = VPARAM | p.bodies[bi].blocks[0].param_start + self_np;
+        let nb = p.bodies[bi].blocks.len();
+        for k in 0..nb {
+            let bk = p.bodies[bi].blocks[k];
+            if bk.len < 2 {
+                continue;
+            }
+            let end = bk.start + bk.len - 1;
+            let r = p.bodies[bi].insts[end as usize];
+            let t = p.bodies[bi].insts[(end - 1) as usize];
+            if r.op != O_RET || t.op != O_CALL || t.b == NONE {
+                continue;
+            }
+            let rt = p.bodies[bi].pool[t.b as usize + 2];
+            if ((rt ^ self_rt) & ~SIG_BOOL) != 0 {
+                continue;
+            }
+            let np = p.bodies[bi].pool[t.b as usize];
+            if r.a != VNONE || t.ty != T_NONE || unwrap_ptradd0_w(&p.bodies[bi], p.bodies[bi].pool[(t.c + np) as usize]) != sret_param {
+                continue;
+            }
+            let cs = p.bodies[bi].syms[t.a as usize];
+            let cy = p.syms[cs as usize];
+            if cy.kind != SK_FUNC || cy.def == NONE || cy.def as usize >= held || cy.linkage != SL_LOCAL || !pl::sc_conv(
+                p,
+                cs,
+            ) {
+                continue;
+            }
+            if sc_calls[cs as usize] != 0 || !ret_abi_differs(p, cs, kind) {
+                continue;
+            }
+            p.syms.index_mut(cs as usize).used = true;
+            p.syms.index_mut(cs as usize).no_retain = true;
+            // `cs` is no longer `sc_conv`; decrement `sc_calls` for its callees before scanning `cs`.
+            let cbi = cy.def as usize;
+            let cni = p.bodies[cbi].insts.len();
+            for ci in 0..cni {
+                let ct = p.bodies[cbi].insts[ci];
+                if ct.op == O_CALL {
+                    let cal = p.bodies[cbi].syms[ct.a as usize];
+                    if cal != cs && sc_calls[cal as usize] != 0 {
+                        sc_calls[cal as usize] -= 1;
+                    }
+                }
+            }
+            work.push(cs);
         }
     }
 }
@@ -1084,11 +1160,10 @@ pub(package) fn needs_tail_prepare(p: &Package, kind: u8) bool {
             }
             let cs = b.syms[t.a as usize];
             let cy = p.syms[cs as usize];
-            if cy.kind == SK_FUNC && cy.def != NONE && cy.def as usize < held && pl::sc_conv(p, cs) && ret_abi_differs(
+            if cy.kind == SK_FUNC && cy.def != NONE && cy.def as usize < held && cy.linkage == SL_LOCAL && pl::sc_conv(
                 p,
                 cs,
-                kind,
-            ) && !has_sc_caller(p, cs, held) {
+            ) && ret_abi_differs(p, cs, kind) && !has_sc_caller(p, cs) {
                 return true;
             }
         }

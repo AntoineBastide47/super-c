@@ -796,7 +796,7 @@ extend Gen {
         }
         let ty = t.ty;
         let wide = ty == T_I64;
-        if (op == O_OR || op == O_XOR || op == O_ADD) && (ty == T_I32 || ty == T_PTR || ty == T_I64) {
+        if (op == O_OR || op == O_XOR || op == O_ADD) && (ty == T_I32 || ty == T_PTR || ty == T_I64) && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE && self.lv.pfold[t.a as usize] && self.lv.pfold[t.b as usize] && !self.lv.sunk[t.a as usize] && !self.lv.sunk[t.b as usize] {
             let rot = lv::rotate_of(self.b(), i);
             if rot.x != VNONE {
                 if rot.x == rot.y {

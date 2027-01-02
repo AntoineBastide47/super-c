@@ -103,7 +103,7 @@ pub(module) const fn is_tied_op(op: u8, sub: u8) bool {
         return true;
     }
     if op == m::MI_FP_ALU_RR || op == m::MI_FP_ALU_RM {
-        return sub != m::FP_SQRT && sub != m::FP_PSHUFD && sub != m::FP_PSHUFLW && !(sub <= m::FP_DIV || sub == m::FP_NEG || sub == m::FP_ABS);
+        return sub != m::FP_SQRT && sub != m::FP_PSHUFD && sub != m::FP_PSHUFLW && !(sub <= m::FP_DIV || sub == m::FP_NEG || sub == m::FP_ABS || sub == m::FP_ANDPS || sub == m::FP_ANDNPS || sub == m::FP_ORPS);
     }
     if op == m::MI_BIT {
         return sub == m::BIT_BTC_RI;

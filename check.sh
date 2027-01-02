@@ -2,12 +2,14 @@
 set -e
 
 # Detect commit-hook invocation before unsetting GIT_* so we can skip an already-verified exact tree.
-in_hook=${GIT_INDEX_FILE:+1}
-hook_tree=""
-if [ -n "$in_hook" ]; then
+# Preserve hook state across the cross-worktree lock re-exec below (which runs after GIT_* is unset).
+in_hook=${SC_CHECK_IN_HOOK:-${GIT_INDEX_FILE:+1}}
+hook_tree=${SC_CHECK_HOOK_TREE:-}
+if [ -n "$in_hook" ] && [ -z "$hook_tree" ]; then
     hook_tree=$(git write-tree 2>/dev/null || true)
 fi
 git_dir=$(git rev-parse --git-dir 2>/dev/null || true)
+common_dir=$(git rev-parse --git-common-dir 2>/dev/null || true)
 stamp_file=""
 if [ -n "$git_dir" ]; then
     stamp_file="$git_dir/.check-stamp"
@@ -15,7 +17,7 @@ fi
 
 # Run as a git hook, this script inherits the repository-local GIT_* variables (GIT_DIR, GIT_INDEX_FILE, ...).
 # Tests that run git in their own scratch repositories would act on THIS repository through them.
-unset $(git rev-parse --local-env-vars)
+unset $(git rev-parse --local-env-vars) SC_CHECK_IN_HOOK SC_CHECK_HOOK_TREE
 
 # Cryptographic tree hash of the current working tree (tracked + untracked non-ignored files), without
 # touching the repository's real index.
@@ -43,6 +45,79 @@ if [ -n "$in_hook" ] && [ -z "${SC_CHECK_FORCE:-}" ] && [ -n "$hook_tree" ] && [
     if [ "$hook_tree" = "$st_tree" ] && [ -n "$cur_bin" ] && [ "$cur_bin" = "$st_bin" ] && [ "$cur_bin" = "$boot_bin" ]; then
         printf 'check: already verified for tree %.12s (skipping; set SC_CHECK_FORCE=1 to re-run)\n' "$hook_tree"
         exit 0
+    fi
+fi
+
+# Serialize concurrent runs across git worktrees of this repo so they do not contend on CPU or the
+# shared $HOME/.super-c/cache (later worktrees reuse the warm prelude/prove cache). Held via kernel
+# flock in a re-exec wrapper so crashes/SIGKILL release automatically; set SC_NO_CHECK_LOCK=1 to opt out.
+if [ -z "${SC_CHECK_LOCKED:-}" ] && [ -z "${SC_NO_CHECK_LOCK:-}" ] && [ -n "$common_dir" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+        SC_CHECK_LOCKED=1 SC_CHECK_IN_HOOK="$in_hook" SC_CHECK_HOOK_TREE="$hook_tree" \
+            exec python3 -c '
+import os, signal, subprocess, sys, time
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+lock_path, script = sys.argv[1], sys.argv[2]
+fd = None
+locked = False
+proc = None
+def on_sigterm(_signum, _frame):
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+    else:
+        sys.exit(143)
+signal.signal(signal.SIGTERM, on_sigterm)
+try:
+    if fcntl is not None:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        except OSError as exc:
+            sys.stderr.write(f"check: warning: cannot open lock {lock_path} ({exc}); continuing unlocked\n")
+            fd = None
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                holder = os.pread(fd, 256, 0).decode(errors="replace").strip()
+                if not holder:
+                    time.sleep(0.01)
+                    holder = os.pread(fd, 256, 0).decode(errors="replace").strip()
+                sys.stderr.write(f"check: waiting for cross-worktree lock ({holder or lock_path})...\n")
+                sys.stderr.flush()
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                except KeyboardInterrupt:
+                    sys.exit(130)
+            locked = True
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, f"pid={os.getpid()} dir={os.getcwd()}\n".encode(), 0)
+    proc = subprocess.Popen(["sh", script] + sys.argv[3:])
+    while True:
+        try:
+            rc = proc.wait()
+            break
+        except KeyboardInterrupt:
+            pass
+finally:
+    if fd is not None:
+        if locked:
+            try:
+                os.ftruncate(fd, 0)
+            except OSError:
+                pass
+        os.close(fd)
+sys.exit(128 - rc if rc < 0 else rc)
+' "$common_dir/check.lock" "$0" "$@"
+    elif command -v flock >/dev/null 2>&1; then
+        if ! flock -n "$common_dir/check.lock" true 2>/dev/null; then
+            holder=$(cat "$common_dir/check.lock" 2>/dev/null || true)
+            printf 'check: waiting for cross-worktree lock (%s)...\n' "${holder:-$common_dir/check.lock}" >&2
+        fi
+        SC_CHECK_LOCKED=1 SC_CHECK_IN_HOOK="$in_hook" SC_CHECK_HOOK_TREE="$hook_tree" \
+            exec flock "$common_dir/check.lock" sh "$0" "$@"
     fi
 fi
 

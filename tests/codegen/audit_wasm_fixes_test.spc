@@ -462,3 +462,23 @@ b0(v0: ptr, v1: i32):
     assert(contains_bytes(code, add_then_load0[0..4]), "wrapped ptradd load emits i32.add + i32.load offset=0");
     assert(!contains_bytes(code, bad_load_big[0..7]), "wrapped ptradd load must not fold offset into memarg");
 }
+
+@test
+fn wasm_wide_literal_shift_uses_target_usize_param_type() {
+    // Wide-literal arguments lowered through `AM_WIDE` (such as `u128 >> 64u128` calling
+    // `UInt<128>::shr(self, amount: usize)`) must use the target parameter type (`i32` on wasm32),
+    // never hardcoded `i64`, or Wasm linking rejects the call-site/definition signature mismatch.
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        "fn shr_u128(a: u64, b: u64) u64 {\n    let p: u128 = a as u128 * b;\n    return (p >> 64u128) as u64;\n}\nfn main() i32 { return shr_u128(3, 5) as i32; }\n",
+    );
+    let r = cli::superc_in(
+        p.dir(),
+        format("inspect --lir --target=wasm --arch=wasm32 --fn=shr_u128 {}/main.spc", p.dir()).as_str(),
+    );
+    assert(r.ok(), r.text());
+    let out = r.text();
+    assert(out.contains("@UInt__128__shr") && out.contains(": (ptr, i32) ->"), out);
+    assert(!out.contains(": (ptr, i64) ->"), out);
+}

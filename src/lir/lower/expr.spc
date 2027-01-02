@@ -3348,8 +3348,9 @@ extend Lower {
         } else if am == AM_WIDE {
             let k = b.constant(b.operand(opid).data);
             let w = *Lower::ast(c, b.module).wide_lits.at(k.val as usize);
-            v = self.iconst(T_I64, w.limbs[0]);
-            t = T_I64;
+            let wt = ast::pick(self.pmty != T_NONE, self.pmty, T_I64);
+            v = self.iconst(wt, w.limbs[0]);
+            t = wt;
         } else {
             if ti.cls == VC_ZST {
                 return true;

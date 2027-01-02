@@ -568,6 +568,18 @@ extend Sim {
             if sub == m::FP_NEG {
                 return a_bits & 0xFFFF_FFFFu64 ^ 0x8000_0000u64;
             }
+            if sub == m::FP_ABS {
+                return a_bits & 0x7FFF_FFFFu64;
+            }
+            if sub == m::FP_ANDPS {
+                return a_bits & b_bits & 0xFFFF_FFFFu64;
+            }
+            if sub == m::FP_ANDNPS {
+                return ~a_bits & b_bits & 0xFFFF_FFFFu64;
+            }
+            if sub == m::FP_ORPS {
+                return (a_bits | b_bits) & 0xFFFF_FFFFu64;
+            }
             let a = fl::f32_from_bits(a_bits as u32);
             let b = fl::f32_from_bits(b_bits as u32);
             let r: f32 = switch sub {
@@ -585,6 +597,18 @@ extend Sim {
         }
         if sub == m::FP_NEG {
             return a_bits ^ 0x8000_0000_0000_0000u64;
+        }
+        if sub == m::FP_ABS {
+            return a_bits & 0x7FFF_FFFF_FFFF_FFFFu64;
+        }
+        if sub == m::FP_ANDPS {
+            return a_bits & b_bits;
+        }
+        if sub == m::FP_ANDNPS {
+            return ~a_bits & b_bits;
+        }
+        if sub == m::FP_ORPS {
+            return a_bits | b_bits;
         }
         let a = fl::f64_from_bits(a_bits);
         let b = fl::f64_from_bits(b_bits);

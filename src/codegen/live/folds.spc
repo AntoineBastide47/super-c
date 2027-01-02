@@ -169,6 +169,32 @@ extend Live {
                     self.pfold[b.insts[p as usize].a as usize] = true;
                 }
             }
+            if (self.fold_ops & FOLD_VSINK) != 0 && (t.op == O_OR || t.op == O_XOR) && is_vec(t.ty) {
+                let nb = type_bytes(t.ty, 4);
+                if (nb == 4 || nb == 8 || nb == 16) && is_inst(t.a) && is_inst(t.b) && self.count[t.a as usize] == 1 && self.count[t.b as usize] == 1 && !self.pfold[t.a as usize] && !self.pfold[t.b as usize] {
+                    let (mask, tv, fv) = vec_bitselect_of(b, t);
+                    if mask != VNONE {
+                        self.pfold[t.a as usize] = true;
+                        self.pfold[t.b as usize] = true;
+                        let xa = b.insts[t.a as usize];
+                        let xb = b.insts[t.b as usize];
+                        for nm in [xa.a, xa.b, xb.a, xb.b] {
+                            if nm != mask && nm != tv && nm != fv && is_inst(nm) && self.count[nm as usize] == 1 && !self.pfold[nm as usize] {
+                                let nt = b.insts[nm as usize];
+                                if nt.op == O_NOT || nt.op == O_XOR || nt.op == O_SPLAT || nt.op == O_WCONST {
+                                    self.pfold[nm as usize] = true;
+                                    if nt.op == O_XOR {
+                                        let ao = ast::pick(nt.a == mask, nt.b, nt.a);
+                                        if is_inst(ao) && self.count[ao as usize] == 1 && !self.pfold[ao as usize] {
+                                            self.pfold[ao as usize] = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if !is_int(t.ty) || t.ty == T_I128 {
                 continue;
             }

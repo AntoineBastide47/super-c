@@ -1042,3 +1042,48 @@ b4(v20: i64, v21: i64):
     }
     assert(saw_back_edge, "expected inline hot loop back-edge branch");
 }
+
+// Non-stack loads must not be speculatively hoisted into an `ldp` across an overflow-check branch:
+// if the overflow branch traps, the second load might dereference unmapped memory.
+@test
+fn test_a64_no_speculative_ldp_across_overflow_check() {
+    let src = M"(lir ptr 8
+sym @load_around_ovf fn global
+fn @load_around_ovf
+  sig (ptr, i64) -> i64
+b0(v0: ptr, v1: i64):
+  v2 = load.i64 v0 align 3
+  v3, v4 = addo.s.i64 v2, v1
+  br v4, b1, b2
+b1:
+  panic "ovf"
+b2:
+  v5 = load.i64 v0+8 align 3
+  v6 = add.i64 v3, v5
+  ret v6
+)";
+    let mut err = String::new();
+    let pk_opt = lparse::parse(src, &mut err);
+    assert(pk_opt.is_some(), err.as_str());
+    let mut pk = pk_opt.unwrap();
+    pk.omit_fp = true;
+
+    let mut obj = ob::Obj::new();
+    let mut g = a64gen::Gen::new(&pk, &mut obj, true, false);
+    g.cr.cg_verify = true;
+    assert(g.func(pk.find_symbol("load_around_ovf"), false), g.cr.err.as_str());
+
+    let bytes = obj.secs[ob::S_TEXT as usize].bytes.as_slice();
+    let nw = bytes.len() / 4;
+    // Signed-offset 64-bit GP `ldp` with base x0 (`rn == 0`): opc=10, V=0, 010, L=1 -> 0xA9400000,
+    // `rn` in bits 9..5 -> mask 0xFFC003E0, value 0xA9400000.
+    let mut ldp_x0: u32 = 0;
+    for k in 0..nw {
+        let o = k * 4;
+        let w = bytes[o] as u32 | bytes[o + 1] as u32 << 8 | bytes[o + 2] as u32 << 16 | bytes[o + 3] as u32 << 24;
+        if (w & 0xFFC003E0u32) == 0xA9400000u32 {
+            ldp_x0 += 1;
+        }
+    }
+    assert_eq(ldp_x0, 0u32);
+}
