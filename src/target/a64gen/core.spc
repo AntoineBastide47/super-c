@@ -1,6 +1,7 @@
 // ARM64 code generator state, NativeGen/RegGen/Mover impls, IPRA, and frame layout.
 import lir::ir as *;
 import lir::ir as ir;
+import lir::inline as inl;
 import codegen::live as lv;
 import codegen::place;
 import codegen::place as *;
@@ -484,6 +485,13 @@ pub(package) struct Gen {
     pub(module) clate: Vector<u32>, // Deferred call argument moves
     pub(module) ckeep: Vector<u32>, // Registers kept live during call argument marshaling
     pub(module) stub: bool, // True when emitting a multi-versioning dispatch/level stub
+    pub(module) use_disp_body: bool, // True when compiling stripped `disp_body` as `.base`
+    pub(module) disp_direct: bool, // True when `__sc_simd_lv` is addressable without GOT
+    pub(module) disp_lv: u32, // Body symbol index of `__sc_simd_lv` for LIR dispatch stub
+    pub(module) disp_lo: u32, // Object symbol index of `__sc_simd_lv` for dispatch stub
+    pub(module) disp: Vector<u64>, // Detected LIR dispatch targets (`eq<<40 | lev<<32 | bsym`)
+    pub(module) disp_os: Vector<u64>, // Object-symbol dispatch targets (`eq<<40 | lev<<32 | osym`)
+    pub(module) disp_body: Body, // Dispatch-stripped baseline body for `.base` emission
     pub(module) cold_fn: bool, // True when function carries cold-ABI attribute
     pub(module) stub_levels: Vector<u32>, // Target CPU-level symbol indices for multi-version dispatch
     pub(module) pm: bool, // True when function uses `preserve_most` calling convention
@@ -556,6 +564,7 @@ extend Gen {
             last_ipra: ~0u64,
             track_pos: NONE,
             outlined_lo: NONE,
+            disp_body: Body::empty(),
             mir: amir::MirState::new(),
         };
     }
@@ -604,6 +613,12 @@ extend Gen {
         self.sp_args = false;
         self.no_sp_args = false;
         self.stub = false;
+        self.use_disp_body = false;
+        self.disp_direct = false;
+        self.disp_lv = 0;
+        self.disp_lo = 0;
+        self.disp.truncate(0);
+        self.disp_os.truncate(0);
         self.cold_fn = false;
         self.stub_levels.truncate(0);
         self.pm = false;
@@ -3132,6 +3147,28 @@ extend Gen {
     pub(package) fn func(self: &mut Self, s: u32, local: bool) bool {
         let p = self.cr.p();
         let b = &p.bodies[p.syms[s as usize].def as usize];
+        self.disp_lv = inl::dispatch_of(p, b, true, &mut self.disp);
+        self.disp_os.truncate(0);
+        if self.disp.len() != 0 {
+            self.disp_body = b.compact();
+            place::strip_dispatch(&mut self.disp_body, self.disp.len());
+            self.cr.bp = b;
+            for q in 0..self.disp.len() {
+                let d = self.disp[q];
+                let os = self.cr.osym_of(d as u32);
+                self.disp_os.push(d & ~0xFFFFFFFFu64 | os as u64);
+            }
+            let ly = p.syms[b.syms[self.disp_lv as usize] as usize];
+            self.disp_lo = self.cr.osym_of(self.disp_lv);
+            self.disp_direct = !ly.ext && !(p.pic && ly.linkage == SL_GLOBAL);
+            self.stub = true;
+            self.use_disp_body = true;
+            let ok = self.func_once(s, local);
+            self.use_disp_body = false;
+            self.stub = false;
+            self.last_ipra = ~0u64;
+            return ok;
+        }
         let mut lv = replace(&mut self.stub_levels, Vector::<u32>::new());
         place::copy_levels(p, b, copy_differs, &mut lv);
         if lv.len() == 0 {
@@ -3175,7 +3212,11 @@ extend Gen {
         let p = self.cr.p();
         let ps = p.syms[s as usize];
         self.cold_fn = place::cold_abi(ps, p.spell(ps.name));
-        self.cr.bp = &p.bodies[ps.def as usize];
+        self.cr.bp = if self.use_disp_body {
+            &self.disp_body
+        } else {
+            &p.bodies[ps.def as usize]
+        };
         let b = self.cr.b();
         self.cr.lv.fold_max = 16;
         self.cr.lv.three = true;

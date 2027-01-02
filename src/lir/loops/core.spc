@@ -299,6 +299,8 @@ pub(package) struct LoopOpt {
     pub(package) vmulw: u16,
     pub(package) vdot: u16,
     pub(package) vdot_sum: bool,
+    pub(package) vec_cand: bool,
+    pub(package) vec_done: bool,
     pub(module) vid: Vector<u8>,
     pub(module) vida: Vector<Value>,
     pub(module) vidb: Vector<Value>,

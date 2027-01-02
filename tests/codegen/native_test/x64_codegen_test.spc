@@ -3159,3 +3159,96 @@ b0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i
     assert(has_test_mi, "emits folded test byte [rsp+..], imm8 on spilled value");
     assert(coff_section(&o_w, ".text") >> 32 > 0, "win64 spilled cmp/test text emitted");
 }
+
+// x86-64: an `il::dispatch_of` chain supports both `C_UGE` (`0F 83` jae) and exact `C_EQ` (`0F 84` je)
+// in one zero-frame jump stub and executes accurately across levels 0..=3.
+@test
+fn x64_dispatch_stub_supports_exact_eq() {
+    let lir = M"(lir ptr 8
+sym @__sc_simd_lv data global
+sym @pick fn global
+sym @pick_eq1 fn local
+sym @pick_ge2 fn local
+data @__sc_simd_lv size 1 align 0
+fn @pick_eq1
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = mul.i64 v0, v1
+  ret v2
+fn @pick_ge2
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = sub.i64 v0, v1
+  ret v2
+fn @pick
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = symaddr @__sc_simd_lv
+  v3 = aload.i8 v2 relaxed
+  v4 = iconst.i8 2
+  v5 = icmp.uge v3, v4
+  br v5, b3, b1
+b1:
+  v6 = iconst.i8 1
+  v7 = icmp.eq v3, v6
+  br v7, b4, b2
+b2:
+  v8 = add.i64 v0, v1
+  ret v8
+b3:
+  v9 = call.i64 @pick_ge2(v0, v1) : (i64, i64) -> i64
+  ret v9
+b4:
+  v10 = call.i64 @pick_eq1(v0, v1) : (i64, i64) -> i64
+  ret v10
+)";
+    let jae: [u8; 3] = [0x02, 0x0F, 0x83];
+    let je: [u8; 3] = [0x01, 0x0F, 0x84];
+    let x64 = tgt::axis_index("x86_64", true);
+    let oss: [str; 2] = ["linux", "windows"];
+    for k in 0..2usize {
+        let mut obj = Vector::<u8>::new();
+        assert(object_of(lir, tgt::axis_index(unsafe oss[k], false), x64, 0, &mut obj), unsafe oss[k]);
+        assert(holds(&obj, jae[0..3]) && holds(&obj, je[0..3]), unsafe oss[k]);
+    }
+    let drv = M"(#include <stdint.h>
+extern unsigned char __sc_simd_lv;
+int64_t pick(int64_t, int64_t);
+int main(void) {
+  __sc_simd_lv = 0;
+  if (pick(7, 3) != 10) return 1;
+  __sc_simd_lv = 1;
+  if (pick(7, 3) != 21) return 2;
+  __sc_simd_lv = 2;
+  if (pick(7, 3) != 4) return 3;
+  __sc_simd_lv = 3;
+  if (pick(7, 3) != 4) return 4;
+  return 0;
+}
+)";
+    if cli::has_cc() {
+        assert_eq(run_native(lir, drv), 0);
+    }
+}
+
+@test
+fn x64_avx512_narrow_runtime_masked_load_scalarizes() {
+    let lir = M"(lir ptr 8
+sym @load_tail fn global
+fn @load_tail
+  sig (ptr, i8) -> i64
+  cpu 64 917504 9 1028 0 319 1
+b0(v0: ptr, v1: i8):
+  v2 = iconst.i8 0
+  v3 = splat.v8i8 v2
+  v4 = vop.load_masked_ptr.v8i8 (v0, v1, v3)
+  v5 = bitcast.i64 v4
+  ret v5
+)";
+    let x64 = tgt::axis_index("x86_64", true);
+    let oss: [str; 2] = ["linux", "windows"];
+    for k in 0..2usize {
+        let mut obj = Vector::<u8>::new();
+        assert(object_of(lir, tgt::axis_index(unsafe oss[k], false), x64, 0, &mut obj), unsafe oss[k]);
+    }
+}

@@ -3,6 +3,7 @@
 // data definitions). Serializes spellings instead of package indices so records load into any
 // `Package` and preserve byte-identical output between clean and replayed builds.
 import lir::ir as *;
+import lir::inline as il;
 import lir::run as lrun;
 import lir::ocache as oc;
 import utils::persist as *;
@@ -176,6 +177,9 @@ pub(package) fn units(pk: &Package, want: &Vector<bool>) Units {
         if !sy.own || sy.unit as usize >= n || !want[sy.unit as usize] {
             continue;
         }
+        if sy.kind == SK_FUNC && sy.synth && sy.linkage == SL_LOCAL {
+            continue;
+        }
         if sy.kind == SK_FUNC {
             fs.index_mut(sy.unit as usize).push(s as u32);
         } else {
@@ -210,6 +214,7 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, dead: &V
     let mut seen_emit = Set::<u32>::new();
     let mut seen_pm = Set::<u32>::new();
     let mut seen_data = Set::<u32>::new();
+    let mut disp_hold = Vector::<u64>::new();
     let mut addr = Vector::<bool>::new();
     // Collect per-function summaries, call graphs, ABI refs, and optional inlinable bodies.
     for q in 0..us.fs.at(u).len() {
@@ -339,6 +344,75 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, dead: &V
                     if !seen_emit.contains(&nm) {
                         seen_emit.insert(nm);
                         f.emit_refs.push(nm);
+                    }
+                }
+            }
+            // Also record external/data/pm refs made inside local tier clones of a dispatch stub.
+            disp_hold.truncate(0);
+            let _ = il::dispatch_of(pk, pb, true, &mut disp_hold);
+            for dq in 0..disp_hold.len() {
+                let cs = pb.syms[(disp_hold[dq] as u32) as usize];
+                let csy = pk.syms[cs as usize];
+                if csy.kind != SK_FUNC || csy.linkage != SL_LOCAL || !csy.synth || csy.def == NONE {
+                    continue;
+                }
+                let cb = &pk.bodies[csy.def as usize];
+                let mut c_asm = false;
+                for ci in 0..cb.insts.len() {
+                    let ct = cb.insts[ci];
+                    if ct.op == O_ASM {
+                        c_asm = true;
+                        continue;
+                    }
+                    if ct.op != O_CALL && ct.op != O_SYMADDR {
+                        continue;
+                    }
+                    let cy = pk.syms[cb.syms[ct.a as usize] as usize];
+                    if cy.kind == SK_DATA {
+                        if cy.pkg_internal || cy.synth {
+                            let nm = sv.name(cy.name);
+                            if !seen_data.contains(&nm) {
+                                seen_data.insert(nm);
+                                f.emit_data_refs.push(nm);
+                            }
+                        }
+                        continue;
+                    }
+                    if cy.kind != SK_FUNC {
+                        continue;
+                    }
+                    let nm = sv.name(cy.name);
+                    if ct.op == O_CALL && cy.rare_callee {
+                        if !seen_pm.contains(&nm) {
+                            seen_pm.insert(nm);
+                            f.pm_calls.push(nm);
+                        }
+                    } else if !seen_emit.contains(&nm) {
+                        seen_emit.insert(nm);
+                        f.emit_refs.push(nm);
+                    }
+                }
+                if c_asm {
+                    for cx in 0..cb.syms.len() {
+                        let cy = pk.syms[cb.syms[cx] as usize];
+                        if cy.kind == SK_DATA {
+                            if cy.pkg_internal || cy.synth {
+                                let nm = sv.name(cy.name);
+                                if !seen_data.contains(&nm) {
+                                    seen_data.insert(nm);
+                                    f.emit_data_refs.push(nm);
+                                }
+                            }
+                            continue;
+                        }
+                        if cy.kind != SK_FUNC {
+                            continue;
+                        }
+                        let nm = sv.name(cy.name);
+                        if !seen_emit.contains(&nm) {
+                            seen_emit.insert(nm);
+                            f.emit_refs.push(nm);
+                        }
                     }
                 }
             }

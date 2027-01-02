@@ -4,6 +4,7 @@
 // callers keep `Core.pkg`, `Core.bp`, and `Core.o` valid for the duration of body emission.
 
 import lir::ir as *;
+import lir::inline as inl;
 import codegen::live as lv;
 import codegen::verify as cgv;
 import lir::verify as lver;
@@ -2794,9 +2795,43 @@ pub(package) const COPY_MAX: usize = 384;
 
 pub(package) const COPY_GAIN: usize = 8;
 
+pub(package) fn strip_dispatch(b: &mut Body, n: usize) {
+    let k = inl::strip_checks(b, 0, n);
+    let e = b.blocks[0];
+    let tj = b.insts[(e.start + e.len - 1) as usize];
+    if k == 0 || tj.op != O_JMP || b.edge_nargs(tj.a) != 0 || b.edge_target(tj.a) != k {
+        return;
+    }
+    let bk = b.blocks[k as usize];
+    if bk.param_len != 0 || bk.start != e.start + e.len {
+        return;
+    }
+    let mut es = Vector::<u32>::new();
+    for j in 0..b.blocks.len() {
+        let bj = b.blocks[j];
+        b.succ_edges(b.insts[(bj.start + bj.len - 1) as usize], &mut es);
+        for q in 0..es.len() {
+            if b.edge_target(es[q]) == k && j != 0 {
+                return;
+            }
+        }
+    }
+    b.insts[(e.start + e.len - 1) as usize] = Inst { op: O_ICONST, ty: T_I8, aux: 0, a: 0, b: 0, c: 0 };
+    b.blocks.index_mut(0).len = e.len + bk.len;
+    b.blocks.index_mut(0).flags = bk.flags;
+    let u = b.insts.len() as u32;
+    b.insts.push(Inst { op: O_UNREACHABLE, ty: T_NONE, aux: 0, a: VNONE, b: VNONE, c: VNONE });
+    b.locs.push(b.locs[(e.start + e.len - 1) as usize]);
+    if b.inl.len() != 0 {
+        b.inl.push(b.inl[(e.start + e.len - 1) as usize]);
+    }
+    b.blocks.index_mut(k as usize).start = u;
+    b.blocks.index_mut(k as usize).len = 1;
+}
+
 pub(package) fn copy_levels(p: &Package, b: &Body, differs: fn(&Body, Inst, u32) u32, out: &mut Vector<u32>) {
     out.truncate(0);
-    if p.copy_flags.len() == 0 || b.naked || b.insts.len() > COPY_MAX {
+    if p.copy_flags.len() == 0 || b.naked || b.cpu.own || b.insts.len() > COPY_MAX {
         return;
     }
     for i in 0..b.insts.len() {

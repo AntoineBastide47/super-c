@@ -669,9 +669,6 @@ pub(package) const fn keeps_vop(cpu: Cpu, b: &Body, _i: u32, t: Inst) bool {
     let c = (code - core::OP_SIMD) as u8;
     if (c == core::SIMD_LOAD_MASKED_PTR || c == core::SIMD_STORE_MASKED_PTR) && t.b == 3 {
         let vt = b.type_of(b.pool[(t.a + 2) as usize]);
-        if cpu.vector == 64 && is_vec(vt) && in_reg_of(cpu, vt) {
-            return true;
-        }
         let mut km: u64 = 0;
         return is_vec(vt) && type_bytes(vt, 8) <= 32 && lv::const_of(b, b.pool[(t.a + 1) as usize], &mut km);
     }

@@ -580,6 +580,8 @@ extend LoopOpt {
             };
             // Idiom vectorizers (lane count, aligned search scan, compress-store) precede general `vplan` vectorization.
             if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && self.count_lanes(b, ptr, h, p, u) {
+                self.vec_cand = true;
+                self.vec_done = true;
                 if self.report {
                     self.unreject(hloc);
                     self.vectorized.push(VecEvent { loc: hloc, lanes: self.vlanes, copies: 1, kind: "count_lanes" });
@@ -588,6 +590,8 @@ extend LoopOpt {
                 continue;
             }
             if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && self.aligned_scan(b, h, p, u, ptr, dpre, dpost) {
+                self.vec_cand = true;
+                self.vec_done = true;
                 if self.report {
                     self.unreject(hloc);
                     self.vectorized.push(VecEvent { loc: hloc, lanes: self.vlanes, copies: 1, kind: "aligned_scan" });
@@ -596,6 +600,8 @@ extend LoopOpt {
                 continue;
             }
             if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && self.compress_loop(b, h, p, u, ptr) {
+                self.vec_cand = true;
+                self.vec_done = true;
                 if self.report {
                     self.unreject(hloc);
                     self.vectorized.push(VecEvent { loc: hloc, lanes: self.vlanes, copies: 1, kind: "compress" });
@@ -622,6 +628,9 @@ extend LoopOpt {
                         part_bu,
                     );
                     if jam_res != 0 {
+                        if jam_res == 1 {
+                            self.vec_done = true;
+                        }
                         nt += (jam_res == 1) as u32;
                         continue;
                     }
@@ -632,6 +641,7 @@ extend LoopOpt {
                         vcap = vcap.max(8);
                     }
                     self.vectorize(b, h, p, u, self.vcopies(b, self.const_cap(b, h, p, vcap)));
+                    self.vec_done = true;
                     nt += 1;
                     continue;
                 }

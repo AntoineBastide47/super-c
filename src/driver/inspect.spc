@@ -688,7 +688,16 @@ fn render_asm_native(pkg: &lir_ir::Package, os: i32, isa: i32, funcs: []u32, pri
     // Map selected LIR symbol names so we emit only the requested functions in order.
     let mut want_names = Vector::<String>::with_capacity(funcs.len());
     for i in 0..funcs.len() {
-        want_names.push(String::from_str(pkg.spell(pkg.syms[funcs[i] as usize].name)));
+        let nm = pkg.spell(pkg.syms[funcs[i] as usize].name);
+        want_names.push(String::from_str(nm));
+        let base_nm = format("{}.base", nm);
+        for si in 0..obj.syms.len() {
+            let sy = obj.syms[si];
+            if sy.sec == ob::S_TEXT && (sy.flags & ob::SF_FUNC) != 0 && obj.name_of(si as u32) == base_nm.as_str() {
+                want_names.push(base_nm);
+                break;
+            }
+        }
     }
 
     // Collect text relocations sorted by offset for fast range lookup.

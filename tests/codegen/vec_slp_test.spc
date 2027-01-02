@@ -560,29 +560,40 @@ fn fn_asm<'a>(out: str<'a>, name: str) str<'a> {
         }
     }
     assert(asm_at < out.len(), "missing Assembly section");
-    let mut lbl = String::from(name);
-    lbl.push(':');
-    lbl.push('\n');
-    let ls = lbl.as_str();
     let mut start = out.len();
-    for i in asm_at..out.len() {
-        if i + ls.len() <= out.len() && out.byte_at(i - 1) == b'\n' {
-            let mut eq = true;
-            for j in 0..ls.len() {
-                if out.byte_at(i + j) != ls.byte_at(j) {
-                    eq = false;
+    let mut hdr_len: usize = 0;
+    for pass in 0..2 {
+        let mut lbl = String::from(name);
+        if pass == 0 {
+            lbl.push_str(".base:\n");
+        } else {
+            lbl.push(':');
+            lbl.push('\n');
+        }
+        let ls = lbl.as_str();
+        for i in asm_at..out.len() {
+            if i + ls.len() <= out.len() && out.byte_at(i - 1) == b'\n' {
+                let mut eq = true;
+                for j in 0..ls.len() {
+                    if out.byte_at(i + j) != ls.byte_at(j) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if eq {
+                    start = i;
+                    hdr_len = ls.len();
                     break;
                 }
             }
-            if eq {
-                start = i;
-                break;
-            }
+        }
+        if start < out.len() {
+            break;
         }
     }
     assert(start < out.len(), name);
     let mut end = out.len();
-    let mut i = start + ls.len();
+    let mut i = start + hdr_len;
     while i < out.len() {
         if out.byte_at(i - 1) == b'\n' && out.byte_at(i) != b' ' && out.byte_at(i) != b'\n' && out.byte_at(i) != b'\r' {
             end = i;

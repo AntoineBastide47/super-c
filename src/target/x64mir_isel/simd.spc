@@ -3116,7 +3116,7 @@ extend Isel {
                 return;
             }
             let mut km: u64 = 0;
-            let _ = lv::const_of(b, ops[1], &mut km);
+            assert(lv::const_of(b, ops[1], &mut km), "x64mir: non-constant mask reached constant-mask fallback");
             let n = lanes(vt);
             let km_m = trunc_bits(km, n);
             let eb = type_bytes(lane_type(vt), 8);

@@ -427,6 +427,17 @@ extend LoopOpt {
         self.vblk.truncate(0);
         self.vblkt = int_type(ptr);
         self.vstrided = false;
+        let mut has_barrier = false;
+        for i in ub.start..ub.start + ub.len - 1 {
+            let op = b.insts[i as usize].op;
+            if op == O_CALL || op == O_CALLIND || op == O_ASM || op == O_ALOAD || op == O_ASTORE || op == O_ARMW || op == O_ACAS || op == O_FENCE {
+                has_barrier = true;
+                break;
+            }
+        }
+        if !has_barrier {
+            self.vec_cand = true;
+        }
         for i in ub.start..ub.start + ub.len - 1 {
             let x = (i - ub.start) as usize;
             let t = b.insts[i as usize];
@@ -3210,6 +3221,7 @@ extend LoopOpt {
         if b.edge_target(ek) != u || b.edge_nargs(ek) != 1 || b.edge_arg(ek, 0) != pk || b.edge_nargs(es) != 0 {
             return false;
         }
+        self.vec_cand = true;
         let tc = b.edge_target(es);
         let tcb = b.blocks[tc as usize];
         let tt = term(b, tc);

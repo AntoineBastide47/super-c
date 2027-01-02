@@ -466,11 +466,18 @@ pub fn map_probe_fn(m: &map::Map<i64, i64>, k: i64) i64 {
 )";
 
 fn fn_asm_exact<'a>(out: str<'a>, name: str) str<'a> {
-    let needle = format("{}:\n", name);
-    let pos = out.find(&needle);
-    assert(pos >= 0, needle.as_str());
+    let base_needle = format("{}.base:\n", name);
+    let bpos = out.find(&base_needle);
+    let (pos, nlen) = if bpos >= 0 {
+        (bpos, base_needle.len())
+    } else {
+        let needle = format("{}:\n", name);
+        let p = out.find(&needle);
+        assert(p >= 0, needle.as_str());
+        (p, needle.len())
+    };
     let start = pos as usize;
-    let mut i = start + needle.len();
+    let mut i = start + nlen;
     let mut end = out.len();
     while i + 1 < out.len() {
         if out[i] == '\n' as u8 && out[i + 1] == '\n' as u8 {

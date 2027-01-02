@@ -400,7 +400,7 @@ extend Body as Persist {
 }
 
 const MAGIC: u64 = 0x31454843414F4353u64;
-const VER: u64 = 11;
+const VER: u64 = 12;
 
 /// Cached per-body optimizer result whose symbol, message, and file IDs index the pack's shared
 /// string pool stored in `index`.
@@ -418,6 +418,7 @@ pub(package) struct Ent {
     pub(package) reads: Vector<u32>,
     pub(package) main: Body,
     pub(package) fin: Vector<Body>,
+    pub(package) clones: Vector<TierClone>,
 }
 
 extend Ent as Persist {
@@ -438,6 +439,14 @@ extend Ent as Persist {
         hf.save(w);
         if hf != 0 {
             self.fin.at(0).save(w);
+        }
+        let nc = self.clones.len() as u8;
+        nc.save(w);
+        for i in 0..self.clones.len() {
+            let cl = self.clones.at(i);
+            cl.tier.save(w);
+            (cl.cmp_eq as u8).save(w);
+            cl.body.save(w);
         }
     }
 
@@ -460,6 +469,18 @@ extend Ent as Persist {
             self.fin.push(load_new::<Body>(r));
         } else if hf != 0 {
             r.ok = false;
+        }
+        let nc = load_new::<u8>(r) as usize;
+        if nc > 16 {
+            r.ok = false;
+        } else if nc != 0 {
+            self.clones = Vector::<TierClone>::with_capacity(nc);
+            for _ in 0..nc {
+                let tier = load_new::<u8>(r);
+                let cmp_eq = load_new::<u8>(r) != 0;
+                let body = load_new::<Body>(r);
+                self.clones.push(TierClone { tier: tier, cmp_eq: cmp_eq, body: body });
+            }
         }
     }
 }
@@ -1214,6 +1235,7 @@ extend Cache {
         reads: &Vector<u32>,
         main: &mut Body,
         fin: Option<&mut Body>,
+        clones: &mut Vector<TierClone>,
         sc: &mut PutScratch,
     ) {
         sc.ss.clear_copy();
@@ -1255,6 +1277,15 @@ extend Cache {
             None => {
                 0u8.save(&mut sc.w);
             },
+        }
+        (clones.len() as u8).save(&mut sc.w);
+        for q in 0..clones.len() {
+            let cl = clones.index_mut(q);
+            pool_ids_into(pk, &mut cl.body, &self.pk_to_pool, &mut sc.of_syms, &mut sc.of_msgs, &mut sc.of_files);
+            cl.tier.save(&mut sc.w);
+            (cl.cmp_eq as u8).save(&mut sc.w);
+            cl.body.save(&mut sc.w);
+            unspell_from(&mut cl.body, &mut sc.of_syms, &mut sc.of_msgs, &sc.of_files);
         }
         unspell_from(main, &mut sc.om_syms, &mut sc.om_msgs, &sc.om_files);
         self.append(j, key, sc.w.as_bytes());
@@ -1407,6 +1438,9 @@ fn remap_ent(e: &mut Ent, old: &nm::Names, dst: &mut nm::Names, remap: &mut Vect
     for i in 0..e.fin.len() {
         remap_body(e.fin.index_mut(i), old, dst, remap);
     }
+    for i in 0..e.clones.len() {
+        remap_body(&mut e.clones.index_mut(i).body, old, dst, remap);
+    }
 }
 
 fn new_nonce() u64 {
@@ -1477,6 +1511,9 @@ const fn valid(e: &Ent, nn: u32) bool {
     ok = ok && valid_body(&e.main, nn);
     for q in 0..e.fin.len() {
         ok = ok && valid_body(e.fin.at(q), nn);
+    }
+    for q in 0..e.clones.len() {
+        ok = ok && valid_body(&e.clones.at(q).body, nn);
     }
     return ok;
 }

@@ -139,8 +139,8 @@ pub(package) struct Target {
     pub(package) never: cf::CpuFeatureSet, /// features absent on all hardware for this target
     /// Semicolon-separated runtime dispatch feature levels beyond `features`; empty if none.
     pub(package) run_time: str<'static>,
-    /// `[hwcap, hwcap2]` masks for up to two `run_time` levels (zeros if none).
-    pub(package) run_time_hwcap: [u64; 4],
+    /// `[hwcap, hwcap2]` masks for up to four `run_time` levels (zeros if none).
+    pub(package) run_time_hwcap: [u64; 8],
     pub(package) outline_atomics: bool, /// pass `-moutline-atomics` to C backend when LSE is absent
     pub(package) dit: u8, /// PSTATE.DIT policy for `@constant_time` (`DIT_*`)
     pub(package) sve_hwcap: bool, /// probe `SVE_HWCAP_BIT` at startup into `__sc_sve`
@@ -559,7 +559,7 @@ const fn row(isa: u8, cc: u8, obj: u8, os: u8, triple: str<'static>, cenv: u8) T
         features: NO_FEATURES,
         never: NO_FEATURES,
         run_time: "",
-        run_time_hwcap: [0, 0, 0, 0],
+        run_time_hwcap: [0, 0, 0, 0, 0, 0, 0, 0],
         outline_atomics: false,
         dit: DIT_NONE,
         sve_hwcap: false,
@@ -629,9 +629,13 @@ const fn targets() [Target; 11] {
     linux_x86.release_asset = "super-c-linux-x86_64.tar.gz";
     let mut linux_a64 = a64(row(ISA_A64, CC_AAPCS, OBJ_ELF, OS_LINUX, "aarch64-unknown-linux-gnu", 5), "neon");
     linux_a64.release_asset = "super-c-linux-aarch64.tar.gz";
-    linux_a64.run_time = "+lse,+rcpc;+lse,+rcpc,+cssc";
-    // Linux `asm/hwcap.h`: HWCAP_ATOMICS (8), HWCAP_LRCPC (15), HWCAP2_CSSC (34).
-    linux_a64.run_time_hwcap = [1u64 << 8 | 1u64 << 15, 0, 1u64 << 8 | 1u64 << 15, 1u64 << 34];
+    // Strictly nested ARM64 runtime tiers: v8.1/8.2 atomics -> v8.2 vector (dotprod+fp16) -> SVE -> CSSC.
+    // Linux `asm/hwcap.h`: CRC32 (7), ATOMICS (8), FPHP (9), ASIMDHP (10), ASIMDRDM (12), LRCPC (15), ASIMDDP (20), SVE (22); HWCAP2_CSSC (34).
+    let a64_v81: u64 = 1u64 << 7 | 1u64 << 8 | 1u64 << 12 | 1u64 << 15;
+    let a64_v82_vec: u64 = a64_v81 | 1u64 << 9 | 1u64 << 10 | 1u64 << 20;
+    let a64_sve: u64 = a64_v82_vec | 1u64 << 22;
+    linux_a64.run_time = "+lse,+rcpc;+lse,+rcpc,+dotprod,+fp16;+lse,+rcpc,+dotprod,+fp16,+sve;+lse,+rcpc,+dotprod,+fp16,+sve,+cssc";
+    linux_a64.run_time_hwcap = [a64_v81, 0, a64_v82_vec, 0, a64_sve, 0, a64_sve, 1u64 << 34];
     linux_a64.dit = DIT_HWCAP;
     linux_a64.sve_hwcap = true;
     let mut android_x86 = x86(
@@ -639,7 +643,9 @@ const fn targets() [Target; 11] {
         "sse2 sse3 ssse3 sse4.1 sse4.2 popcnt cx16",
     );
     android_x86.long_double_bits = 128;
-    let android_a64 = a64(row(ISA_A64, CC_AAPCS, OBJ_ELF, OS_ANDROID, "aarch64-linux-android24", 7), "neon");
+    let mut android_a64 = a64(row(ISA_A64, CC_AAPCS, OBJ_ELF, OS_ANDROID, "aarch64-linux-android24", 7), "neon");
+    android_a64.run_time = "+lse,+rcpc;+lse,+rcpc,+dotprod,+fp16";
+    android_a64.run_time_hwcap = [a64_v81, 0, a64_v82_vec, 0, 0, 0, 0, 0];
     let mut win_x86 = x86(row(ISA_X86, CC_WIN64, OBJ_COFF, OS_WINDOWS, "x86_64-w64-mingw32", 8), "sse2");
     win_x86.long_bytes = 4;
     win_x86.red_zone = 0;
@@ -648,6 +654,7 @@ const fn targets() [Target; 11] {
     win_a64.long_bytes = 4;
     win_a64.long_double_bits = 64;
     win_a64.outline_atomics = true;
+    win_a64.run_time = "+lse,+rcpc;+lse,+rcpc,+dotprod,+fp16";
     let mut wasm = row(ISA_WASM, CC_WASM, OBJ_WASM, OS_WASI, "wasm32-wasip1", 10);
     wasm.features = feats("simd128", ISA_WASM);
     wasm.long_bytes = 4;

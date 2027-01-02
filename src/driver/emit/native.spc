@@ -2343,6 +2343,12 @@ const fn nat_cg_base(p: &loader::Package, pk: &lir_ir::Package, use_ipra: bool) 
     for k in 0..pk.copy_flags.len() {
         h = h ^ (pk.copy_flags[k] as u64 ^ k as u64 + 1).wrapping_mul(0x94D049BB133111EB);
     }
+    for k in 0..pk.simd_tiers.len() {
+        let t = pk.simd_tiers[k];
+        let w0 = t.cpu.vector as u64 | t.cpu.flags() as u64 << 16 | t.cpu.half as u64 << 56 | t.cmp_eq as u64 << 63;
+        let w1 = t.cpu.vec_bits as u64 | t.cpu.vec_mulw as u64 << 32 | t.cpu.vec_dot as u64 << 48 ^ t.cpu.vec_perm3 as u64 << 7;
+        h = h ^ (w0 ^ w1.rotate_left(17) ^ k as u64 + 1).wrapping_mul(0x9E3779B97F4A7C15);
+    }
     return h;
 }
 
@@ -3592,7 +3598,7 @@ pub(module) fn native_registry(p: &loader::Package, zst: &Vector<u64>, roots: st
         }
         t.format_into("data @__sc_zst_{} size 1 align {}\n", zst[i], lg);
     }
-    let levels = p.simd_levels.len() != 0 && (p.names_vectors() || p.levels_add_scalar());
+    let levels = p.simd_levels.len() != 0;
     if levels {
         simd_level_init(p, int, &mut t);
     }
@@ -3636,17 +3642,77 @@ fn simd_level_init(p: &loader::Package, int: str, t: &mut String) {
     let ptr = lay::target_for(p.arch).ptr as u32;
     let det = p.find("sc_cpu") >= 0;
     let hwcap = !det && p.simd_hwcap.len() != 0;
+    let win_a64 = !det && !hwcap && !tgt::isa(p.arch).levels;
+    let mut need: u64 = 0;
+    for k in 0..n {
+        need |= p.simd_levels[k].w[0];
+    }
+    let x86_rows: [(u8, u32, str<'static>, u8); 32] = [
+        (0, 0, "sse3", 0),
+        (0, 9, "ssse3", 0),
+        (0, 19, "sse4.1", 0),
+        (0, 20, "sse4.2", 0),
+        (0, 23, "popcnt", 0),
+        (0, 13, "cx16", 0),
+        (4, 0, "lahf-sahf", 0),
+        (0, 28, "avx", 1),
+        (1, 5, "avx2", 1),
+        (0, 12, "fma", 1),
+        (1, 3, "bmi1", 0),
+        (1, 8, "bmi2", 0),
+        (0, 29, "f16c", 1),
+        (4, 5, "lzcnt", 0),
+        (0, 22, "movbe", 0),
+        (1, 16, "avx512f", 2),
+        (1, 30, "avx512bw", 2),
+        (1, 28, "avx512cd", 2),
+        (1, 17, "avx512dq", 2),
+        (1, 31, "avx512vl", 2),
+        (2, 1, "avx512vbmi", 2),
+        (2, 6, "avx512vbmi2", 2),
+        (2, 12, "avx512bitalg", 2),
+        (2, 14, "avx512vpopcntdq", 2),
+        (2, 11, "avx512vnni", 2),
+        (3, 23, "avx512fp16", 2),
+        (2, 8, "gfni", 0),
+        (2, 9, "vaes", 1),
+        (2, 10, "vpclmulqdq", 1),
+        (0, 25, "aes", 0),
+        (0, 1, "pclmulqdq", 0),
+        (1, 21, "avx512ifma", 2),
+    ];
+    let mut need_zmm = false;
+    if !det && !hwcap && !win_a64 {
+        for q in 0..32usize {
+            if x86_rows[q].3 == 2 {
+                let fi = cf::find(x86_rows[q].2, p.arch);
+                if fi >= 0 && (need >> fi as u64 & 1) != 0 {
+                    need_zmm = true;
+                    break;
+                }
+            }
+        }
+    }
+    let darwin_zmm = need_zmm && tgt::os(p.build_target).darwin;
     t.push_str("sym @__sc_simd_lv data global\nsym @getenv fn global ext\n");
     if det {
         t.push_str("sym @sc_cpu_words fn global\n");
     } else if hwcap {
         t.push_str("sym @getauxval fn global ext\n");
+    } else if win_a64 {
+        t.push_str("sym @IsProcessorFeaturePresent fn global ext\n");
+    } else if darwin_zmm {
+        t.push_str("sym @sysctlbyname fn global ext\nsym @__sc_avx512_key data local\n");
     }
     t.format_into(
         "sym @__sc_simd_env data local\nsym @__sc_simd_init fn local\nsym @__sc_simd_ctor data local used section \"{}\"\n",
         sec,
     );
-    t.push_str("fn @__sc_simd_init\n  sig () -> void\n  slot s0 size 16 align 3\nb0:\n  v0 = symaddr @__sc_simd_lv\n");
+    let slot_sz: u32 = ast::pick(darwin_zmm, 32u32, 16u32);
+    t.format_into(
+        "fn @__sc_simd_init\n  sig () -> void\n  slot s0 size {} align 3\nb0:\n  v0 = symaddr @__sc_simd_lv\n",
+        slot_sz,
+    );
     t.format_into(
         "  v1 = symaddr @__sc_simd_env\n  v2 = call.ptr @getenv(v1) : (ptr) -> ptr\n  v3 = ptrtoint.{} v2\n  v4 = iconst.{} 0\n",
         int,
@@ -3657,64 +3723,246 @@ fn simd_level_init(p: &loader::Package, int: str, t: &mut String) {
     t.push_str("  v10 = iconst.i32 10\n  v11 = icmp.ult v9, v10\n  br v11, b2, b3\n");
     t.format_into("b2:\n  v12 = iconst.i32 {}\n  v13 = icmp.ult v9, v12\n  v14 = select.i32 v13, v9, v12\n", n);
     t.push_str("  v15 = trunc.i8 v14\n  astore v15, v0 relaxed\n  ret\n");
-    let (wa, wb, mut v) = if det {
+    let (wa, wb, mut v, first) = if det {
         t.push_str(
             "b3:\n  v16 = slotaddr s0\n  call @sc_cpu_words(v16) : (ptr) -> void\n  v17 = load.i64 v16 align 3\n",
         );
         t.push_str("  v18 = load.i64 v16+8 align 3\n  jmp b4\n");
-        (17usize, 18usize, 19usize)
+        (17usize, 18usize, 19usize, 4usize)
     } else if hwcap {
         t.push_str(
             "b3:\n  v16 = iconst.i64 16\n  v17 = call.i64 @getauxval(v16) : (i64) -> i64\n  v18 = iconst.i64 26\n",
         );
         t.push_str("  v19 = call.i64 @getauxval(v18) : (i64) -> i64\n  jmp b4\n");
-        (17usize, 19usize, 20usize)
+        (17usize, 19usize, 20usize, 4usize)
+    } else if win_a64 {
+        let win_rows: [(u32, str<'static>); 9] = [
+            (31, "crc"),
+            (34, "lse"),
+            (45, "rcpc"),
+            (43, "dotprod"),
+            (67, "fp16"),
+            (46, "sve"),
+            (47, "sve2"),
+            (66, "i8mm"),
+            (68, "bf16"),
+        ];
+        let rdm_fi = cf::find("rdm", p.arch);
+        let need_rdm = rdm_fi >= 0 && (need >> rdm_fi as u64 & 1) != 0;
+        let neon_fi = cf::find("neon", p.arch);
+        let base_w = p.features.w[0] | ast::pick(neon_fi >= 0, 1u64 << neon_fi as u64, 0u64);
+        t.format_into("b3:\n  v16 = iconst.i64 {}\n  v17 = iconst.i32 0\n", base_w as i64);
+        let mut cur_w: usize = 16;
+        let mut nv: usize = 18;
+        let mut rdm_src: u64 = 0;
+        for q in 0..9usize {
+            let (pf, nm) = win_rows[q];
+            let fi = cf::find(nm, p.arch);
+            if fi < 0 {
+                continue;
+            }
+            let rdm_implies = nm == "dotprod" || nm == "fp16" || nm == "i8mm" || nm == "rcpc";
+            if rdm_implies {
+                rdm_src |= 1u64 << fi as u64;
+            }
+            if (need >> fi as u64 & 1) == 0 && !(need_rdm && rdm_implies) {
+                continue;
+            }
+            t.format_into(
+                "  v{} = iconst.i32 {}\n  v{} = call.i32 @IsProcessorFeaturePresent(v{}) : (i32) -> i32\n  v{} = icmp.ne v{}, v17\n  v{} = iconst.i64 {}\n  v{} = or.i64 v{}, v{}\n  v{} = select.i64 v{}, v{}, v{}\n",
+                nv,
+                pf,
+                nv + 1,
+                nv,
+                nv + 2,
+                nv + 1,
+                nv + 3,
+                (1u64 << fi as u64) as i64,
+                nv + 4,
+                cur_w,
+                nv + 3,
+                nv + 5,
+                nv + 2,
+                nv + 4,
+                cur_w,
+            );
+            cur_w = nv + 5;
+            nv += 6;
+        }
+        if need_rdm && rdm_src != 0 {
+            t.format_into(
+                "  v{} = iconst.i64 {}\n  v{} = and.i64 v{}, v{}\n  v{} = iconst.i64 0\n  v{} = icmp.ne v{}, v{}\n  v{} = iconst.i64 {}\n  v{} = or.i64 v{}, v{}\n  v{} = select.i64 v{}, v{}, v{}\n",
+                nv,
+                rdm_src as i64,
+                nv + 1,
+                cur_w,
+                nv,
+                nv + 2,
+                nv + 3,
+                nv + 1,
+                nv + 2,
+                nv + 4,
+                (1u64 << rdm_fi as u64) as i64,
+                nv + 5,
+                cur_w,
+                nv + 4,
+                nv + 6,
+                nv + 3,
+                nv + 5,
+                cur_w,
+            );
+            cur_w = nv + 6;
+            nv += 7;
+        }
+        t.format_into("  v{} = iconst.i64 0\n  jmp b4\n", nv);
+        (cur_w, nv, nv + 1, 4usize)
     } else {
         t.push_str(
             "b3:\n  v16 = slotaddr s0\n  v17 = iconst.i32 0\n  sys.cpuid v16, v17, v17\n  v18 = load.i32 v16 align 2\n",
         );
         t.push_str("  v19 = iconst.i32 1\n  sys.cpuid v16, v19, v17\n  v20 = load.i32 v16+8 align 2\n");
         t.push_str(
-            "  v21 = iconst.i32 7\n  sys.cpuid v16, v21, v17\n  v22 = load.i32 v16+4 align 2\n  v23 = icmp.uge v18, v21\n",
-        );
-        t.push_str("  v24 = select.i32 v23, v22, v17\n  v25 = iconst.i32 -2147483648\n  sys.cpuid v16, v25, v17\n");
-        t.push_str("  v26 = load.i32 v16 align 2\n  v27 = iconst.i32 -2147483647\n  sys.cpuid v16, v27, v17\n");
-        t.push_str("  v28 = load.i32 v16+8 align 2\n  v29 = icmp.uge v26, v27\n  v30 = select.i32 v29, v28, v17\n");
-        t.push_str(
-            "  v31 = iconst.i32 134217728\n  v32 = and.i32 v20, v31\n  v33 = icmp.ne v32, v17\n  br v33, b4, b5(v17)\n",
+            "  v21 = iconst.i32 7\n  sys.cpuid v16, v21, v17\n  v22 = load.i32 v16+4 align 2\n  v23 = load.i32 v16+8 align 2\n  v24 = load.i32 v16+12 align 2\n  v25 = icmp.uge v18, v21\n",
         );
         t.push_str(
-            "b4:\n  v34 = sys.xgetbv.i64 v17\n  v35 = trunc.i32 v34\n  v36 = iconst.i32 6\n  v37 = and.i32 v35, v36\n",
+            "  v26 = select.i32 v25, v22, v17\n  v27 = select.i32 v25, v23, v17\n  v28 = select.i32 v25, v24, v17\n",
         );
-        t.push_str("  v38 = icmp.eq v37, v36\n  v39 = zext.i32 v38\n  jmp b5(v39)\nb5(v40: i32):\n");
-        let bits: [(usize, u32, u32); 6] = [(20, 23, 1), (20, 22, 2), (20, 12, 4), (30, 5, 8), (24, 3, 16), (24, 8, 32)];
-        let mut w: usize = 41;
-        t.push_str("  v41 = iconst.i32 0\n");
-        for q in 0..6usize {
-            let (src, bit, out) = bits[q];
-            t.format_into("  v{} = iconst.i32 {}\n  v{} = lshr.i32 v{}, v{}\n", w + 1, bit, w + 2, src, w + 1);
-            t.format_into("  v{} = iconst.i32 1\n  v{} = and.i32 v{}, v{}\n", w + 3, w + 4, w + 2, w + 3);
-            if out == 4 {
-                t.format_into("  v{} = and.i32 v{}, v40\n", w + 5, w + 4);
-            } else {
-                t.format_into("  v{} = or.i32 v{}, v{}\n", w + 5, w + 4, w + 4);
+        t.push_str("  v29 = iconst.i32 -2147483648\n  sys.cpuid v16, v29, v17\n  v30 = load.i32 v16 align 2\n");
+        t.push_str(
+            "  v31 = iconst.i32 -2147483647\n  sys.cpuid v16, v31, v17\n  v32 = load.i32 v16+8 align 2\n  v33 = icmp.uge v30, v31\n  v34 = select.i32 v33, v32, v17\n",
+        );
+        t.push_str(
+            "  v35 = iconst.i32 134217728\n  v36 = and.i32 v20, v35\n  v37 = icmp.ne v36, v17\n  br v37, b4, b5(v17, v17)\n",
+        );
+        t.push_str(
+            "b4:\n  v38 = sys.xgetbv.i64 v17\n  v39 = trunc.i32 v38\n  v40 = iconst.i32 6\n  v41 = and.i32 v39, v40\n",
+        );
+        t.push_str("  v42 = icmp.eq v41, v40\n  v43 = zext.i32 v42\n");
+        let mut nv: usize = 44;
+        let zmm_v = if !need_zmm {
+            17usize
+        } else {
+            t.format_into(
+                "  v{} = iconst.i32 224\n  v{} = and.i32 v39, v{}\n  v{} = icmp.eq v{}, v{}\n  v{} = zext.i32 v{}\n",
+                nv,
+                nv + 1,
+                nv,
+                nv + 2,
+                nv + 1,
+                nv,
+                nv + 3,
+                nv + 2,
+            );
+            let mut zflag = nv + 3;
+            nv += 4;
+            if darwin_zmm {
+                t.format_into(
+                    "  store v17, v16+16 align 2\n  v{} = iconst.i64 4\n  store v{}, v16+24 align 3\n  v{} = symaddr @__sc_avx512_key\n  v{} = ptradd v16+16\n  v{} = ptradd v16+24\n  v{} = iconst.i64 0\n  v{} = inttoptr.ptr v{}\n  v{} = call.i32 @sysctlbyname(v{}, v{}, v{}, v{}, v{}) : (ptr, ptr, ptr, ptr, i64) -> i32\n  v{} = icmp.eq v{}, v17\n  v{} = load.i32 v16+16 align 2\n  v{} = icmp.ne v{}, v17\n  v{} = and.i8 v{}, v{}\n  v{} = zext.i32 v{}\n  v{} = or.i32 v{}, v{}\n",
+                    nv,
+                    nv,
+                    nv + 1,
+                    nv + 2,
+                    nv + 3,
+                    nv + 4,
+                    nv + 5,
+                    nv + 4,
+                    nv + 6,
+                    nv + 1,
+                    nv + 2,
+                    nv + 3,
+                    nv + 5,
+                    nv + 4,
+                    nv + 7,
+                    nv + 6,
+                    nv + 8,
+                    nv + 9,
+                    nv + 8,
+                    nv + 10,
+                    nv + 7,
+                    nv + 9,
+                    nv + 11,
+                    nv + 10,
+                    nv + 12,
+                    zflag,
+                    nv + 11,
+                );
+                zflag = nv + 12;
+                nv += 13;
             }
-            t.format_into("  v{} = iconst.i32 {}\n  v{} = mul.i32 v{}, v{}\n", w + 6, out, w + 7, w + 5, w + 6);
-            t.format_into("  v{} = or.i32 v{}, v{}\n", w + 8, w, w + 7);
-            w += 8;
+            t.format_into("  v{} = and.i32 v43, v{}\n", nv, zflag);
+            nv += 1;
+            nv - 1
+        };
+        let ymm_p = nv;
+        let zmm_p = nv + 1;
+        nv += 2;
+        let sse2_fi = cf::find("sse2", p.arch);
+        let base_w = p.features.w[0] | ast::pick(sse2_fi >= 0, 1u64 << sse2_fi as u64, 0u64);
+        t.format_into(
+            "  jmp b5(v43, v{})\nb5(v{}: i32, v{}: i32):\n  v{} = iconst.i64 {}\n  v{} = iconst.i32 1\n",
+            zmm_v,
+            ymm_p,
+            zmm_p,
+            nv,
+            base_w as i64,
+            nv + 1,
+        );
+        let mut cur_w = nv;
+        let one_i32 = nv + 1;
+        nv += 2;
+        let reg_vs: [usize; 5] = [20, 26, 27, 28, 34];
+        for q in 0..32usize {
+            let (reg_i, bit, nm, st) = x86_rows[q];
+            let fi = cf::find(nm, p.arch);
+            if fi < 0 || (need >> fi as u64 & 1) == 0 {
+                continue;
+            }
+            let rv = reg_vs[reg_i as usize];
+            t.format_into(
+                "  v{} = iconst.i32 {}\n  v{} = lshr.i32 v{}, v{}\n  v{} = and.i32 v{}, v{}\n",
+                nv,
+                bit,
+                nv + 1,
+                rv,
+                nv,
+                nv + 2,
+                nv + 1,
+                one_i32,
+            );
+            let mut bv = nv + 2;
+            nv += 3;
+            if st == 1 || st == 2 {
+                let sv = ast::pick(st == 1, ymm_p, zmm_p);
+                t.format_into("  v{} = and.i32 v{}, v{}\n", nv, bv, sv);
+                bv = nv;
+                nv += 1;
+            }
+            t.format_into(
+                "  v{} = icmp.ne v{}, v17\n  v{} = iconst.i64 {}\n  v{} = or.i64 v{}, v{}\n  v{} = select.i64 v{}, v{}, v{}\n",
+                nv,
+                bv,
+                nv + 1,
+                (1u64 << fi as u64) as i64,
+                nv + 2,
+                cur_w,
+                nv + 1,
+                nv + 3,
+                nv,
+                nv + 2,
+                cur_w,
+            );
+            cur_w = nv + 3;
+            nv += 4;
         }
-        t.format_into("  v{} = zext.i64 v{}\n  v{} = iconst.i64 0\n  jmp b6\n", w + 1, w, w + 2);
-        (w + 1, w + 2, w + 3)
+        t.format_into("  v{} = iconst.i64 0\n  jmp b6\n", nv);
+        (cur_w, nv, nv + 1, 6usize)
     };
-    let first: usize = ast::pick(det || hwcap, 4usize, 6usize);
     for i in 0..n {
         let k = n - 1 - i;
-        let m = if det {
-            p.simd_levels[k].w
-        } else if hwcap {
+        let m = if hwcap {
             [p.simd_hwcap[2 * k], p.simd_hwcap[2 * k + 1]]
         } else {
-            [scalar_word(p, p.simd_levels[k]), 0u64]
+            p.simd_levels[k].w
         };
         let tb = first + 2 * i;
         let sb = first + 2 * i + 1;
@@ -3749,17 +3997,8 @@ fn simd_level_init(p: &loader::Package, int: str, t: &mut String) {
     t.format_into("b{}:\n  ret\n", first + 2 * n);
     t.push_str("data @__sc_simd_lv size 1 align 0\n");
     t.push_str("data @__sc_simd_env size 14 align 0 ro bytes 53435f53494d445f4c4556454c00\n");
-    t.format_into("data @__sc_simd_ctor size {} align {} reloc 0 @__sc_simd_init\n", ptr, pick(ptr == 4, 2u32, 3u32));
-}
-
-const fn scalar_word(p: &loader::Package, s: cf::CpuFeatureSet) u64 {
-    let names: [str; 6] = ["popcnt", "movbe", "fma", "lzcnt", "bmi1", "bmi2"];
-    let mut w: u64 = 0;
-    for q in 0..6usize {
-        let f = cf::find(names[q], p.arch);
-        if f >= 0 && cf::has(s, f as usize) {
-            w |= 1u64 << q as u64;
-        }
+    if darwin_zmm {
+        t.push_str("data @__sc_avx512_key size 20 align 0 ro bytes 68772e6f7074696f6e616c2e6176783531326600\n");
     }
-    return w;
+    t.format_into("data @__sc_simd_ctor size {} align {} reloc 0 @__sc_simd_init\n", ptr, pick(ptr == 4, 2u32, 3u32));
 }

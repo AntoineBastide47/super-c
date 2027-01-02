@@ -509,6 +509,17 @@ extend CEmit {
             }
             for k in 0..pk.simd_levels.len() {
                 l.pkg.copy_flags.push(cpu_facts(pk, pk.simd_levels[k]).flags() & lir_ir::CPU_SCALAR);
+                let lfs = cf::close(cf::join(pk.features, pk.simd_levels[k]));
+                let mut tc = cpu_facts(pk, lfs);
+                tc.own = true;
+                let mut cmp_eq = false;
+                for m in k + 1..pk.simd_levels.len() {
+                    if !cf::contains(pk.simd_levels[m], pk.simd_levels[k]) {
+                        cmp_eq = true;
+                        break;
+                    }
+                }
+                l.pkg.simd_tiers.push(lir_ir::SimdTier { cpu: tc, cmp_eq: cmp_eq });
             }
             l.pkg.sve_byte = sve_byte(pk);
             l.pkg.vec_max = l.pkg.vec_max.max(cpu_facts(pk, cf::close(cf::join(pk.features, pk.fn_union))).vector);

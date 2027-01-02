@@ -653,3 +653,182 @@ fn x86_detection_reports_the_machine() {
     assert(detect::has_level(cpu::Level::V3Plus) == all_v3p, "has_level agrees with V3+ features");
     assert(detect::has_level(cpu::Level::V4Plus) == all_v4p, "has_level agrees with V4+ features");
 }
+
+// LIR auto-vectorizer multiversioning (without `import std::simd`):
+// - x86-64 emits `.__vl2` (AVX2) and `.__vl3` (AVX-512) for vectorizable loops, `.__vl2` for 8-float
+//   SLP packs, skips redundant `.__vl1` on plain SSE2 float adds, and leaves pure scalar loops and
+//   explicit `@target_feature` functions untouched. `--simd-dispatch=off` disables all tier cloning.
+// - Linux ARM64 emits `.__vl2` (`dotprod`, `vdot`/`udot`) behind a zero-frame `__sc_simd_lv` jump stub
+//   for widening byte dot products while emitting zero redundant clones for plain NEON float loops.
+// - On native x86-64 and Linux ARM64 hosts, links and runs the release binary across all supported
+//   `SC_SIMD_LEVEL` tiers plus default autodetection and verifies identical results.
+@test
+fn auto_vectorizer_multiversions_x64_and_arm64() {
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(import std::cpu;
+
+@noinline
+fn add_f32(dst: []mut f32, a: []f32, b: []f32) {
+    let n = dst.len().min(a.len()).min(b.len());
+    for i in 0..n {
+        dst[i] = a[i] + b[i];
+    }
+}
+
+@noinline
+fn dot_u8_wrap(a: []u8, b: []u8) u32 {
+    let n = a.len().min(b.len());
+    let mut s: u32 = 0;
+    for i in 0..n {
+        s = s.wrapping_add(a[i] as u32 * b[i] as u32);
+    }
+    return s;
+}
+
+@noinline
+fn slp_add8(dst: &mut [f32; 8], a: &[f32; 8], b: &[f32; 8]) {
+    dst[0] = a[0] + b[0];
+    dst[1] = a[1] + b[1];
+    dst[2] = a[2] + b[2];
+    dst[3] = a[3] + b[3];
+    dst[4] = a[4] + b[4];
+    dst[5] = a[5] + b[5];
+    dst[6] = a[6] + b[6];
+    dst[7] = a[7] + b[7];
+}
+
+@noinline
+fn scalar_fib(n: u64) u64 {
+    let mut a: u64 = 0;
+    let mut b: u64 = 1;
+    for _ in 0..n {
+        let t = a + b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+@arch(x86_64)
+@target_feature(cpu::X86_64_V3)
+@noinline
+fn pinned_v3(dst: []mut f32, a: []f32, b: []f32) {
+    let n = dst.len().min(a.len()).min(b.len());
+    for i in 0..n {
+        dst[i] = a[i] + b[i];
+    }
+}
+
+fn main(args: Vector<str>) i32 {
+    let mut dst: [f32; 37] = [0.0; 37];
+    let mut a: [f32; 37] = [0.0; 37];
+    let mut b: [f32; 37] = [0.0; 37];
+    for i in 0..37usize {
+        a[i] = (i as f32) + 1.0;
+        b[i] = (37 - i) as f32;
+    }
+    add_f32(dst[0..37], a[0..37], b[0..37]);
+    let mut sdst: [f32; 8] = [0.0; 8];
+    let sa: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let sb: [f32; 8] = [8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0];
+    slp_add8(&mut sdst, &sa, &sb);
+    let mut ua: [u8; 71] = [0; 71];
+    let mut ub: [u8; 71] = [0; 71];
+    for i in 0..71usize {
+        ua[i] = ((i * 3 + 1) & 0xFF) as u8;
+        ub[i] = ((i * 5 + 2) & 0xFF) as u8;
+    }
+    let d = dot_u8_wrap(ua[0..71], ub[0..71]);
+    let mut ok = true;
+    for i in 0..37usize {
+        if dst[i] != 38.0 {
+            ok = false;
+        }
+    }
+    for i in 0..8usize {
+        if sdst[i] != 9.0 {
+            ok = false;
+        }
+    }
+    // sum_{i=0}^{70} (3i+1)*(5i+2) mod 256 -> compute reference via scalar loop with non-const bound.
+    let mut exp: u32 = 0;
+    let m = 71usize + (args.len() - args.len());
+    for i in 0..m {
+        exp = exp.wrapping_add(((i * 3 + 1) & 0xFF) as u32 * ((i * 5 + 2) & 0xFF) as u32);
+    }
+    if d != exp || scalar_fib(10 + (args.len() - args.len()) as u64) != 55 {
+        ok = false;
+    }
+    return if ok {
+        0
+    } else {
+        1
+    };
+}
+)",
+    );
+    let root = p.dir();
+    let x64 = cli::superc_in(root, "inspect main.spc -O3 --target=linux --arch=x86_64 --opt-lir");
+    assert(x64.ok(), "x86-64 inspect");
+    assert(x64.out_has("@add_f32.__vl3") && x64.out_has("@add_f32.__vl2"), "x64 loop tiers v3 and v4");
+    assert(!x64.out_has("@add_f32.__vl1"), "x64 loop skips redundant v2 clone");
+    assert(x64.out_has("@slp_add8.__vl2") && !x64.out_has("@slp_add8.__vl3"), "x64 SLP emits v3 only");
+    assert(!x64.out_has("@scalar_fib.__vl"), "scalar loop is not cloned");
+    assert(!x64.out_has("@pinned_v3.__vl"), "pinned @target_feature is not cloned");
+
+    let x64_off = cli::superc_in(
+        root,
+        "inspect main.spc -O3 --target=linux --arch=x86_64 --simd-dispatch=off --opt-lir --fn=add_f32",
+    );
+    assert(x64_off.ok() && !x64_off.out_has("__sc_simd_lv") && !x64_off.out_has("__vl"), "dispatch=off");
+
+    let a64 = cli::superc_in(root, "inspect main.spc -O3 --target=linux --arch=aarch64 --opt-lir --asm");
+    assert(a64.ok(), "linux aarch64 inspect");
+    assert(
+        a64.out_has("@dot_u8_wrap.__vl2") && a64.out_has("vdot.v4i32") && a64.out_has("udot "),
+        "arm64 dotprod tier emits vdot/udot",
+    );
+    assert(
+        !a64.out_has("@dot_u8_wrap.__vl1") && !a64.out_has("@dot_u8_wrap.__vl3") && !a64.out_has("@dot_u8_wrap.__vl4"),
+        "arm64 dotprod skips non-beneficial tiers",
+    );
+    assert(!a64.out_has("@add_f32.__vl"), "arm64 plain NEON loop has zero redundant clones");
+
+    // Native end-to-end execution across supported hardware tiers on x86-64 and Linux ARM64 hosts.
+    let host_arch = unsafe shim::sc_host_arch();
+    let host_os = unsafe shim::sc_host_platform();
+    let can_run = host_arch == 0 && (host_os == 0 || host_os == 2) || host_arch == 1 && host_os == 0;
+    if !can_run {
+        return;
+    }
+    let rb = cli::superc_env_in(root, "SC_CG_VERIFY", "1", "release main.spc -o app --no-lint");
+    assert(rb.ok(), "native release build");
+    let app = format("{}/app", root);
+    let def_run = cli::exe_env_in(&app, root, "SC_UNUSED_PROBE", "0", "");
+    assert(def_run.ok(), "native auto-detected run");
+    let max_lv: i32 = if host_arch == 0 {
+        if detect::has_level(cpu::Level::V4Plus) {
+            3
+        } else if detect::has_level(cpu::Level::V3) {
+            2
+        } else if detect::has_level(cpu::Level::V2) {
+            1
+        } else {
+            0
+        }
+    } else if detect::has(cpu::Feature::Dotprod) && detect::has(cpu::Feature::Fp16) && detect::has(cpu::Feature::Lse) && detect::has(
+        cpu::Feature::Rcpc,
+    ) {
+        2
+    } else if detect::has(cpu::Feature::Lse) && detect::has(cpu::Feature::Rcpc) {
+        1
+    } else {
+        0
+    };
+    for lv in 0..max_lv + 1 {
+        let r = cli::exe_env_in(&app, root, "SC_SIMD_LEVEL", format("{}", lv).as_str(), "");
+        assert(r.ok(), "native forced tier run");
+    }
+}

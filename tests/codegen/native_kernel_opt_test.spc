@@ -332,9 +332,14 @@ fn main() i32 {
 )";
 
 fn fn_asm(out: str, name: str) String {
-    let mut header = String::from_str(name);
-    header.push_str(":\n");
-    let st = out.find(&header);
+    let mut base_hdr = String::from_str(name);
+    base_hdr.push_str(".base:\n");
+    let mut st = out.find(&base_hdr);
+    if st < 0 {
+        let mut header = String::from_str(name);
+        header.push_str(":\n");
+        st = out.find(&header);
+    }
     assert(st >= 0, name);
     let rest = out.slice(st as usize, out.len());
     let end = rest.find("\n\n");

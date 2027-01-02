@@ -11,6 +11,7 @@ import lir::opt::mem_hoist as *;
 import lir::opt::const_fold as *;
 import lir::opt::pkg_fx as *;
 import lir::ir as *;
+import lir::inline as il;
 import ir::core as core;
 import lir::verify as lv;
 import utils::par as par;
@@ -1901,6 +1902,7 @@ pub(package) fn dead_args_jobs_with_owners(
     fill(&mut agg_rets, ns, false);
     let mut ncalls = Vector::<u32>::new();
     fill(&mut ncalls, ns, 0);
+    let mut disp = Vector::<u64>::new();
     for s in 0..ns {
         let sy = pk.syms[s];
         if sy.kind != SK_FUNC || sy.def == NONE || sy.def as usize >= held || sy.own || !sy.pkg_internal && !sy.internal && sy.linkage != SL_LOCAL || sy.used || sy.sect != NONE || sy.ext {
@@ -1908,6 +1910,18 @@ pub(package) fn dead_args_jobs_with_owners(
             continue;
         }
         let b = &pk.bodies[sy.def as usize];
+        disp.truncate(0);
+        let _ = il::dispatch_of(pk, b, true, &mut disp);
+        if disp.len() != 0 {
+            inelig[s] = true;
+            for q in 0..disp.len() {
+                let cs = b.syms[(disp[q] as u32) as usize] as usize;
+                if cs < ns {
+                    inelig[cs] = true;
+                }
+            }
+            continue;
+        }
         if b.naked || b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 {
             inelig[s] = true;
             continue;
@@ -1960,6 +1974,20 @@ pub(package) fn dead_args_jobs_with_owners(
     }
     for q in 0..pk.held.pm_calls.len() {
         inelig[pk.held.pm_calls[q] as usize] = true;
+    }
+    for k in 0..held {
+        // Also pin dispatch targets of `y.own` dispatchers so DAE never breaks dispatcher signature equality.
+        if owner[k] != NONE && pk.syms[owner[k] as usize].own {
+            let b = &pk.bodies[k];
+            disp.truncate(0);
+            let _ = il::dispatch_of(pk, b, true, &mut disp);
+            for q in 0..disp.len() {
+                let cs = b.syms[(disp[q] as u32) as usize] as usize;
+                if cs < ns {
+                    inelig[cs] = true;
+                }
+            }
+        }
     }
     if jobs <= 1 || held < CS_CHUNK * 2 {
         for k in 0..held {
@@ -2646,58 +2674,15 @@ struct DispTier {
     drop: bool,
 }
 
-const fn cpu_diff_sensitive(b: &Body, hi: Cpu, lo: Cpu) bool {
-    let vec_diff = hi.vector != lo.vector || hi.vec_bits != lo.vec_bits || hi.vec_perm3 != lo.vec_perm3 || hi.vec_mulw != lo.vec_mulw || hi.vec_dot != lo.vec_dot || hi.vround != lo.vround || hi.sse41 != lo.sse41 || hi.vtbl != lo.vtbl || hi.addsub != lo.addsub || hi.half != lo.half || hi.relaxed != lo.relaxed || hi.vpred != lo.vpred || hi.vnni != lo.vnni || hi.dot_sum != lo.dot_sum;
-    let pop_diff = hi.popcnt != lo.popcnt || hi.cssc != lo.cssc;
-    let bit_diff = hi.lzcnt != lo.lzcnt || hi.bmi1 != lo.bmi1 || hi.cssc != lo.cssc;
-    let bmi2_diff = hi.bmi2 != lo.bmi2;
-    let fma_diff = hi.fma != lo.fma;
-    let lse_diff = hi.lse != lo.lse;
-    let rcpc_diff = hi.rcpc != lo.rcpc;
-    let movbe_diff = hi.movbe != lo.movbe;
-    for i in 0..b.insts.len() {
-        let t = b.insts[i];
-        let op = t.op;
-        if op == O_ASM {
-            return true;
-        }
-        if vec_diff && (is_vec(t.ty) || op == O_VOP || op == O_VSEL || op == O_WCONST || op == O_SYS && t.aux == SYS_PREFETCH_W0) {
-            return true;
-        }
-        if fma_diff && op == O_FMA {
-            return true;
-        }
-        if pop_diff && op == O_POPCNT {
-            return true;
-        }
-        if bit_diff && (op == O_CLZ || op == O_CTZ) {
-            return true;
-        }
-        if bmi2_diff && (op == O_SHL || op == O_LSHR || op == O_ASHR || op == O_MUL) {
-            return true;
-        }
-        if lse_diff && (op == O_ARMW || op == O_ACAS) {
-            return true;
-        }
-        if rcpc_diff && op == O_ALOAD {
-            return true;
-        }
-        if movbe_diff && op == O_BSWAP {
-            return true;
-        }
-    }
-    return false;
-}
-
 const fn same_pool_sig(a: &Body, sa: u32, b: &Body, sb: u32) bool {
     if sa == NONE || sb == NONE {
         return sa == sb;
     }
     let na = a.pool[sa as usize];
-    if na != b.pool[sb as usize] {
+    if na != b.pool[sb as usize] || a.pool[(sa + 1) as usize] != b.pool[(sb + 1) as usize] {
         return false;
     }
-    for q in 0..na + 3 {
+    for q in 2..na + 3 {
         let wa = a.pool[(sa + q) as usize];
         let wb = b.pool[(sb + q) as usize];
         if (wa & AGG) != 0 && (wb & AGG) != 0 {
@@ -2735,7 +2720,7 @@ const fn same_edge(a: &Body, ea: u32, b: &Body, eb: u32) bool {
     return true;
 }
 
-const fn same_body_dispatch(a: &Body, b: &Body, sym_a: u32, sym_b: u32) bool {
+pub(package) const fn same_body_dispatch(a: &Body, b: &Body, sym_a: u32, sym_b: u32) bool {
     if a.insts.len() != b.insts.len() || a.blocks.len() != b.blocks.len() || a.params.len() != b.params.len() || a.slots.len() != b.slots.len() || a.fmath != b.fmath || a.ct != b.ct || a.naked != b.naked || a.tail_call != b.tail_call || a.sec_params != b.sec_params {
         return false;
     }
@@ -2971,18 +2956,23 @@ pub(package) fn dedup_dispatch(pk: &mut Package, finals: &mut Vector<Option<Box<
             }
             let mut base_b = Body::empty();
             pk.bodies[y.def as usize].copy_into(&mut base_b);
-            let b0 = base_b.blocks[0];
-            let je = base_b.edge(base_blk, []);
             base_b.insts.set(lvl_v as usize, Inst { op: O_ICONST, ty: T_I8, aux: 0, a: 0, b: 0, c: 0 });
-            base_b.insts.set(
-                (b0.start + b0.len - 1) as usize,
-                Inst { op: O_JMP, ty: T_NONE, aux: 0, a: je, b: 0, c: 0 },
-            );
-            o.renumber(pk, &mut base_b);
+            for ti in 0..tiers.len() {
+                let cbk = base_b.blocks[tiers[ti].check_blk as usize];
+                let je = base_b.edge(tiers[ti].next_blk, []);
+                base_b.insts.set(
+                    (cbk.start + cbk.len - 1) as usize,
+                    Inst { op: O_JMP, ty: T_NONE, aux: 0, a: je, b: 0, c: 0 },
+                );
+            }
+            o.forget();
+            let _ = o.run(pk, &mut base_b, true);
+            o.forget();
             let base_cpu = pk.cpu_of(&pk.bodies[y.def as usize]);
             let mut fall_sym = s as u32;
             let mut fall_def = NONE;
             let mut fall_cpu = base_cpu;
+            let mut fall_cmp = C_UGE;
             let mut any_drop = false;
             let mut any_kept = false;
             let mut i = tiers.len();
@@ -2990,7 +2980,7 @@ pub(package) fn dedup_dispatch(pk: &mut Package, finals: &mut Vector<Option<Box<
                 i -= 1;
                 let cs = tiers[i].clone_sym;
                 let cd = pk.syms[cs as usize].def;
-                let can_match = cd != NONE && cd < held && (tiers[i].cmp == C_UGE || !any_kept);
+                let can_match = cd != NONE && cd < held && (fall_cmp == C_UGE || !any_kept);
                 let mut matched = false;
                 if can_match {
                     let cb = &pk.bodies[cd as usize];
@@ -3000,7 +2990,7 @@ pub(package) fn dedup_dispatch(pk: &mut Package, finals: &mut Vector<Option<Box<
                     } else {
                         &pk.bodies[fall_def as usize]
                     };
-                    if !cpu_diff_sensitive(cb, c_cpu, fall_cpu) && same_body_dispatch(cb, fb, cs, fall_sym) {
+                    if !cpu_differs_for_body(cb, fall_cpu, c_cpu) && same_body_dispatch(cb, fb, cs, fall_sym) {
                         matched = true;
                     }
                 }
@@ -3014,6 +3004,7 @@ pub(package) fn dedup_dispatch(pk: &mut Package, finals: &mut Vector<Option<Box<
                     any_kept = true;
                     fall_sym = cs;
                     fall_def = cd;
+                    fall_cmp = tiers[i].cmp;
                     fall_cpu = if cd != NONE {
                         pk.cpu_of(&pk.bodies[cd as usize])
                     } else {
@@ -3040,13 +3031,10 @@ pub(package) fn dedup_dispatch(pk: &mut Package, finals: &mut Vector<Option<Box<
                         Inst { op: O_JMP, ty: T_NONE, aux: 0, a: je2, b: 0, c: 0 },
                     );
                 }
-                o.renumber(pk, &mut nb);
+                o.forget();
+                let _ = o.run(pk, &mut nb, true);
+                o.forget();
                 *pk.bodies.index_mut(y.def as usize) = nb;
-            }
-            if y.def as usize < finals.len() && finals[y.def as usize].is_some() {
-                let mut fb = Body::empty();
-                pk.bodies[y.def as usize].copy_into(&mut fb);
-                finals.set(y.def as usize, Some(Box::new(fb)));
             }
         }
         if !changed {
@@ -3332,17 +3320,22 @@ const fn cpu_rank(c: Cpu) u32 {
     return c.vector + c.flags().count_ones() as u32 * 4 + c.half as u32 * 2 + c.vec_bits.count_ones() as u32 + c.vec_mulw.count_ones() as u32 + c.vec_dot.count_ones() as u32 + (c.vec_perm3 != 0) as u32;
 }
 
-// Precondition: `lo.within(hi)`. Returns false when redirecting `hi -> lo` preserves target safety and code quality.
-const fn cpu_differs_for_body(b: &Body, lo: Cpu, hi: Cpu) bool {
+// Returns false when redirecting `hi -> lo` preserves target safety and code quality.
+pub(package) const fn cpu_differs_for_body(b: &Body, lo: Cpu, hi: Cpu) bool {
     if lo == hi {
         return false;
+    }
+    if !lo.within(hi) {
+        return true;
     }
     let df = hi.flags() & ~lo.flags();
     let vbits_diff = (hi.vec_bits & ~lo.vec_bits) != 0;
     let vpred_diff = (df & CPU_VPRED) != 0;
     let vnni_diff = (df & (CPU_VNNI | CPU_DOT_SUM)) != 0 || (hi.vec_dot & ~lo.vec_dot) != 0;
     let avx512_only = lo.vector >= 32 && hi.vector == 64 && df == (df & (CPU_VPRED | CPU_VNNI | CPU_DOT_SUM)) && hi.vec_perm3 == lo.vec_perm3 && (hi.vec_mulw & ~lo.vec_mulw) == 0 && hi.half == lo.half;
-    let vec_diff = !avx512_only && (hi.vector > lo.vector || vbits_diff || (hi.vec_mulw & ~lo.vec_mulw) != 0 || (hi.vec_dot & ~lo.vec_dot) != 0 || hi.vec_perm3 != lo.vec_perm3 || (df & (CPU_VROUND | CPU_SSE41 | CPU_VTBL | CPU_ADDSUB | CPU_VPRED | CPU_VNNI | CPU_DOT_SUM | CPU_RELAXED)) != 0);
+    let same_width = lo.vector == hi.vector;
+    let vec_diff = !avx512_only && !same_width && (hi.vector > lo.vector || vbits_diff || (hi.vec_mulw & ~lo.vec_mulw) != 0 || (hi.vec_dot & ~lo.vec_dot) != 0 || hi.vec_perm3 != lo.vec_perm3 || (df & (CPU_VROUND | CPU_SSE41 | CPU_VTBL | CPU_ADDSUB | CPU_VPRED | CPU_VNNI | CPU_DOT_SUM | CPU_RELAXED)) != 0);
+    let sw_sse_diff = same_width && ((hi.vec_mulw & ~lo.vec_mulw) != 0 || hi.vec_perm3 != lo.vec_perm3 || (df & (CPU_VROUND | CPU_SSE41 | CPU_VTBL | CPU_ADDSUB | CPU_RELAXED)) != 0);
     if vec_diff {
         for p in 0..b.params.len() {
             let pt = b.params[p];
@@ -3369,6 +3362,12 @@ const fn cpu_differs_for_body(b: &Body, lo: Cpu, hi: Cpu) bool {
     for i in 0..b.insts.len() {
         let t = b.insts[i];
         let op = t.op;
+        if op == O_ASM {
+            return true;
+        }
+        if (vec_diff || avx512_only || sw_sse_diff) && op == O_SYS && t.aux == SYS_PREFETCH_W0 {
+            return true;
+        }
         if vec_diff {
             if is_vec(t.ty) || is_float(t.ty) || op == O_VOP || op == O_VCMP || op == O_VSEL || op == O_VEXTRACT || op == O_VINSERT || op == O_VUNZIP || op == O_VZIPLO || op == O_VZIPHI || op == O_SPLAT || op == O_WCONST || op == O_FCONST || op == O_VMULW || op == O_VDOT || op == O_VSUMW || op == O_FCMP {
                 return true;
@@ -3376,6 +3375,35 @@ const fn cpu_differs_for_body(b: &Body, lo: Cpu, hi: Cpu) bool {
             if op == O_STORE && t.b != VNONE {
                 let st = b.type_of(t.b);
                 if is_vec(st) || is_float(st) {
+                    return true;
+                }
+            }
+        } else if same_width {
+            if vnni_diff && (op == O_VDOT || op == O_VSUMW) {
+                return true;
+            }
+            if op == O_VOP {
+                if sw_sse_diff {
+                    return true;
+                }
+                if vpred_diff && (t.aux & VOP_PRED) != 0 {
+                    return true;
+                }
+                let code = (t.aux & VOP_CODE) as u32;
+                if code >= core::OP_SIMD && code < core::OP_CMP_LANES {
+                    let c = (code - core::OP_SIMD) as u8;
+                    if vbits_diff && c == core::SIMD_CLZ {
+                        return true;
+                    }
+                    if vpred_diff && (c == core::SIMD_LOAD_MASKED_PTR || c == core::SIMD_STORE_MASKED_PTR || c == core::SIMD_LOAD_MASKED || c == core::SIMD_STORE_MASKED || c == core::SIMD_COMPRESS || c == core::SIMD_COMPRESS_STORE || c == core::SIMD_EXPAND) {
+                        return true;
+                    }
+                }
+            } else if sw_sse_diff {
+                if op == O_VCMP || op == O_VSEL || op == O_VEXTRACT || op == O_VINSERT || op == O_VUNZIP || op == O_VZIPLO || op == O_VZIPHI || op == O_VMULW || op == O_VDOT || op == O_VSUMW {
+                    return true;
+                }
+                if is_vec(t.ty) && (op == O_MUL || op == O_SEXT || op == O_ZEXT || op == O_TRUNC || op == O_SPLAT) {
                     return true;
                 }
             }
@@ -3393,6 +3421,9 @@ const fn cpu_differs_for_body(b: &Body, lo: Cpu, hi: Cpu) bool {
                 return true;
             }
             if op == O_VOP {
+                if vpred_diff && (t.aux & VOP_PRED) != 0 {
+                    return true;
+                }
                 let code = (t.aux & VOP_CODE) as u32;
                 if code >= core::OP_SIMD && code < core::OP_CMP_LANES {
                     let c = (code - core::OP_SIMD) as u8;
@@ -3424,7 +3455,7 @@ const fn cpu_differs_for_body(b: &Body, lo: Cpu, hi: Cpu) bool {
         if pop_diff && op == O_POPCNT || lzc_diff && op == O_CLZ || movbe_diff && op == O_BSWAP || fma_diff && op == O_FMA {
             return true;
         }
-        if bmi_diff && (op == O_CTZ || op == O_SHL || op == O_LSHR || op == O_ASHR || op == O_MUL || op == O_AND) {
+        if bmi_diff && (op == O_CTZ || op == O_SHL || op == O_LSHR || op == O_ASHR || op == O_MUL || op == O_AND || op == O_XOR) {
             return true;
         }
         if atom_diff && (op == O_ALOAD || op == O_ASTORE || op == O_ARMW || op == O_ACAS) {

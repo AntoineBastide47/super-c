@@ -2387,6 +2387,20 @@ pub(package) const fn const_byte_vec(b: &Body, v: Value) (bool, u8) {
     return (true, k);
 }
 
+/// Target CPU tier for LIR auto-vectorization multiversioning, corresponding to `Package.simd_levels[k]`.
+@derive(Copy)
+pub(package) struct SimdTier {
+    pub(package) cpu: Cpu,
+    pub(package) cmp_eq: bool,
+}
+
+/// Synthesized tier-specialized body emitted by `Run::job_worker` for runtime dispatch level `tier` (1-indexed).
+pub(package) struct TierClone {
+    pub(package) tier: u8,
+    pub(package) cmp_eq: bool,
+    pub(package) body: Body,
+}
+
 /// Compilation package owning shared name/file/symbol/message/data/body tables, target and
 /// ABI capabilities, and optional incremental held records (`Held`).
 pub(package) struct Package {
@@ -2404,6 +2418,7 @@ pub(package) struct Package {
     pub(package) omit_fp: bool,
     pub(package) tail: bool,
     pub(package) copy_flags: Vector<u32>,
+    pub(package) simd_tiers: Vector<SimdTier>,
     pub(package) dit: u8,
     pub(package) sve_byte: bool,
     pub(package) protect: u8,

@@ -404,6 +404,10 @@ fn query() u64 {
             w |= bit(row.1);
         }
     }
+    // Armv8.2-A/v8.3-A extensions (dotprod, fp16, i8mm, rcpc) architecturally imply Armv8.1-A RDM, which has no PF_ARM_* constant.
+    if (w & (bit(cpu::Feature::Dotprod) | bit(cpu::Feature::Fp16) | bit(cpu::Feature::I8mm) | bit(cpu::Feature::Rcpc))) != 0 {
+        w |= bit(cpu::Feature::Rdm);
+    }
     return w;
 }
 

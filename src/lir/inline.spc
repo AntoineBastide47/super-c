@@ -1236,13 +1236,14 @@ pub(package) fn dispatch_of(p: &Package, b: &Body, exact: bool, out: &mut Vector
             break;
         }
         let c = b.insts[tm.a as usize];
-        if c.op != O_ICMP || c.aux != C_UGE || c.a != lvl {
+        if c.op != O_ICMP || c.aux != C_UGE && c.aux != C_EQ || c.a != lvl {
             break;
         }
         let lev = int_bits(b, c.b).unwrap_or(0);
         if lev == 0 || lev > 255 {
             break;
         }
+        let eq_bit = (c.aux == C_EQ) as u64 << 40;
         let tb = b.blocks[b.edge_target(tm.b) as usize];
         if tb.len < 2 || exact && tb.len != 2 {
             break;
@@ -1276,7 +1277,7 @@ pub(package) fn dispatch_of(p: &Package, b: &Body, exact: bool, out: &mut Vector
                 break;
             }
         }
-        out.push(lev << 32 | call.a as u64);
+        out.push(eq_bit | lev << 32 | call.a as u64);
         k = b.edge_target(tm.c);
     }
     return sym;

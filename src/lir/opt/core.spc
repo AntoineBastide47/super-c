@@ -992,6 +992,7 @@ pub(package) struct Opt {
     pub(package) snap: Body,
     pub(package) unr: lu::LoopOpt,
     pub(module) slp: sl::Slp,
+    pub(package) slp_cand: bool,
     pub(module) pairs: pa::Pairs,
     pub(module) wide: wd::Wide,
     pub(module) narrow: nw::Narrow,
@@ -3231,6 +3232,7 @@ extend Opt {
 
     /// Pack isomorphic scalar trees in `b` into vectors via `lir::slp`; returns the pre-packing `Body` if kept, else `None`.
     pub(package) fn slp(self: &mut Self, pk: &Package, b: &mut Body) Option<Body> {
+        self.slp_cand = false;
         let vb = pk.cpu_of(b).vector.min(64);
         if b.naked || vb < 16 {
             return None;
@@ -3285,6 +3287,7 @@ extend Opt {
                 self.sbits,
             );
         }
+        self.slp_cand = self.slp.cand;
         if !ok || self.slp.paid < 2 {
             self.slp_done(own);
             return None;

@@ -978,40 +978,6 @@ extend Gen {
     }
 }
 
-fn strip_dispatch(b: &mut Body, n: usize) {
-    let k = inl::strip_checks(b, 0, n);
-    let e = b.blocks[0];
-    let tj = b.insts[(e.start + e.len - 1) as usize];
-    if k == 0 || tj.op != O_JMP || b.edge_nargs(tj.a) != 0 || b.edge_target(tj.a) != k {
-        return;
-    }
-    let bk = b.blocks[k as usize];
-    if bk.param_len != 0 || bk.start != e.start + e.len {
-        return;
-    }
-    let mut es = Vector::<u32>::new();
-    for j in 0..b.blocks.len() {
-        let bj = b.blocks[j];
-        b.succ_edges(b.insts[(bj.start + bj.len - 1) as usize], &mut es);
-        for q in 0..es.len() {
-            if b.edge_target(es[q]) == k && j != 0 {
-                return;
-            }
-        }
-    }
-    b.insts[(e.start + e.len - 1) as usize] = Inst { op: O_ICONST, ty: T_I8, aux: 0, a: 0, b: 0, c: 0 };
-    b.blocks.index_mut(0).len = e.len + bk.len;
-    b.blocks.index_mut(0).flags = bk.flags;
-    let u = b.insts.len() as u32;
-    b.insts.push(Inst { op: O_UNREACHABLE, ty: T_NONE, aux: 0, a: VNONE, b: VNONE, c: VNONE });
-    b.locs.push(b.locs[(e.start + e.len - 1) as usize]);
-    if b.inl.len() != 0 {
-        b.inl.push(b.inl[(e.start + e.len - 1) as usize]);
-    }
-    b.blocks.index_mut(k as usize).start = u;
-    b.blocks.index_mut(k as usize).len = 1;
-}
-
 const fn copy_differs(b: &Body, t: Inst, f: u32) u32 {
     if is_vec(t.ty) {
         return 0;
@@ -1057,14 +1023,14 @@ extend Gen {
         self.disp_os.truncate(0);
         if self.disp.len() != 0 {
             self.disp_body = b.compact();
-            strip_dispatch(&mut self.disp_body, self.disp.len());
+            place::strip_dispatch(&mut self.disp_body, self.disp.len());
             self.base = true;
             let ok = self.func_body(s, local);
             self.base = false;
             for q in 0..self.disp.len() {
                 let d = self.disp[q];
                 let os = self.cr.osym_of(d as u32);
-                self.disp_os.push(d >> 32 << 32 | os as u64);
+                self.disp_os.push(d & ~0xFFFFFFFFu64 | os as u64);
             }
             let ly = p.syms[self.cr.b().syms[self.disp_lv as usize] as usize];
             let lo = self.cr.osym_of(self.disp_lv);
@@ -1132,7 +1098,7 @@ extend Gen {
             }
             self.c.byte((d >> 32) as u8);
             self.c.byte(0x0F);
-            self.c.byte(0x83);
+            self.c.byte(ast::pick((d >> 40 & 1) != 0, 0x84u8, 0x83u8));
             let at = self.c.len();
             self.c.d32(0);
             self.cr.rels.push(CRel { at: at, kind: x::R_PLT32, sym: d as u32, addend: -4 });

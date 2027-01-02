@@ -21,10 +21,10 @@
 - Make the smallest correct change without sacrificing correctness or readability. Avoid speculative abstractions (YAGNI) and defensive checks for contract-impossible states. Delete dead code made unused by your change.
 - Explicit control flow: bound every loop and queue; assert intended non-termination on forever loops.
 - Handle operating errors. Assertion failures are programmer errors; corrupt state is fatal; warnings at the strictest setting are errors.
-- Fix root causes, never workarounds. A recurring symptom means the fix was wrong: trace to origin.
+- Do the hard, right thing. Reject workarounds, embrace the pain, and fix root causes. Caching, timeouts, limits, caps are a crutch until the code is fast.
 - Host-specific output differences are defects where bytes are produced; never normalize them in tests.
 - Optimize hottest/slowest paths first; prefer flat predictable data, amortized allocations, and geometric container growth.
-- Make sure all files stay <= 5k lines of code
+- Push to the limits of physics. On hot paths and scale, never accept the first working result. Compute hardware limits in bandwidth, cycles, cores, or frame time, iterate hard until near them, and keep only measured gains.
 
 ## 3. Tools and Dependencies
 

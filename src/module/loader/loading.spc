@@ -2363,23 +2363,6 @@ extend Package {
         return false;
     }
 
-    pub(package) const fn levels_add_scalar(self: &Self) bool {
-        let build = cf::close(self.features);
-        let names: [str; 9] = ["popcnt", "lzcnt", "bmi1", "bmi2", "movbe", "fma", "lse", "rcpc", "cssc"];
-        for k in 0..self.simd_levels.len() {
-            for nm in names {
-                let f = cf::find(nm, self.arch);
-                if f >= 0 && cf::row(f as usize).arch == self.arch && cf::has(self.simd_levels[k], f as usize) && !cf::has(
-                    build,
-                    f as usize,
-                ) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
     fn simd_levels_compute(self: &mut Self, target: i32) {
         self.simd_levels.clear();
         self.simd_hwcap.clear();

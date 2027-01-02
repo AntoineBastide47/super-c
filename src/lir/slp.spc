@@ -110,6 +110,7 @@ pub(package) struct Slp {
     pub(package) pre: Vector<u64>,
     pub(package) tail: Vector<u64>,
     pub(package) blk: Vector<u32>,
+    pub(package) cand: bool,
 }
 
 extend Slp {
@@ -176,6 +177,7 @@ extend Slp {
         self.scoped = scoped;
         self.wants = false;
         self.paid = 0;
+        self.cand = false;
         fill(&mut self.sclaim, ni, false);
         // Phase 1: build predecessor edge CSR and instruction use counts.
         fill(&mut self.in_at, nb + 1, 0);
@@ -246,6 +248,7 @@ extend Slp {
         for k in 0..nb * (self.reds.len() != 0) as usize {
             self.store_seeds(b, k as u32);
         }
+        self.cand = self.cand || self.packs.len() != 0;
         // Phase 3: evaluate global weighted gain vs splat/gather/perm/reduction cost model.
         let mut gain: u64 = 0;
         let mut cost: u64 = 0;
@@ -1043,6 +1046,9 @@ extend Slp {
             } else {
                 NONE
             };
+            if vp != NONE {
+                self.cand = true;
+            }
             let mut keep = vp != NONE && if reg_store {
                 self.packs[vp as usize].kind == PK_OP || self.packs[vp as usize].kind == PK_ALTOP
             } else {

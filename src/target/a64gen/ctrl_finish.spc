@@ -1311,10 +1311,16 @@ extend Gen {
 
     fn level_entry(self: &mut Self, o: &mut ob::Obj, sec: u8, nm: str, fl: u8, base: u32) {
         let p = self.cr.p();
-        let lv = o.sym("__sc_simd_lv");
+        let use_disp = self.disp_os.len() != 0;
+        let lv = if use_disp {
+            self.disp_lo
+        } else {
+            o.sym("__sc_simd_lv")
+        };
+        let direct = use_disp && self.disp_direct;
         let mut w = Vector::<u32>::new();
         let mut rl = Vector::<CRel>::new();
-        if self.elf && p.pic {
+        if self.elf && p.pic && !direct {
             rl.push(CRel { at: 0, kind: a::R_GOT_PAGE21, sym: lv, addend: 0 });
             w.push(a::adr(true, a::IP0, 0));
             rl.push(CRel { at: 1, kind: a::R_GOT_PAGEOFF12, sym: lv, addend: 0 });
@@ -1326,22 +1332,42 @@ extend Gen {
             w.push(a::add_imm(true, a::IP0, a::IP0, 0));
         }
         w.push(a::ldst_uimm(a::M_B, true, a::IP0, a::IP0, 0));
-        let mut q = self.stub_levels.len();
-        while q > 0 {
-            q -= 1;
-            let k = self.stub_levels[q];
-            let cp = o.sym(format("{}.l{}", nm, k).as_str());
-            w.push(a::cmp_imm(false, a::IP0, k));
-            w.push(a::bcond(a::LO, 8));
-            rl.push(CRel { at: w.len() as u32, kind: a::R_BRANCH26, sym: cp, addend: 0 });
-            w.push(a::b(0));
+        if use_disp {
+            for q in 0..self.disp_os.len() {
+                let d = self.disp_os[q];
+                let k = (d >> 32 & 0xFF) as u32;
+                let cond = ast::pick((d >> 40 & 1) != 0, a::NE, a::LO);
+                let cp = d as u32;
+                w.push(a::cmp_imm(false, a::IP0, k));
+                w.push(a::bcond(cond, 8));
+                rl.push(CRel { at: w.len() as u32, kind: a::R_BRANCH26, sym: cp, addend: 0 });
+                w.push(a::b(0));
+            }
+        } else {
+            let mut q = self.stub_levels.len();
+            while q > 0 {
+                q -= 1;
+                let k = self.stub_levels[q];
+                let cp = o.sym(format("{}.l{}", nm, k).as_str());
+                w.push(a::cmp_imm(false, a::IP0, k));
+                w.push(a::bcond(a::LO, 8));
+                rl.push(CRel { at: w.len() as u32, kind: a::R_BRANCH26, sym: cp, addend: 0 });
+                w.push(a::b(0));
+            }
         }
         rl.push(CRel { at: w.len() as u32, kind: a::R_BRANCH26, sym: base, addend: 0 });
         w.push(a::b(0));
-        let at = o.define(o.sym(nm), sec, 2, w.len() as u64 * 4, fl);
+        let k_nm = o.sym(nm);
+        let sz = w.len() as u64 * 4;
+        let at = o.define(k_nm, sec, 2, sz, fl);
         o.put_words(sec, &w);
         for r in 0..rl.len() {
             o.reloc(sec, rl[r].kind, at as u32 + rl[r].at * 4, rl[r].sym, rl[r].addend);
+        }
+        if self.elf {
+            o.frames.push(ob::OFrame { sym: k_nm, size: sz as u32, cfi_at: o.cfi.len() as u32, cfi_len: 0 });
+        } else {
+            o.frames.push(ob::OFrame { sym: k_nm, size: sz as u32, cfi_at: 0, cfi_len: 0, compact: 0x02000000, off: 0 });
         }
     }
 

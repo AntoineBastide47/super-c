@@ -54,6 +54,7 @@ pub(package) struct Run {
     sums: UnsafeCell<Vector<BodySum>>,
     seed_sums: Vector<BodySum>,
     finals: UnsafeCell<Vector<Option<Box<Body>>>>,
+    clones: UnsafeCell<Vector<Vector<TierClone>>>,
     inline: bool,
     cf: Config,
     print: String,
@@ -80,13 +81,15 @@ pub(package) struct Run {
 }
 
 // `Run::use_cache` hashes every optimizer-relevant setting on `Package`; update it if size changes.
-static_assert(sizeof(usize) != 8 || sizeof(Package) == 1280, "use_cache hashes every setting of a package");
+static_assert(sizeof(usize) != 8 || sizeof(Package) == 1304, "use_cache hashes every setting of a package");
 
 // Decoded `.opt_cache` entry for one body: post-opt `main` body, optional pre-vectorization
-// `fin` body (when `main` was split for inlining), inlinability facts, `BodySum`, and output hash.
+// `fin` body (when `main` was split for inlining), synthesized vector tier clones, inlinability
+// facts, `BodySum`, and output hash.
 struct Cached {
     main: Body,
     fin: Option<Box<Body>>,
+    clones: Vector<TierClone>,
     ok: u8, // `IL_*` inlinability facts
     sum: BodySum,
     out: u128, // 128-bit content hash of cached output
@@ -375,8 +378,10 @@ extend Run {
             worker_sc.push(Option::<Box<Scratch>>::None);
         }
         let mut finals = Vector::<Option<Box<Body>>>::with_capacity(n);
+        let mut clones = Vector::<Vector<TierClone>>::with_capacity(n);
         for _ in 0..n {
             finals.push(Option::<Box<Body>>::None);
+            clones.push(Vector::<TierClone>::new());
         }
         let mut sums = Vector::<BodySum>::with_capacity(n);
         let mut seed_sums = Vector::<BodySum>::with_capacity(n);
@@ -454,6 +459,7 @@ extend Run {
             pk: pkp,
             bodies: UnsafeCell::<Vector<Body>>::new(bodies),
             finals: UnsafeCell::<Vector<Option<Box<Body>>>>::new(finals),
+            clones: UnsafeCell::<Vector<Vector<TierClone>>>::new(clones),
             held: held,
             call_at: call_at,
             calls: calls,
@@ -556,6 +562,11 @@ extend Run {
         h.w(p.copy_flags.len() as u64);
         for k in 0..p.copy_flags.len() {
             h.w(p.copy_flags[k]);
+        }
+        h.w(p.simd_tiers.len() as u64);
+        for k in 0..p.simd_tiers.len() {
+            p.simd_tiers[k].cpu.hash_into(&mut h);
+            h.w(p.simd_tiers[k].cmp_eq as u64);
         }
         h.w(p.ext_sums.len() as u64);
         if p.ext_sums.len() != 0 {
@@ -830,16 +841,36 @@ extend Run {
             let _ = sc.o.post_cfg_tail(p, b);
         }
         // Phase 3: loop normalization, iterative loop optimization/vectorization rounds, rotation, and SLP vectorization.
+        let bsym = r.bsym[j as usize];
+        let bsy_ok = if bsym != NONE {
+            let sy = p.syms[bsym as usize];
+            let nm = p.spell(sy.name);
+            !sy.cold && !sy.rare_callee && !nm.ends_with("__grow_for") && !nm.ends_with("__rehash_to")
+        } else {
+            false
+        };
+        let want_tiers = p.simd_tiers.len() != 0 && bu.vector > 1 && !b.naked && !b.cpu.own && b.sig != NONE && (b.pool[b.sig as usize + 1] & SIG_VARIADIC) == 0 && bsy_ok && !has_simd_lv_sym(
+            p,
+            b,
+        ) && !has_entry_pred_run(b) && has_vec_tier(p.cpu_of(b), &p.simd_tiers);
         let snap = r.inline && r.shape[j as usize] && can_snap && bu.vector != 0 && !packed(b);
         let want = snap && (il::bounded(b, r.cf.inline) || r.pgo_hot != 0 && il::bounded_pgo(b, r.cf.inline) || r.hint[j as usize] && il::bounded_hint(
             b,
             r.cf.inline,
         ) || r.always[j as usize]);
-        let straight = want && sc.o.straight(p, b);
-        let mut pre = if want && !straight {
+        let body_straight = (want || want_tiers) && sc.o.straight(p, b);
+        let straight = want && body_straight;
+        let mut pre = if want && !body_straight {
             let mut s = replace(&mut sc.o.snap, Body::empty());
             b.copy_into(&mut s);
             Option::<Body>::Some(s)
+        } else {
+            Option::<Body>::None
+        };
+        let mut tier_snap = if want_tiers && !body_straight && pre.is_none() {
+            let mut ts = Body::empty();
+            b.copy_into(&mut ts);
+            Option::<Body>::Some(ts)
         } else {
             Option::<Body>::None
         };
@@ -857,6 +888,8 @@ extend Run {
         };
         sc.o.unr.wide = false;
         sc.o.unr.narrowed = false;
+        sc.o.unr.vec_cand = false;
+        sc.o.unr.vec_done = false;
         sc.o.unr.report = r.report || rep_on;
         sc.o.unr.reset_refusals();
         let mut round: u32 = 0;
@@ -931,6 +964,7 @@ extend Run {
         if rep_on {
             drain_loops(p, fn_name, &sc.o.unr, &mut rep_batch);
         }
+        let base_vec_cand = sc.o.unr.vec_cand;
         if let Some(x) = own_loops {
             r.pools.loops.give(sc.o.swap_loops(x));
         }
@@ -938,16 +972,29 @@ extend Run {
         if has_fdiv && schedule_fp_chains(b, p.ptr_bytes) {
             sc.o.forget_insts();
         }
+        let mut slp_cand = false;
         if bu.vector != 0 {
             let form = sc.o.slp(p, b);
+            slp_cand = sc.o.slp_cand;
             let slped = form.is_some();
             if rep_on && slped {
                 record_slp(p, fn_name, b, &mut rep_batch);
             }
-            if straight {
-                pre = form;
+            if body_straight {
+                if want {
+                    pre = form;
+                } else if want_tiers && form.is_some() {
+                    tier_snap = form;
+                } else if let Some(s) = form {
+                    recycle(&mut sc, s);
+                }
             } else if let Some(s) = form {
                 recycle(&mut sc, s);
+            }
+            if want_tiers && body_straight && !slped && slp_cand && pre.is_none() && tier_snap.is_none() {
+                let mut ts = Body::empty();
+                b.copy_into(&mut ts);
+                tier_snap = Some(ts);
             }
             if slped && bu.partial != 0 && sc.o.unroll_slp_loops(p, b, bu.partial) {
                 let _ = sc.o.run_dirty(p, b, true, DIRTY_VAL | DIRTY_CFG);
@@ -1086,6 +1133,36 @@ extend Run {
             Option::<PoolScratch>::None
         };
         b.compact_pool(&mut sc.o.cps);
+        let mut tier_clones = Vector::<TierClone>::new();
+        if want_tiers && (packed(b) || base_vec_cand || slp_cand) {
+            let snap_ptr = switch &tier_snap {
+                Some(ts) => ts as *const Body,
+                None => switch &pre {
+                    Some(ps) => ps as *const Body,
+                    None => null,
+                },
+            };
+            if snap_ptr != null {
+                r.build_tier_clones(
+                    p,
+                    j,
+                    b,
+                    unsafe &*snap_ptr,
+                    &mut sc,
+                    &rd,
+                    bu,
+                    inl_bu,
+                    c_always,
+                    returned,
+                    sum.ret_flags,
+                    &tv_before,
+                    &mut tier_clones,
+                );
+            }
+        }
+        if let Some(ts) = tier_snap {
+            recycle(&mut sc, ts);
+        }
         if wpre.is_some() && vec >= p.vec_max && il::small(b, r.cf.inline) {
             if let Some(w) = replace(&mut wpre, Option::<Body>::None) {
                 recycle(&mut sc, w);
@@ -1140,12 +1217,16 @@ extend Run {
             if let Some(f) = fslot {
                 strip_post_opt(f.deref_mut(), r.lines, false);
             }
+            for q in 0..tier_clones.len() {
+                strip_post_opt(&mut tier_clones.index_mut(q).body, r.lines, false);
+            }
         }
         if let Some(x) = own_cps {
             r.pools.pools.give(replace(&mut sc.o.cps, x));
         }
         *pb = b.take_compact();
         recycle(&mut sc, wb);
+        *unsafe &mut *((*r.clones.get()).as_mut_ptr() + j as usize) = tier_clones;
         unsafe *((*r.ok.get()).as_mut_ptr() + j as usize) = facts;
         unsafe *((*r.sums.get()).as_mut_ptr() + j as usize) = sum;
         if r.oc.on {
@@ -1339,15 +1420,38 @@ extend Run {
             }
             fin = Some(Box::new(f));
         }
+        let mut clones = Vector::<TierClone>::with_capacity(x.clones.len());
+        for q in 0..x.clones.len() {
+            let cl = x.clones.index_mut(q);
+            let mut cb = replace(&mut cl.body, Body::empty());
+            if !self.oc.take(&mut cb) {
+                return None;
+            }
+            clones.push(TierClone { tier: cl.tier, cmp_eq: cl.cmp_eq, body: cb });
+        }
         let _ = self.reused.fetch_add(1, atm::MemoryOrder::AcqRel);
-        return Some(Cached { main: main, fin: fin, ok: x.ok, sum: x.sum, out: x.oa as u128 << 64 | x.ob, place: place });
+        return Some(
+            Cached {
+                main: main,
+                fin: fin,
+                clones: clones,
+                ok: x.ok,
+                sum: x.sum,
+                out: x.oa as u128 << 64 | x.ob,
+                place: place,
+            },
+        );
     }
 
     const fn install(self: &Self, j: u32, c: Cached) {
         let mut x = c;
-        // Safety: job `j` exclusively owns index `j` in `bodies`, `finals`, `ok`, and `sums` before `done(j)`.
+        // Safety: job `j` exclusively owns index `j` in `bodies`, `finals`, `clones`, `ok`, and `sums` before `done(j)`.
         *unsafe &mut *((*self.bodies.get()).as_mut_ptr() + j as usize) = replace(&mut x.main, Body::empty());
         *unsafe &mut *((*self.finals.get()).as_mut_ptr() + j as usize) = replace(&mut x.fin, Option::<Box<Body>>::None);
+        *unsafe &mut *((*self.clones.get()).as_mut_ptr() + j as usize) = replace(
+            &mut x.clones,
+            Vector::<TierClone>::new(),
+        );
         unsafe *((*self.ok.get()).as_mut_ptr() + j as usize) = x.ok;
         unsafe *((*self.sums.get()).as_mut_ptr() + j as usize) = x.sum;
         self.oc.set_out(j, x.out);
@@ -1368,6 +1472,19 @@ extend Run {
         }
         if let Some(f) = &c.fin {
             ch::body_hash(&mut b, p, f.deref(), false, self.lines, &mut refs);
+        }
+        let ca = unsafe &*((*self.clones.get()).as_ptr() + j as usize);
+        a.w(ca.len() as u64);
+        b.w(c.clones.len() as u64);
+        for q in 0..ca.len() {
+            let cl = ca.at(q);
+            a.w(cl.tier as u64 | cl.cmp_eq as u64 << 8);
+            ch::body_hash(&mut a, p, &cl.body, false, self.lines, &mut refs);
+        }
+        for q in 0..c.clones.len() {
+            let cl = c.clones.at(q);
+            b.w(cl.tier as u64 | cl.cmp_eq as u64 << 8);
+            ch::body_hash(&mut b, p, &cl.body, false, self.lines, &mut refs);
         }
         let same_sum = sum.fx == c.sum.fx && sum.ret_flags == c.sum.ret_flags && sum.ret_rel == c.sum.ret_rel && sum.wargs == c.sum.wargs && sum.esc == c.sum.esc && sum.ret_lo == c.sum.ret_lo && sum.ret_hi == c.sum.ret_hi && sum.rel0 == c.sum.rel0 && sum.rel1 == c.sum.rel1;
         if a.key() != b.key() || ok != c.ok || !same_sum {
@@ -1449,6 +1566,15 @@ extend Run {
                 }
             }
         }
+        let cls = unsafe &mut *((*self.clones.get()).as_mut_ptr() + j as usize);
+        for q in 0..cls.len() {
+            let cb = &cls.at(q).body;
+            for i in 0..cb.syms.len() {
+                if Run::stamp_first(&mut rc.seen_st, cb.syms[i], gen) {
+                    rc.syms.push(cb.syms[i]);
+                }
+            }
+        }
         let mut k: usize = 0;
         while k < rc.syms.len() {
             let y = p.syms[rc.syms[k] as usize];
@@ -1492,7 +1618,7 @@ extend Run {
             Some(f) => Option::<&mut Body>::Some(f.deref_mut()),
             None => Option::<&mut Body>::None,
         };
-        self.oc.put(p, j, key, h.key(), out, ok, sum, &rc.syms, &rc.calls, &rc.reads, main, fin, &mut rc.put);
+        self.oc.put(p, j, key, h.key(), out, ok, sum, &rc.syms, &rc.calls, &rc.reads, main, fin, cls, &mut rc.put);
     }
 
     const fn ready(self: &Self, p: &Package, j: u32, sc: &mut Box<Scratch>) {
@@ -1634,6 +1760,16 @@ extend Run {
             let fj = unsafe &mut *(fp + j as usize);
             *fj = Some(Box::new(f.compact()));
         }
+        let cp = unsafe (*self.clones.get()).as_mut_ptr();
+        let src_c = unsafe &*(cp + d);
+        if src_c.len() != 0 {
+            let mut dst_c = Vector::<TierClone>::with_capacity(src_c.len());
+            for q in 0..src_c.len() {
+                let cl = src_c.at(q);
+                dst_c.push(TierClone { tier: cl.tier, cmp_eq: cl.cmp_eq, body: cl.body.compact() });
+            }
+            *unsafe &mut *(cp + j as usize) = dst_c;
+        }
         self.done(j);
     }
 
@@ -1648,18 +1784,20 @@ extend Run {
                 self.take()
             }
         };
-        let finals = self.finals.get_mut();
-        let bodies = self.bodies.get_mut();
-        for j in 0..finals.len() {
-            let f = replace(finals.index_mut(j), Option::<Box<Body>>::None);
-            if f.is_some() {
-                let mut bx = f.unwrap();
-                let pre = replace(bodies.index_mut(j), bx.replace(Body::empty()));
-                bx.set(pre);
-                finals.set(j, Some(bx));
+        {
+            let finals = self.finals.get_mut();
+            let bodies = self.bodies.get_mut();
+            for j in 0..finals.len() {
+                let f = replace(finals.index_mut(j), Option::<Box<Body>>::None);
+                if f.is_some() {
+                    let mut bx = f.unwrap();
+                    let pre = replace(bodies.index_mut(j), bx.replace(Body::empty()));
+                    bx.set(pre);
+                    finals.set(j, Some(bx));
+                }
             }
+            pk.bodies = replace(bodies, Vector::<Body>::new());
         }
-        pk.bodies = replace(bodies, Vector::<Body>::new());
         let sums = self.sums.get_ref();
         for s in 0..pk.syms.len() {
             let y = pk.syms[s];
@@ -1686,6 +1824,8 @@ extend Run {
         }
         sc.o.has_csum.truncate(0);
         sc.o.csums.truncate(0);
+        self.materialize_tiers(pk, &mut sc.o);
+        let finals = self.finals.get_mut();
         let owner = pk.body_owners();
         eval_const_loops_jobs_with_owners(pk, finals, &mut sc.o, self.cf.jobs, &owner);
         const_slots_with_owners(pk, finals, self.cf.jobs, &owner);
@@ -1764,6 +1904,410 @@ extend Run {
             return None;
         }
         return Some(Box::new(replace(&mut self.oc, oc::Cache::off())));
+    }
+
+    fn build_tier_clones(
+        self: &Self,
+        p: &Package,
+        j: u32,
+        base_b: &Body,
+        snap: &Body,
+        sc: &mut Box<Scratch>,
+        rd: &oc::Reads,
+        bu: lu::Budgets,
+        inl_bu: il::Budget,
+        c_always: bool,
+        returned: bool,
+        ret_flags: u16,
+        tv_before: &Option<Body>,
+        out: &mut Vector<TierClone>,
+    ) {
+        let base_cpu = p.cpu_of(base_b);
+        let sym = self.bsym[j as usize];
+        let mut prev_cpu = base_cpu;
+        let mut tried_cpu = base_cpu;
+        let mut prev_idx: usize = NONE as usize;
+        for k in 0..p.simd_tiers.len() {
+            let tier = p.simd_tiers[k];
+            if !tier.cmp_eq && tried_cpu.within(tier.cpu) && !tier_adds_vec(tried_cpu, tier.cpu) {
+                continue;
+            }
+            if tier.cmp_eq && !tier_adds_vec(base_cpu, tier.cpu) {
+                continue;
+            }
+            if !tier.cmp_eq {
+                tried_cpu = tier.cpu;
+            }
+            let mut cb = Body::empty();
+            snap.copy_into(&mut cb);
+            cb.cpu = tier.cpu;
+            cb.cpu.own = true;
+            sc.o.forget();
+            sc.o.defer_div = false;
+            sc.o.has_csum.truncate(0);
+            self.await_lower_syms(p, j, &cb);
+            self.load_sums(p, j, &mut cb, rd, &mut sc.o);
+            sc.o.estimate(p, &mut cb);
+            if !base_cpu.fma && tier.cpu.fma && ((p.fmath | cb.fmath) & FM_CONTRACT) != 0 {
+                let _ = sc.o.run(p, &mut cb, false);
+            }
+            let own_loops = if sc.o.shares(&cb) {
+                let x = self.pools.loops.take().unwrap_or(
+                    LoopParts {
+                        unr: lu::LoopOpt::new(),
+                        saved: Vector::<Vector<u32>>::new(),
+                        saved_lb: Vector::<u64>::new(),
+                    },
+                );
+                Some(sc.o.swap_loops(x))
+            } else {
+                Option::<LoopParts>::None
+            };
+            sc.o.unr.wide = false;
+            sc.o.unr.narrowed = false;
+            sc.o.unr.vec_cand = false;
+            sc.o.unr.vec_done = false;
+            sc.o.unr.report = false;
+            sc.o.unr.reset_refusals();
+            let mut round: u32 = 0;
+            let mut no_dup_rounds: u32 = 0;
+            let mut exposed_any = false;
+            while round < LOOP_ROUNDS && (bu.peel != 0 || bu.partial != 0 || bu.version != 0 || bu.unswitch != 0 || bu.vector != 0 || bu.fin != 0) && sc.o.loop_opts(
+                p,
+                &mut cb,
+                bu,
+            ) {
+                exposed_any = exposed_any || sc.o.unr.exposed;
+                if sc.o.unr.no_dup && no_dup_rounds < 3 {
+                    no_dup_rounds += 1;
+                } else {
+                    round += 1;
+                }
+            }
+            if exposed_any {
+                let _ = sc.o.post_loop_cleanup(p, &mut cb);
+            }
+            if exposed_any && self.inline && warm_copies(&cb, &mut sc.il.only) {
+                self.await_marked(p, j, &cb, &sc.il.only);
+                let acyc = sc.o.known_acyclic();
+                let more = sc.il.run(
+                    p,
+                    rd,
+                    &self.level,
+                    &self.unit,
+                    j,
+                    self.sole[j as usize],
+                    c_always,
+                    acyc,
+                    inl_bu,
+                    &mut cb,
+                );
+                sc.il.only.truncate(0);
+                if more {
+                    self.await_lower_syms(p, j, &cb);
+                    self.load_sums(p, j, &mut cb, rd, &mut sc.o);
+                    sc.o.forget();
+                    let _ = sc.o.run(p, &mut cb, true);
+                    let _ = sc.o.run(p, &mut cb, false);
+                }
+            }
+            let loop_vec = sc.o.unr.vec_done;
+            let rotated = bu.rotate != 0 && sc.o.rotate(p, &mut cb, bu.rotate);
+            if rotated && bu.fin != 0 {
+                let _ = sc.o.loop_opts(
+                    p,
+                    &mut cb,
+                    lu::Budgets {
+                        peel: 0,
+                        partial: 0,
+                        version: 0,
+                        version_checks: u32::MAX,
+                        unswitch: 0,
+                        rotate: 0,
+                        vector: 0,
+                        interleave: 0,
+                        fin: bu.fin,
+                    },
+                );
+            }
+            if sc.o.split_pairs(p, &mut cb) {
+                let _ = sc.o.run(p, &mut cb, true);
+            }
+            if sc.o.unr.wide && sc.o.split_wide(p, &mut cb) {
+                let _ = sc.o.run(p, &mut cb, true);
+            }
+            if let Some(x) = own_loops {
+                self.pools.loops.give(sc.o.swap_loops(x));
+            }
+            let has_fdiv = (bu.vector != 0 || bu.peel != 0 || bu.partial != 0) && sc.o.has_fdiv_sqrt(&cb);
+            if has_fdiv && schedule_fp_chains(&mut cb, p.ptr_bytes) {
+                sc.o.forget();
+            }
+            if bu.vector != 0 {
+                let form = sc.o.slp(p, &mut cb);
+                let slped = form.is_some();
+                if let Some(s) = form {
+                    recycle(sc, s);
+                }
+                if slped && bu.partial != 0 && sc.o.unroll_slp_loops(p, &mut cb, bu.partial) {
+                    let _ = sc.o.run(p, &mut cb, true);
+                }
+            }
+            if strip_assumes(&mut cb) {
+                sc.o.forget();
+            }
+            let placed = sc.o.promote_places(p, &mut cb, true);
+            let vector = p.cpu_of(&cb).vector;
+            let minmax = vector != 0 && p.vops != 0 && vec_minmaxes(
+                &mut cb,
+                vector,
+                p.vec_absd,
+                ast::pick(p.vops != VOPS_ALL && vector >= 32, 8u32, 4u32),
+            );
+            if minmax {
+                sc.o.forget();
+            }
+            let cloned = sc.o.clone_checks(p, &mut cb);
+            if sc.o.dead_allocs(p, &mut cb) || placed || minmax || cloned {
+                let _ = sc.o.run(p, &mut cb, true);
+            }
+            if !returned && sc.o.return_slot(p, &mut cb) {
+                let _ = sc.o.run(p, &mut cb, true);
+            }
+            let sw_nb3 = cb.blocks.len();
+            let sw_late = p.switch_tree && sws::lower(&mut cb, p.ptr_bytes, p.switch_tables);
+            let sel_late = p.switch_tree && p.switch_tables && sws::select_ptradd_chains(
+                &mut cb,
+                p.ptr_bytes,
+                p.switch_tables,
+            );
+            if sw_late || sel_late {
+                sync_switch_counts(&mut cb, sw_nb3);
+                sc.o.forget();
+                let _ = sc.o.run(p, &mut cb, true);
+            }
+            if p.postinc {
+                let _ = sc.o.pointer_ivs(p, &mut cb);
+            }
+            let _ = sc.o.down_counts(p, &mut cb);
+            let _ = sc.o.wide_ivs(p, &mut cb);
+            if p.sum_trees {
+                sc.o.reassociate(p, &mut cb);
+            }
+            let _ = sc.o.split_exits(p, &mut cb);
+            if p.postinc {
+                let _ = sc.o.hoist_large_offsets(p, &mut cb);
+            }
+            let so = &mut sc.o;
+            if ret_edges(&mut cb, &mut so.mark, &mut so.edges) {
+                so.forget();
+            }
+            let _ = param_twins(&mut cb, p.ptr_bytes);
+            if has_fdiv && schedule_fp_chains(&mut cb, p.ptr_bytes) {
+                sc.o.forget();
+            }
+            sc.o.estimate(p, &mut cb);
+            let _ = sc.o.fold_eq_edge_args(&mut cb);
+            let split_or = sc.o.split_or_br(p, &mut cb);
+            let sunk_pa = sc.o.sink_cold_ptradds(p, &mut cb);
+            if split_or || sunk_pa {
+                sc.o.estimate(p, &mut cb);
+            }
+            if let Some(tb) = tv_before {
+                let tv_res = tv::validate(tb, &cb);
+                if tv_res.status == tv::TV_PROVED {
+                    let _ = unsafe atomic::add_u32(self.tv_proved.get(), 1, 0);
+                } else if tv_res.status == tv::TV_SKIP {
+                    let _ = unsafe atomic::add_u32(self.tv_skipped.get(), 1, 0);
+                } else if tv_res.status == tv::TV_TIMEOUT {
+                    let _ = unsafe atomic::add_u32(self.tv_timeout.get(), 1, 0);
+                } else {
+                    panic("lir translation validation failed on tier clone");
+                }
+            }
+            if (ret_flags & (RET_NONNULL | RET_BOOL)) != 0 {
+                stamp_ret_flags(&mut cb, ret_flags);
+            }
+            cb.compact_pool(&mut sc.o.cps);
+            let cmp_ref = if tier.cmp_eq || prev_idx == NONE as usize {
+                base_b
+            } else {
+                &out.at(prev_idx).body
+            };
+            let cmp_cpu = if tier.cmp_eq || prev_idx == NONE as usize {
+                base_cpu
+            } else {
+                prev_cpu
+            };
+            let same_body = same_body_dispatch(&cb, cmp_ref, sym, sym);
+            let vec_diff = vec_codegen_differs(&cb, cmp_cpu, tier.cpu);
+            let useful = if same_body {
+                vec_diff
+            } else if loop_vec {
+                packed(&cb) || vec_diff
+            } else {
+                slp_tier_worth(cmp_ref, &cb, cmp_cpu)
+            };
+            if useful {
+                out.push(TierClone { tier: (k + 1) as u8, cmp_eq: tier.cmp_eq, body: cb.take_compact() });
+                if !tier.cmp_eq {
+                    prev_cpu = tier.cpu;
+                    prev_idx = out.len() - 1;
+                }
+            } else {
+                recycle(sc, cb);
+            }
+        }
+    }
+
+    fn materialize_tiers(self: &mut Self, pk: &mut Package, o: &mut Opt) {
+        let old_held = self.held;
+        let mut any = false;
+        let clones_all = self.clones.get_mut();
+        for j in 0..old_held as usize {
+            if clones_all.at(j).len() != 0 {
+                any = true;
+                break;
+            }
+        }
+        if !any {
+            return;
+        }
+        let lv_sym = pk.symbol("__sc_simd_lv", SK_DATA);
+        if pk.syms[lv_sym as usize].def == NONE {
+            pk.syms.index_mut(lv_sym as usize).linkage = SL_GLOBAL;
+            pk.syms.index_mut(lv_sym as usize).ext = true;
+        }
+        let mut made = Vector::<Body>::new();
+        let mut made_sym = Vector::<u32>::new();
+        let mut made_wargs = Vector::<u64>::new();
+        let finals = self.finals.get_mut();
+        let ok_arr = self.ok.get_ref();
+        for j in 0..old_held as usize {
+            let cls = replace(clones_all.index_mut(j), Vector::<TierClone>::new());
+            if cls.len() == 0 {
+                continue;
+            }
+            let orig_sym = self.bsym[j];
+            if orig_sym == NONE || pk.syms[orig_sym as usize].def != j as u32 {
+                continue;
+            }
+            let orig = pk.syms[orig_sym as usize];
+            if pk.bodies[j].naked || pk.bodies[j].sig == NONE || pk.bodies[j].blocks.len() == 0 || (pk.bodies[j].pool[pk.bodies[j].sig as usize + 1] & SIG_VARIADIC) != 0 || has_simd_lv_sym(
+                pk,
+                &pk.bodies[j],
+            ) || has_entry_pred_run(&pk.bodies[j]) {
+                continue;
+            }
+            let sig = pk.bodies[j].sig as usize;
+            let nops = pk.bodies[j].pool[sig] + ((pk.bodies[j].pool[sig + 2] & AGG) != 0) as u32;
+            if pk.bodies[j].blocks[0].param_len as u32 != nops {
+                continue;
+            }
+            if (ok_arr[j] & il::IL_OK) != 0 && finals[j].is_none() {
+                let mut fb = Body::empty();
+                pk.bodies[j].copy_into(&mut fb);
+                finals.set(j, Some(Box::new(fb)));
+            }
+            let base_nm = String::from_str(pk.spell(orig.name));
+            let mut tier_refs = Vector::<(u8, bool, u32)>::with_capacity(cls.len());
+            let mut cls_mut = cls;
+            for q in 0..cls_mut.len() {
+                let cl = cls_mut.index_mut(q);
+                let cname = format("{}.__vl{}", base_nm.as_str(), cl.tier);
+                let csym = pk.symbol(&cname, SK_FUNC);
+                if pk.syms[csym as usize].def != NONE {
+                    continue;
+                }
+                let cy = pk.syms.index_mut(csym as usize);
+                cy.linkage = SL_LOCAL;
+                cy.own = orig.own;
+                cy.internal = true;
+                cy.synth = true;
+                cy.unit = orig.unit;
+                cy.pkg_internal = orig.pkg_internal;
+                cy.used = orig.used;
+                cy.no_retain = orig.no_retain || orig.used;
+                cy.cold = orig.cold || orig.rare_callee || base_nm.as_str().ends_with("__grow_for") || base_nm.as_str().ends_with(
+                    "__rehash_to",
+                );
+                cy.no_pm = orig.no_pm || base_nm.as_str() == "main";
+                cy.sect = orig.sect;
+                cy.fx = orig.fx;
+                cy.wargs = orig.wargs;
+                cy.esc = orig.esc;
+                let mut cbody = replace(&mut cl.body, Body::empty());
+                retarget_self_calls(&mut cbody, orig_sym, csym);
+                made.push(cbody);
+                made_sym.push(csym);
+                made_wargs.push(orig.wargs);
+                tier_refs.push((cl.tier, cl.cmp_eq, csym));
+            }
+            if tier_refs.len() != 0 {
+                // Reverse to highest-tier-first order for `__sc_simd_lv` dispatch chain.
+                let mut hi_first = Vector::<(u8, bool, u32)>::with_capacity(tier_refs.len());
+                let mut qi = tier_refs.len();
+                while qi > 0 {
+                    qi -= 1;
+                    hi_first.push(tier_refs[qi]);
+                }
+                let mut b_tmp = replace(pk.bodies.index_mut(j), Body::empty());
+                wrap_dispatch(pk, &mut b_tmp, lv_sym, &hi_first, o);
+                *pk.bodies.index_mut(j) = b_tmp;
+            }
+        }
+        let k0 = made.len() as u32;
+        if k0 == 0 {
+            return;
+        }
+        let n = pk.bodies.len();
+        if pk.held.body != NONE {
+            for s in 0..pk.syms.len() {
+                let y = pk.syms.index_mut(s);
+                if y.kind == SK_FUNC && y.def != NONE && y.def >= pk.held.body {
+                    y.def += k0;
+                }
+            }
+            pk.held.body += k0;
+        }
+        for i in 0..self.calls.len() {
+            if self.calls[i] >= old_held {
+                self.calls[i] += k0;
+            }
+        }
+        let mut hb = Vector::<Body>::with_capacity(n - old_held as usize);
+        while pk.bodies.len() > old_held as usize {
+            hb.push(pk.bodies.pop().unwrap());
+        }
+        pk.bodies.reserve_exact(made.len());
+        for q in 0..made.len() {
+            pk.syms.index_mut(made_sym[q] as usize).def = pk.bodies.len() as u32;
+            pk.bodies.push(made.index_mut(q).take_compact());
+        }
+        while let Some(b) = hb.pop() {
+            pk.bodies.push(b);
+        }
+        let mut hf = Vector::<Option<Box<Body>>>::with_capacity(finals.len() - old_held as usize);
+        while finals.len() > old_held as usize {
+            hf.push(finals.pop().unwrap());
+        }
+        for _ in 0..k0 {
+            finals.push(Option::<Box<Body>>::None);
+        }
+        while let Some(f) = hf.pop() {
+            finals.push(f);
+        }
+        let mut hw = Vector::<u64>::with_capacity(self.wargs.len() - old_held as usize);
+        while self.wargs.len() > old_held as usize {
+            hw.push(self.wargs.pop().unwrap());
+        }
+        for q in 0..made_wargs.len() {
+            self.wargs.push(made_wargs[q]);
+        }
+        while let Some(w) = hw.pop() {
+            self.wargs.push(w);
+        }
+        self.held = old_held + k0;
     }
 
     /// Read-only view of pre-final inlinable bodies (`finals`) still referenced by `lhold::record`
@@ -2775,6 +3319,13 @@ fn mark_rare_callees(pk: &mut Package, held: u32, jobs: u32) {
         disp.truncate(0);
         let _ = il::dispatch_of(pk, b, true, &mut disp);
         if disp.len() != 0 {
+            for q in 0..disp.len() {
+                let cs = b.syms[(disp[q] as u32) as usize] as usize;
+                if cs < ns {
+                    bad[cs] = true;
+                    pk.syms.index_mut(cs).rare_callee = false;
+                }
+            }
             continue;
         }
         if pinned[s] || seen_call[s] && !bad[s] {
@@ -3566,4 +4117,255 @@ fn schedule_fp_chains(b: &mut Body, ptr: u32) bool {
         any_changed = true;
     }
     return any_changed;
+}
+
+const CPU_VEC_FLAGS: u32 = CPU_VROUND | CPU_SSE41 | CPU_VTBL | CPU_ADDSUB | CPU_FMA | CPU_RELAXED | CPU_VPRED | CPU_VNNI | CPU_DOT_SUM;
+
+const fn tier_adds_vec(lo: Cpu, hi: Cpu) bool {
+    if hi.vector > lo.vector || hi.half > lo.half {
+        return true;
+    }
+    if (hi.vec_bits & ~lo.vec_bits) != 0 || (hi.vec_mulw & ~lo.vec_mulw) != 0 || (hi.vec_dot & ~lo.vec_dot) != 0 {
+        return true;
+    }
+    if hi.vec_perm3 != 0 && hi.vec_perm3 != lo.vec_perm3 {
+        return true;
+    }
+    return (hi.flags() & ~lo.flags() & CPU_VEC_FLAGS) != 0;
+}
+
+const fn has_vec_tier(base: Cpu, tiers: &Vector<SimdTier>) bool {
+    for k in 0..tiers.len() {
+        if tier_adds_vec(base, tiers[k].cpu) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const fn vec_codegen_differs(b: &Body, lo: Cpu, hi: Cpu) bool {
+    if lo == hi {
+        return false;
+    }
+    if !lo.within(hi) {
+        return true;
+    }
+    let df = hi.flags() & ~lo.flags();
+    let vdot_diff = (hi.vec_dot & ~lo.vec_dot) != 0 || (df & (CPU_VNNI | CPU_DOT_SUM)) != 0;
+    let vpred_diff = (df & CPU_VPRED) != 0;
+    let vfma_diff = (df & CPU_FMA) != 0;
+    let vsse_diff = (df & (CPU_SSE41 | CPU_VTBL | CPU_VROUND | CPU_ADDSUB)) != 0 || (hi.vec_mulw & ~lo.vec_mulw) != 0 || (hi.vec_bits & ~lo.vec_bits) != 0 || hi.vec_perm3 != lo.vec_perm3 || hi.half != lo.half;
+    for i in 0..b.insts.len() {
+        let t = b.insts[i];
+        let op = t.op;
+        if is_vec(t.ty) && type_bytes(t.ty, 8) > lo.vector {
+            return true;
+        }
+        if op == O_VDOT && vdot_diff {
+            return true;
+        }
+        if op == O_VOP && (t.aux & VOP_PRED) != 0 && vpred_diff {
+            return true;
+        }
+        if op == O_FMA && is_vec(t.ty) && vfma_diff {
+            return true;
+        }
+        if (op == O_VOP || op == O_VMULW || op == O_VSUMW || op == O_VCMP || op == O_VSEL) && vsse_diff {
+            return true;
+        }
+    }
+    return false;
+}
+
+const fn slp_tier_worth(lo: &Body, hi: &Body, cmp_cpu: Cpu) bool {
+    let mut vops: u32 = 0;
+    let mut vcompute: u32 = 0;
+    let mut wider_compute = false;
+    let mut has_call = false;
+    for i in 0..hi.insts.len() {
+        let t = hi.insts[i];
+        if t.op == O_CALL || t.op == O_CALLIND || t.op == O_SYS || t.op == O_ASM {
+            has_call = true;
+        } else if t.op != O_SPLAT && t.op != O_WCONST && t.op != O_BITCAST && (is_vec(t.ty) || t.op == O_STORE && is_vec(
+            hi.type_of(t.b),
+        )) {
+            vops += 1;
+            if t.op != O_LOAD && t.op != O_STORE {
+                vcompute += 1;
+                if is_vec(t.ty) && type_bytes(t.ty, 8) > cmp_cpu.vector {
+                    wider_compute = true;
+                }
+            }
+        }
+    }
+    if vcompute == 0 {
+        return false;
+    }
+    if wider_compute && !has_call {
+        return vops >= 4;
+    }
+    let min_vops: u32 = ast::pick(has_call, 8u32, 4u32);
+    return vops >= min_vops && hi.insts.len() + 4 <= lo.insts.len();
+}
+
+const fn has_simd_lv_sym(p: &Package, b: &Body) bool {
+    for i in 0..b.syms.len() {
+        if p.spell(p.syms[b.syms[i] as usize].name) == "__sc_simd_lv" {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn has_entry_pred_run(b: &Body) bool {
+    let mut edges = Vector::<u32>::new();
+    for k in 0..b.blocks.len() {
+        let bk = b.blocks[k];
+        if bk.len == 0 {
+            continue;
+        }
+        b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut edges);
+        for ei in 0..edges.len() {
+            if b.edge_target(edges[ei]) == 0 {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn retarget_self_calls(b: &mut Body, orig_sym: u32, clone_sym: u32) {
+    let mut clone_local = NONE;
+    for i in 0..b.insts.len() {
+        let t = b.insts[i];
+        if t.op == O_CALL && b.syms[t.a as usize] == orig_sym {
+            if clone_local == NONE {
+                clone_local = b.syms.len() as u32;
+                b.syms.push(clone_sym);
+            }
+            b.insts.index_mut(i).a = clone_local;
+        }
+    }
+}
+
+fn body_sym(b: &mut Body, sym: u32) u32 {
+    for i in 0..b.syms.len() {
+        if b.syms[i] == sym {
+            return i as u32;
+        }
+    }
+    b.syms.push(sym);
+    return b.syms.len() as u32 - 1;
+}
+
+fn wrap_dispatch(pk: &Package, b: &mut Body, lv_sym: u32, tiers: &Vector<(u8, bool, u32)>, o: &mut Opt) {
+    let orig_nb = b.blocks.len();
+    let nt = tiers.len();
+    if orig_nb == 0 || nt == 0 || b.sig == NONE {
+        return;
+    }
+    let old_b0 = b.blocks[0];
+    let np = old_b0.param_len as u32;
+    let pstart = old_b0.param_start;
+    let has_inl = b.inl.len() != 0;
+    let has_counts = b.counts.len() == orig_nb;
+    let entry_cnt = if has_counts {
+        b.counts[0]
+    } else {
+        0u64
+    };
+    let mut edges = Vector::<u32>::new();
+    let mut edge_done = Vector::<bool>::new();
+    edge_done.resize_default(b.pool.len());
+    for k in 0..orig_nb {
+        let bk = b.blocks[k];
+        if bk.len == 0 {
+            continue;
+        }
+        b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut edges);
+        for ei in 0..edges.len() {
+            let e = edges[ei] as usize;
+            if !edge_done[e] {
+                edge_done[e] = true;
+                b.pool[e] += 1;
+            }
+        }
+    }
+    let mut new_blocks = Vector::<Block>::with_capacity(orig_nb + 1 + (nt - 1) + nt);
+    new_blocks.push(Block { start: 0, len: 0, param_start: pstart, param_len: old_b0.param_len, flags: 0 });
+    for k in 0..orig_nb {
+        let mut bk = b.blocks[k];
+        if k == 0 {
+            bk.param_start = 0;
+            bk.param_len = 0;
+        }
+        new_blocks.push(bk);
+    }
+    b.blocks = new_blocks;
+    if has_counts {
+        let mut new_counts = Vector::<u64>::with_capacity(orig_nb + 1 + (nt - 1) + nt);
+        new_counts.push(entry_cnt);
+        for k in 0..orig_nb {
+            new_counts.push(b.counts[k]);
+        }
+        b.counts = new_counts;
+    }
+    let check_base = b.blocks.len() as u32;
+    for _ in 1..nt {
+        b.blocks.push(Block { start: 0, len: 0, param_start: 0, param_len: 0, flags: 0 });
+        if has_counts {
+            b.counts.push(entry_cnt);
+        }
+    }
+    let take_base = b.blocks.len() as u32;
+    for _ in 0..nt {
+        b.blocks.push(Block { start: 0, len: 0, param_start: 0, param_len: 0, flags: 0 });
+        if has_counts {
+            b.counts.push(entry_cnt);
+        }
+    }
+    let lv_local = body_sym(b, lv_sym);
+    let empty_args = Vector::<Value>::new();
+    let mut ps = Vector::<Value>::with_capacity(np as usize);
+    for q in 0..np {
+        ps.push(VPARAM | pstart + q);
+    }
+    let ret = b.pool[b.sig as usize + 2];
+    let rty = ast::pick((ret & AGG) != 0, T_NONE, (ret & 0xFF) as u8);
+    b.begin(0);
+    let la = b.emit(Inst { op: O_SYMADDR, ty: T_PTR, aux: 0, a: lv_local, b: 0, c: VNONE }, 0);
+    let lvl = b.emit(Inst { op: O_ALOAD, ty: T_I8, aux: MO_RELAXED, a: la, b: VNONE, c: 0 }, 0);
+    for i in 0..nt {
+        if i != 0 {
+            b.begin(check_base + (i - 1) as u32);
+        }
+        let (lev, cmp_eq, _) = tiers[i];
+        let kv = b.emit(Inst { op: O_ICONST, ty: T_I8, aux: 0, a: lev, b: 0, c: VNONE }, 0);
+        let cmp = b.emit(Inst { op: O_ICMP, ty: T_I8, aux: ast::pick(cmp_eq, C_EQ, C_UGE), a: lvl, b: kv, c: VNONE }, 0);
+        let e_take = b.edge(take_base + i as u32, empty_args[0..0]);
+        let next_blk = if i + 1 < nt {
+            check_base + i as u32
+        } else {
+            1u32
+        };
+        let e_fall = b.edge(next_blk, empty_args[0..0]);
+        let _ = b.emit(Inst { op: O_BR, ty: T_NONE, aux: 0, a: cmp, b: e_take, c: e_fall }, 0);
+    }
+    for i in 0..nt {
+        let (_, _, csym) = tiers[i];
+        let c_local = body_sym(b, csym);
+        b.begin(take_base + i as u32);
+        let at = b.pool_list(ps[0..ps.len()]);
+        let call = b.emit(Inst { op: O_CALL, ty: rty, aux: np as u16, a: c_local, b: b.sig, c: at }, 0);
+        let _ = b.emit(
+            Inst { op: O_RET, ty: T_NONE, aux: 0, a: ast::pick(rty != T_NONE, call, VNONE), b: VNONE, c: VNONE },
+            0,
+        );
+    }
+    if has_inl {
+        while b.inl.len() < b.insts.len() {
+            b.inl.push(0);
+        }
+    }
+    o.renumber(pk, b);
 }

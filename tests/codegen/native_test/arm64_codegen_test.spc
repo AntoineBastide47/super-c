@@ -2268,3 +2268,76 @@ int main(void) {
         assert_eq(run_wasm(lir, drv), 0);
     }
 }
+
+// arm64: an `il::dispatch_of` chain at entry lowers to a zero-frame jump stub (`ldrb w16; cmp w16, #k;
+// b.lo/b.ne +8; b target; b .base`) for both `C_UGE` and exact `C_EQ` levels, with `.base` merged past
+// all stripped checks. Runs natively on arm64 across levels 0..=3.
+@test
+fn arm64_dispatch_stub_jumps_for_uge_and_eq() {
+    let lir = M"(lir ptr 8
+sym @__sc_simd_lv data global
+sym @pick fn global
+sym @pick_eq1 fn local
+sym @pick_ge2 fn local
+data @__sc_simd_lv size 1 align 0
+fn @pick_eq1
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = mul.i64 v0, v1
+  ret v2
+fn @pick_ge2
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = sub.i64 v0, v1
+  ret v2
+fn @pick
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = symaddr @__sc_simd_lv
+  v3 = aload.i8 v2 relaxed
+  v4 = iconst.i8 2
+  v5 = icmp.uge v3, v4
+  br v5, b3, b1
+b1:
+  v6 = iconst.i8 1
+  v7 = icmp.eq v3, v6
+  br v7, b4, b2
+b2:
+  v8 = add.i64 v0, v1
+  ret v8
+b3:
+  v9 = call.i64 @pick_ge2(v0, v1) : (i64, i64) -> i64
+  ret v9
+b4:
+  v10 = call.i64 @pick_eq1(v0, v1) : (i64, i64) -> i64
+  ret v10
+)";
+    let mut obj = Vector::<u8>::new();
+    assert(
+        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut obj),
+        "linux arm64 obj",
+    );
+    assert(holds_name(&obj, "pick.base"), "emits pick.base");
+    // `b.lo #8` (`0x54000043`) for `C_UGE` and `b.ne #8` (`0x54000041`) for `C_EQ`.
+    assert_eq(elf_text_count(&obj, 0xFFFFFFFF, 0x54000043), 1);
+    assert_eq(elf_text_count(&obj, 0xFFFFFFFF, 0x54000041), 1);
+    if !cli::has_cc() || tgt::host_isa() != tgt::axis_index("aarch64", true) {
+        return;
+    }
+    let drv = M"(#include <stdint.h>
+extern unsigned char __sc_simd_lv;
+int64_t pick(int64_t, int64_t);
+int main(void) {
+  __sc_simd_lv = 0;
+  if (pick(7, 3) != 10) return 1;
+  __sc_simd_lv = 1;
+  if (pick(7, 3) != 21) return 2;
+  __sc_simd_lv = 2;
+  if (pick(7, 3) != 4) return 3;
+  __sc_simd_lv = 3;
+  if (pick(7, 3) != 4) return 4;
+  return 0;
+}
+)";
+    assert_eq(run_native_with(lir, drv, 0), 0);
+}

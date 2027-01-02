@@ -30,15 +30,24 @@ Source of truth: `src/ir/cpu_features.spc`, `src/emit/simd_plan.spc`, `std/simd/
 - **Run-time dispatch (`--simd-dispatch`):** computes `Package.simd_levels` (off by default at
   opt-level 0/1, on bare scripts, and when build features exceed the target baseline via
   `--target-cpu`/`--target-feature` without an explicit `--simd-dispatch`) and loads
-  `ffi/sc_cpu.spc` (`sc_cpu_words`). Vector functions dispatch via `__sc_simd_lv` (initialized once
-  at startup by `__sc_simd_init` from `sc_cpu_words` and `SC_SIMD_LEVEL`). `lir::inline` strips
-  redundant checks inside specialized copies.
-- **x86-64 multi-tier portability contract (intentional feature, not a gap):** keeping separate
-  x86-64 SIMD tier clones (`x86-64-v2`, `x86-64-v3`, `x86-64-v4`) behind runtime dispatch ensures
-  a binary built on a higher-tier host (e.g. v4 / AVX-512) still runs the matching lower SIMD
-  tier (e.g. v2) on older x86-64 CPUs instead of falling back to a scalar loop. Leave multi-tier
-  SIMD dispatch intact; do not collapse tiers or treat its dispatch overhead as a backend defect.
-  To keep generation fast and code size small without sacrificing portability:
+  `ffi/sc_cpu.spc` (`sc_cpu_words`). Both `std::simd` functions (`<sym>__fs<hex>`) and
+  LIR auto-vectorized bodies (`<sym>.__vl<tier>`) dispatch via `__sc_simd_lv` (initialized once
+  at startup by `__sc_simd_init` from `sc_cpu_words` and `SC_SIMD_LEVEL`). `lir::inline` and
+  `codegen::place::strip_dispatch` strip redundant checks inside specialized copies; native
+  codegen emits zero-frame dispatch stubs (`C_UGE` / `C_EQ`) on x86-64 and ARM64.
+- **LIR auto-vectorizer multiversioning (`src/lir/run.spc`):** passes per-tier `Cpu` facts
+  (`Package.simd_tiers`) from `src/emit/cemit/core.spc` into LIR without coupling to `std::simd`.
+  When loop vectorization (`LoopOpt.vec_done`) or profitable SLP (`slp_cand`) fires on a baseline
+  body, `Run::build_tier_clones` optimizes distinct winning higher tiers under each tier's `Cpu`
+  (gated by `vec_codegen_differs` / `slp_tier_worth`), `Run::materialize_tiers` emits `.__vl<tier>`
+  clones with ABI parity and wraps the entry in `__sc_simd_lv` dispatch, and `dedup_dispatch` /
+  `merge_funcs_jobs` collapse identical tier bodies.
+- **Multi-tier portability contract (intentional feature, not a gap):** keeping separate runtime
+  tier clones behind `__sc_simd_lv` — x86-64 (`x86-64-v2`, `x86-64-v3`, `x86-64-v4`) and ARM64
+  (`linux_a64` `+lse,+rcpc`, `+dotprod,+fp16`, `+sve`, `+cssc`; 2-tier `android_a64` / `win_a64`)
+  — ensures portable binaries run the best matching SIMD tier on every CPU instead of falling back
+  to baseline. Leave multi-tier dispatch intact; do not collapse tiers or treat dispatch overhead
+  as a backend defect. To keep generation fast and code size small without sacrificing portability:
   - C emission (`src/emit/cemit/`) loads `__sc_simd_lvl()` once per dispatch prologue and uses
     compile-time per-body tier pruning (`body_tier_mask`) so bodies whose SIMD ops have identical
     plans across adjacent tiers skip redundant `__fs*` clones and snap calls to the highest
